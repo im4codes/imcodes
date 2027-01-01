@@ -45,13 +45,14 @@ describe('shared/knowledge-mounts', () => {
     expect(KNOWLEDGE_MOUNT_INLINE_DOC_LIMIT).toBe(15);
   });
 
-  it('normalizes search_memory sources and includeKnowledge override (default excludes history)', () => {
-    expect(normalizeSearchMemorySources(undefined)).toEqual(['memory', 'knowledge']);
-    expect(normalizeSearchMemorySources(undefined, false)).toEqual(['memory']);
+  it('normalizes search_memory sources and includeKnowledge override (default includes memory, knowledge, and history)', () => {
+    expect(normalizeSearchMemorySources(undefined)).toEqual(['memory', 'knowledge', 'history']);
+    expect(normalizeSearchMemorySources(undefined, false)).toEqual(['memory', 'history']);
+    expect(normalizeSearchMemorySources(['memory', 'knowledge'])).toEqual(['memory', 'knowledge']);
     expect(normalizeSearchMemorySources(['memory', 'history'], true)).toEqual(['memory', 'history', 'knowledge']);
     expect(normalizeSearchMemorySources(['knowledge'])).toEqual([SEARCH_MEMORY_SOURCES.KNOWLEDGE]);
     expect(normalizeSearchMemorySources(['knowledge'], false)).toEqual([]);
-    expect(normalizeSearchMemorySources(['bogus'])).toEqual(['memory', 'knowledge']);
+    expect(normalizeSearchMemorySources(['bogus'])).toEqual(['memory', 'knowledge', 'history']);
   });
 
   it('formats L0 folder and doc lines safely without delimiter injection', () => {

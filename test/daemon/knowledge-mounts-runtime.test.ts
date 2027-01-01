@@ -226,7 +226,7 @@ describe('knowledge mounts daemon runtime, MCP SDK surface, and cloud-docs mount
     expect(needsKnowledgeSessionRefresh('deck_resumed_1', { userId: 'u1', sharedSession: true, orgUnitAncestorIds: ['ou_1'], projectKey: 'repo/app' })).toBe(true);
   });
 
-  it('forwards sources and includeKnowledge through the real MCP SDK tool schema and defaults to [memory, knowledge]', async () => {
+  it('forwards sources and includeKnowledge through the real MCP SDK tool schema and defaults to [memory, knowledge, history]', async () => {
     const searchMemory = vi.fn(async () => ({ items: [{ projectionId: 'p1', projectId: 'repo/app', summary: 'hist' }] }));
     const server = new McpServer({ name: 'test-mcp', version: '1.0.0' });
     registerMemoryMcpTools(
@@ -265,17 +265,23 @@ describe('knowledge mounts daemon runtime, MCP SDK surface, and cloud-docs mount
       };
 
       const rDefault = parseResult(await client.callTool({ name: 'search_memory', arguments: { query: 'test' } }));
-      expect(rDefault.sources).toEqual(['memory', 'knowledge']);
-      expect(searchMemory).not.toHaveBeenCalled();
+      expect(rDefault.sources).toEqual(['memory', 'knowledge', 'history']);
+      expect(searchMemory).toHaveBeenCalledTimes(1);
 
+      searchMemory.mockClear();
       const rKnowledgeOnly = parseResult(await client.callTool({ name: 'search_memory', arguments: { query: 'test', sources: ['knowledge'] } }));
       expect(rKnowledgeOnly.sources).toEqual(['knowledge']);
       expect(searchMemory).not.toHaveBeenCalled();
 
-      const rNoKnowledge = parseResult(await client.callTool({ name: 'search_memory', arguments: { query: 'test', includeKnowledge: false } }));
-      expect(rNoKnowledge.sources).toEqual(['memory']);
+      const rMemoryKnowledgeOnly = parseResult(await client.callTool({ name: 'search_memory', arguments: { query: 'test', sources: ['memory', 'knowledge'] } }));
+      expect(rMemoryKnowledgeOnly.sources).toEqual(['memory', 'knowledge']);
       expect(searchMemory).not.toHaveBeenCalled();
 
+      const rNoKnowledge = parseResult(await client.callTool({ name: 'search_memory', arguments: { query: 'test', includeKnowledge: false } }));
+      expect(rNoKnowledge.sources).toEqual(['memory', 'history']);
+      expect(searchMemory).toHaveBeenCalledTimes(1);
+
+      searchMemory.mockClear();
       const rHistoryOnly = parseResult(await client.callTool({ name: 'search_memory', arguments: { query: 'test', sources: ['history'] } }));
       expect(rHistoryOnly.sources).toEqual(['history']);
       expect(searchMemory).toHaveBeenCalledTimes(1);

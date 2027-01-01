@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMessage, MessageDelta } from '../../shared/agent-message.js';
 import type { ProviderError, ProviderStatusUpdate, ProviderUsageUpdate, ToolCallEvent, TransportProvider } from '../../src/agent/transport-provider.js';
 import { TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
+import { configureSharedContextRuntime } from '../../src/context/shared-context-runtime.js';
 import { resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
 import { resetContextStoreClientForTests } from '../../src/store/context-store-worker-client.js';
 import { resetAllKnowledgeInjectionStatesForTests } from '../../src/context/knowledge-mounts-injection.js';
@@ -89,6 +90,7 @@ const waitUntil = async (fn: () => boolean, timeoutMs = 3000) => {
 
 describe('TransportSessionRuntime knowledge mount boundaries & retry budget', () => {
   beforeEach(() => {
+    configureSharedContextRuntime({ workerUrl: 'https://im.test', serverId: 'srv_1', token: 'tok_km_test' });
     resetTransportQueueStoreForTests();
     resetContextStoreClientForTests();
     resetAllKnowledgeInjectionStatesForTests();
@@ -116,6 +118,7 @@ describe('TransportSessionRuntime knowledge mount boundaries & retry budget', ()
   });
 
   afterEach(() => {
+    configureSharedContextRuntime(null);
     resetTransportQueueStoreForTests();
     resetContextStoreClientForTests();
     resetAllKnowledgeInjectionStatesForTests();

@@ -95,6 +95,8 @@ interface KnownOwnerSkillDocsTarget {
   tokenDigest: string;
   sessionName?: string;
   actorHistoryIsolated: boolean;
+  orgUnitIds?: string[];
+  projectKey?: string;
 }
 
 interface ActiveSkillDocsSeqState {
@@ -265,6 +267,8 @@ export async function prewarmCloudSkillDocsIndexCacheForServer(
         token: cleanToken,
         ...(target.sessionName ? { sessionName: target.sessionName } : {}),
         actorHistoryIsolated: target.actorHistoryIsolated,
+        ...(target.orgUnitIds && target.orgUnitIds.length > 0 ? { orgUnitIds: target.orgUnitIds } : {}),
+        ...(target.projectKey ? { projectKey: target.projectKey } : {}),
         ...(typeof creds.timeoutMs === 'number' ? { timeoutMs: creds.timeoutMs } : {}),
         ...(creds.fetchImpl ? { fetchImpl: creds.fetchImpl } : {}),
       }, { background: true }).catch(() => null),
@@ -469,6 +473,8 @@ export async function fetchCloudSkillDocsIndex(
           tokenDigest,
           ...(sessionScope ? { sessionName: sessionScope } : {}),
           actorHistoryIsolated: creds.actorHistoryIsolated === true,
+          ...(creds.orgUnitIds && creds.orgUnitIds.length > 0 ? { orgUnitIds: [...creds.orgUnitIds] } : {}),
+          ...(projScope ? { projectKey: projScope } : {}),
         });
         return value;
       } catch {

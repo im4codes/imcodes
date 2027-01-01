@@ -49,6 +49,42 @@ function getUnusedPort(): Promise<number> {
   });
 }
 
+// Allocate four distinct ephemeral loopback ports so tests never collide with
+// a live MiniCPM-o instance on the host (8066/8067/19095/22465) or concurrent CI runners.
+async function getUnusedPortSet(): Promise<{
+  port: number;
+  internalGatewayPort: number;
+  workerPort: number;
+  backendPort: number;
+}> {
+  const sockets: Server[] = [];
+  const ports: number[] = [];
+  try {
+    for (let i = 0; i < 4; i += 1) {
+      const srv = createServer();
+      await new Promise<void>((resolve, reject) => {
+        srv.once('error', reject);
+        srv.listen(0, '127.0.0.1', () => resolve());
+      });
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') {
+        srv.close();
+        throw new Error('Failed to allocate ephemeral port set');
+      }
+      sockets.push(srv);
+      ports.push(addr.port);
+    }
+  } finally {
+    await Promise.all(sockets.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
+  }
+  return {
+    port: ports[0]!,
+    internalGatewayPort: ports[1]!,
+    workerPort: ports[2]!,
+    backendPort: ports[3]!,
+  };
+}
+
 function startHealthServer(body: string): Promise<{ server: Server; port: number }> {
   return new Promise((resolve, reject) => {
     const server = createServer((req, res) => {
@@ -356,29 +392,29 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
 
     // Gateway healthy with workers=1, but backend llama-omni-server NOT listening -> MUST fail!
     const downDir = mkTemp();
-    const downPort = await getUnusedPort();
-    writeManagedFixture(downDir, 'Q4_K_M', downPort, '{"status":"healthy","workers":1,"available_workers":1}', { backendMode: 'down' });
-    const downRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: downDir, port: downPort, waitSeconds: 3 }));
+    const downPorts = await getUnusedPortSet();
+    writeManagedFixture(downDir, 'Q4_K_M', downPorts.port, '{"status":"healthy","workers":1,"available_workers":1}', { backendMode: 'down' });
+    const downRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: downDir, ...downPorts, waitSeconds: 3 }));
     expect(downRes.code).toBe(1);
     expect(parseMiniCpmControlOutput(downRes.stdout)).toMatchObject({ ok: false, error: 'backend_health_timeout' });
-    await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: downDir, port: downPort }));
+    await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: downDir, ...downPorts }));
 
     // Backend /health ok, but POST /v1/stream/omni_init fails -> MUST fail!
     const failInitDir = mkTemp();
-    const failInitPort = await getUnusedPort();
-    writeManagedFixture(failInitDir, 'Q4_K_M', failInitPort, '{"status":"healthy","workers":1,"available_workers":1}', { backendMode: 'init_fail' });
-    const failInitRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: failInitDir, port: failInitPort, waitSeconds: 10 }));
+    const failInitPorts = await getUnusedPortSet();
+    writeManagedFixture(failInitDir, 'Q4_K_M', failInitPorts.port, '{"status":"healthy","workers":1,"available_workers":1}', { backendMode: 'init_fail' });
+    const failInitRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: failInitDir, ...failInitPorts, waitSeconds: 10 }));
     expect(failInitRes.code).toBe(1);
     expect(parseMiniCpmControlOutput(failInitRes.stdout)).toMatchObject({ ok: false, error: 'omni_init_failed' });
-    await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: failInitDir, port: failInitPort }));
+    await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: failInitDir, ...failInitPorts }));
   }, 30_000);
 
   it('orders backend health -> omni_init -> gateway health, reuses Q8_0 without re-init, restarts, and stops cleanly', async () => {
     const dir = mkTemp();
-    const port = await getUnusedPort();
-    writeManagedFixture(dir, 'Q8_0', port, '{"status":"healthy","workers":1,"available_workers":1}');
+    const ports = await getUnusedPortSet();
+    writeManagedFixture(dir, 'Q8_0', ports.port, '{"status":"healthy","workers":1,"available_workers":1}');
 
-    const start1 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, waitSeconds: 15 }));
+    const start1 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, ...ports, waitSeconds: 15 }));
     expect(start1.code).toBe(0);
     const start1Parsed = parseMiniCpmControlOutput(start1.stdout);
     expect(start1Parsed).toMatchObject({ ok: true, action: 'start', quant: 'Q8_0' });
@@ -402,21 +438,21 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
 
     // Second start is idempotent, keeps same gateway PID, and does NOT call omni_init again.
     const initCountBefore = readFileSync(join(dir, 'omni-init.json'), 'utf8').trim().split('\n').length;
-    const start2 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, waitSeconds: 15 }));
+    const start2 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, ...ports, waitSeconds: 15 }));
     expect(start2.code).toBe(0);
     const pid2 = JSON.parse(readFileSync(join(dir, 'pids', 'gateway.json'), 'utf8')) as { pid: number };
     expect(pid2.pid).toBe(pid1.pid);
     expect(readFileSync(join(dir, 'omni-init.json'), 'utf8').trim().split('\n').length).toBe(initCountBefore);
 
     // Restart keeps Q8_0 and produces a new healthy gateway PID.
-    const restart = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'restart', installDir: dir, port, waitSeconds: 15 }));
+    const restart = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'restart', installDir: dir, ...ports, waitSeconds: 15 }));
     expect(restart.code).toBe(0);
     expect(parseMiniCpmControlOutput(restart.stdout)).toMatchObject({ ok: true, action: 'restart', quant: 'Q8_0' });
     const pid3 = JSON.parse(readFileSync(join(dir, 'pids', 'gateway.json'), 'utf8')) as { pid: number };
     expect(pid3.pid).not.toBe(pid1.pid);
 
     // Stop cleanly terminates all managed processes and removes PID JSONs.
-    const stop = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, port }));
+    const stop = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, ...ports }));
     expect(stop.code).toBe(0);
     expect(existsSync(join(dir, 'pids', 'gateway.json'))).toBe(false);
     expect(existsSync(join(dir, 'pids', 'worker.json'))).toBe(false);
@@ -425,10 +461,10 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
 
   it('launches detached remote control cleanly for slow startups and releases lock on ready', async () => {
     const dir = mkTemp();
-    const port = await getUnusedPort();
-    writeManagedFixture(dir, 'Q4_K_M', port, '{"status":"healthy","workers":1,"available_workers":1}', { backendMode: 'slow' });
+    const ports = await getUnusedPortSet();
+    writeManagedFixture(dir, 'Q4_K_M', ports.port, '{"status":"healthy","workers":1,"available_workers":1}', { backendMode: 'slow' });
 
-    const launched = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, detached: true, waitSeconds: 20 }));
+    const launched = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, ...ports, detached: true, waitSeconds: 20 }));
     expect(launched.code).toBe(0);
     const parsed = parseMiniCpmControlOutput(launched.stdout);
     expect(parsed).toMatchObject({ ok: true, action: 'start', pending: true, started: true });
@@ -437,17 +473,17 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     // Poll setup-state.json until ready AND .lock is released by the EXIT trap (slow backend takes ~2.5s).
     await waitForReadyAndLockReleased(dir);
 
-    const stop = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, port }));
+    const stop = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, ...ports }));
     expect(stop.code).toBe(0);
   }, 30_000);
 
   it('retries omni_init after failure even when llama stays alive, then records bound omni-init.json and skips re-init', async () => {
     const dir = mkTemp();
-    const port = await getUnusedPort();
-    writeManagedFixture(dir, 'Q4_K_M', port, '{"status":"healthy","workers":1,"available_workers":1}', { backendMode: 'init_flag' });
+    const ports = await getUnusedPortSet();
+    writeManagedFixture(dir, 'Q4_K_M', ports.port, '{"status":"healthy","workers":1,"available_workers":1}', { backendMode: 'init_flag' });
 
     // 1. First start without flag -> fails omni_init_failed, leaves llama alive, no omni-init.json.
-    const s1 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, waitSeconds: 15 }));
+    const s1 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, ...ports, waitSeconds: 15 }));
     expect(s1.code).toBe(1);
     expect(parseMiniCpmControlOutput(s1.stdout)).toMatchObject({ ok: false, error: 'omni_init_failed' });
     expect(existsSync(join(dir, 'pids', 'omni-init.json'))).toBe(false);
@@ -455,7 +491,7 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     expect(readFileSync(join(dir, 'omni-init.json'), 'utf8').trim().split('\n')).toHaveLength(1);
 
     // 2. Second start with same alive llama and flag still missing -> MUST retry omni_init and fail (NOT ready!).
-    const s2 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, waitSeconds: 15 }));
+    const s2 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, ...ports, waitSeconds: 15 }));
     expect(s2.code).toBe(1);
     expect(parseMiniCpmControlOutput(s2.stdout)).toMatchObject({ ok: false, error: 'omni_init_failed' });
     expect(existsSync(join(dir, 'pids', 'omni-init.json'))).toBe(false);
@@ -465,7 +501,7 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
 
     // 3. Enable init flag and start -> succeeds and writes bound pids/omni-init.json.
     writeFileSync(join(dir, 'init-enabled.flag'), '1');
-    const s3 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, waitSeconds: 15 }));
+    const s3 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, ...ports, waitSeconds: 15 }));
     expect(s3.code).toBe(0);
     expect(parseMiniCpmControlOutput(s3.stdout)).toMatchObject({ ok: true, action: 'start', quant: 'Q4_K_M' });
     expect(readFileSync(join(dir, 'omni-init.json'), 'utf8').trim().split('\n')).toHaveLength(3);
@@ -477,10 +513,10 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     };
     expect(rec.llamaPid).toBe(llamaPid1);
     expect(rec.quant).toBe('Q4_K_M');
-    expect(rec.backendPort).toBe(LIVE_CONTROL_SETUP_BACKEND_PORT);
+    expect(rec.backendPort).toBe(ports.backendPort);
 
     // 4. Fourth start -> reuses healthy initialized backend without calling omni_init again.
-    const s4 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, waitSeconds: 15 }));
+    const s4 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, ...ports, waitSeconds: 15 }));
     expect(s4.code).toBe(0);
     expect(readFileSync(join(dir, 'omni-init.json'), 'utf8').trim().split('\n')).toHaveLength(3);
   }, 30_000);
@@ -659,18 +695,18 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     chmodSync(fakeNohup, 0o755);
     const brokenEnv = { PATH: `${shimDir}:${process.env.PATH ?? '/usr/bin:/bin'}` };
 
-    const port = await getUnusedPort();
-    writeManagedFixture(dir, 'Q4_K_M', port, JSON.stringify({ status: 'healthy', workers: 1, available_workers: 1 }));
+    const ports = await getUnusedPortSet();
+    writeManagedFixture(dir, 'Q4_K_M', ports.port, JSON.stringify({ status: 'healthy', workers: 1, available_workers: 1 }));
 
     // 1. Foreground start succeeds despite broken nohup shim.
-    const startRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, waitSeconds: 20 }), brokenEnv);
+    const startRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, ...ports, waitSeconds: 20 }), brokenEnv);
     expect(startRes.code, startRes.stderr).toBe(0);
     expect(parseMiniCpmControlOutput(startRes.stdout)).toMatchObject({ ok: true, action: 'start' });
 
     // Confirm spawned processes live in a detached session and inherited exported env vars via lc_spawn_detached.
     const helpers = buildPosixHelpers({
       os: 'linux',
-      port,
+      port: ports.port,
       installDir: dir,
       mirror: 'modelscope',
       quant: 'Q4_K_M',
@@ -681,9 +717,9 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
       managedBy: LIVE_CONTROL_SETUP_MANAGED_BY,
       managedMarker: LIVE_CONTROL_SETUP_MANAGED_MARKER,
       configFile: LIVE_CONTROL_SETUP_CONFIG_FILE,
-      internalGatewayPort: 18067,
-      workerPort: LIVE_CONTROL_SETUP_WORKER_PORT,
-      backendPort: LIVE_CONTROL_SETUP_BACKEND_PORT,
+      internalGatewayPort: ports.internalGatewayPort,
+      workerPort: ports.workerPort,
+      backendPort: ports.backendPort,
       quantFiles: { Q4_K_M: 'a.gguf', Q8_0: 'b.gguf' },
       requiredAssets: [],
       requiredFiles: [],
@@ -695,7 +731,7 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
       [
         'set -eu',
         `LC_DIR='${dir}'`,
-        `LC_PORT=${port}`,
+        `LC_PORT=${ports.port}`,
         'LC_QUANT=Q4_K_M',
         'LC_MIRROR=modelscope',
         'export OMNI_HOST=127.0.0.1 LLAMA_MOE_CACHE=1',
@@ -722,7 +758,7 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     // 2. Real launcher spawn failures (unwritable log path = directory) fail closed with spawn_failed,
     //    preserve setup-state.json error, and leave zero leaked .lock.
     mkdirSync(join(dir, 'control.log'), { recursive: true });
-    const badCtrl = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, detached: true, waitSeconds: 20 }), brokenEnv);
+    const badCtrl = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, ...ports, detached: true, waitSeconds: 20 }), brokenEnv);
     expect(badCtrl.code).toBe(1);
     expect(parseMiniCpmControlOutput(badCtrl.stdout)).toMatchObject({ ok: false, error: 'spawn_failed' });
     expect(JSON.parse(readFileSync(join(dir, 'setup-state.json'), 'utf8'))).toMatchObject({ phase: 'failed', error: 'spawn_failed' });
@@ -730,7 +766,7 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     rmSync(join(dir, 'control.log'), { recursive: true, force: true });
 
     mkdirSync(join(dir, 'setup.log'), { recursive: true });
-    const badDeploy = await runBash(buildMiniCpmDeployScript({ os: 'linux', installDir: dir, port, quant: 'Q4_K_M', mirror: 'modelscope', waitSeconds: 20 }), brokenEnv);
+    const badDeploy = await runBash(buildMiniCpmDeployScript({ os: 'linux', installDir: dir, ...ports, quant: 'Q4_K_M', mirror: 'modelscope', waitSeconds: 20 }), brokenEnv);
     expect(badDeploy.code).toBe(1);
     expect(parseMiniCpmDeployOutput(badDeploy.stdout)).toMatchObject({ ok: false, started: false, error: 'spawn_failed' });
     expect(JSON.parse(readFileSync(join(dir, 'setup-state.json'), 'utf8'))).toMatchObject({ phase: 'failed', error: 'spawn_failed' });
@@ -738,36 +774,36 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     rmSync(join(dir, 'setup.log'), { recursive: true, force: true });
 
     // 3. Restart & stop succeed cleanly under broken nohup shim.
-    const restartRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'restart', installDir: dir, port, waitSeconds: 20 }), brokenEnv);
+    const restartRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'restart', installDir: dir, ...ports, waitSeconds: 20 }), brokenEnv);
     expect(restartRes.code, restartRes.stderr).toBe(0);
     expect(parseMiniCpmControlOutput(restartRes.stdout)).toMatchObject({ ok: true, action: 'restart' });
 
-    const stopRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, port }), brokenEnv);
+    const stopRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, ...ports }), brokenEnv);
     expect(stopRes.code, stopRes.stderr).toBe(0);
     expect(parseMiniCpmControlOutput(stopRes.stdout)).toMatchObject({ ok: true, action: 'stop' });
 
     // 4. Detached start succeeds cleanly, hands off lock, reaches ready, and releases .lock under broken nohup shim.
-    const detachedRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, detached: true, waitSeconds: 20 }), brokenEnv);
+    const detachedRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, ...ports, detached: true, waitSeconds: 20 }), brokenEnv);
     expect(detachedRes.code, detachedRes.stderr).toBe(0);
     const detachedParsed = parseMiniCpmControlOutput(detachedRes.stdout);
     expect(detachedParsed).toMatchObject({ ok: true, action: 'start', started: true });
     expect(detachedParsed?.pid).toBeGreaterThan(0);
     await waitForReadyAndLockReleased(dir);
 
-    const stopAfterDetached = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, port }), brokenEnv);
+    const stopAfterDetached = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, ...ports }), brokenEnv);
     expect(stopAfterDetached.code, stopAfterDetached.stderr).toBe(0);
 
     // 5. Real deploy script handoff succeeds cleanly under broken nohup shim (pre-populated repo markers & stub assets).
     mkdirSync(join(dir, 'llama.cpp-omni', '.git'), { recursive: true });
     mkdirSync(join(dir, 'MiniCPM-o-Demo', '.git'), { recursive: true });
-    const deployRes = await runBash(buildMiniCpmDeployScript({ os: 'linux', installDir: dir, port, quant: 'Q4_K_M', mirror: 'modelscope', waitSeconds: 20 }), brokenEnv);
+    const deployRes = await runBash(buildMiniCpmDeployScript({ os: 'linux', installDir: dir, ...ports, quant: 'Q4_K_M', mirror: 'modelscope', waitSeconds: 20 }), brokenEnv);
     expect(deployRes.code, deployRes.stderr).toBe(0);
     const deployParsed = parseMiniCpmDeployOutput(deployRes.stdout);
     expect(deployParsed).toMatchObject({ ok: true, started: true });
     expect(deployParsed?.pid).toBeGreaterThan(0);
     await waitForReadyAndLockReleased(dir);
 
-    const finalStop = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, port }), brokenEnv);
+    const finalStop = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, ...ports }), brokenEnv);
     expect(finalStop.code, finalStop.stderr).toBe(0);
   }, 60_000);
 });

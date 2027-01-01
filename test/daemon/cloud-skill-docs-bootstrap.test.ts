@@ -3404,7 +3404,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       await entered;
 
       const ownerDuringPrewarmPromise = fetchCloudSkillDocsIndex({
-        serverUrl: baseUrl, serverId: 'srv-1', token: 'tok-prewarm-owner', sessionName: sessName,
+        serverUrl: baseUrl, serverId: 'srv-1', token: 'tok-prewarm-owner', sessionName: sessName, projectKey: 'test-prewarm',
       });
       releasePrewarmGate();
       skillIndexGate = null;

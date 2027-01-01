@@ -30,6 +30,7 @@ import { sessionIdentityProjectKey } from '../../shared/session-identity.js';
 import { resolveEffectiveSharedSession } from '../../shared/important-memory.js';
 import { getAuthenticatedCapabilityOwner } from '../capability/capability-authorization.js';
 import { loadCredentials } from '../bind/bind-flow.js';
+import { getSharedContextRuntimeCredentials } from '../context/shared-context-runtime.js';
 import {
   applyKnowledgeL0UpdateForSession,
   buildKnowledgeDocsPrefixForFreshStart,
@@ -388,6 +389,7 @@ export async function reconcileKnowledgeSessionForTurn(params: {
   sharedMachineAuthority?: string | null;
   force?: boolean;
   timeoutMs?: number;
+  allowDiskCredentialsFallback?: boolean;
   fetchImpl?: typeof fetch;
 }): Promise<ReconcileKnowledgeTurnResult> {
   const ctx = resolveSessionKnowledgeScopeContext(params);
@@ -410,7 +412,10 @@ export async function reconcileKnowledgeSessionForTurn(params: {
   if (!mustReconcile) {
     return { ...baseResult, ok: true };
   }
-  const creds = await loadCredentials().catch(() => null);
+  const runtimeCreds = getSharedContextRuntimeCredentials();
+  const creds = runtimeCreds?.workerUrl && runtimeCreds.serverId && runtimeCreds.token
+    ? runtimeCreds
+    : (params.allowDiskCredentialsFallback === false ? null : await loadCredentials().catch(() => null));
   if (!creds?.workerUrl || !creds.serverId || !creds.token) {
     markKnowledgeSessionDirty(ctx.cleanSession);
     return baseResult;
@@ -472,10 +477,14 @@ export async function resolveKnowledgeDocsPrefixForSession(params: {
   sharedMachineAuthority?: string | null;
   maxTokens?: number;
   timeoutMs?: number;
+  allowDiskCredentialsFallback?: boolean;
   fetchImpl?: typeof fetch;
 }): Promise<{ prefixText: string; usedTokens: number; ok: boolean; audienceDigest: string | null | undefined }> {
   const maxTokens = Math.max(0, Math.trunc(params.maxTokens ?? KNOWLEDGE_MOUNT_L0_MAX_TOKENS));
-  const creds = await loadCredentials().catch(() => null);
+  const runtimeCreds = getSharedContextRuntimeCredentials();
+  const creds = runtimeCreds?.workerUrl && runtimeCreds.serverId && runtimeCreds.token
+    ? runtimeCreds
+    : (params.allowDiskCredentialsFallback === false ? null : await loadCredentials().catch(() => null));
   if (!creds?.workerUrl || !creds.serverId || !creds.token) {
     return { prefixText: '', usedTokens: 0, ok: false, audienceDigest: undefined };
   }

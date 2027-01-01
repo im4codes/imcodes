@@ -8674,8 +8674,13 @@ export class TransportSessionRuntime implements SessionRuntime {
             return null;
           }
         })();
+        const runtimeKnowledgeCreds = getSharedContextRuntimeCredentials();
+        const hasRuntimeKnowledgeCreds = Boolean(
+          runtimeKnowledgeCreds?.workerUrl && runtimeKnowledgeCreds.serverId && runtimeKnowledgeCreds.token,
+        );
         const turnOrigin = this.getTurnOriginSummary();
-        const canResolveKnowledgeForOrigin = turnOrigin.state !== 'mixed'
+        const canResolveKnowledgeForOrigin = hasRuntimeKnowledgeCreds
+          && turnOrigin.state !== 'mixed'
           && !(turnOrigin.state === 'participant' && !turnOrigin.authority?.trim());
         const turnKnowledgeAuthority = turnOrigin.state === 'participant' || turnOrigin.state === 'owner'
           ? (turnOrigin.authority?.trim() || null)
@@ -8719,6 +8724,7 @@ export class TransportSessionRuntime implements SessionRuntime {
                 sharedMachineAuthority: turnKnowledgeAuthority,
                 maxTokens: remainingKnowledgeTokens,
                 timeoutMs: 2_500,
+                allowDiskCredentialsFallback: false,
               }).catch(() => ({ prefixText: '', usedTokens: 0, ok: false, audienceDigest: undefined }));
               if (knowledgeResult.prefixText) {
                 effectiveMessagePreamble = [effectiveMessagePreamble, knowledgeResult.prefixText].filter(Boolean).join('\n\n');
@@ -8758,6 +8764,7 @@ export class TransportSessionRuntime implements SessionRuntime {
               sharedMachineAuthority: turnKnowledgeAuthority,
               maxTokens: remainingKnowledgeTokens,
               timeoutMs: 2_500,
+              allowDiskCredentialsFallback: false,
             }).catch(() => ({ prefixText: '', usedTokens: 0, ok: false, audienceDigest: undefined }));
             if (knowledgeResult.prefixText) {
               effectiveMessagePreamble = [effectiveMessagePreamble, knowledgeResult.prefixText].filter(Boolean).join('\n\n');
@@ -8780,6 +8787,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             participantRestricted: participantRestrictedTurn,
             sharedMachineAuthority: turnKnowledgeAuthority,
             timeoutMs: 2_500,
+            allowDiskCredentialsFallback: false,
           }).catch(() => ({ ok: false }));
         }
       }

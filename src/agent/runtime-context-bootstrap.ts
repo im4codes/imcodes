@@ -43,6 +43,7 @@ import {
 import {
   fetchTurnScopedExternalMcpHint,
 } from '../daemon/external-mcp-catalog-hint.js';
+import { resolveSessionKnowledgeScopeContext } from '../daemon/knowledge-mounts-sync.js';
 import { readProcessSharedMachineAuthority } from '../daemon/shared-machine-authority-context.js';
 import { getSession } from '../store/session-store.js';
 import { isMemoryScope } from '../../shared/memory-scope.js';
@@ -362,7 +363,6 @@ export async function fetchTurnScopedCloudSkillDocs(options: {
   if (options.sessionId) {
     try {
       const session = getSession(options.sessionId);
-      const { resolveSessionKnowledgeScopeContext } = await import('../daemon/knowledge-mounts-sync.js');
       const ctx = resolveSessionKnowledgeScopeContext({
         sessionName: options.sessionId,
         serverId: credentials.serverId,
@@ -545,6 +545,7 @@ export async function buildTransportStartupMemory(
         : fetchTurnScopedCloudSkillDocs({
             sessionId: options.sessionId,
             actorHistoryIsolated: options.actorHistoryIsolated,
+            contextNamespace: namespace,
             ...(options.turnOrigin ? { turnOrigin: options.turnOrigin } : {}),
           }),
       options.includeExternalMcpHint === false

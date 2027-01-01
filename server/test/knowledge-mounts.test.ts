@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Database } from '../src/db/client.js';
 import {
@@ -347,7 +347,7 @@ describe('knowledge_mounts migration, ACL isolation, L0/L1/L2, and legacy pin mi
   });
 
   it('ships valid idempotent migration 192_knowledge_mounts.sql', () => {
-    const sql = readFileSync(join(process.cwd(), 'src/db/migrations/192_knowledge_mounts.sql'), 'utf8');
+    const sql = readFileSync(fileURLToPath(new URL('../src/db/migrations/192_knowledge_mounts.sql', import.meta.url)), 'utf8');
     expect(sql).toContain('-- imcodes:no-transaction');
     expect(sql).toContain('CREATE TABLE IF NOT EXISTS knowledge_mounts');
     expect(sql).toContain('CREATE TABLE IF NOT EXISTS knowledge_scope_prefs');

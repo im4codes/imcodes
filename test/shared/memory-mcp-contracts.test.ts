@@ -207,7 +207,7 @@ describe('memory MCP shared contracts', () => {
 
   it('keeps search as a text-query contract and send files as path references', () => {
     const search = MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY].inputSchema.properties ?? {};
-    expect(Object.keys(search)).toEqual(['query', 'limit']);
+    expect(Object.keys(search)).toEqual(['query', 'limit', 'sources', 'includeKnowledge']);
     expect(search).not.toHaveProperty('embedding');
     expect(search).not.toHaveProperty('vector');
 

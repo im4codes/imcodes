@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  LIVE_CONTROL_SETUP_BACKEND_PORT,
   LIVE_CONTROL_SETUP_CONTROL_MARKER,
   LIVE_CONTROL_SETUP_DEPLOY_MARKER,
+  LIVE_CONTROL_SETUP_INTERNAL_GATEWAY_PORT,
   LIVE_CONTROL_SETUP_PROBE_MARKER,
+  LIVE_CONTROL_SETUP_WORKER_PORT,
   buildMiniCpmControlScript,
   buildMiniCpmDeployScript,
   buildMiniCpmOneLineCommand,
@@ -259,5 +262,35 @@ describe('shared/live-control-setup-script', () => {
     );
     expect(ctrl?.health.ok).toBe(true);
     expect(ctrl?.action).toBe('status');
+  });
+
+  it('defaults internal ports to the canonical constants and allows validated overrides for isolated tests', () => {
+    const defaultCtrl = buildMiniCpmControlScript({ os: 'darwin', action: 'start', port: 8066 });
+    expect(defaultCtrl).toContain(`--port ${LIVE_CONTROL_SETUP_BACKEND_PORT}`);
+    expect(defaultCtrl).toContain(`--internal-port ${LIVE_CONTROL_SETUP_INTERNAL_GATEWAY_PORT}`);
+    expect(defaultCtrl).toContain(`--port ${LIVE_CONTROL_SETUP_WORKER_PORT}`);
+
+    const customCtrl = buildMiniCpmControlScript({
+      os: 'darwin',
+      action: 'start',
+      port: 28066,
+      internalGatewayPort: 28067,
+      workerPort: 28465,
+      backendPort: 29095,
+    });
+    expect(customCtrl).toContain('--port 29095');
+    expect(customCtrl).toContain('--internal-port 28067');
+    expect(customCtrl).toContain('--port 28465');
+    expect(customCtrl).not.toContain(`--port ${LIVE_CONTROL_SETUP_BACKEND_PORT}`);
+
+    expect(() =>
+      buildMiniCpmControlScript({ os: 'linux', action: 'start', port: 28066, backendPort: 0 }),
+    ).toThrow(/backendPort/i);
+    expect(() =>
+      buildMiniCpmDeployScript({ os: 'linux', port: 28066, workerPort: 70000 }),
+    ).toThrow(/workerPort/i);
+    expect(() =>
+      buildMiniCpmDeployScript({ os: 'linux', port: 28066, internalGatewayPort: -1 }),
+    ).toThrow(/internalGatewayPort/i);
   });
 });

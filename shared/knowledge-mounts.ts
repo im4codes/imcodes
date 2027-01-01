@@ -73,6 +73,7 @@ export const SEARCH_MEMORY_SOURCE_LIST = Object.freeze([
 export const DEFAULT_SEARCH_MEMORY_SOURCES = Object.freeze([
   SEARCH_MEMORY_SOURCES.MEMORY,
   SEARCH_MEMORY_SOURCES.KNOWLEDGE,
+  SEARCH_MEMORY_SOURCES.HISTORY,
 ] as const) as readonly SearchMemorySource[];
 
 // Zero-LLM L0 auto-fold & budget bounds.

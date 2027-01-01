@@ -96,13 +96,26 @@ describe('imcodes-edge compiled Rust binary integration', () => {
     expect(out).toBe(pkgVersion);
 
     const st = await stat(binaryPath);
-    expect(st.size).toBeGreaterThan(200_000);
-    expect(st.size).toBeLessThan(15_000_000);
+    const sliceCount = Math.max(1, targetSpec.rustTriples.length);
+    const minSliceBytes = 200_000;
+    const maxSingleSliceBytes = 15_000_000;
+    const fatHeaderAllowanceBytes = sliceCount > 1 ? 64 * 1024 : 0;
+    expect(st.size).toBeGreaterThan(minSliceBytes * sliceCount);
+    expect(st.size).toBeLessThan(maxSingleSliceBytes * sliceCount + fatHeaderAllowanceBytes);
 
     if (process.platform === 'darwin') {
       const archs = execFileSync('lipo', ['-archs', binaryPath], { encoding: 'utf8' }).trim().split(/\s+/);
       expect(archs).toContain('arm64');
       expect(archs).toContain('x86_64');
+      expect(archs).toHaveLength(targetSpec.rustTriples.length);
+      // Enforce the single-architecture size budget independently for every Universal 2 Mach-O slice.
+      const detailedInfo = execFileSync('lipo', ['-detailed_info', binaryPath], { encoding: 'utf8' });
+      const sliceSizes = [...detailedInfo.matchAll(/^\s*size\s+(\d+)\s*$/gm)].map((m) => Number(m[1]));
+      expect(sliceSizes).toHaveLength(archs.length);
+      for (const sliceSize of sliceSizes) {
+        expect(sliceSize).toBeGreaterThan(minSliceBytes);
+        expect(sliceSize).toBeLessThan(maxSingleSliceBytes);
+      }
     }
 
     if (process.platform !== 'win32') {

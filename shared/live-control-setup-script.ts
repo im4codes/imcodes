@@ -230,9 +230,23 @@ function psExpandDirExpr(installDir: string): string {
   return `[System.IO.Path]::GetFullPath(${psSingleQuote(installDir.replace(/\//g, '\\'))})`;
 }
 
+function validateOptionalSetupPort(
+  raw: number | undefined,
+  fallback: number,
+  label: string,
+): number {
+  if (raw === undefined) return fallback;
+  const res = validateLiveControlP2pLocalPort(raw);
+  if (!res.ok) throw new Error(`${label}: ${res.error}`);
+  return res.port;
+}
+
 function buildTemplateConfig(opts: {
   os?: string | null;
   port?: number;
+  internalGatewayPort?: number;
+  workerPort?: number;
+  backendPort?: number;
   installDir?: string;
   mirror?: LiveControlSetupMirror;
   quant?: LiveControlSetupQuant;
@@ -243,6 +257,21 @@ function buildTemplateConfig(opts: {
   const os = normalizeSetupOs(opts.os);
   const portRes = validateSetupPort(opts.port);
   if (!portRes.ok) throw new Error(portRes.error);
+  const internalGatewayPort = validateOptionalSetupPort(
+    opts.internalGatewayPort,
+    LIVE_CONTROL_SETUP_INTERNAL_GATEWAY_PORT,
+    'internalGatewayPort',
+  );
+  const workerPort = validateOptionalSetupPort(
+    opts.workerPort,
+    LIVE_CONTROL_SETUP_WORKER_PORT,
+    'workerPort',
+  );
+  const backendPort = validateOptionalSetupPort(
+    opts.backendPort,
+    LIVE_CONTROL_SETUP_BACKEND_PORT,
+    'backendPort',
+  );
   const dirRes = validateSetupInstallDir(opts.installDir, os);
   if (!dirRes.ok) throw new Error(dirRes.error);
   const mirrorRes = validateSetupMirror(opts.mirror);
@@ -266,9 +295,9 @@ function buildTemplateConfig(opts: {
     managedBy: LIVE_CONTROL_SETUP_MANAGED_BY,
     managedMarker: LIVE_CONTROL_SETUP_MANAGED_MARKER,
     configFile: LIVE_CONTROL_SETUP_CONFIG_FILE,
-    internalGatewayPort: LIVE_CONTROL_SETUP_INTERNAL_GATEWAY_PORT,
-    workerPort: LIVE_CONTROL_SETUP_WORKER_PORT,
-    backendPort: LIVE_CONTROL_SETUP_BACKEND_PORT,
+    internalGatewayPort,
+    workerPort,
+    backendPort,
     quantFiles: {
       Q4_K_M: LIVE_CONTROL_SETUP_QUANT_INFO.Q4_K_M.fileName,
       Q8_0: LIVE_CONTROL_SETUP_QUANT_INFO.Q8_0.fileName,
@@ -390,6 +419,9 @@ export function buildMiniCpmDeployScript(opts: {
   quant?: LiveControlSetupQuant;
   installDir?: string;
   port?: number;
+  internalGatewayPort?: number;
+  workerPort?: number;
+  backendPort?: number;
   waitSeconds?: number;
 } = {}): string {
   const cfg = buildTemplateConfig(opts);
@@ -401,6 +433,9 @@ export function buildMiniCpmControlScript(opts: {
   action: LiveControlSetupAction;
   installDir?: string;
   port?: number;
+  internalGatewayPort?: number;
+  workerPort?: number;
+  backendPort?: number;
   detached?: boolean;
   waitSeconds?: number;
 }): string {

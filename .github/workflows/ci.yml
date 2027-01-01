@@ -514,8 +514,8 @@ jobs:
     needs: [release_version]
     if: needs.release_version.outputs.run_web_tests == 'true'
     runs-on: ubuntu-latest
-    # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 3 min, max 3.3).
-    timeout-minutes: 15
+    # Ends a hung job itself instead of holding the concurrency group for the 6 h default (includes real-Chromium browser tests; ~15 min on 2-vCPU ubuntu-latest).
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

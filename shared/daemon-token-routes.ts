@@ -55,6 +55,7 @@ import {
 } from './org-units.js';
 import { ORG_DISPATCH_API_PATH } from './org-dispatches.js';
 import { IMPORTANT_MEMORY_API_PATH } from './important-memory.js';
+import { KNOWLEDGE_MOUNT_API_PATH } from './knowledge-mounts.js';
 
 export const DAEMON_TOKEN_ROUTE_NOT_ALLOWED = 'daemon_token_route_not_allowed';
 export type DaemonHttpMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -107,6 +108,15 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('DELETE', `${IMPORTANT_MEMORY_API_PATH}/:id`),
   full('POST', `${IMPORTANT_MEMORY_API_PATH}/:id/restore`),
   full('POST', `${IMPORTANT_MEMORY_API_PATH}/import-legacy`),
+  full('GET', KNOWLEDGE_MOUNT_API_PATH),
+  full('GET', `${KNOWLEDGE_MOUNT_API_PATH}/resolve-l0`),
+  full('POST', KNOWLEDGE_MOUNT_API_PATH),
+  full('DELETE', `${KNOWLEDGE_MOUNT_API_PATH}/:id`),
+  full('PUT', `${KNOWLEDGE_MOUNT_API_PATH}/prefs`),
+  full('POST', `${KNOWLEDGE_MOUNT_API_PATH}/move`),
+  full('POST', `${KNOWLEDGE_MOUNT_API_PATH}/migrate-legacy-pin`),
+  full('GET', `${KNOWLEDGE_MOUNT_API_PATH}/folder-outline/:folderId`),
+  full('POST', `${KNOWLEDGE_MOUNT_API_PATH}/search`),
   full('GET', MESSAGE_PINS_API_PATH),
   full('GET', `${MESSAGE_PINS_API_PATH}/:id`),
   full('POST', MESSAGE_PINS_API_PATH),
