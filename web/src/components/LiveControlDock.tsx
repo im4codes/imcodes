@@ -94,6 +94,7 @@ export function LiveControlDock() {
   const state = useLiveControlState();
   const targets = useLiveControlTargets();
   const [logExpanded, setLogExpanded] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
   const actionScrollRef = useRef<HTMLDivElement | null>(null);
   const transcriptPinnedRef = useRef(true);
@@ -120,6 +121,12 @@ export function LiveControlDock() {
       setLogExpanded(false);
     }
   }, [state.open, canShowLog, logExpanded]);
+
+  useEffect(() => {
+    if ((!state.open || effectiveLogExpanded) && mobileMenuOpen) {
+      setMobileMenuOpen(false);
+    }
+  }, [state.open, effectiveLogExpanded, mobileMenuOpen]);
 
   useEffect(() => {
     if (drawerVisible && !wasDrawerVisibleRef.current) {
@@ -155,6 +162,9 @@ export function LiveControlDock() {
   const isWallContext = state.entryContext === 'wall';
   const isSingleRemoteContext = !isLocalContext && !isWallContext;
   const showLogToggle = canShowLog;
+  const showInterrupt = isActiveCall && state.assistantSpeaking;
+  const showSettings = true;
+  const hasSecondaryControls = isWallContext || showInterrupt || showLogToggle || showSettings;
   const showUnconfiguredHint = state.configLoaded && state.profiles.length === 0 && !isActiveCall;
   const canInstallLocalNode = Boolean(
     isLocalContext
@@ -201,7 +211,7 @@ export function LiveControlDock() {
 
   return (
     <aside
-      class="live-control-dock"
+      class={`live-control-dock${mobileMenuOpen && hasSecondaryControls ? ' is-mobile-menu-open' : ''}`}
       data-state={state.connectionState}
       data-view-mode={state.viewMode}
       data-entry-context={state.entryContext}
@@ -222,119 +232,157 @@ export function LiveControlDock() {
           )}
         </div>
 
-        {isWallContext && (
-          <div class="live-control-wall-controls">
-            <div class="live-control-view-pills" role="tablist" aria-label={t('live_control.view_mode_label')}>
-              {WALL_VIEW_MODES.map((mode) => (
-                <button
-                  key={mode}
-                  type="button"
-                  role="tab"
-                  aria-selected={state.viewMode === mode}
-                  class={`live-control-pill${state.viewMode === mode ? ' is-active' : ''}`}
-                  onClick={() => handleViewChange(mode)}
-                >
-                  {t(`live_control.view_${mode}`)}
-                </button>
-              ))}
-            </div>
-
-            <select
-              class="live-control-target-select"
-              aria-label={t('live_control.target_label')}
-              value={state.focusedTargetId ?? ''}
-              onChange={(e) => {
-                const val = (e.currentTarget as HTMLSelectElement).value;
-                if (val) liveControlSessionHub.switchView('single', val);
-              }}
-            >
-              {!(state.viewMode === 'single' && state.focusedTargetId) && (
-                <option value="">{t('live_control.target_auto')}</option>
-              )}
-              {visibleTargets.map((target) => (
-                <option key={target.id} value={target.id}>
-                  {formatTargetOptionLabel(target, t)}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-
         <div class="live-control-actions">
-          {!isActiveCall ? (
-            <button
-              type="button"
-              class="live-control-btn is-primary"
-              onClick={() => { void liveControlSessionHub.connect(); }}
-            >
-              {t('live_control.connect')}
-            </button>
-          ) : (
-            <>
-              <button
-                type="button"
-                class={`live-control-btn${state.muted ? ' is-active' : ''}`}
-                disabled={!connected}
-                aria-pressed={state.muted}
-                onClick={() => liveControlSessionHub.toggleMute()}
-              >
-                {t(state.muted ? 'live_control.unmute' : 'live_control.mute')}
-              </button>
+          {hasSecondaryControls && (
+            <div class="live-control-secondary-controls" id="live-control-secondary-menu">
+              {isWallContext && (
+                <div class="live-control-wall-controls">
+                  <div class="live-control-view-pills" role="tablist" aria-label={t('live_control.view_mode_label')}>
+                    {WALL_VIEW_MODES.map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        role="tab"
+                        aria-selected={state.viewMode === mode}
+                        class={`live-control-pill${state.viewMode === mode ? ' is-active' : ''}`}
+                        onClick={() => handleViewChange(mode)}
+                      >
+                        {t(`live_control.view_${mode}`)}
+                      </button>
+                    ))}
+                  </div>
 
-              {state.assistantSpeaking && (
+                  <select
+                    class="live-control-target-select"
+                    aria-label={t('live_control.target_label')}
+                    value={state.focusedTargetId ?? ''}
+                    onChange={(e) => {
+                      const val = (e.currentTarget as HTMLSelectElement).value;
+                      if (val) liveControlSessionHub.switchView('single', val);
+                    }}
+                  >
+                    {!(state.viewMode === 'single' && state.focusedTargetId) && (
+                      <option value="">{t('live_control.target_auto')}</option>
+                    )}
+                    {visibleTargets.map((target) => (
+                      <option key={target.id} value={target.id}>
+                        {formatTargetOptionLabel(target, t)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {showInterrupt && (
                 <button
                   type="button"
-                  class="live-control-btn"
-                  onClick={() => liveControlSessionHub.interruptSpeech()}
+                  class="live-control-btn live-control-order-secondary"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    liveControlSessionHub.interruptSpeech();
+                  }}
                 >
                   {t('live_control.interrupt')}
                 </button>
               )}
 
-              <button
-                type="button"
-                class="live-control-btn is-danger"
-                onClick={() => { void liveControlSessionHub.emergencyStop(); }}
-              >
-                {t('live_control.stop')}
-              </button>
+              {showLogToggle && (
+                <button
+                  type="button"
+                  class="live-control-btn live-control-order-secondary"
+                  aria-expanded={effectiveLogExpanded}
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    setLogExpanded((prev) => !prev);
+                  }}
+                >
+                  {t('live_control.activity')}
+                </button>
+              )}
 
-              <button
-                type="button"
-                class="live-control-btn"
-                onClick={() => { void liveControlSessionHub.disconnect(); }}
-              >
-                {t('live_control.disconnect')}
-              </button>
-            </>
+              {showSettings && (
+                <button
+                  type="button"
+                  class="live-control-btn live-control-order-secondary"
+                  aria-label={t('live_control.settings_title')}
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    liveControlSessionHub.setSettingsOpen(true);
+                  }}
+                >
+                  {t('live_control.settings_short')}
+                </button>
+              )}
+            </div>
           )}
 
-          {showLogToggle && (
+          <div class="live-control-primary-actions">
+            {!isActiveCall ? (
+              <button
+                type="button"
+                class="live-control-btn is-primary live-control-order-primary"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  void liveControlSessionHub.connect();
+                }}
+              >
+                {t('live_control.connect')}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  class={`live-control-btn live-control-order-primary${state.muted ? ' is-active' : ''}`}
+                  disabled={!connected}
+                  aria-pressed={state.muted}
+                  onClick={() => liveControlSessionHub.toggleMute()}
+                >
+                  {t(state.muted ? 'live_control.unmute' : 'live_control.mute')}
+                </button>
+
+                <button
+                  type="button"
+                  class="live-control-btn is-danger live-control-order-primary"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    void liveControlSessionHub.emergencyStop();
+                  }}
+                >
+                  {t('live_control.stop')}
+                </button>
+
+                <button
+                  type="button"
+                  class="live-control-btn live-control-order-primary"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    void liveControlSessionHub.disconnect();
+                  }}
+                >
+                  {t('live_control.disconnect')}
+                </button>
+              </>
+            )}
+
+            {hasSecondaryControls && (
+              <button
+                type="button"
+                class={`live-control-icon-btn live-control-mobile-more-btn${mobileMenuOpen ? ' is-active' : ''}`}
+                aria-label={t('live_control.more_actions')}
+                aria-expanded={mobileMenuOpen}
+                aria-controls="live-control-secondary-menu"
+                title={t('live_control.more_actions')}
+                onClick={() => setMobileMenuOpen((prev) => !prev)}
+              >⋯</button>
+            )}
+
             <button
               type="button"
-              class="live-control-btn"
-              aria-expanded={effectiveLogExpanded}
-              onClick={() => setLogExpanded((prev) => !prev)}
-            >
-              {t('live_control.activity')}
-            </button>
-          )}
-
-          <button
-            type="button"
-            class="live-control-btn"
-            aria-label={t('live_control.settings_title')}
-            onClick={() => liveControlSessionHub.setSettingsOpen(true)}
-          >
-            {t('live_control.settings_short')}
-          </button>
-
-          <button
-            type="button"
-            class="live-control-icon-btn"
-            aria-label={t('window.close')}
-            onClick={() => liveControlSessionHub.closeDock()}
-          >×</button>
+              class="live-control-icon-btn live-control-order-close"
+              aria-label={t('window.close')}
+              onClick={() => liveControlSessionHub.closeDock()}
+            >×</button>
+          </div>
         </div>
       </div>
 

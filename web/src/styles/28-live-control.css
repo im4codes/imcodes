@@ -76,6 +76,19 @@
   gap: 6px;
   min-width: 0;
   flex: 0 1 auto;
+  order: 0;
+}
+
+.live-control-order-primary {
+  order: 1;
+}
+
+.live-control-order-secondary {
+  order: 2;
+}
+
+.live-control-order-close {
+  order: 3;
 }
 
 .live-control-dot {
@@ -147,23 +160,20 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  flex: 1 1 auto;
+  margin-left: auto;
+  flex: 0 1 auto;
   min-width: 0;
 }
 
 .live-control-primary-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-left: auto;
-  flex: 0 0 auto;
+  display: contents;
 }
 
 .live-control-secondary-controls {
   display: contents;
 }
 
-.live-control-mobile-more-btn {
+.live-control-icon-btn.live-control-mobile-more-btn {
   display: none;
   align-items: center;
   justify-content: center;
@@ -692,44 +702,105 @@
     bottom: calc(62px + env(safe-area-inset-bottom, 0px));
     width: calc(var(--imcodes-ui-vw, 100vw) - 16px);
     max-width: calc(var(--imcodes-ui-vw, 100vw) - 16px);
-    padding: 8px 10px;
-    gap: 6px;
+    padding: 6px 8px;
+    gap: 5px;
     border-radius: 12px;
+    overflow: visible;
   }
   .live-control-dock-row {
-    gap: 6px;
+    flex-wrap: nowrap;
+    gap: 5px;
+    min-width: 0;
   }
   .live-control-main-info {
-    flex: 1 1 100%;
-    justify-content: flex-start;
+    flex: 1 1 auto;
+    min-width: 0;
+    gap: 5px;
+    overflow: hidden;
+  }
+  .live-control-brand {
+    flex: 0 0 auto;
+    font-size: 12px;
+  }
+  .live-control-status-text {
+    display: none;
   }
   .live-control-host-badge {
-    max-width: 190px;
-    margin-left: auto;
+    max-width: 100%;
+    flex: 0 1 auto;
+    font-size: 10.5px;
+    padding: 1px 6px;
   }
-  .live-control-wall-controls {
+  .live-control-actions {
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
+    margin-left: auto;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+  .live-control-primary-actions {
+    display: inline-flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 4px;
+  }
+  .live-control-order-primary,
+  .live-control-order-secondary,
+  .live-control-order-close {
+    order: 0;
+  }
+  .live-control-btn {
+    height: 26px;
+    padding: 0 7px;
+    font-size: 11px;
+  }
+  .live-control-icon-btn {
+    width: 26px;
+    height: 26px;
+    flex: 0 0 26px;
+    font-size: 14px;
+  }
+  .live-control-icon-btn.live-control-mobile-more-btn {
+    display: inline-flex;
+  }
+  .live-control-secondary-controls {
+    display: none;
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 6px);
+    width: min(320px, calc(var(--imcodes-ui-vw, 100vw) - 24px));
+    padding: 10px;
+    border-radius: 12px;
+    background: rgba(15, 23, 42, 0.97);
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    box-shadow: 0 14px 36px rgba(2, 6, 23, 0.55);
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    z-index: 10050;
+  }
+  .live-control-dock.is-mobile-menu-open .live-control-secondary-controls {
+    display: flex;
+  }
+  .live-control-secondary-controls .live-control-wall-controls {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
+    gap: 6px;
+  }
+  .live-control-secondary-controls .live-control-view-pills {
     width: 100%;
     justify-content: space-between;
   }
-  .live-control-target-select {
-    flex: 1 1 auto;
-    min-width: 0;
-    max-width: none;
+  .live-control-secondary-controls .live-control-pill {
+    flex: 1 1 0;
+    text-align: center;
+    padding: 4px 6px;
   }
-  .live-control-actions {
+  .live-control-secondary-controls .live-control-target-select {
     width: 100%;
-    margin-left: 0;
-    justify-content: flex-end;
-    gap: 5px;
-  }
-  .live-control-btn {
-    padding: 0 9px;
-  }
-  .live-control-btn.is-primary {
-    margin-right: auto;
-  }
-  .live-control-icon-btn {
-    flex: 0 0 28px;
+    max-width: 100%;
   }
   .live-control-drawer {
     grid-template-columns: minmax(0, 1fr);

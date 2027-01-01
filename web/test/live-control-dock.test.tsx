@@ -921,10 +921,18 @@ describe('LiveControlDock & LiveControlSettingsModal', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Log' }));
       expect(container.querySelector('.live-control-live-strip')).toBeNull();
 
-      // Collapsing restores the compact strip directly without hiding Log behind an overflow menu.
+      // Collapsing restores the compact strip; mobile overflow button toggles secondary menu and closes on Log click.
       fireEvent.click(screen.getByRole('button', { name: 'Log' }));
       expect(container.querySelector('.live-control-live-strip')).toBeTruthy();
-      expect(screen.queryByRole('button', { name: 'More controls' })).toBeNull();
+      const moreBtn = screen.getByRole('button', { name: 'More controls' });
+      expect(moreBtn.getAttribute('aria-expanded')).toBe('false');
+      expect(container.querySelector('.live-control-dock')?.classList.contains('is-mobile-menu-open')).toBe(false);
+      fireEvent.click(moreBtn);
+      expect(moreBtn.getAttribute('aria-expanded')).toBe('true');
+      expect(container.querySelector('.live-control-dock')?.classList.contains('is-mobile-menu-open')).toBe(true);
+      fireEvent.click(screen.getByRole('button', { name: 'Log' }));
+      expect(container.querySelector('.live-control-dock')?.classList.contains('is-mobile-menu-open')).toBe(false);
+      fireEvent.click(screen.getByRole('button', { name: 'Log' }));
       act(() => {
         liveControlFleetRegistry.resetAccountState();
       });
