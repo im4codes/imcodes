@@ -1603,7 +1603,8 @@ describe('App shell', () => {
       expect(screen.queryByTitle('sharedContext.management.title')).toBeNull();
       expect(screen.queryByTitle('Server bar')).toBeNull();
       expect(screen.queryByTitle('Session tabs')).toBeNull();
-      expect(screen.queryByText('session-tree')).toBeNull();
+      // Mobile drawer still renders SessionTree without an associated server so the OPC Hub entry remains reachable.
+      expect(screen.getByText('session-tree')).toBeTruthy();
       fireEvent.click(screen.getByTitle('admin.title'));
 
       expect(await screen.findByText('admin-page')).toBeTruthy();

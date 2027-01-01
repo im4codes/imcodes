@@ -48,6 +48,7 @@ import {
 import { currentDaemonProcessIdentity } from '../../src/daemon/instance-lock.js';
 import logger from '../../src/util/logger.js';
 import {
+  isSessionsJsonCompatExportEnabled,
   SESSIONS_JSON_COMPAT_EXPORT_FORMAT_VERSION,
   SESSIONS_JSON_COMPAT_EXPORT_MARKER_KEY,
   SESSIONS_JSON_COMPAT_EXPORT_SUNSET_AT_MS,
@@ -908,6 +909,8 @@ describe('sessions.json compatibility export (older processes, downgrade)', () =
   });
 
   it('stops at the sunset instant: the one switch', async () => {
+    expect(isSessionsJsonCompatExportEnabled(SESSIONS_JSON_COMPAT_EXPORT_SUNSET_AT_MS - 1)).toBe(true);
+    expect(isSessionsJsonCompatExportEnabled(SESSIONS_JSON_COMPAT_EXPORT_SUNSET_AT_MS)).toBe(false);
     await loadStore({ probe: false });
     upsertSession(record('deck_realproj_before'));
     await flushStore();

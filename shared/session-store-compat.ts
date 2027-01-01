@@ -23,8 +23,8 @@ export const SESSIONS_JSON_COMPAT_EXPORT_MARKER_KEY = 'sessionStoreCompatExport'
 /** At most one export per this long, and only after a flush that committed changed rows. */
 export const SESSIONS_JSON_COMPAT_EXPORT_MIN_INTERVAL_MS = 5_000;
 
-/** Documented transition period: the export stops being written from this instant on. */
-export const SESSIONS_JSON_COMPAT_EXPORT_SUNSET_AT_MS = Date.UTC(2027, 0, 1);
+/** Documented transition period (extended 12 months for 2027 upgrades/downgrades): the export stops being written from this instant on. */
+export const SESSIONS_JSON_COMPAT_EXPORT_SUNSET_AT_MS = Date.UTC(2028, 0, 1);
 
 export function isSessionsJsonCompatExportEnabled(nowMs: number = Date.now()): boolean {
   return nowMs < SESSIONS_JSON_COMPAT_EXPORT_SUNSET_AT_MS;
