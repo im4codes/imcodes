@@ -707,15 +707,17 @@ describe('process session /clear handling', () => {
       expect.objectContaining({ source: 'daemon' }),
     );
 
-    // /clear while actively executing STILL emits CONVERSATION_STARTED + idle and does NOT auto-continue.
+    // /clear while actively executing STILL emits CONVERSATION_STARTED + idle and does NOT auto-continue
+    // once the fresh transport runtime launches idle.
     emitMock.mockClear();
     freshRuntime.send.mockClear();
     freshRuntime.sending = true;
     freshRuntime.getStatus.mockReturnValue('thinking');
-    const postClearRuntime = { ...freshRuntime, send: vi.fn(() => 'sent') };
+    const postClearRuntime = { ...freshRuntime, sending: false, pendingCount: 0, getStatus: vi.fn(() => 'idle'), send: vi.fn(() => 'sent') };
     getSessionMock.mockReturnValue({ ...baseRecord, state: 'running' });
     getTransportRuntimeMock.mockReturnValue(freshRuntime);
-    relaunchSessionWithSettingsMock.mockImplementationOnce(async () => {
+    const { launchTransportSession } = await import('../../src/agent/session-manager.js');
+    vi.mocked(launchTransportSession).mockImplementationOnce(async () => {
       getTransportRuntimeMock.mockReturnValue(postClearRuntime);
     });
 
@@ -1278,43 +1280,220 @@ describe('process session /clear handling', () => {
       .map((r: { id: string }) => r.id);
     expect(afterHandoff).toEqual(['q-failed-recent', 'q-handoff', 'q-live']);
 
-    // Simulate a new message enqueued DURING fresh relaunch.
+    // Explicit /clear MUST preserve durable `queued` (ordinary & collab) and `handoff_inflight`
+    // rows across real TransportSessionRuntime teardown (passing preserveTransportQueue +
+    // preserveLiveQueueAtTeardown), keep private material + epoch + tombstones, drop only
+    // terminal failed rows, broadcast the authoritative post-relaunch snapshot as state='queued',
+    // and NOT emit a trailing idle.
+    const { launchTransportSession, stopTransportRuntimeSession } = await import('../../src/agent/session-manager.js');
+    const { TransportSessionRuntime } = await import('../../src/agent/transport-session-runtime.js');
+    const { preserveTransportRuntimeQueuesToResend } = await import('../../src/daemon/transport-resend-preservation.js');
+    const { getResendEntries, setCollabResendLifecycleHooks, clearAllResend } = await import('../../src/daemon/transport-resend-queue.js');
+
+    const cancelledCollabIds: string[] = [];
+    setCollabResendLifecycleHooks({
+      onCollabCancelled: (collabMessageId) => { cancelledCollabIds.push(collabMessageId); },
+      onCollabDelivered: () => {},
+    });
+    const hangingProvider = {
+      id: 'test-clear-transport',
+      connectionMode: 'persistent',
+      sessionOwnership: 'provider',
+      capabilities: {
+        streaming: true,
+        toolCalling: false,
+        approval: false,
+        sessionRestore: false,
+        multiTurn: true,
+        attachments: false,
+        contextSupport: 'full-normalized-context-injection',
+      },
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      send: vi.fn(() => new Promise<void>(() => {})),
+      cancel: vi.fn().mockResolvedValue(undefined),
+      createSession: vi.fn().mockResolvedValue('provider-session-clear-1'),
+      endSession: vi.fn().mockResolvedValue(undefined),
+      onDelta: () => () => undefined,
+      onComplete: () => () => undefined,
+      onError: () => () => undefined,
+      onApprovalRequest: () => undefined,
+      onStatus: () => () => undefined,
+      onUsage: () => () => undefined,
+      onToolCall: () => () => undefined,
+      respondApproval: vi.fn().mockResolvedValue(undefined),
+    } as any;
+    const liveRuntime = new TransportSessionRuntime(hangingProvider, sessionName);
+    try {
+      await liveRuntime.initialize({ sessionName, sessionKey: sessionName });
+      // Seed an active turn so queued messages stay in liveRuntime._pendingMessages during teardown.
+      liveRuntime.send('active turn', 'owner-clear-1');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      // Queue a collab message with an attachment inside the live runtime alongside durable q-live (already in SQLite).
+      expect(liveRuntime.send(
+        'msg-q-collab-live',
+        'q-collab-live',
+        [{ id: 'q-collab-live', name: 'c.txt', size: 1, mimeType: 'text/plain', path: '/tmp/c.txt' }] as any,
+        undefined,
+        {
+          collabMessageId: 'collab-clear-1',
+          sharedActor: {
+            actorUserId: 'user-bob',
+            displayName: 'Bob',
+            effectiveActorRole: 'participant',
+            actionId: 'collab-clear-1',
+          },
+          sharedMachineAuthority: 'trg_clear_1',
+        },
+      )).toBe('queued');
+      // Also push an ordinary pending entry into the live runtime so teardown sees non-empty _pendingMessages.
+      expect(liveRuntime.send('msg-q-live-rt', 'q-live-rt')).toBe('queued');
+      db.prepare('UPDATE queue_entries SET status = ?, updated_at = ? WHERE session_name = ? AND client_message_id = ?')
+        .run('queued', now, sessionName, 'q-live-rt');
+      // q-failed-recent (plus private material) is already in SQLite from before watchdog handoff.
+      getTransportRuntimeMock.mockReturnValue(liveRuntime);
+
+      // Forward stopTransportRuntimeSession options to the real preservation + kill path
+      // (mirroring detachTransportRuntimeSession in src/agent/session-manager.ts).
+      vi.mocked(stopTransportRuntimeSession).mockClear();
+      vi.mocked(stopTransportRuntimeSession).mockImplementationOnce(async (name, options) => {
+        let preserveTransportQueue = options?.preserveTransportQueue === true;
+        if (options?.preserveLiveQueueAtTeardown) {
+          const replayed = liveRuntime.requeueUnacknowledgedActiveAppendsFront?.() ?? [];
+          const preservation = preserveTransportRuntimeQueuesToResend(name, liveRuntime, {
+            includeActive: false,
+            extraEntries: replayed,
+            preserveExistingOnFull: true,
+          });
+          expect(preservation.rejectedCount).toBe(0);
+          expect(preservation.evictedCount).toBe(0);
+          preserveTransportQueue = true;
+        }
+        await liveRuntime.kill({
+          ...(preserveTransportQueue ? { preserveTransportQueue: true } : {}),
+          ...(options?.cancelOrigin ? { cancelOrigin: options.cancelOrigin } : {}),
+        });
+      });
+
+      // Simulate a new message enqueued DURING fresh relaunch.
+      vi.mocked(launchTransportSession).mockImplementationOnce(async () => {
+        store.enqueue({ sessionName, clientMessageId: 'q-during-relaunch', text: 'msg-relaunch', now: now + 50 });
+        getTransportRuntimeMock.mockReturnValue(undefined);
+      });
+
+      emitMock.mockClear();
+      await clearTransportConversation(rec, serverLink as any);
+
+      expect(stopTransportRuntimeSession).toHaveBeenCalledWith(sessionName, {
+        preserveTransportQueue: true,
+        preserveLiveQueueAtTeardown: true,
+      });
+      const afterClear = db.prepare('SELECT client_message_id AS id FROM queue_entries WHERE session_name = ? ORDER BY client_message_id')
+        .all(sessionName)
+        .map((r: { id: string }) => r.id);
+      expect(afterClear).toEqual(['q-collab-live', 'q-during-relaunch', 'q-handoff', 'q-live', 'q-live-rt']);
+
+      const privateIds = db.prepare('SELECT client_message_id AS id FROM queue_private_material WHERE session_name = ? ORDER BY client_message_id')
+        .all(sessionName)
+        .map((r: { id: string }) => r.id);
+      expect(privateIds).toEqual(['q-collab-live', 'q-handoff', 'q-live', 'q-live-rt']);
+
+      const epochAfter = String((db.prepare('SELECT queue_epoch AS e FROM queue_meta WHERE session_name = ?').get(sessionName) as { e: string }).e);
+      expect(epochAfter).toBe(epochBefore);
+      const tombstones = db.prepare('SELECT client_message_id AS id FROM queue_delivery_tombstones WHERE session_name = ? ORDER BY client_message_id')
+        .all(sessionName)
+        .map((r: { id: string }) => r.id);
+      expect(tombstones).toEqual(['delivered-once', 'owner-clear-1']);
+      expect(cancelledCollabIds).toEqual([]);
+      expect(getResendEntries(sessionName).some((e) => e.collabMessageId === 'collab-clear-1')).toBe(true);
+      expect(getResendEntries(sessionName).some((e) => e.clientMessageId === 'q-live-rt')).toBe(true);
+
+      const stateEmits = emitMock.mock.calls.filter((c) => c[0] === sessionName && c[1] === 'session.state');
+      expect(stateEmits.at(-1)?.[2]).toMatchObject({
+        state: 'queued',
+        failedMessageEntries: [],
+        pendingMessageVersion: expect.any(Number),
+        pendingMessageEntries: expect.arrayContaining([
+          expect.objectContaining({ clientMessageId: 'q-live' }),
+          expect.objectContaining({ clientMessageId: 'q-live-rt' }),
+          expect.objectContaining({ clientMessageId: 'q-collab-live' }),
+          expect.objectContaining({ clientMessageId: 'q-handoff' }),
+          expect.objectContaining({ clientMessageId: 'q-during-relaunch' }),
+        ]),
+      });
+      expect(stateEmits.some((c) => c[2]?.state === 'idle')).toBe(false);
+    } finally {
+      vi.mocked(launchTransportSession).mockReset();
+      setCollabResendLifecycleHooks(null);
+      clearAllResend();
+      resetTransportQueueStoreForTests();
+    }
+  });
+
+  it('clearTransportConversation emits live running state without trailing idle when relaunched runtime is already sending with empty queue (cleared=0 and cleared>0), and single idle when truly idle', async () => {
+    const { getTransportQueueStore, resetTransportQueueStoreForTests } = await import('../../src/daemon/transport-queue-store.js');
     const { launchTransportSession } = await import('../../src/agent/session-manager.js');
-    vi.mocked(launchTransportSession).mockImplementationOnce(async () => {
-      store.enqueue({ sessionName, clientMessageId: 'q-during-relaunch', text: 'msg-relaunch', now: now + 50 });
-    });
-
-    // Explicit /clear MUST drop only terminal failed rows, keep live rows + private material + tombstones,
-    // broadcast the authoritative post-relaunch snapshot as state='queued', and NOT emit a trailing idle.
-    emitMock.mockClear();
-    await clearTransportConversation(rec, serverLink as any);
-    const afterClear = db.prepare('SELECT client_message_id AS id FROM queue_entries WHERE session_name = ? ORDER BY client_message_id')
-      .all(sessionName)
-      .map((r: { id: string }) => r.id);
-    expect(afterClear).toEqual(['q-during-relaunch', 'q-handoff', 'q-live']);
-
-    const privateIds = db.prepare('SELECT client_message_id AS id FROM queue_private_material WHERE session_name = ? ORDER BY client_message_id')
-      .all(sessionName)
-      .map((r: { id: string }) => r.id);
-    expect(privateIds).toEqual(['q-handoff', 'q-live']);
-
-    const tombstones = db.prepare('SELECT client_message_id AS id FROM queue_delivery_tombstones WHERE session_name = ?')
-      .all(sessionName)
-      .map((r: { id: string }) => r.id);
-    expect(tombstones).toEqual(['delivered-once']);
-
-    const stateEmits = emitMock.mock.calls.filter((c) => c[0] === sessionName && c[1] === 'session.state');
-    expect(stateEmits.at(-1)?.[2]).toMatchObject({
-      state: 'queued',
-      failedMessageEntries: [],
-      pendingMessageVersion: expect.any(Number),
-      pendingMessageEntries: expect.arrayContaining([
-        expect.objectContaining({ clientMessageId: 'q-live' }),
-        expect.objectContaining({ clientMessageId: 'q-handoff' }),
-        expect.objectContaining({ clientMessageId: 'q-during-relaunch' }),
-      ]),
-    });
-    expect(stateEmits.some((c) => c[2]?.state === 'idle')).toBe(false);
     resetTransportQueueStoreForTests();
+    const sessionName = 'deck_clear_sending_brain';
+    const now = Date.now();
+    const rec = {
+      name: sessionName,
+      projectName: 'clear-sending',
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      runtimeType: 'transport',
+      projectDir: '/tmp/clear-sending',
+      state: 'idle',
+      restarts: 0,
+      restartTimestamps: [],
+      sessionInstanceId: 'inst-clear-send-1',
+      createdAt: now,
+      updatedAt: now,
+    } as any;
+    getSessionMock.mockReturnValue(rec);
+
+    const runCase = async (opts: { seedFailed: boolean; sendingAfterRelaunch: boolean }) => {
+      resetTransportQueueStoreForTests();
+      const s = getTransportQueueStore();
+      const d = (s as any).db;
+      if (opts.seedFailed) {
+        s.enqueue({ sessionName, clientMessageId: 'failed-1', text: 'boom', now });
+        d.prepare('UPDATE queue_entries SET status = ?, updated_at = ? WHERE session_name = ? AND client_message_id = ?')
+          .run('failed', now, sessionName, 'failed-1');
+      }
+      getTransportRuntimeMock.mockReturnValue(undefined);
+      vi.mocked(launchTransportSession).mockImplementationOnce(async () => {
+        getTransportRuntimeMock.mockReturnValue(
+          opts.sendingAfterRelaunch ? { sending: true, pendingCount: 0 } : { sending: false, pendingCount: 0 },
+        );
+      });
+      emitMock.mockClear();
+      await clearTransportConversation(rec, serverLink as any);
+      return emitMock.mock.calls.filter((c) => c[0] === sessionName && c[1] === 'session.state').map((c) => c[2]);
+    };
+
+    try {
+      // Sending with empty queue, preClearedCount > 0: single `running` snapshot, NO trailing `idle`.
+      const sendWithCleared = await runCase({ seedFailed: true, sendingAfterRelaunch: true });
+      expect(sendWithCleared).toHaveLength(1);
+      expect(sendWithCleared[0]).toMatchObject({ state: 'running', failedMessageEntries: [], pendingMessageEntries: [] });
+
+      // Sending with empty queue, preClearedCount === 0: single `running` snapshot, NO trailing `idle`.
+      const sendNoCleared = await runCase({ seedFailed: false, sendingAfterRelaunch: true });
+      expect(sendNoCleared).toHaveLength(1);
+      expect(sendNoCleared[0]).toMatchObject({ state: 'running', failedMessageEntries: [], pendingMessageEntries: [] });
+
+      // Truly idle, preClearedCount > 0: single `idle` snapshot carrying refreshed queue payload.
+      const idleWithCleared = await runCase({ seedFailed: true, sendingAfterRelaunch: false });
+      expect(idleWithCleared).toHaveLength(1);
+      expect(idleWithCleared[0]).toMatchObject({ state: 'idle', failedMessageEntries: [], pendingMessageEntries: [] });
+
+      // Truly idle, preClearedCount === 0: single `idle` from finalizeConversationReset.
+      const idleNoCleared = await runCase({ seedFailed: false, sendingAfterRelaunch: false });
+      expect(idleNoCleared).toHaveLength(1);
+      expect(idleNoCleared[0]).toMatchObject({ state: 'idle' });
+    } finally {
+      resetTransportQueueStoreForTests();
+    }
   });
 });

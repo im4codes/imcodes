@@ -197,7 +197,7 @@ import { emitSessionInlineError } from './session-error.js';
 import { attachDaemonUserNotice, createDaemonUserNoticePayload, DAEMON_USER_NOTICE_CODE, type DaemonUserNoticeCode, type DaemonUserNoticeParams } from '../../shared/daemon-user-notices.js';
 import { enqueueResend, getResendCount, getResendEntries, clearResend, clearResendBufferForConversationClear, recipientFromSessionRecord } from './transport-resend-queue.js';
 import { preserveTransportRuntimeQueuesToResend } from './transport-resend-preservation.js';
-import { buildTransportQueueSnapshotPayload, resolveQueueLiveSessionState, transportQueueSnapshotToPayload } from './transport-queue-projection.js';
+import { buildTransportQueueSnapshotPayload, planClearedTransportQueueBroadcast, resolveQueueLiveSessionState, transportQueueSnapshotToPayload } from './transport-queue-projection.js';
 import { observeTransportQueueRevision, getTransportQueueRevision } from './transport-queue-revision.js';
 import { getTransportQueueStore } from './transport-queue-store.js';
 import type { QueueRecipientIdentity } from './transport-queue-store.js';
@@ -2155,21 +2155,20 @@ export async function clearTransportConversation(
   }, token);
   let emitIdle = true;
   if (isSessionResetOwnerCurrent(sessionName, record.sessionInstanceId, token)) {
+    const runtime = getTransportRuntime(sessionName);
     try {
-      const postCleared = getTransportQueueStore().clearTerminalFailedEntries(sessionName);
-      const runtime = getTransportRuntime(sessionName);
-      const hasPending = (runtime?.pendingCount ?? 0) > 0 || postCleared.snapshot.pendingMessageEntries.length > 0;
-      const liveState = resolveQueueLiveSessionState(sessionName, runtime, postCleared.snapshot, {
-        fallbackToStoredRunning: false,
-      });
-      emitIdle = !hasPending;
-      if (preClearedCount > 0 || postCleared.clearedCount > 0 || hasPending) {
+      const plan = planClearedTransportQueueBroadcast(sessionName, runtime, preClearedCount);
+      emitIdle = plan.emitIdle;
+      if (plan.shouldEmit) {
         timelineEmitter.emit(sessionName, 'session.state', {
-          state: liveState,
-          ...transportQueueSnapshotToPayload(postCleared.snapshot),
+          state: plan.liveState,
+          ...transportQueueSnapshotToPayload(plan.snapshot),
         }, { source: 'daemon', confidence: 'high' });
       }
     } catch (err) {
+      emitIdle = resolveQueueLiveSessionState(sessionName, runtime, { pendingMessageEntries: [] }, {
+        fallbackToStoredRunning: false,
+      }) === 'idle';
       logger.warn({ err, sessionName }, 'failed to clear terminal transport queue rows on /clear');
     }
   }
@@ -2379,7 +2378,13 @@ async function clearProcessConversation(
 
 async function relaunchFreshTransportConversation(record: SessionRecord): Promise<void> {
   const existedAtStart = Boolean(getSession(record.name));
-  await stopTransportRuntimeSession(record.name);
+  // Explicit /clear must preserve durable `queued` and `handoff_inflight` rows
+  // (ordinary and collab) across runtime teardown using the same synchronous
+  // preservation path as handoff, rather than letting kill() reset the store.
+  await stopTransportRuntimeSession(record.name, {
+    preserveTransportQueue: true,
+    preserveLiveQueueAtTeardown: true,
+  });
   const latest = getSession(record.name);
   if (existedAtStart && !latest) {
     throw new Error(`Session ${record.name} deleted during relaunch`);

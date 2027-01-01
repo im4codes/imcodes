@@ -3912,7 +3912,7 @@ export async function recoverAgyStalledSession(
       // Collect recent tool calls BEFORE deducting budget/attempts or calling
       // handoffSessionConversation, so any stop/reset/output-resume occurring
       // during an async SQLite fallback cleanly aborts recovery.
-      let recentToolEvents = timelineEmitter.getRecentToolCallEvents(s.name, 5);
+      let recentToolEvents = timelineEmitter.getRecentToolCallEvents?.(s.name, 5) ?? [];
       let didAwaitSqlite = false;
       if (recentToolEvents.length === 0) {
         didAwaitSqlite = true;

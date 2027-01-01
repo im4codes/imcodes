@@ -1834,6 +1834,21 @@ describe('agy stale active-turn watchdog', () => {
     readByTypesPreferredMock.mockResolvedValueOnce([]);
     expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, 3_001_000)).toBe(true);
     expect(handoffSessionConversationMock).toHaveBeenCalledTimes(1);
+
+    // Partial timeline-emitter mock without getRecentToolCallEvents must not throw TypeError.
+    const { timelineEmitter } = await import('../../src/daemon/timeline-emitter.js');
+    const savedGetRecent = timelineEmitter.getRecentToolCallEvents;
+    try {
+      (timelineEmitter as any).getRecentToolCallEvents = undefined;
+      resetAgyWatchdogStateForTests();
+      handoffSessionConversationMock.mockClear();
+      runtimeRef.current = makeStalled('gen-partial-emitter') as unknown as TransportSessionRuntime;
+      readByTypesPreferredMock.mockResolvedValueOnce([]);
+      expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, 3_002_000)).toBe(true);
+      expect(handoffSessionConversationMock).toHaveBeenCalledTimes(1);
+    } finally {
+      timelineEmitter.getRecentToolCallEvents = savedGetRecent;
+    }
     warnSpy.mockRestore();
   });
 

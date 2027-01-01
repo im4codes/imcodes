@@ -417,3 +417,34 @@ export function resolveQueueLiveSessionState(
   }
   return 'idle';
 }
+
+export interface ClearedTransportQueueBroadcastPlan {
+  snapshot: QueueSnapshot;
+  liveState: 'queued' | 'running' | 'idle';
+  shouldEmit: boolean;
+  emitIdle: boolean;
+}
+
+/**
+ * Post-relaunch `/clear` helper: clear any remaining terminal failed rows,
+ * compute the authoritative live state from the relaunched runtime and durable
+ * snapshot, and decide whether to emit the refreshed queue snapshot vs. let
+ * `finalizeConversationReset` emit a single `idle`.
+ */
+export function planClearedTransportQueueBroadcast(
+  sessionName: string,
+  runtime: { pendingCount?: number; sending?: boolean } | undefined,
+  preClearedCount: number,
+): ClearedTransportQueueBroadcastPlan {
+  const postCleared = getTransportQueueStore().clearTerminalFailedEntries(sessionName);
+  const liveState = resolveQueueLiveSessionState(sessionName, runtime, postCleared.snapshot, {
+    fallbackToStoredRunning: false,
+  });
+  const shouldEmit = preClearedCount > 0 || postCleared.clearedCount > 0 || liveState !== 'idle';
+  return {
+    snapshot: postCleared.snapshot,
+    liveState,
+    shouldEmit,
+    emitIdle: liveState === 'idle' && !shouldEmit,
+  };
+}
