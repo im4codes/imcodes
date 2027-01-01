@@ -6411,6 +6411,7 @@
     "exit_fullscreen": "Salir de pantalla completa",
     "unsupported_local_format": "La vista previa local no está disponible para este formato",
     "open_in_onlyoffice": "ONLYOFFICE",
+    "open_with_onlyoffice": "Abrir en ONLYOFFICE",
     "open_in_cloud_doc": "Vista en documento en la nube",
     "unavailable": "La vista previa del documento no está disponible actualmente",
     "collabora_frame_title": "Editor de documentos Collabora",

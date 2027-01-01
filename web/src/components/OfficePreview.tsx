@@ -24,10 +24,11 @@ import { isMobileOnlyOfficeViewport, subscribeOnlyOfficeViewportChange } from '.
 import { observeOnlyOfficeEditorHostGeometry, syncOnlyOfficeEditorHostGeometry } from '../onlyoffice-zoom.js';
 import { isFileUploadCanceled } from '../download-destination.js';
 import { PdfLocalPreview as PdfPreview, getPdfWorkerSrc } from './PdfLocalPreview.js';
+import { NativePdfPreviewHost } from './NativePdfPreviewHost.js';
 import { installIframeZoomGuard } from '../cloud-docs-zoom-guard.js';
 import { useCloudDocsZoomGuardRef } from '../hooks/useCloudDocsZoomGuardRef.js';
 import { HTML_PREVIEW_SANDBOX } from '@shared/html-preview.js';
-import { normalizeOnlyOfficeClientEditorConfig } from '@shared/onlyoffice-service.js';
+import { isOnlyOfficePdfDocument, normalizeOnlyOfficeClientEditorConfig } from '@shared/onlyoffice-service.js';
 import { createSafeHtmlPreviewDocument } from '../util/html-safe-preview.js';
 import { OFFSCREEN_HIDE_STYLE, teardownHostIframesWithSettled, teardownIframeElement, useHostIframesTeardownRef, useIframeTeardownRef, useImperativeIframeHost } from '../util/iframe-teardown.js';
 
@@ -44,6 +45,7 @@ export interface OfficePreviewEmbeddedControlsState {
   mode: 'view' | 'edit';
   engine?: OnlyOfficeConfigResponse['engine'];
   canFallbackLocal: boolean;
+  canOpenInOnlyOffice?: boolean;
   isFullscreen: boolean;
   allowDownload?: boolean;
   downloadUrl?: string;
@@ -54,6 +56,7 @@ export interface OfficePreviewEmbeddedControlsState {
 export interface OfficePreviewControlsHandle {
   toggleFullscreen: () => void;
   fallbackLocal: () => void;
+  openInOnlyOffice?: () => void;
   triggerDownload?: () => void;
 }
 export const COLLABORA_RELOAD_UNMOUNT_WAIT_MS = 400;
@@ -248,13 +251,35 @@ export interface OfficePreviewProps {
   onOpenShare?: () => void;
   /** Fired once when an active ONLYOFFICE document finishes loading (`events.onDocumentReady`). */
   onOnlyOfficeOpened?: (info: { mode: 'view' | 'edit'; fileType?: string }) => void;
+  /** Fired once when a native mobile PDF preview finishes loading without ONLYOFFICE. */
+  onNativePreviewOpened?: (info: { mode: 'view'; fileType: 'pdf' }) => void;
   /** Unmount heavy preview/editor iframes while retaining cached metadata/srcDoc for fast resume. */
   offloaded?: boolean;
 }
 
+export function isPdfDocument(filePath: string, mimeType = ''): boolean {
+  const lowerPath = filePath.toLowerCase();
+  const safeMime = (mimeType ?? '').toLowerCase();
+  return isOnlyOfficePdfDocument({
+    fileType: lowerPath.endsWith('.pdf') ? 'pdf' : undefined,
+    documentType: safeMime === 'application/pdf' ? 'pdf' : undefined,
+  });
+}
+
+function isDownloadForbiddenError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  if (err.status !== 403) return false;
+  const msg = err.message || '';
+  return /download_forbidden/i.test(msg);
+}
+
 async function fetchArrayBuffer(url: string, signal: AbortSignal): Promise<ArrayBuffer> {
   const res = await fetch(url, { credentials: 'include', signal });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(`HTTP ${res.status}`) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
   return res.arrayBuffer();
 }
 
@@ -2117,6 +2142,7 @@ function OnlyOfficeEmbeddedEditor({
     ? t('office_preview.exit_fullscreen', 'Exit Fullscreen')
     : t('office_preview.fullscreen', 'Fullscreen');
   const showToolbar = !(hideToolbarOnMobile && isCompactMobile && !isFullscreen && Boolean(onEmbeddedControlsStateChange));
+  const hideRolePillInMobileFullscreen = isFullscreen && isCompactMobile && !canEdit;
 
   return (
     <div
@@ -2160,6 +2186,7 @@ function OnlyOfficeEmbeddedEditor({
         }}
       >
         <div className="office-preview-toolbar-group" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {!hideRolePillInMobileFullscreen && (
           <span
             className="office-preview-role-pill"
             style={{
@@ -2175,6 +2202,7 @@ function OnlyOfficeEmbeddedEditor({
               ? t('office_preview.role_editor', 'Collaborative Editor')
               : t('office_preview.role_viewer', 'Read-only Viewer')}
           </span>
+          )}
           {canEdit && (
             <div className="office-preview-mode-toggle" style={{ display: 'inline-flex', borderRadius: 4, overflow: 'hidden', border: '1px solid var(--light-border, #475569)' }}>
               <button
@@ -2498,11 +2526,14 @@ function OfficePreviewDocument({
   controlsHandleRef,
   onOpenShare,
   onOnlyOfficeOpened,
+  onNativePreviewOpened,
   offloaded,
 }: OfficePreviewProps) {
   const { t } = useTranslation();
   const isOffloaded = Boolean(offloaded);
   const hasRemoteTarget = Boolean(cloudDocId || serverId);
+  const isPdf = isPdfDocument(path, mimeType);
+  const [preferOnlyOffice, setPreferOnlyOffice] = useState(false);
   const [data, setData] = useState<ArrayBuffer | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [authDeniedError, setAuthDeniedError] = useState<string | null>(null);
@@ -2520,6 +2551,7 @@ function OfficePreviewDocument({
     forceLocal: false,
   });
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(isMobileOnlyOfficeViewport);
+  const useNativeMobilePdf = isMobileViewport && isPdf && !preferOnlyOffice;
   const [manualInternalMode, setManualInternalMode] = useState<'view' | 'edit' | null>(null);
   const mode: 'view' | 'edit' = readOnly
     ? 'view'
@@ -2691,6 +2723,8 @@ function OfficePreviewDocument({
   const useOnlyOffice =
     hasRemoteTarget &&
     !ooState.forceLocal &&
+    !(useNativeMobilePdf && Boolean(srcUrl)) &&
+    !(useNativeMobilePdf && ooState.config?.allowDownload !== false && Boolean(authorizedFileUrl || ooState.config?.fileUrl)) &&
     ooState.config?.enabled === true &&
     (ooState.config.engine === 'collabora'
       ? Boolean(ooState.config.collaboraUrl && ooState.config.wopiAccessToken)
@@ -3543,6 +3577,52 @@ function OfficePreviewDocument({
       return;
     }
 
+    // Mobile PDF fast path: open directly in native PdfLocalPreview (zero ONLYOFFICE chrome).
+    if (useNativeMobilePdf) {
+      if (srcUrl) {
+        setActiveSlot(null);
+        setAuthDeniedError(null);
+        setOoConfigError(null);
+        setOoState({ loading: false, config: null, forceLocal: false });
+        return;
+      }
+      if (cloudDocId) {
+        let cancelledMint = false;
+        setActiveSlot(null);
+        setAuthDeniedError(null);
+        setOoConfigError(null);
+        setOoState((prev) => ({ ...prev, loading: true }));
+        mintCloudDocDownloadUrl(
+          cloudDocId,
+          true,
+          ...(accountUserId !== undefined ? [{ accountUserId }] : []),
+        )
+          .then((url) => {
+            if (cancelledMint || requestGen !== configRequestGenRef.current) return;
+            setAuthorizedFileUrl(url);
+            setOoState({ loading: false, config: null, forceLocal: false });
+          })
+          .catch((err: unknown) => {
+            if (cancelledMint || requestGen !== configRequestGenRef.current) return;
+            if (isDownloadForbiddenError(err)) {
+              setPreferOnlyOffice(true);
+              return;
+            }
+            const { denied, msg } = isAuthDeniedConfigError(err);
+            if (denied) {
+              setAuthDeniedError(msg || 'Access denied');
+              setOoState({ loading: false, config: null, forceLocal: false });
+              return;
+            }
+            // Transient failure: fall back to ONLYOFFICE embedded viewer.
+            setPreferOnlyOffice(true);
+          });
+        return () => {
+          cancelledMint = true;
+        };
+      }
+    }
+
     let cancelled = false;
     let effectReleased = false;
     let localPendingSession: { token: string; engine?: OnlyOfficeConfigResponse['engine'] } | null = null;
@@ -3655,6 +3735,26 @@ function OfficePreviewDocument({
         if (!isOffloadedRef.current) {
           savedViewportRef.current = null;
         }
+        if (useNativeMobilePdf && res.allowDownload !== false && resolvedUrl) {
+          if (localPendingSession) {
+            const unused = localPendingSession;
+            localPendingSession = null;
+            releaseTrackedSession(unused, false);
+          }
+          setActiveSlot(null);
+          setOoState({
+            loading: false,
+            config: res,
+            forceLocal: false,
+          });
+          if (!isOffloadedRef.current) {
+            setOffloadReady(false);
+          }
+          return;
+        }
+        if (useNativeMobilePdf && res.allowDownload === false) {
+          setPreferOnlyOffice(true);
+        }
         setActiveSlot(usesEmbedded ? {
           slotKey: ++slotKeyCounterRef.current,
           config: res,
@@ -3705,7 +3805,7 @@ function OfficePreviewDocument({
       }
       releaseOwnedSession();
     };
-  }, [hasRemoteTarget, cloudDocId, serverId, path, mode, shareToken, deviceToken, sessionName, accountUserId, readOnly, ooState.forceLocal, ooRetryKey, isMobileViewport, cancelBackgroundRefresh, isAuthDeniedConfigError, releaseTrackedSession]);
+  }, [hasRemoteTarget, cloudDocId, serverId, srcUrl, path, mode, shareToken, deviceToken, sessionName, accountUserId, readOnly, ooState.forceLocal, ooRetryKey, isMobileViewport, useNativeMobilePdf, cancelBackgroundRefresh, isAuthDeniedConfigError, releaseTrackedSession]);
 
   const effectiveSrcUrl =
     authorizedFileUrl ||
@@ -3728,10 +3828,15 @@ function OfficePreviewDocument({
       .then((buf) => { if (!controller.signal.aborted) setData(buf); })
       .catch((e: unknown) => {
         if (controller.signal.aborted) return;
+        const status = (e as { status?: number })?.status;
+        if (useNativeMobilePdf && hasRemoteTarget && status === 403) {
+          setPreferOnlyOffice(true);
+          return;
+        }
         setError(e instanceof Error ? e.message : String(e));
       });
     return () => controller.abort();
-  }, [effectiveSrcUrl, canLocalPreview, ooState.loading, useOnlyOffice, authDeniedError, ooRetryKey]);
+  }, [effectiveSrcUrl, canLocalPreview, ooState.loading, useOnlyOffice, authDeniedError, ooRetryKey, useNativeMobilePdf, hasRemoteTarget]);
 
   if (authDeniedError) {
     return (
@@ -3957,8 +4062,37 @@ function OfficePreviewDocument({
   if (!data) return <div style={{ color: 'var(--light-text-muted, #64748b)', padding: 12 }}>…</div>;
 
   const lowerPath = path.toLowerCase();
+  if (useNativeMobilePdf && isPdf && !ooState.forceLocal && !fallbackNotice) {
+    return (
+      <NativePdfPreviewHost
+        data={data}
+        isFullscreen={isFullscreen}
+        onToggleFullscreen={() => setIsFullscreen((f) => !f)}
+        hasRemoteTarget={hasRemoteTarget}
+        canOpenInOnlyOffice={hasRemoteTarget}
+        onOpenInOnlyOffice={
+          hasRemoteTarget
+            ? () => {
+                setFallbackNotice(null);
+                setOoConfigError(null);
+                setError(null);
+                setData(null);
+                setOoState((s) => ({ ...s, loading: true, forceLocal: false }));
+                setPreferOnlyOffice(true);
+              }
+            : undefined
+        }
+        downloadUrl={handleCloudDocDownload ? undefined : effectiveSrcUrl}
+        downloadFileName={fileName}
+        onDownload={handleCloudDocDownload}
+        onEmbeddedControlsStateChange={onEmbeddedControlsStateChange}
+        controlsHandleRef={controlsHandleRef}
+        onNativePreviewOpened={onNativePreviewOpened}
+      />
+    );
+  }
   let renderedPreview;
-  if (mimeType === 'application/pdf' || lowerPath.endsWith('.pdf')) {
+  if (isPdf) {
     renderedPreview = <PdfPreview data={data} />;
   } else if (mimeType.includes('wordprocessingml') || lowerPath.endsWith('.docx')) {
     renderedPreview = <DocxPreview data={data} offloaded={isOffloaded} />;

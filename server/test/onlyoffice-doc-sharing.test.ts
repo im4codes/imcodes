@@ -2749,7 +2749,7 @@ describe('Document Sharing & ONLYOFFICE Integration Routes', () => {
       );
     }
 
-    // 2. Mobile + view (?mode=view&mobile=1): uses desktop shell with compact customization (avoids broken mobile shell)
+    // 2. Mobile + view (?mode=view&mobile=1): uses embedded shell to strip ONLYOFFICE CE desktop ribbon/sidebars
     const mobileViewRes = await app.request(
       `/api/server/srv-1/onlyoffice/config?path=${encodeURIComponent('/team/shared/spec.docx')}&mode=view&mobile=1`,
       { headers: { Authorization: bearer('owner-1') } },
@@ -2762,7 +2762,7 @@ describe('Document Sharing & ONLYOFFICE Integration Routes', () => {
         token: string;
       };
     };
-    expect(mobileViewBody.config.type).toBe('desktop');
+    expect(mobileViewBody.config.type).toBe('embedded');
     expect(mobileViewBody.config.editorConfig.mode).toBe('view');
     expect(mobileViewBody.config.editorConfig.customization).toEqual({
       forcesave: true,
@@ -2781,7 +2781,7 @@ describe('Document Sharing & ONLYOFFICE Integration Routes', () => {
       toolbarHideFileName: true,
     });
     const mobileViewClaims = verifyJwt(mobileViewBody.config.token, ooSecret) as Record<string, unknown>;
-    expect(mobileViewClaims.type).toBe('desktop');
+    expect(mobileViewClaims.type).toBe('embedded');
     expect((mobileViewClaims.editorConfig as { customization: Record<string, unknown> }).customization).toEqual(
       mobileViewBody.config.editorConfig.customization,
     );
@@ -2857,12 +2857,12 @@ describe('Document Sharing & ONLYOFFICE Integration Routes', () => {
           token: string;
         };
       };
-      expect(pdfBody.config.type).toBe('desktop');
+      expect(pdfBody.config.type).toBe('embedded');
       expect(pdfBody.config.editorConfig.mode).toBe('view');
       expect(pdfBody.config.editorConfig.customization).toEqual(expectedMobilePdfCustomization);
       expect('toolbarNoTabs' in pdfBody.config.editorConfig.customization).toBe(false);
       const pdfClaims = verifyJwt(pdfBody.config.token, ooSecret) as Record<string, unknown>;
-      expect(pdfClaims.type).toBe('desktop');
+      expect(pdfClaims.type).toBe('embedded');
       expect((pdfClaims.editorConfig as { customization: Record<string, unknown> }).customization).toEqual(
         expectedMobilePdfCustomization,
       );
@@ -2881,8 +2881,14 @@ describe('Document Sharing & ONLYOFFICE Integration Routes', () => {
     expect(isOnlyOfficePdfDocument({ documentType: 'PDF' })).toBe(true);
     expect(isOnlyOfficePdfDocument({ fileType: 'docx', documentType: 'word' })).toBe(false);
     expect(
+      buildOnlyOfficeEditorPresentation({ mode: 'view', mobile: true, documentType: 'PDF' }).type,
+    ).toBe('embedded');
+    expect(
       buildOnlyOfficeEditorPresentation({ mode: 'view', mobile: true, documentType: 'PDF' }).customization.toolbarNoTabs,
     ).toBeUndefined();
+    expect(
+      buildOnlyOfficeEditorPresentation({ mode: 'edit', mobile: true, fileType: 'docx', documentType: 'word' }).type,
+    ).toBe('desktop');
     for (const nonPdf of [
       { fileType: 'docx', documentType: 'word' },
       { fileType: 'xlsx', documentType: 'cell' },
@@ -2890,7 +2896,9 @@ describe('Document Sharing & ONLYOFFICE Integration Routes', () => {
       { fileType: 'md', documentType: 'word' },
       { fileType: 'txt', documentType: 'word' },
     ]) {
-      expect(buildOnlyOfficeEditorPresentation({ mode: 'view', mobile: true, ...nonPdf }).customization.toolbarNoTabs).toBe(true);
+      const pres = buildOnlyOfficeEditorPresentation({ mode: 'view', mobile: true, ...nonPdf });
+      expect(pres.type).toBe('embedded');
+      expect(pres.customization.toolbarNoTabs).toBe(true);
     }
     expect(
       buildOnlyOfficeEditorPresentation({ mode: 'view', mobile: false, fileType: 'pdf', documentType: 'pdf' }),

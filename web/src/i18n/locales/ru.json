@@ -6411,6 +6411,7 @@
     "exit_fullscreen": "Выйти из полноэкранного режима",
     "unsupported_local_format": "Локальный предварительный просмотр недоступен для этого формата",
     "open_in_onlyoffice": "ONLYOFFICE",
+    "open_with_onlyoffice": "Открыть в ONLYOFFICE",
     "open_in_cloud_doc": "Облачный просмотр",
     "unavailable": "Предварительный просмотр документа сейчас недоступен",
     "collabora_frame_title": "Редактор документов Collabora",

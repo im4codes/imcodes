@@ -77,6 +77,8 @@ export interface PdfLocalPreviewProps {
   data: ArrayBuffer;
   /** Optional cap on simultaneously mounted page canvases (primarily for deterministic testing). */
   maxRenderedCanvases?: number;
+  /** Fired once after the PDF document loads and page count is known. */
+  onLoaded?: (info: { pageCount: number }) => void;
 }
 
 function safeCancelRenderTask(task: PdfRenderTaskLike | undefined): void {
@@ -125,12 +127,16 @@ function computeAspectRatio(viewport: PdfViewportLike | null | undefined): numbe
 export function PdfLocalPreview({
   data,
   maxRenderedCanvases = PDF_LOCAL_PREVIEW_MAX_RENDERED_CANVASES,
+  onLoaded,
 }: PdfLocalPreviewProps) {
   const { t } = useTranslation();
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const pagesHostRef = useRef<HTMLDivElement>(null);
+  const onLoadedRef = useRef(onLoaded);
+  onLoadedRef.current = onLoaded;
   const [error, setError] = useState<PdfErrorState>(null);
   const [pageCount, setPageCount] = useState<number>(0);
+  const [currentPage, setCurrentPage] = useState<number>(1);
   const [retryKey, setRetryKey] = useState(0);
 
   useEffect(() => {
@@ -220,6 +226,17 @@ export function PdfLocalPreview({
         slot.style.overflow = 'hidden';
         hostEl.appendChild(slot);
         pageSlots.set(i, slot);
+      }
+    }
+
+    function syncCurrentPageIndicator(): void {
+      if (intersectingPages.size === 0) return;
+      let minVisible = Number.POSITIVE_INFINITY;
+      for (const p of intersectingPages) {
+        if (p < minVisible) minVisible = p;
+      }
+      if (Number.isFinite(minVisible)) {
+        setCurrentPage((prev) => (prev === minVisible ? prev : minVisible));
       }
     }
 
@@ -351,6 +368,7 @@ export function PdfLocalPreview({
       for (const p of primaryPages) {
         intersectingPages.add(p);
       }
+      syncCurrentPageIndicator();
       // Enqueue primary pages top-to-bottom before buffer pages so visible pages always render first.
       for (const p of primaryPages) enqueuePage(p, false);
       for (const p of bufferPages) enqueuePage(p, false);
@@ -509,6 +527,7 @@ export function PdfLocalPreview({
             if (addedAny && currentWidth >= 10) {
               drainQueue(currentWidth, renderGeneration);
             }
+            syncCurrentPageIndicator();
           },
           { root: containerEl, rootMargin: PDF_OBSERVER_ROOT_MARGIN, threshold: 0 },
         );
@@ -557,6 +576,8 @@ export function PdfLocalPreview({
         pageAspectRatios.set(1, defaultAspectRatio);
 
         setPageCount(pdfDoc.numPages);
+        setCurrentPage(1);
+        onLoadedRef.current?.({ pageCount: pdfDoc.numPages });
         const initialWidth = Math.floor(containerEl.clientWidth);
         buildPageSlots(pdfDoc.numPages, Math.max(0, initialWidth));
         setupObservers(pdfDoc.numPages);
@@ -642,23 +663,34 @@ export function PdfLocalPreview({
   }
 
   return (
-    <div
-      ref={scrollContainerRef}
-      data-testid="pdf-local-preview"
-      style={{ overflow: 'auto', width: '100%', height: '100%' }}
-    >
-      <div ref={pagesHostRef} />
+    <div style={{ position: 'relative', width: '100%', height: '100%', minHeight: 0, overflow: 'hidden' }}>
+      <div
+        ref={scrollContainerRef}
+        className="pdf-local-preview-scroll"
+        data-testid="pdf-local-preview"
+      >
+        <div ref={pagesHostRef} />
+        {pageCount > 0 && (
+          <div
+            data-testid="pdf-local-preview-page-count"
+            style={{
+              textAlign: 'center',
+              color: 'var(--light-text-muted, #64748b)',
+              padding: 12,
+              fontSize: scaledCssFontPx(12),
+            }}
+          >
+            {t('office_preview.pdf_page_count', { count: pageCount })}
+          </div>
+        )}
+      </div>
       {pageCount > 0 && (
         <div
-          data-testid="pdf-local-preview-page-count"
-          style={{
-            textAlign: 'center',
-            color: 'var(--light-text-muted, #64748b)',
-            padding: 12,
-            fontSize: scaledCssFontPx(12),
-          }}
+          className="pdf-local-preview-page-pill"
+          data-testid="pdf-local-preview-page-pill"
+          aria-live="off"
         >
-          {t('office_preview.pdf_page_count', { count: pageCount })}
+          {currentPage} / {pageCount}
         </div>
       )}
     </div>

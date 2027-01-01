@@ -6411,6 +6411,7 @@
     "exit_fullscreen": "전체 화면 종료",
     "unsupported_local_format": "이 형식은 로컬 미리보기를 지원하지 않습니다",
     "open_in_onlyoffice": "ONLYOFFICE",
+    "open_with_onlyoffice": "ONLYOFFICE에서 열기",
     "open_in_cloud_doc": "클라우드 문서 미리보기",
     "unavailable": "현재 문서 미리보기를 사용할 수 없습니다",
     "collabora_frame_title": "Collabora 문서 편집기",

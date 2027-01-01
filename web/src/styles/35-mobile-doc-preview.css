@@ -1,0 +1,251 @@
+/* Mobile unified document preview chrome, native PDF fullscreen host, and page indicator.
+ * Scoped to `.is-mobile` / `.is-mobile-unified` (not gated strictly by max-width: 768px)
+ * so landscape phones (844-932px), zoomed WebViews, and iPads all render edge-to-edge. */
+
+.floating-panel.is-mobile.cloud-docs-floating-panel:has(.cloud-docs-preview-header) > .floating-panel-titlebar {
+  display: none !important;
+}
+
+.floating-panel.is-mobile .floating-panel-safe-area {
+  height: max(var(--sat, 0px), var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px)) !important;
+}
+
+.cloud-docs-preview-header.is-mobile-unified {
+  overflow: visible;
+  position: relative;
+  z-index: 40;
+  min-height: 36px;
+  padding: 4px 8px;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+.cloud-docs-preview-header.is-mobile-unified .cloud-docs-preview-btn-label {
+  display: none;
+}
+
+.cloud-docs-preview-header.is-mobile-unified .cloud-docs-preview-title-wrap {
+  min-width: 48px;
+  flex: 1 1 0;
+  overflow: hidden;
+}
+
+.cloud-docs-preview-header.is-mobile-unified .cloud-docs-preview-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.cloud-docs-preview-actions.is-mobile-unified {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.cloud-docs-preview-actions.is-mobile-unified .cloud-docs-btn.is-active {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: rgba(59, 130, 246, 0.65);
+  color: #93c5fd;
+}
+
+.cloud-docs-mobile-mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 6px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.cloud-docs-mobile-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #cbd5e1;
+  cursor: pointer;
+}
+
+.cloud-docs-mobile-mode-btn.is-active {
+  background: #3b82f6;
+  color: #fff;
+}
+
+.cloud-docs-preview-more-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.cloud-docs-preview-more-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  min-width: 170px;
+  padding: 4px;
+  border-radius: 8px;
+  background: #181c22;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pdf-local-preview-host {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--light-bg, #0b0f14);
+}
+
+.pdf-local-preview-host.is-fullscreen {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: var(--vvh, 100%) !important;
+  max-height: var(--vvh, 100%) !important;
+  min-height: var(--vvh, 100%) !important;
+  z-index: 9999;
+  box-sizing: border-box;
+  padding-top: max(var(--sat, 0px), var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px));
+  padding-bottom: max(var(--sab, 0px), var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px));
+}
+
+.floating-panel:has(.pdf-local-preview-host.is-fullscreen) {
+  z-index: 9999 !important;
+}
+
+.pdf-local-preview-viewport {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+}
+
+.pdf-local-preview-scroll {
+  overflow: auto;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  margin: 0;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+
+.pdf-local-preview-page-pill {
+  position: absolute;
+  left: 50%;
+  bottom: max(12px, calc(var(--sab, 0px) + 8px), calc(env(safe-area-inset-bottom, 0px) + 8px));
+  transform: translate3d(-50%, 0, 0);
+  z-index: 12;
+  pointer-events: none;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.72);
+  color: #f8fafc;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  white-space: nowrap;
+}
+
+.pdf-local-preview-exit-fullscreen {
+  position: fixed;
+  top: max(10px, calc(var(--sat, 0px) + 6px), calc(var(--safe-area-inset-top, 0px) + 6px), calc(env(safe-area-inset-top, 0px) + 6px));
+  right: max(10px, calc(env(safe-area-inset-right, 0px) + 6px));
+  z-index: 10001;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(15, 23, 42, 0.72);
+  color: #f8fafc;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32);
+}
+
+.mobile-preview-rename-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10010;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.mobile-preview-rename-dialog {
+  width: min(360px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 12px;
+  background: #181c22;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+}
+
+.mobile-preview-rename-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.mobile-preview-rename-input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.mobile-preview-rename-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+html[data-theme="light"] .pdf-local-preview-host {
+  background: #f1f5f9;
+}
+
+html[data-theme="light"] .pdf-local-preview-page-pill,
+html[data-theme="light"] .pdf-local-preview-exit-fullscreen {
+  background: rgba(255, 255, 255, 0.88);
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+html[data-theme="light"] .mobile-preview-rename-dialog {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.18);
+}
+
+html[data-theme="light"] .mobile-preview-rename-title {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .cloud-docs-preview-actions.is-mobile-unified .cloud-docs-btn.is-active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}

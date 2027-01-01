@@ -3117,7 +3117,7 @@ describe('cloud docs & recent documents', () => {
     const desktopClaims = verifyJwt(desktopBody.config.token, ooSecret) as Record<string, unknown>;
     expect(desktopClaims.type).toBeUndefined();
 
-    // 2. Mobile + view (uses desktop shell with streamlined compact customization instead of broken mobile shell)
+    // 2. Mobile + view (uses embedded shell to strip ONLYOFFICE CE desktop ribbon/sidebars)
     const mobileViewRes = await app.request(`/api/cloud-docs/${doc.id}/onlyoffice/config?mode=view&mobile=1`, {
       headers: bearerHeader('owner-1'),
     });
@@ -3125,7 +3125,7 @@ describe('cloud docs & recent documents', () => {
     const mobileViewBody = (await mobileViewRes.json()) as {
       config: { type?: string; editorConfig: { mode: string; customization: Record<string, unknown> }; token: string };
     };
-    expect(mobileViewBody.config.type).toBe('desktop');
+    expect(mobileViewBody.config.type).toBe('embedded');
     expect(mobileViewBody.config.editorConfig.mode).toBe('view');
     expect(mobileViewBody.config.editorConfig.customization).toEqual({
       forcesave: true,
@@ -3144,7 +3144,7 @@ describe('cloud docs & recent documents', () => {
       toolbarHideFileName: true,
     });
     const mobileViewClaims = verifyJwt(mobileViewBody.config.token, ooSecret) as Record<string, unknown>;
-    expect(mobileViewClaims.type).toBe('desktop');
+    expect(mobileViewClaims.type).toBe('embedded');
     expect((mobileViewClaims.editorConfig as { customization: Record<string, unknown> }).customization).toEqual(
       mobileViewBody.config.editorConfig.customization,
     );
@@ -3213,12 +3213,12 @@ describe('cloud docs & recent documents', () => {
       chat: false,
       toolbarHideFileName: true,
     };
-    expect(mobilePdfBody.config.type).toBe('desktop');
+    expect(mobilePdfBody.config.type).toBe('embedded');
     expect(mobilePdfBody.config.editorConfig.mode).toBe('view');
     expect(mobilePdfBody.config.editorConfig.customization).toEqual(expectedMobilePdfCustomization);
     expect('toolbarNoTabs' in mobilePdfBody.config.editorConfig.customization).toBe(false);
     const mobilePdfClaims = verifyJwt(mobilePdfBody.config.token, ooSecret) as Record<string, unknown>;
-    expect(mobilePdfClaims.type).toBe('desktop');
+    expect(mobilePdfClaims.type).toBe('embedded');
     expect((mobilePdfClaims.editorConfig as { customization: Record<string, unknown> }).customization).toEqual(
       expectedMobilePdfCustomization,
     );

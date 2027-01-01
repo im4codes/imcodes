@@ -6411,6 +6411,7 @@
     "exit_fullscreen": "離開全螢幕",
     "unsupported_local_format": "目前格式暫不支援本地預覽",
     "open_in_onlyoffice": "ONLYOFFICE 表格",
+    "open_with_onlyoffice": "用 ONLYOFFICE 開啟",
     "open_in_cloud_doc": "雲端文件預覽",
     "unavailable": "目前無法預覽此文件",
     "collabora_frame_title": "Collabora 文件編輯器",

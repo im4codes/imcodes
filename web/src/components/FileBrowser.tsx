@@ -4167,6 +4167,7 @@ export function FileBrowser({
               sessionName={scopedSessionName}
               readOnly={effectivePreviewReadOnly}
               initialMode={effectivePreviewReadOnly ? 'view' : undefined}
+              hideToolbarOnMobile
               onOpenShare={serverId && !effectivePreviewReadOnly ? () => setShareDialogTarget({ path: preview.path, kind: 'file' }) : undefined}
               onOnlyOfficeOpened={handleOnlyOfficeOpened}
             />

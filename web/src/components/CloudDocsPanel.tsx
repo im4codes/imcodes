@@ -68,6 +68,7 @@ import { resolveEnterpriseAccountBadge } from '../enterprise/contract.js';
 import type { CloudDocQuoteTarget } from '../cloud-docs-reference.js';
 import { publishCloudDocQuote } from '../cloud-docs-window.js';
 import { CloudDocsMainChatFloat, type CloudDocsMainChatContext } from './CloudDocsMainChatFloat.js';
+import { MobilePreviewRenameModal } from './MobilePreviewRenameModal.js';
 import type { OfficePreviewControlsHandle, OfficePreviewEmbeddedControlsState } from './OfficePreview.js';
 
 const OfficePreview = lazy(() => import('./OfficePreview.js'));
@@ -665,8 +666,10 @@ export function CloudDocsPanel({
     onModeChange: (nextMode: 'view' | 'edit') => void;
     onEmbeddedControlsStateChange: (state: OfficePreviewEmbeddedControlsState | null) => void;
     onOnlyOfficeOpened: (info: { mode: 'view' | 'edit' }) => void;
+    onNativePreviewOpened: (info: { mode: 'view'; fileType: 'pdf' }) => void;
   }>>(new Map());
   const handleOnlyOfficeOpenedRef = useRef<(info: { mode: 'view' | 'edit' }) => void>(() => {});
+  const handleNativePreviewOpenedRef = useRef<(info: { mode: 'view'; fileType: 'pdf' }) => void>(() => {});
   const getActivePreviewControlsHandle = useCallback((): OfficePreviewControlsHandle | null => {
     const activeKey = activePreviewStageKeyRef.current;
     if (!activeKey) return null;
@@ -689,6 +692,10 @@ export function CloudDocsPanel({
           if (activePreviewStageKeyRef.current !== stageKey) return;
           handleOnlyOfficeOpenedRef.current(info);
         },
+        onNativePreviewOpened: (info) => {
+          if (activePreviewStageKeyRef.current !== stageKey) return;
+          handleNativePreviewOpenedRef.current(info);
+        },
       };
       previewStageBindingsRef.current.set(stageKey, binding);
     }
@@ -697,11 +704,13 @@ export function CloudDocsPanel({
   const previewTargetReadOnlyRef = useRef(previewTargetReadOnly);
   previewTargetReadOnlyRef.current = previewTargetReadOnly;
   const [previewMoreMenuOpen, setPreviewMoreMenuOpen] = useState(false);
+  const [mobilePreviewRenameOpen, setMobilePreviewRenameOpen] = useState(false);
   const previewMoreMenuWrapRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     setManualModeOverride((prev) => (prev && prev.stageKey === activeStageKey ? prev : null));
     setOfficeControlsStateEntry((prev) => (prev && prev.stageKey === activeStageKey ? prev : null));
     setPreviewMoreMenuOpen(false);
+    setMobilePreviewRenameOpen(false);
   }, [activeStageKey]);
   useEffect(() => {
     onPreviewActiveChange?.(Boolean(!isAccountScopeTransitionPending && previewTarget));
@@ -843,6 +852,38 @@ export function CloudDocsPanel({
       openedWithOnlyOffice: true,
     }, ...accountScopeArgs(effectiveActiveAccountRef.current)).catch(() => {});
   }, [accountScopeArgs, previewTarget]);
+
+  const handleNativePreviewOpened = useCallback((info: { mode: 'view'; fileType: 'pdf' }) => {
+    if (!previewTarget || typeof recordRecentDocumentApi !== 'function') return;
+    if (previewTarget.kind === 'cloud_doc') {
+      const key = `cloud_doc:${previewTarget.id}:native`;
+      if (lastRecordedOnlyOfficeKeyRef.current === key) return;
+      lastRecordedOnlyOfficeKeyRef.current = key;
+      void recordRecentDocumentApi({
+        sourceKind: 'cloud_doc',
+        cloudDocId: previewTarget.id,
+        title: previewTarget.name,
+        mimeType: previewTarget.mimeType,
+        openMode: info.mode,
+        openedWithOnlyOffice: false,
+      }, ...accountScopeArgs(effectiveActiveAccountRef.current)).catch(() => {});
+      return;
+    }
+    const key = `server_file:${previewTarget.serverId}:${previewTarget.path}:native`;
+    if (lastRecordedOnlyOfficeKeyRef.current === key) return;
+    lastRecordedOnlyOfficeKeyRef.current = key;
+    void recordRecentDocumentApi({
+      sourceKind: 'server_file',
+      serverId: previewTarget.serverId,
+      sessionName: previewTarget.sessionName,
+      filePath: previewTarget.path,
+      title: previewTarget.title,
+      mimeType: previewTarget.mimeType,
+      openMode: info.mode,
+      openedWithOnlyOffice: false,
+    }, ...accountScopeArgs(effectiveActiveAccountRef.current)).catch(() => {});
+  }, [accountScopeArgs, previewTarget]);
+  handleNativePreviewOpenedRef.current = handleNativePreviewOpened;
 
   const [openMenu, setOpenMenu] = useState<MenuTarget | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -3391,6 +3432,7 @@ export function CloudDocsPanel({
                 onEmbeddedControlsStateChange={stageBinding.onEmbeddedControlsStateChange}
                 controlsHandleRef={stageBinding.controlsHandleRef}
                 onOnlyOfficeOpened={stageBinding.onOnlyOfficeOpened}
+                onNativePreviewOpened={stageBinding.onNativePreviewOpened}
               />
             ) : (
               <OfficePreview
@@ -3408,6 +3450,7 @@ export function CloudDocsPanel({
                 onEmbeddedControlsStateChange={stageBinding.onEmbeddedControlsStateChange}
                 controlsHandleRef={stageBinding.controlsHandleRef}
                 onOnlyOfficeOpened={stageBinding.onOnlyOfficeOpened}
+                onNativePreviewOpened={stageBinding.onNativePreviewOpened}
               />
             )}
           </Suspense>
@@ -3430,10 +3473,12 @@ export function CloudDocsPanel({
       && Boolean(officeControlsState?.hasDownloadAction || officeControlsState?.downloadUrl);
     const canDownloadInPreview = canDownloadCloudDoc || canDownloadServerFile;
     const hasPreviewOverflowActions = Boolean(
-      canShareInPreview
+      canRenameInPreview
+      || canShareInPreview
       || canDownloadInPreview
       || previewQuoteTarget
       || officeControlsState?.canFallbackLocal
+      || officeControlsState?.canOpenInOnlyOffice
       || officeControlsState,
     );
 
@@ -3459,7 +3504,7 @@ export function CloudDocsPanel({
             <span class="cloud-docs-preview-btn-label">{t('cloud_docs.actions.back_to_list', 'Back')}</span>
           </button>
           <DocKindIcon name={targetName} size={22} />
-          {canRenameInPreview ? (
+          {canRenameInPreview && !isMobileViewport ? (
             <div class="cloud-docs-preview-title-wrap" data-testid="cloud-docs-preview-title-wrap">
               <input
                 ref={previewTitleInputRef}
@@ -3604,6 +3649,22 @@ export function CloudDocsPanel({
                   </button>
                   {previewMoreMenuOpen && (
                     <div class="cloud-docs-preview-more-menu" data-testid="cloud-docs-preview-more-menu" role="menu">
+                      {canRenameInPreview && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="cloud-docs-popover-item"
+                          data-testid="cloud-docs-preview-rename"
+                          onClick={() => {
+                            setPreviewMoreMenuOpen(false);
+                            setPreviewTitleDraft(previewTarget.name);
+                            setMobilePreviewRenameOpen(true);
+                          }}
+                        >
+                          <PencilIcon />
+                          <span>{t('cloud_docs.actions.rename', 'Rename')}</span>
+                        </button>
+                      )}
                       {canShareInPreview && (
                         <button
                           type="button"
@@ -3677,6 +3738,20 @@ export function CloudDocsPanel({
                         >
                           <QuoteIcon />
                           <span>{t('cloud_docs.actions.quote', 'Quote')}</span>
+                        </button>
+                      )}
+                      {officeControlsState?.canOpenInOnlyOffice && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="cloud-docs-popover-item"
+                          data-testid="cloud-docs-preview-open-onlyoffice"
+                          onClick={() => {
+                            setPreviewMoreMenuOpen(false);
+                            getActivePreviewControlsHandle()?.openInOnlyOffice?.();
+                          }}
+                        >
+                          <span>{t('office_preview.open_with_onlyoffice', 'Open in ONLYOFFICE')}</span>
                         </button>
                       )}
                       {officeControlsState?.canFallbackLocal && (
@@ -3811,13 +3886,34 @@ export function CloudDocsPanel({
 
     previewOverlaysNode = (
       <>
-        {mainChat && !standalone && (
+        {mainChat && !standalone && !(isMobileViewport && previewMode === 'view') && (
           <CloudDocsMainChatFloat
             mainChat={mainChat}
             activePreviewQuote={previewQuoteTarget}
             onOpenDoc={handleOpenDocFromMiniChat}
             onRemoteDesktopClick={onRemoteDesktopClick}
             heightStorageKey={CLOUD_DOCS_MINI_CHAT_HEIGHT_STORAGE_KEY}
+          />
+        )}
+        {isMobileViewport && canRenameInPreview && (
+          <MobilePreviewRenameModal
+            open={mobilePreviewRenameOpen}
+            value={previewTitleDraft}
+            saving={previewTitleStatus === 'saving'}
+            onInput={(val) => {
+              previewTitleCancelledRef.current = false;
+              activePreviewRef.current.editGen = ++editGenCounterRef.current;
+              setPreviewTitleDraft(val);
+            }}
+            onSubmit={(val) => {
+              void commitPreviewTitleRename(val);
+              setMobilePreviewRenameOpen(false);
+            }}
+            onCancel={() => {
+              previewTitleCancelledRef.current = true;
+              setPreviewTitleDraft(previewTarget.name);
+              setMobilePreviewRenameOpen(false);
+            }}
           />
         )}
         {renderShareModal()}

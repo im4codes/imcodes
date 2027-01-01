@@ -6411,6 +6411,7 @@
     "exit_fullscreen": "Exit Fullscreen",
     "unsupported_local_format": "Local preview is not available for this format",
     "open_in_onlyoffice": "ONLYOFFICE",
+    "open_with_onlyoffice": "Open in ONLYOFFICE",
     "open_in_cloud_doc": "Cloud Doc Preview",
     "unavailable": "Document preview is currently unavailable",
     "collabora_frame_title": "Collabora Document Editor",

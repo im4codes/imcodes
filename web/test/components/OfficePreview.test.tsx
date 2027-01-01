@@ -1509,7 +1509,7 @@ describe('OfficePreview fallback document transitions', () => {
       expect(mobileServerViewer.getByTestId('onlyoffice-toolbar').classList.contains('has-mode-toggle')).toBe(false);
       mobileServerViewer.unmount();
 
-      // 3. Mobile viewport (375px) + PDF -> stays read-only (no mode toggle) even if role is editor
+      // 3. Mobile viewport (375px) + downloadable PDF -> opens directly in native PdfLocalPreview (no ONLYOFFICE toolbar or edit toggle)
       roleState.role = 'editor';
       const mobilePdfViewer = render(
         <OfficePreview
@@ -1518,9 +1518,10 @@ describe('OfficePreview fallback document transitions', () => {
           path="/shared/spec.pdf"
         />,
       );
-      await waitFor(() => expect(mobilePdfViewer.getByTestId('onlyoffice-toolbar')).toBeTruthy());
+      await waitFor(() => expect(mobilePdfViewer.getByTestId('pdf-local-preview-host')).toBeTruthy());
       expect(requestedUrls[3]).toContain('mobile=1');
-      expect(mobilePdfViewer.getByTestId('onlyoffice-toolbar').classList.contains('has-mode-toggle')).toBe(false);
+      expect(mobilePdfViewer.queryByTestId('onlyoffice-toolbar')).toBeNull();
+      expect(mobilePdfViewer.queryByTestId('onlyoffice-embedded-wrapper')).toBeNull();
       mobilePdfViewer.unmount();
 
       // 4. Desktop viewport (1280px) -> defaults to mode=edit and does NOT send mobile=1

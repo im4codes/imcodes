@@ -34,7 +34,7 @@ export function isOnlyOfficeEnabledValue(value: string | boolean | undefined | n
 }
 
 export interface OnlyOfficeEditorPresentation {
-  type?: 'desktop' | 'mobile';
+  type?: 'desktop' | 'mobile' | 'embedded';
   customization: {
     forcesave: boolean;
     compactHeader: boolean;
@@ -110,7 +110,7 @@ export function buildOnlyOfficeEditorPresentation(options: {
     documentType: options.documentType,
   });
   return {
-    type: 'desktop',
+    type: options.mode === 'view' ? 'embedded' : 'desktop',
     customization: {
       forcesave: true,
       compactHeader: true,

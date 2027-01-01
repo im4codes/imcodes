@@ -6411,6 +6411,7 @@
     "exit_fullscreen": "全画面終了",
     "unsupported_local_format": "この形式はローカルプレビューに対応していません",
     "open_in_onlyoffice": "ONLYOFFICE",
+    "open_with_onlyoffice": "ONLYOFFICE で開く",
     "open_in_cloud_doc": "クラウド文書プレビュー",
     "unavailable": "現在、ドキュメントのプレビューを表示できません",
     "collabora_frame_title": "Collabora ドキュメントエディター",
