@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Database } from '../src/db/client.js';
+import { COLLAB_WS_MSG } from '../../shared/cross-server-collab.js';
+import type { CollabHistoryRpcResult } from '../src/ws/collab-history-registry.js';
 import {
   QUICK_COLLAB_MESSAGE_STATUS,
   QUICK_COLLAB_TARGET_KINDS,
@@ -65,10 +67,20 @@ function makeFakeDb(options?: {
     : [];
   const threads: Array<Record<string, unknown>> = [];
   const messages: Array<Record<string, unknown>> = [...(options?.extraMessages ?? [])];
-  let threwMissingCol = false;
+  let txAborted = false;
+  let savepointActive = false;
+
+  const assertTxHealthy = () => {
+    if (txAborted) {
+      const err = new Error('current transaction is aborted, commands ignored until end of transaction block') as Error & { code: string };
+      err.code = '25P02';
+      throw err;
+    }
+  };
 
   const queryOne = async (sql: string, params: unknown[] = []): Promise<unknown> => {
     const s = sql.replace(/\s+/g, ' ').trim();
+    assertTxHealthy();
     if (s.includes('FROM users') || (s.includes('owner_status') && s.includes('servers'))) {
       return activeUserAnswer(s, params);
     }
@@ -107,8 +119,8 @@ function makeFakeDb(options?: {
     }
     if (s.startsWith('INSERT INTO quick_collab_messages')) {
       const hasHostCol = s.includes('host_context_json');
-      if (hasHostCol && options?.missingHostContextColOnFirstInsert && !threwMissingCol) {
-        threwMissingCol = true;
+      if (hasHostCol && options?.missingHostContextColOnFirstInsert) {
+        txAborted = true;
         const err = new Error('column "host_context_json" does not exist') as Error & { code: string };
         err.code = '42703';
         throw err;
@@ -154,6 +166,7 @@ function makeFakeDb(options?: {
 
   const query = async (sql: string, params: unknown[] = []): Promise<unknown[]> => {
     const s = sql.replace(/\s+/g, ' ').trim();
+    assertTxHealthy();
     if (s.includes('FROM quick_collab_messages WHERE thread_id =')) {
       return messages
         .filter((m) => m.thread_id === params[0] && m.id !== params[1])
@@ -162,12 +175,40 @@ function makeFakeDb(options?: {
     return [];
   };
 
-  const execute = async () => ({ rowCount: 0 });
+  const execute = async (sql: string) => {
+    const s = sql.replace(/\s+/g, ' ').trim().toUpperCase();
+    if (s.startsWith('SAVEPOINT ')) {
+      assertTxHealthy();
+      savepointActive = true;
+      return { rowCount: 0 };
+    }
+    if (s.startsWith('ROLLBACK TO SAVEPOINT ')) {
+      if (!savepointActive) throw new Error('savepoint does not exist');
+      txAborted = false;
+      return { rowCount: 0 };
+    }
+    if (s.startsWith('RELEASE SAVEPOINT ')) {
+      assertTxHealthy();
+      savepointActive = false;
+      return { rowCount: 0 };
+    }
+    assertTxHealthy();
+    return { rowCount: 0 };
+  };
   const db = {
     query,
     queryOne,
     execute,
-    transaction: async <T>(fn: (tx: Database) => Promise<T>) => fn(db as unknown as Database),
+    transaction: async <T>(fn: (tx: Database) => Promise<T>) => {
+      txAborted = false;
+      savepointActive = false;
+      try {
+        return await fn(db as unknown as Database);
+      } finally {
+        txAborted = false;
+        savepointActive = false;
+      }
+    },
   } as unknown as Database;
 
   return { db, messages, threads };
@@ -179,16 +220,22 @@ describe('server quick-collab host recent context fetch, persistence & fallback'
     __setQuickCollabRuntimeDepsForTests(null);
   });
 
-  it('fetches host SQLite text history ONCE per multi-target send, persists host_context_json, delivers hostContext, and dedups consecutive recentContext', async () => {
+  it('fetches real CollabHistoryRpcResult frame.messages ONCE per multi-target send, persists host_context_json, delivers hostContext, and rejects mismatched frames', async () => {
     const deliveredFrames: QuickCollabDeliverFrame[] = [];
-    const fetchSpy = vi.fn(async () => ({
-      ok: true as const,
-      reply: {
+    const fetchSpy = vi.fn(async (): Promise<CollabHistoryRpcResult> => ({
+      ok: true,
+      frame: {
+        type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+        correlationId: 'hc_1',
         ok: true,
-        items: [
-          { eventId: 'ev_1', role: 'user', text: '我们看下 [CloudDoc: 部署方案.md | id=cdoc_9]', ts: 100 },
-          { eventId: 'ev_2', role: 'assistant', text: '好的，核心瓶颈在限速桶', ts: 200 },
-          { eventId: 'ev_3', role: 'assistant', text: '[Quick-Collab Reply from @a]: noise', ts: 250 },
+        kind: 'text',
+        sessionName: 'deck_host_brain',
+        requested: 10,
+        count: 3,
+        messages: [
+          { eventId: 'ev_1', role: 'user', text: '我们看下 [CloudDoc: 部署方案.md | id=cdoc_9]', ts: 100, truncated: false },
+          { eventId: 'ev_2', role: 'assistant', text: '好的，核心瓶颈在限速桶', ts: 200, truncated: false },
+          { eventId: 'ev_3', role: 'assistant', text: '[Quick-Collab Reply from @a]: noise', ts: 250, truncated: false },
         ],
       },
     }));
@@ -242,7 +289,7 @@ describe('server quick-collab host recent context fetch, persistence & fallback'
 
     __setQuickCollabRuntimeDepsForTests({
       now: () => NOW,
-      fetchHostSessionHistory: fetchSpy as never,
+      fetchHostSessionHistory: fetchSpy,
       publishNotify: vi.fn(async () => true),
       getBridge: () => ({
         isDaemonConnected: () => true,
@@ -282,19 +329,47 @@ describe('server quick-collab host recent context fetch, persistence & fallback'
       expect(frame.message.hostContext?.map((h) => h.id)).toEqual(['ev_1', 'ev_2']);
       expect(frame.message.hostContext?.[0]?.text).toContain('[CloudDoc: 部署方案.md | id=cdoc_9]');
     }
+
+    // Mismatched sessionName or wrong kind must be ignored cleanly (zero cross-session leak).
+    deliveredFrames.length = 0;
+    fetchSpy.mockResolvedValueOnce({
+      ok: true,
+      frame: {
+        type: COLLAB_WS_MSG.HISTORY_RESPONSE,
+        correlationId: 'hc_bad',
+        ok: true,
+        kind: 'text',
+        sessionName: 'deck_other_brain',
+        requested: 10,
+        count: 1,
+        messages: [{ eventId: 'ev_leak', role: 'user', text: 'SECRET', ts: 100, truncated: false }],
+      },
+    });
+    const mismatchRes = await executeQuickCollabSendBatch(db, {
+      userId: USER_ID,
+      hostServerId: HOST_SERVER_ID,
+      hostSessionKey: 'deck_host_brain',
+      messageBody: 'mismatch test',
+      rawTargets: [{ serverId: TARGET_A_SERVER, sessionKey: 'deck_a_brain', alias: 'a' }],
+      wakeHostOnReply: false,
+      now: NOW + 1,
+    });
+    expect(mismatchRes.ok).toBe(true);
+    expect(deliveredFrames[0]!.message.hostContext).toBeUndefined();
   });
 
-  it('sets includeSubSessions=true for deck_sub_* hosts, skips when skipHostContext=true, and tolerates offline/42703 cleanly', async () => {
-    const fetchSpy = vi.fn(async () => ({ ok: false as const, reason: 'offline' }));
+  it('sets includeSubSessions=true for deck_sub_* hosts, skips when skipHostContext=true, and recovers cleanly via SAVEPOINT on 42703 multi-target batches', async () => {
+    const fetchSpy = vi.fn(async (): Promise<CollabHistoryRpcResult> => ({ ok: false, reason: 'timeout' }));
     const deliveredFrames: QuickCollabDeliverFrame[] = [];
-    const { db } = makeFakeDb({
+    const { db, messages } = makeFakeDb({
       hostSessionKey: 'deck_sub_host1',
       missingHostContextColOnFirstInsert: true,
     });
+    const beforeHook = vi.fn(async () => {});
 
     __setQuickCollabRuntimeDepsForTests({
       now: () => NOW,
-      fetchHostSessionHistory: fetchSpy as never,
+      fetchHostSessionHistory: fetchSpy,
       publishNotify: vi.fn(async () => true),
       getBridge: () => ({
         isDaemonConnected: () => true,
@@ -311,19 +386,26 @@ describe('server quick-collab host recent context fetch, persistence & fallback'
       userId: USER_ID,
       hostServerId: HOST_SERVER_ID,
       hostSessionKey: 'deck_sub_host1',
-      messageBody: '子会话发起测试',
-      rawTargets: [{ serverId: TARGET_A_SERVER, sessionKey: 'deck_a_brain', alias: 'a' }],
+      messageBody: '子会话多目标旧表兼容测试',
+      rawTargets: [
+        { serverId: TARGET_A_SERVER, sessionKey: 'deck_a_brain', alias: 'a' },
+        { serverId: TARGET_B_SERVER, sessionKey: 'deck_b_brain', alias: 'b' },
+      ],
       wakeHostOnReply: false,
+      beforeInsertMessages: beforeHook,
       now: NOW,
     });
     expect(res.ok).toBe(true);
+    // Hook ran exactly ONCE and BOTH targets committed atomically without 25P02.
+    expect(beforeHook).toHaveBeenCalledTimes(1);
+    expect(messages).toHaveLength(2);
     expect(fetchSpy).toHaveBeenCalledWith(
       db,
       HOST_SERVER_ID,
       expect.objectContaining({ sessionName: 'deck_sub_host1', includeSubSessions: true }),
       1500,
     );
-    expect(deliveredFrames).toHaveLength(1);
+    expect(deliveredFrames).toHaveLength(2);
     expect(deliveredFrames[0]!.message.hostContext).toBeUndefined();
 
     fetchSpy.mockClear();

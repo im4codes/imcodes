@@ -28,6 +28,45 @@ interface TargetSeenBucket {
 }
 
 const bucketsByTargetKey = new Map<string, TargetSeenBucket>();
+const inFlightChains = new Map<string, Promise<void>>();
+const sessionInvalidationGen = new Map<string, number>();
+let globalInvalidationGen = 0;
+
+function getSessionGen(targetSessionKey: string): number {
+  return sessionInvalidationGen.get(targetSessionKey) ?? 0;
+}
+
+/**
+ * Serialize `prepare -> dispatch -> commit` strictly per dedup scope
+ * `(target, host, thread, epoch)` so concurrent deliveries to the same target
+ * cannot duplicate host context while distinct targets stay fully parallel.
+ */
+export async function runWithQuickCollabTargetHostContextLock<T>(
+  target: { name: string; runtimeEpoch?: string | number | null },
+  payload: Pick<
+    QuickCollabDeliverPayload,
+    'hostServerId' | 'hostSessionKey' | 'originServerId' | 'originSessionKey' | 'threadId'
+  >,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const key = buildBucketKey(target, payload);
+  const prev = inFlightChains.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => gate, () => gate);
+  inFlightChains.set(key, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (inFlightChains.get(key) === chained) {
+      inFlightChains.delete(key);
+    }
+  }
+}
 
 function pruneSeenMap(map: Map<string, number>, now: number): void {
   for (const [key, expiresAt] of map) {
@@ -119,6 +158,8 @@ export function prepareQuickCollabTargetHostContext(
     return { effectiveHostContext: [], commit: () => {} };
   }
   const bucketKey = buildBucketKey(target, payload);
+  const capturedGlobalGen = globalInvalidationGen;
+  const capturedSessionGen = getSessionGen(target.name);
   const bucket = touchBucket(bucketKey, now);
   const dedup = deduplicateHostContextForDelivery({
     items: payload.hostContext,
@@ -134,6 +175,10 @@ export function prepareQuickCollabTargetHostContext(
     commit: () => {
       if (committed) return;
       committed = true;
+      // Ignore commits from deliveries started before an invalidation (compaction/reset/restart).
+      if (capturedGlobalGen !== globalInvalidationGen || capturedSessionGen !== getSessionGen(target.name)) {
+        return;
+      }
       if (dedup.idsToCommit.length === 0 && dedup.fingerprintsToCommit.length === 0) return;
       const commitNow = Math.max(now, Date.now());
       const liveBucket = getOrCreateBucket(bucketKey, commitNow);
@@ -146,12 +191,16 @@ export function prepareQuickCollabTargetHostContext(
 /**
  * Clear seen host-context dedup state for a target session (or all targets when omitted).
  * Called on compaction, `/clear`, reset, and session restart so the next `@` re-seeds context.
+ * Also advances invalidation generations so any in-flight pre-reset commit is discarded.
  */
 export function invalidateQuickCollabTargetHostContext(targetSessionKey?: string): void {
   if (!targetSessionKey) {
+    globalInvalidationGen += 1;
     bucketsByTargetKey.clear();
+    sessionInvalidationGen.clear();
     return;
   }
+  sessionInvalidationGen.set(targetSessionKey, getSessionGen(targetSessionKey) + 1);
   const prefix = `${targetSessionKey}\0`;
   for (const key of [...bucketsByTargetKey.keys()]) {
     if (key.startsWith(prefix)) bucketsByTargetKey.delete(key);
@@ -159,7 +208,36 @@ export function invalidateQuickCollabTargetHostContext(targetSessionKey?: string
 }
 
 export function __resetQuickCollabTargetContextForTests(): void {
+  globalInvalidationGen += 1;
   bucketsByTargetKey.clear();
+  inFlightChains.clear();
+  sessionInvalidationGen.clear();
+}
+
+export function resolveQuickCollabWakeupCoverage(
+  payload: Pick<
+    QuickCollabDeliverPayload,
+    'batchId' | 'coveredReplyMessageIds' | 'coveredOutboundCorrelationIds'
+  >,
+): { messageIds?: string[]; correlationIds?: string[] } | undefined {
+  const hasExplicitCoverage = Array.isArray(payload.coveredReplyMessageIds)
+    || Array.isArray(payload.coveredOutboundCorrelationIds);
+  if (hasExplicitCoverage) {
+    const messageIds = payload.coveredReplyMessageIds?.filter(Boolean);
+    const correlationIds = payload.coveredOutboundCorrelationIds?.filter(Boolean);
+    if ((messageIds && messageIds.length > 0) || (correlationIds && correlationIds.length > 0)) {
+      return {
+        ...(messageIds && messageIds.length > 0 ? { messageIds } : {}),
+        ...(correlationIds && correlationIds.length > 0 ? { correlationIds } : {}),
+      };
+    }
+    return undefined;
+  }
+  if (payload.batchId?.startsWith('host-relay:')) {
+    const sourceReplyId = payload.batchId.slice('host-relay:'.length).trim();
+    return sourceReplyId ? { messageIds: [sourceReplyId] } : undefined;
+  }
+  return undefined;
 }
 
 export interface QuickCollabHostSteeringRuntime {

@@ -105,6 +105,9 @@ function preserveEntries(
   for (const entry of entries) {
     if (seenSnapshotIds.has(entry.clientMessageId)) continue;
     seenSnapshotIds.add(entry.clientMessageId);
+    // Busy-only steering notifications belong strictly to the original active
+    // turn; never copy them into durable resend storage across restart/reconnect.
+    if (entry.busyOnlySteering === true) continue;
     // A dispatching/handoff row is already owned by the previous runtime. It
     // may have crossed the provider boundary, so copying its active payload to
     // the resend holder would turn a reconnect into a duplicate delivery. The

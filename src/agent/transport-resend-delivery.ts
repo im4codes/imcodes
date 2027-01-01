@@ -143,6 +143,11 @@ export async function deliverTransportResendEntry(
   entry: ResendEntry,
   ownership?: ResendHandoffOwnership,
 ): Promise<TransportResendDeliveryResult> {
+  // Busy-only steering notices belong strictly to their original active turn;
+  // never replay them through resend recovery.
+  if (entry.busyOnlySteering === true) {
+    return 'sent';
+  }
   const skipExternalAppendForPendingAskHuman = !isExternalAppendEntry(entry)
     && runtime.hasPendingAskQuestion?.() === true;
   if (canUseNativeAppend(entry) && !skipExternalAppendForPendingAskHuman) {

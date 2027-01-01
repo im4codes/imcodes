@@ -713,11 +713,17 @@ async function fetchSanitizedHostContextForSend(
       if (timer) clearTimeout(timer);
     });
     if (!res.ok) return [];
-    const reply = (res as { ok: true; reply?: { ok?: boolean; items?: unknown } }).reply;
-    const rawItems = reply && reply.ok === true && Array.isArray(reply.items)
-      ? (reply.items as RawQuickCollabHostHistoryItem[])
-      : [];
-    return sanitizeHostContextSourceItems(rawItems, {
+    const frame = 'frame' in res ? res.frame : undefined;
+    if (
+      !frame
+      || frame.ok !== true
+      || frame.kind !== 'text'
+      || frame.sessionName !== hostSessionKey
+      || !Array.isArray(frame.messages)
+    ) {
+      return [];
+    }
+    return sanitizeHostContextSourceItems(frame.messages as RawQuickCollabHostHistoryItem[], {
       hostAlias,
       maxItems: QUICK_COLLAB_HOST_CONTEXT_LIMITS.MAX_ITEMS,
     });
@@ -3104,6 +3110,7 @@ export async function executeQuickCollabSendBatch(
       });
     }
     const rows: Array<{ messageId: string; info: AuthorizedTargetInfo; alias: string }> = [];
+    let hasHostContextCol: boolean | null = null;
     for (const { info, alias } of resolvedTargets) {
       const messageId = `qcm_${randomUUID()}`;
       const targetBody = bodyByServerMap?.get(info.access.server.id) ?? messageBody;
@@ -3132,9 +3139,7 @@ export async function executeQuickCollabSendBatch(
         canonicalDisplayText,
         originAttachments && originAttachments.length > 0 ? JSON.stringify(originAttachments) : null,
       ];
-      try {
-        inserted = await tx.queryOne<QuickCollabMessageRow>(
-          `INSERT INTO quick_collab_messages (
+      const insertWithHostCtxSql = `INSERT INTO quick_collab_messages (
              id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq,
              fan_in_deadline_at, user_id,
              origin_server_id, origin_server_name, origin_session_key, origin_alias,
@@ -3142,15 +3147,8 @@ export async function executeQuickCollabSendBatch(
              body, status, hop_count, expires_at, created_at, updated_at,
              origin_body, origin_display_text, origin_attachments, host_context_json
            ) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19, $19, $20, $21, $22, $23)
-           RETURNING *`,
-          [...baseValues, hostContextJson],
-        );
-      } catch (err) {
-        const pgCode = (err as { code?: unknown } | null)?.code;
-        if (pgCode !== '42703') throw err;
-        // Rolling-migration compatibility: retry without host_context_json if column is not yet present.
-        inserted = await tx.queryOne<QuickCollabMessageRow>(
-          `INSERT INTO quick_collab_messages (
+           RETURNING *`;
+      const insertLegacySql = `INSERT INTO quick_collab_messages (
              id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq,
              fan_in_deadline_at, user_id,
              origin_server_id, origin_server_name, origin_session_key, origin_alias,
@@ -3158,9 +3156,33 @@ export async function executeQuickCollabSendBatch(
              body, status, hop_count, expires_at, created_at, updated_at,
              origin_body, origin_display_text, origin_attachments
            ) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19, $19, $20, $21, $22)
-           RETURNING *`,
-          baseValues,
-        );
+           RETURNING *`;
+      if (hasHostContextCol === false) {
+        inserted = await tx.queryOne<QuickCollabMessageRow>(insertLegacySql, baseValues);
+      } else if (hasHostContextCol === true) {
+        inserted = await tx.queryOne<QuickCollabMessageRow>(insertWithHostCtxSql, [...baseValues, hostContextJson]);
+      } else {
+        // First insert in the transaction: wrap with a SAVEPOINT so a 42703
+        // missing-column error on rolling migrations does not abort the whole
+        // PostgreSQL transaction (25P02) before falling back to the legacy INSERT.
+        const spName = 'sp_qc_host_ctx';
+        await tx.execute(`SAVEPOINT ${spName}`);
+        try {
+          inserted = await tx.queryOne<QuickCollabMessageRow>(insertWithHostCtxSql, [...baseValues, hostContextJson]);
+          await tx.execute(`RELEASE SAVEPOINT ${spName}`);
+          hasHostContextCol = true;
+        } catch (err) {
+          const pgCode = (err as { code?: unknown } | null)?.code;
+          if (pgCode !== '42703') {
+            await tx.execute(`ROLLBACK TO SAVEPOINT ${spName}`).catch(() => {});
+            await tx.execute(`RELEASE SAVEPOINT ${spName}`).catch(() => {});
+            throw err;
+          }
+          await tx.execute(`ROLLBACK TO SAVEPOINT ${spName}`);
+          await tx.execute(`RELEASE SAVEPOINT ${spName}`);
+          hasHostContextCol = false;
+          inserted = await tx.queryOne<QuickCollabMessageRow>(insertLegacySql, baseValues);
+        }
       }
       if (inserted) {
         rows.push({ messageId, info, alias });

@@ -243,14 +243,24 @@ function itemMatchesQuoteOrBody(
 ): boolean {
   if (!normItem) return false;
   const minOverlap = QUICK_COLLAB_HOST_CONTEXT_LIMITS.QUOTE_OVERLAP_MIN_CHARS;
+  const truncatedPrefix = normItem.endsWith('…') ? normItem.slice(0, -1).trimEnd() : '';
+  const hasTruncatedPrefix = truncatedPrefix.length >= minOverlap;
   for (const quote of quoteSegments) {
     if (!quote) continue;
     if (quote === normItem) return true;
     if (quote.length >= minOverlap && normItem.includes(quote)) return true;
     if (normItem.length >= minOverlap && quote.includes(normItem)) return true;
+    if (hasTruncatedPrefix) {
+      if (quote.startsWith(truncatedPrefix) || quote.includes(truncatedPrefix)) return true;
+      const clampedQuote = normalizeHostContextMatchText(
+        clampChars(quote, QUICK_COLLAB_HOST_CONTEXT_LIMITS.MAX_ITEM_CHARS),
+      );
+      if (clampedQuote === normItem) return true;
+    }
   }
   if (normBody === normItem) return true;
   if (normItem.length >= minOverlap && normBody.includes(normItem)) return true;
+  if (hasTruncatedPrefix && normBody.includes(truncatedPrefix)) return true;
   return false;
 }
 

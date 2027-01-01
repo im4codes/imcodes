@@ -75,6 +75,8 @@ import {
 import {
   invalidateQuickCollabTargetHostContext,
   prepareQuickCollabTargetHostContext,
+  resolveQuickCollabWakeupCoverage,
+  runWithQuickCollabTargetHostContextLock,
   trySteerBusyHostForQuickCollabOutbound,
   type QuickCollabHostSteeringRuntime,
 } from './quick-collab-target-context.js';
@@ -1242,92 +1244,76 @@ export async function deliverQuickCollabPayload(
       );
     }
   }
-  const preparedHostContext = isSelfHostWakeup
-    ? undefined
-    : prepareQuickCollabTargetHostContext(target, effectivePayload, now);
-  const inboundText = buildQuickCollabInboundText(effectivePayload, {
-    includeRoster,
-    hostContextOverride: isSelfHostWakeup ? [] : (preparedHostContext?.effectiveHostContext ?? []),
-  });
-  const wakeupCoverage = (() => {
-    if (!isSelfHostWakeup) return undefined;
-    const hasExplicitCoverage = Array.isArray(payload.coveredReplyMessageIds)
-      || Array.isArray(payload.coveredOutboundCorrelationIds);
-    if (hasExplicitCoverage) {
-      const messageIds = payload.coveredReplyMessageIds?.filter(Boolean);
-      const correlationIds = payload.coveredOutboundCorrelationIds?.filter(Boolean);
-      if ((messageIds && messageIds.length > 0) || (correlationIds && correlationIds.length > 0)) {
-        return {
-          ...(messageIds && messageIds.length > 0 ? { messageIds } : {}),
-          ...(correlationIds && correlationIds.length > 0 ? { correlationIds } : {}),
-        };
-      }
-      return undefined;
-    }
-    if (payload.batchId?.startsWith('host-relay:')) {
-      const sourceReplyId = payload.batchId.slice('host-relay:'.length).trim();
-      return sourceReplyId ? { messageIds: [sourceReplyId] } : undefined;
-    }
-    // Legacy fanin: rows without explicit coveredReplyMessageIds have no proof
-    // of which replies were rendered; conservatively leave unseen activity intact.
-    return undefined;
-  })();
-  let dispatchResult: SessionDispatchMessageResult | unknown;
-  try {
-    dispatchResult = await dispatchFn(target, inboundText, {
-      dispatchId: createSendDispatchId(),
-      messageId: deterministicSendMessageId(`quick_collab:${payload.messageId}`),
-      durableQueue: true,
-      preserveExistingOnFull: true,
-      messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
-      ...(isSelfHostWakeup ? {} : { quickCollabMirror: mirrorContext }),
-      ...(wakeupCoverage ? { quickCollabWakeupCoverage: wakeupCoverage } : {}),
-      onProcessDelivered: () => {
-        if (isSelfHostWakeup) {
-          if (wakeupCoverage) {
-            markQuickCollabHostActivitySeen(target.name, wakeupCoverage, (deps?.now ?? Date.now)());
-          }
-        } else {
-          activateQuickCollabMirrorTurn(target.name, dispatchMessageId, (deps?.now ?? Date.now)());
-        }
-      },
-      onProcessAborted: () => {
-        if (!isSelfHostWakeup) {
-          cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, false);
-        }
-      },
+  const wakeupCoverage = isSelfHostWakeup ? resolveQuickCollabWakeupCoverage(payload) : undefined;
+  const runDispatch = async (): Promise<'ok' | 'failed'> => {
+    const preparedHostContext = isSelfHostWakeup
+      ? undefined
+      : prepareQuickCollabTargetHostContext(target, effectivePayload, now);
+    const inboundText = buildQuickCollabInboundText(effectivePayload, {
+      includeRoster,
+      hostContextOverride: isSelfHostWakeup ? [] : (preparedHostContext?.effectiveHostContext ?? []),
     });
-  } catch (err) {
-    inFlightDeliveries.delete(payload.messageId);
-    if (!isSelfHostWakeup) {
-      cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, true);
+    let dispatchResult: SessionDispatchMessageResult | unknown;
+    try {
+      dispatchResult = await dispatchFn(target, inboundText, {
+        dispatchId: createSendDispatchId(),
+        messageId: deterministicSendMessageId(`quick_collab:${payload.messageId}`),
+        durableQueue: true,
+        preserveExistingOnFull: true,
+        messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
+        ...(isSelfHostWakeup ? {} : { quickCollabMirror: mirrorContext }),
+        ...(wakeupCoverage ? { quickCollabWakeupCoverage: wakeupCoverage } : {}),
+        onProcessDelivered: () => {
+          if (isSelfHostWakeup) {
+            if (wakeupCoverage) {
+              markQuickCollabHostActivitySeen(target.name, wakeupCoverage, (deps?.now ?? Date.now)());
+            }
+          } else {
+            activateQuickCollabMirrorTurn(target.name, dispatchMessageId, (deps?.now ?? Date.now)());
+          }
+        },
+        onProcessAborted: () => {
+          if (!isSelfHostWakeup) {
+            cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, false);
+          }
+        },
+      });
+    } catch (err) {
+      if (!isSelfHostWakeup) {
+        cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, true);
+      }
+      if (claimToken) {
+        void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, claimToken, mode: 'release' }, deps);
+        scheduleOnlinePendingDrainRetry(deps);
+      }
+      logger.warn({ err, messageId: payload.messageId }, 'Quick-collab dispatch into target session failed');
+      return 'failed';
     }
-    if (claimToken) {
-      void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, claimToken, mode: 'release' }, deps);
-      scheduleOnlinePendingDrainRetry(deps);
+    if (dispatchResult === 'aborted' || dispatchResult === 'capacity_exhausted') {
+      if (!isSelfHostWakeup) {
+        cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, true);
+      }
+      if (claimToken) {
+        void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, claimToken, mode: 'release' }, deps);
+        scheduleOnlinePendingDrainRetry(deps);
+      }
+      logger.warn(
+        { messageId: payload.messageId, targetSessionKey: target.name, dispatchResult },
+        'Quick-collab dispatch not accepted by target runtime; leaving pending for retry',
+      );
+      return 'failed';
     }
-    logger.warn({ err, messageId: payload.messageId }, 'Quick-collab dispatch into target session failed');
-    return 'failed';
-  }
-
+    preparedHostContext?.commit();
+    return 'ok';
+  };
+  const dispatchOutcome = isSelfHostWakeup
+    ? await runDispatch()
+    : await runWithQuickCollabTargetHostContextLock(target, effectivePayload, runDispatch);
   inFlightDeliveries.delete(payload.messageId);
-  if (dispatchResult === 'aborted' || dispatchResult === 'capacity_exhausted') {
-    if (!isSelfHostWakeup) {
-      cancelWaitingQuickCollabMirror(dispatchMessageId, target.name, true);
-    }
-    if (claimToken) {
-      void postDaemonQuickCollabJson('/ack', { messageId: payload.messageId, claimToken, mode: 'release' }, deps);
-      scheduleOnlinePendingDrainRetry(deps);
-    }
-    logger.warn(
-      { messageId: payload.messageId, targetSessionKey: target.name, dispatchResult },
-      'Quick-collab dispatch not accepted by target runtime; leaving pending for retry',
-    );
+  if (dispatchOutcome === 'failed') {
     return 'failed';
   }
-
   seenDeliveries.set(payload.messageId, payload.expiresAt);
-  preparedHostContext?.commit();
   // Self-host wakeup coverage is committed strictly at actual model acceptance
   // (`onProcessDelivered` for process sessions, or provider acceptance / accepted
   // active append inside TransportSessionRuntime for SDK sessions) — never here.

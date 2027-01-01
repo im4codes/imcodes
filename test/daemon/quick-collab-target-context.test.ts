@@ -36,6 +36,7 @@ import {
   invalidateQuickCollabRosterFingerprints,
 } from '../../src/daemon/quick-collab.js';
 import { getTransportQueueStore, resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
+import { deliverTransportResendEntry } from '../../src/agent/transport-resend-delivery.js';
 
 function makeSession(name: string, runtimeEpoch?: number): SessionRecord {
   return {
@@ -230,16 +231,6 @@ describe('quick-collab host recent context sanitization, dedup, and parsing', ()
 
     // (g) Self-host fan-in wakeup NEVER injects <imcodes-host-recent-context>.
     expect(await deliverQuickCollabPayload(makeDeliverPayload({
-      messageId: 'm7_wakeup',
-      isWakeup: true,
-      batchId: 'fanin:qcb_1',
-      originServerId: 'srv-host',
-      originSessionKey: 'deck_host_brain',
-      targetServerId: 'srv-host',
-      targetSessionKey: 'deck_mini_brain', // not self-host wakeup if different key
-      hostContext: [h1],
-    }), { ...deps, getSession: (n) => (n === 'deck_mini_brain' ? makeSession(n, 2) : null) })).toBe('delivered');
-    expect(await deliverQuickCollabPayload(makeDeliverPayload({
       messageId: 'm8_self_wakeup',
       isWakeup: true,
       batchId: 'fanin:qcb_2',
@@ -251,6 +242,149 @@ describe('quick-collab host recent context sanitization, dedup, and parsing', ()
     }), { ...deps, getSession: (n) => (n === 'deck_mini_brain' ? makeSession(n, 3) : null) })).toBe('delivered');
     const pSelfWakeup = parseQuickCollabInboundMessage(dispatched[dispatched.length - 1]!.text)!;
     expect(pSelfWakeup.hostContextLines).toBeUndefined();
+  });
+
+  it('serializes overlapping deliveries for the same target, retries after failure, runs other targets concurrently, and drops stale commits after invalidation', async () => {
+    const dispatched: Array<{ target: string; messageId: string; hasHost: boolean }> = [];
+    let firstStarted!: () => void;
+    let releaseFirst!: () => void;
+    const firstStartedP = new Promise<void>((r) => { firstStarted = r; });
+    const firstGateP = new Promise<void>((r) => { releaseFirst = r; });
+    let callCount = 0;
+
+    const deps = {
+      getSession: (name: string) => (name === 'deck_mini_brain' || name === 'deck_other_brain' ? makeSession(name, 1) : null),
+      dispatchMessage: async (target: SessionRecord, text: string) => {
+        const parsed = parseQuickCollabInboundMessage(text)!;
+        const idx = ++callCount;
+        dispatched.push({ target: target.name, messageId: parsed.correlationId, hasHost: Boolean(parsed.hostContextLines?.length) });
+        if (target.name === 'deck_mini_brain' && idx === 1) {
+          firstStarted();
+          await firstGateP;
+        }
+        return 'sent';
+      },
+      fetchImpl: vi.fn(async () => new Response('{}', { status: 200 })) as unknown as typeof fetch,
+      now: () => 50_000,
+    };
+    const hc = [makeHostTurn('eh1', 'user', 'Unique host context turn for concurrency test', 100)];
+
+    // Start two overlapping deliveries to the SAME target/host/thread.
+    const d1 = deliverQuickCollabPayload(makeDeliverPayload({ messageId: 'ov_1', correlationId: 'c_1', hostContext: hc }), deps);
+    await firstStartedP;
+    const d2 = deliverQuickCollabPayload(makeDeliverPayload({ messageId: 'ov_2', correlationId: 'c_2', hostContext: hc }), deps);
+
+    // A DIFFERENT target MUST NOT be blocked while deck_mini_brain is waiting!
+    const otherRes = await deliverQuickCollabPayload(makeDeliverPayload({
+      messageId: 'ov_other',
+      correlationId: 'c_other',
+      targetSessionKey: 'deck_other_brain',
+      targetAlias: 'other',
+      hostContext: hc,
+    }), deps);
+    expect(otherRes).toBe('delivered');
+
+    // Now release the first delivery on deck_mini_brain -> second MUST see committed bucket (0 dupes!).
+    releaseFirst();
+    const [r1, r2] = await Promise.all([d1, d2]);
+    expect(r1).toBe('delivered');
+    expect(r2).toBe('delivered');
+    const miniDispatches = dispatched.filter((d) => d.target === 'deck_mini_brain');
+    expect(miniDispatches).toHaveLength(2);
+    expect(miniDispatches.filter((d) => d.hasHost)).toHaveLength(1);
+
+    // First fails while second waits -> second re-reads fresh store and DOES receive host context.
+    invalidateQuickCollabRosterFingerprints('deck_mini_brain');
+    let failStarted!: () => void;
+    let releaseFail!: () => void;
+    const failStartedP = new Promise<void>((r) => { failStarted = r; });
+    const failGateP = new Promise<void>((r) => { releaseFail = r; });
+    const failDeps = {
+      ...deps,
+      dispatchMessage: async (_target: SessionRecord, text: string) => {
+        const parsed = parseQuickCollabInboundMessage(text)!;
+        dispatched.push({ target: 'fail-retry', messageId: parsed.correlationId, hasHost: Boolean(parsed.hostContextLines?.length) });
+        if (parsed.correlationId === 'c_fail_1') {
+          failStarted();
+          await failGateP;
+          return 'aborted';
+        }
+        return 'sent';
+      },
+    };
+    const f1 = deliverQuickCollabPayload(makeDeliverPayload({ messageId: 'fail_1', correlationId: 'c_fail_1', hostContext: hc }), failDeps);
+    await failStartedP;
+    const f2 = deliverQuickCollabPayload(makeDeliverPayload({ messageId: 'fail_2', correlationId: 'c_fail_2', hostContext: hc }), failDeps);
+    releaseFail();
+    expect(await f1).toBe('failed');
+    expect(await f2).toBe('delivered');
+    const failDispatches = dispatched.filter((d) => d.target === 'fail-retry');
+    expect(failDispatches.map((d) => d.hasHost)).toEqual([true, true]);
+
+    // Invalidation during an in-flight delivery (even on an empty bucket!) discards the stale commit.
+    invalidateQuickCollabRosterFingerprints('deck_mini_brain');
+    let invStarted!: () => void;
+    let releaseInv!: () => void;
+    const invStartedP = new Promise<void>((r) => { invStarted = r; });
+    const invGateP = new Promise<void>((r) => { releaseInv = r; });
+    const invDeps = {
+      ...deps,
+      dispatchMessage: async (_target: SessionRecord, text: string) => {
+        const parsed = parseQuickCollabInboundMessage(text)!;
+        dispatched.push({ target: 'inv', messageId: parsed.correlationId, hasHost: Boolean(parsed.hostContextLines?.length) });
+        if (parsed.correlationId === 'c_inv_1') {
+          invStarted();
+          await invGateP;
+        }
+        return 'sent';
+      },
+    };
+    const inv1 = deliverQuickCollabPayload(makeDeliverPayload({ messageId: 'inv_1', correlationId: 'c_inv_1', hostContext: hc }), invDeps);
+    await invStartedP;
+    invalidateQuickCollabRosterFingerprints('deck_mini_brain');
+    releaseInv();
+    expect(await inv1).toBe('delivered');
+
+    expect(await deliverQuickCollabPayload(makeDeliverPayload({ messageId: 'inv_2', correlationId: 'c_inv_2', hostContext: hc }), invDeps)).toBe('delivered');
+    const invDispatches = dispatched.filter((d) => d.target === 'inv');
+    expect(invDispatches.map((d) => d.hasHost)).toEqual([true, true]);
+  });
+
+  it('cross-deduplicates full CJK and English quotes exceeding the 900-char clamp boundary on Turn 1 and Turn 2', async () => {
+    const dispatched: string[] = [];
+    const deps = {
+      getSession: (name: string) => (name === 'deck_mini_brain' ? makeSession(name, 1) : null),
+      dispatchMessage: async (_target: SessionRecord, text: string) => {
+        dispatched.push(text);
+        return 'sent';
+      },
+      fetchImpl: vi.fn(async () => new Response('{}', { status: 200 })) as unknown as typeof fetch,
+      now: () => 60_000,
+    };
+    const longCjk = '用户正文'.repeat(250); // 1000 chars -> clamped to 899 + '…'
+    const longEng = 'detailed host diagnostic line '.repeat(40); // 1200 chars -> clamped
+    const sanitized = sanitizeHostContextSourceItems([
+      { eventId: 'lc1', role: 'user', text: longCjk, ts: 100 },
+      { eventId: 'le1', role: 'assistant', text: longEng, ts: 200 },
+    ], { hostAlias: 'Host' });
+    expect(sanitized[0]!.text.endsWith('…')).toBe(true);
+    expect(sanitized[1]!.text.endsWith('…')).toBe(true);
+
+    // Turn 1 quotes BOTH full un-clamped messages.
+    expect(await deliverQuickCollabPayload(makeDeliverPayload({
+      messageId: 'lq_1',
+      body: `> ${longCjk}\n\n> ${longEng}\n\n请重点分析以上两条`,
+      hostContext: sanitized,
+    }), deps)).toBe('delivered');
+    expect(parseQuickCollabInboundMessage(dispatched[0]!)!.hostContextLines).toBeUndefined();
+
+    // Turn 2 without quotes must NOT re-emit either turn!
+    expect(await deliverQuickCollabPayload(makeDeliverPayload({
+      messageId: 'lq_2',
+      body: '还有补充吗',
+      hostContext: sanitized,
+    }), deps)).toBe('delivered');
+    expect(parseQuickCollabInboundMessage(dispatched[1]!)!.hostContextLines).toBeUndefined();
   });
 });
 
@@ -458,6 +592,73 @@ describe('busy-host live steering for Quick-Collab outbound frames', () => {
     // Passive buffer MUST still retain qcc_race_1 for the next real turn!
     const passive = prepareQuickCollabHostActivityPreamble('deck_host_brain', { now: 30_000 });
     expect(passive?.text).toContain('竞态测试');
+
+    await runtime.kill();
+  });
+
+  it('drops busyOnlySteering on restart rehydrate, resend recovery, and direct idle send while preserving normal queued messages', async () => {
+    const { runtime, provider } = createRuntime({
+      sendImpl: async () => {},
+      notifyImpl: async () => AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE,
+    });
+    await runtime.initialize({ cwd: '/tmp' });
+
+    // Direct idle send with busyOnlySteering must NEVER call provider.send.
+    runtime.send('idle steer blocked', 'qc-direct-idle', undefined, undefined, {
+      busyOnlySteering: true,
+      timelineCommitted: true,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(provider.send).toHaveBeenCalledTimes(0);
+
+    // Persisted busyOnlySteering row + normal queued message in SQLite queue store:
+    const store = getTransportQueueStore();
+    store.enqueueWithCapacityEviction({
+      sessionName: 'deck_host_brain',
+      clientMessageId: 'qc-rehydrate-steer',
+      commandId: 'qc-rehydrate-steer',
+      text: 'stale busy notice',
+      placement: 'normal',
+      privateMaterialJson: JSON.stringify({
+        clientMessageId: 'qc-rehydrate-steer',
+        text: 'stale busy notice',
+        timelineCommitted: true,
+        historyCommitted: true,
+        busyOnlySteering: true,
+      }),
+    });
+    store.enqueueWithCapacityEviction({
+      sessionName: 'deck_host_brain',
+      clientMessageId: 'human-rehydrate-1',
+      commandId: 'human-rehydrate-1',
+      text: 'ordinary queued prompt',
+      placement: 'normal',
+      privateMaterialJson: JSON.stringify({
+        clientMessageId: 'human-rehydrate-1',
+        text: 'ordinary queued prompt',
+      }),
+    });
+
+    // Legacy resend entry with busyOnlySteering must be dropped without waking host.
+    const resendResult = await deliverTransportResendEntry(runtime, {
+      text: 'legacy resend steer',
+      commandId: 'qc-legacy-resend',
+      clientMessageId: 'qc-legacy-resend',
+      busyOnlySteering: true,
+      enqueuedAt: Date.now(),
+    } as never);
+    expect(resendResult).toBe('sent');
+    expect(provider.send).toHaveBeenCalledTimes(0);
+
+    // Rehydrate on idle runtime -> busyOnlySteering dropped, ordinary queued prompt recovered & delivered.
+    const recoveredCount = runtime.rehydratePendingFromStore();
+    expect(recoveredCount).toBe(1);
+    expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toEqual(['human-rehydrate-1']);
+    (runtime as unknown as { _drainPending: () => boolean })._drainPending();
+    await vi.waitFor(() => {
+      expect(provider.send).toHaveBeenCalledTimes(1);
+    });
+    expect(store.readSnapshot('deck_host_brain').pendingMessageEntries.map((e) => e.clientMessageId)).not.toContain('qc-rehydrate-steer');
 
     await runtime.kill();
   });

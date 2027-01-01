@@ -101,6 +101,8 @@ export interface ResendEntry {
   quickCollabMirror?: QuickCollabMirrorContext;
   /** Durable self-host wakeup coverage committed only when the provider accepts the wakeup. */
   quickCollabWakeupCoverage?: QuickCollabWakeupCoverage;
+  /** Ephemeral active-turn-only steering notice; dropped instead of replayed on recovery. */
+  busyOnlySteering?: true;
   /** Attachment refs at enqueue time. Not resolved lazily — we do not re-walk the store. */
   attachments?: TransportAttachment[];
   /** Server-authored share actor for attribution only; never injected into provider prompts. */

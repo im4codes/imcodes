@@ -3137,6 +3137,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             collabMessageId?: unknown;
             quickCollabMirror?: unknown;
             quickCollabWakeupCoverage?: unknown;
+            busyOnlySteering?: unknown;
             text?: unknown;
             providerText?: unknown;
             aliasAudit?: unknown;
@@ -3171,6 +3172,16 @@ export class TransportSessionRuntime implements SessionRuntime {
             registeredSystemContract?: unknown;
             nonEvictable?: unknown;
           };
+          if (material.busyOnlySteering === true) {
+            // Busy-only steering notifications belong strictly to the original
+            // active turn; never rehydrate or replay them after restart.
+            try {
+              store.drop(this.sessionKey, clientMessageId, 'user_cleared', undefined, this.queueRecipient ?? null);
+            } catch (dropErr) {
+              logger.debug({ dropErr, sessionKey: this.sessionKey, clientMessageId }, 'failed dropping stale busyOnlySteering row on rehydrate');
+            }
+            continue;
+          }
           if (typeof material.collabMessageId === 'string' && material.collabMessageId.trim()) {
             materialCollabMessageId = material.collabMessageId.trim();
           }
@@ -5008,6 +5019,14 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
 
     const activity = this.getActivitySnapshot();
+    if (entry.busyOnlySteering === true && (
+      activity.blockingWorkCount === 0
+      || deferForPendingAskQuestion
+      || this._pendingThreadRotation
+      || this._recoverableRetryTimer !== null
+    )) {
+      return 'queued';
+    }
     if (activity.blockingWorkCount > 0 || deferForPendingAskQuestion || this._pendingThreadRotation || this._recoverableRetryTimer !== null) {
       const existing = this._pendingMessages.find((item) => item.clientMessageId === entry.clientMessageId);
       if (existing) {
@@ -5093,6 +5112,11 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._pendingMessages.push(entry);
       this._pendingVersion++;
       this._drainPending();
+      return 'queued';
+    }
+
+    // Busy-only steering MUST never enter the direct idle-turn dispatch path.
+    if (entry.busyOnlySteering === true) {
       return 'queued';
     }
 
@@ -7425,6 +7449,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(entry.collabMessageId ? { collabMessageId: entry.collabMessageId } : {}),
         ...(entry.quickCollabMirror ? { quickCollabMirror: entry.quickCollabMirror } : {}),
         ...(entry.quickCollabWakeupCoverage ? { quickCollabWakeupCoverage: entry.quickCollabWakeupCoverage } : {}),
+        ...(entry.busyOnlySteering ? { busyOnlySteering: true } : {}),
         text: entry.text,
         ...(entry.providerText != null ? { providerText: entry.providerText } : {}),
         ...(entry.aliasAudit ? { aliasAudit: entry.aliasAudit } : {}),
