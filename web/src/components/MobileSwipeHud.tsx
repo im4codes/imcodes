@@ -79,13 +79,29 @@ export function splitMobileSwipeSessionLabel(
 function MobileSwipeTargetLabel({
   label,
   serverName,
+  stacked = false,
 }: {
   readonly label: string;
   readonly serverName?: string | null;
+  readonly stacked?: boolean;
 }) {
   const { name, serverBadge } = splitMobileSwipeSessionLabel(label, serverName);
   if (!serverBadge) {
     return <span class="mobile-swipe-hud-target-name">{name}</span>;
+  }
+  if (stacked) {
+    const cleanServerName = serverBadge.startsWith('(') && serverBadge.endsWith(')')
+      ? serverBadge.slice(1, -1).trim()
+      : serverBadge.trim();
+    if (!cleanServerName) {
+      return <span class="mobile-swipe-hud-target-name">{name}</span>;
+    }
+    return (
+      <>
+        <span class="mobile-swipe-hud-target-name">{name}</span>
+        <span class="mobile-swipe-hud-target-server">{cleanServerName}</span>
+      </>
+    );
   }
   return (
     <>
@@ -241,10 +257,17 @@ export function MobileSwipeHud({ progress, targets }: MobileSwipeHudProps) {
     const targetEntries = hasTargetSlot ? normalizeDirectionTargets(targets?.[targetDir]) : [];
     if (hasTargetSlot && targetEntries.length === 0) return null;
 
-    const targetLabel = targetEntries[0]?.label
+    const firstEntry = targetEntries[0];
+    const targetLabel = firstEntry?.label
       ?? t(isNext ? 'mobile_gesture.hud.right' : 'mobile_gesture.hud.left', {
         defaultValue: isNext ? 'Next Session' : 'Previous Session',
       });
+    const { serverBadge } = splitMobileSwipeSessionLabel(targetLabel, firstEntry?.serverName);
+    const hasServer = Boolean(serverBadge && (
+      serverBadge.startsWith('(') && serverBadge.endsWith(')')
+        ? serverBadge.slice(1, -1).trim()
+        : serverBadge.trim()
+    ));
     const clampedProgress = Math.max(0, Math.min(1, progress.progress));
     const pct = Math.round(clampedProgress * 100);
     const pullOffsetPx = (clampedProgress * 20).toFixed(1);
@@ -263,7 +286,7 @@ export function MobileSwipeHud({ progress, targets }: MobileSwipeHudProps) {
         aria-hidden="true"
       >
         <div
-          class={`mobile-swipe-edge-indicator is-${edge}${progress.armed ? ' is-armed' : ''}`}
+          class={`mobile-swipe-edge-indicator is-${edge}${progress.armed ? ' is-armed' : ''}${hasServer ? ' has-server' : ''}`}
           data-testid="mobile-swipe-edge-indicator"
           data-edge={edge}
           data-action={directAction}
@@ -277,8 +300,11 @@ export function MobileSwipeHud({ progress, targets }: MobileSwipeHudProps) {
           {edge === 'left' && (
             <span class="mobile-swipe-edge-arrow" data-testid="mobile-swipe-edge-arrow" aria-hidden="true">←</span>
           )}
-          <span class="mobile-swipe-edge-label" data-testid="mobile-swipe-edge-label">
-            {targetLabel}
+          <span
+            class={`mobile-swipe-edge-label${hasServer ? ' has-server' : ''}`}
+            data-testid="mobile-swipe-edge-label"
+          >
+            <MobileSwipeTargetLabel label={targetLabel} serverName={firstEntry?.serverName} stacked />
           </span>
           {edge === 'right' && (
             <span class="mobile-swipe-edge-arrow" data-testid="mobile-swipe-edge-arrow" aria-hidden="true">→</span>
@@ -487,7 +513,12 @@ export const MobileSwipeHudOverlay = memo(
   forwardRef<MobileSwipeHudOverlayHandle, MobileSwipeHudOverlayProps>(function MobileSwipeHudOverlay({ navInputRef }, ref) {
     const { t } = useTranslation();
     const [progress, setProgressState] = useState<MobileNavigationGestureProgress | null>(null);
-    const activeDirectRef = useRef<{ edge: 'left' | 'right'; action: 'tabNext' | 'tabPrev' } | null>(null);
+    const activeDirectRef = useRef<{
+      edge: 'left' | 'right';
+      action: 'tabNext' | 'tabPrev';
+      targetLabel: string;
+      serverBadge: string | null;
+    } | null>(null);
     const directRootRef = useRef<HTMLDivElement | null>(null);
     const directIndicatorRef = useRef<HTMLDivElement | null>(null);
     const committedClearRef = useRef(false);
@@ -525,7 +556,8 @@ export const MobileSwipeHudOverlay = memo(
     }, []);
 
     const setProgress = useCallback((next: MobileNavigationGestureProgress | null) => {
-      syncPreview(next);
+      const nextTargets = next ? resolveTargetsFor(next) : null;
+      syncPreview(next, nextTargets);
       if (
         next?.mode === 'direct_horizontal'
         && activeDirectRef.current
@@ -534,31 +566,47 @@ export const MobileSwipeHudOverlay = memo(
       ) {
         const direct = resolveDirectEdge(next);
         if (direct && direct.edge === activeDirectRef.current.edge && direct.directAction === activeDirectRef.current.action) {
-          const clampedProgress = Math.max(0, Math.min(1, next.progress));
-          const pct = Math.round(clampedProgress * 100);
-          const pullOffsetPx = (clampedProgress * 20).toFixed(1);
-          const armedStr = next.armed ? 'true' : 'false';
-          const stepStr = String(next.step);
-          const pctStr = String(pct);
+          const hasTargetSlot = Boolean(nextTargets && Object.prototype.hasOwnProperty.call(nextTargets, direct.targetDir));
+          const targetEntries = hasTargetSlot ? normalizeDirectionTargets(nextTargets?.[direct.targetDir]) : [];
+          if (!(hasTargetSlot && targetEntries.length === 0)) {
+            const firstEntry = targetEntries[0];
+            const isNext = direct.directAction === 'tabNext';
+            const nextLabel = firstEntry?.label
+              ?? t(isNext ? 'mobile_gesture.hud.right' : 'mobile_gesture.hud.left', {
+                defaultValue: isNext ? 'Next Session' : 'Previous Session',
+              });
+            const nextServerBadge = splitMobileSwipeSessionLabel(nextLabel, firstEntry?.serverName).serverBadge;
+            if (
+              nextLabel === activeDirectRef.current.targetLabel
+              && nextServerBadge === activeDirectRef.current.serverBadge
+            ) {
+              const clampedProgress = Math.max(0, Math.min(1, next.progress));
+              const pct = Math.round(clampedProgress * 100);
+              const pullOffsetPx = (clampedProgress * 20).toFixed(1);
+              const armedStr = next.armed ? 'true' : 'false';
+              const stepStr = String(next.step);
+              const pctStr = String(pct);
 
-          const root = directRootRef.current;
-          root.classList.toggle('is-armed', Boolean(next.armed));
-          root.setAttribute('data-direction', next.direction ?? direct.edge);
-          root.setAttribute('data-armed', armedStr);
-          root.setAttribute('data-step', stepStr);
-          root.setAttribute('data-progress', pctStr);
+              const root = directRootRef.current;
+              root.classList.toggle('is-armed', Boolean(next.armed));
+              root.setAttribute('data-direction', next.direction ?? direct.edge);
+              root.setAttribute('data-armed', armedStr);
+              root.setAttribute('data-step', stepStr);
+              root.setAttribute('data-progress', pctStr);
 
-          const ind = directIndicatorRef.current;
-          ind.classList.toggle('is-armed', Boolean(next.armed));
-          ind.setAttribute('data-armed', armedStr);
-          ind.setAttribute('data-progress', pctStr);
-          ind.style.setProperty('--mobile-swipe-pull', `${pullOffsetPx}px`);
-          ind.style.setProperty('--mobile-swipe-progress', String(clampedProgress));
-          return;
+              const ind = directIndicatorRef.current;
+              ind.classList.toggle('is-armed', Boolean(next.armed));
+              ind.setAttribute('data-armed', armedStr);
+              ind.setAttribute('data-progress', pctStr);
+              ind.style.setProperty('--mobile-swipe-pull', `${pullOffsetPx}px`);
+              ind.style.setProperty('--mobile-swipe-progress', String(clampedProgress));
+              return;
+            }
+          }
         }
       }
       setProgressState(next);
-    }, [syncPreview]);
+    }, [resolveTargetsFor, syncPreview, t]);
 
     useImperativeHandle(ref, () => ({ setProgress, commitPreviewTab }), [setProgress, commitPreviewTab]);
 
@@ -595,10 +643,16 @@ export const MobileSwipeHudOverlay = memo(
         ?? t(isNext ? 'mobile_gesture.hud.right' : 'mobile_gesture.hud.left', {
           defaultValue: isNext ? 'Next Session' : 'Previous Session',
         });
+      const { serverBadge } = splitMobileSwipeSessionLabel(targetLabel, firstEntry?.serverName);
+      const hasServer = Boolean(serverBadge && (
+        serverBadge.startsWith('(') && serverBadge.endsWith(')')
+          ? serverBadge.slice(1, -1).trim()
+          : serverBadge.trim()
+      ));
       const clampedProgress = Math.max(0, Math.min(1, progress.progress));
       const pct = Math.round(clampedProgress * 100);
       const pullOffsetPx = (clampedProgress * 20).toFixed(1);
-      activeDirectRef.current = { edge: direct.edge, action: direct.directAction };
+      activeDirectRef.current = { edge: direct.edge, action: direct.directAction, targetLabel, serverBadge };
 
       return (
         <div
@@ -616,7 +670,7 @@ export const MobileSwipeHudOverlay = memo(
         >
           <div
             ref={directIndicatorRef}
-            class={`mobile-swipe-edge-indicator is-${direct.edge}${progress.armed ? ' is-armed' : ''}`}
+            class={`mobile-swipe-edge-indicator is-${direct.edge}${progress.armed ? ' is-armed' : ''}${hasServer ? ' has-server' : ''}`}
             data-testid="mobile-swipe-edge-indicator"
             data-edge={direct.edge}
             data-action={direct.directAction}
@@ -630,8 +684,11 @@ export const MobileSwipeHudOverlay = memo(
             {direct.edge === 'left' && (
               <span class="mobile-swipe-edge-arrow" data-testid="mobile-swipe-edge-arrow" aria-hidden="true">←</span>
             )}
-            <span class="mobile-swipe-edge-label" data-testid="mobile-swipe-edge-label">
-              <MobileSwipeTargetLabel label={targetLabel} serverName={firstEntry?.serverName} />
+            <span
+              class={`mobile-swipe-edge-label${hasServer ? ' has-server' : ''}`}
+              data-testid="mobile-swipe-edge-label"
+            >
+              <MobileSwipeTargetLabel label={targetLabel} serverName={firstEntry?.serverName} stacked />
             </span>
             {direct.edge === 'right' && (
               <span class="mobile-swipe-edge-arrow" data-testid="mobile-swipe-edge-arrow" aria-hidden="true">→</span>

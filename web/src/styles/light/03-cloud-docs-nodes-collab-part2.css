@@ -1336,6 +1336,14 @@ html[data-theme="light"] .pinch-task-mode-indicator.is-armed {
   color: #166534;
 }
 
+html[data-theme="light"] .mobile-swipe-edge-label .mobile-swipe-hud-target-server {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .mobile-swipe-edge-indicator.is-armed .mobile-swipe-edge-label .mobile-swipe-hud-target-server {
+  color: #166534;
+}
+
 html[data-theme="light"] .pinch-task-mode-kbd {
   color: var(--light-text);
 }

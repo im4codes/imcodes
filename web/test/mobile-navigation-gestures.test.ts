@@ -1391,9 +1391,11 @@ describe('Mobile swipe aggregate server labels & tab preview store', () => {
         verticalMaxSteps: 5,
       });
     });
-    expect(overlayView.getByTestId('mobile-swipe-edge-label').textContent).toBe('cd (mini)');
+    expect(overlayView.getByTestId('mobile-swipe-edge-indicator').className).toContain('has-server');
+    expect(overlayView.getByTestId('mobile-swipe-edge-label').className).toContain('has-server');
+    expect(overlayView.getByTestId('mobile-swipe-edge-label').textContent).toBe('cdmini');
     expect(overlayView.getByTestId('mobile-swipe-edge-label').querySelector('.mobile-swipe-hud-target-name')?.textContent).toBe('cd');
-    expect(overlayView.getByTestId('mobile-swipe-edge-label').querySelector('.mobile-swipe-hud-target-server')?.textContent).toBe('(mini)');
+    expect(overlayView.getByTestId('mobile-swipe-edge-label').querySelector('.mobile-swipe-hud-target-server')?.textContent).toBe('mini');
     expect(getMobileSwipePreviewTab()).toEqual({ tabKey: 's2::cd', armed: false, committed: false });
 
     // direct_horizontal dead-zone (direction/action cleared, dx still non-zero) clears preview instead of falling back to dx
@@ -1448,6 +1450,60 @@ describe('Mobile swipe aggregate server labels & tab preview store', () => {
       });
     });
     expect(getMobileSwipePreviewTab()).toEqual({ tabKey: 's2::cd', armed: true, committed: false });
+
+    // Switching nav target from multi-server to single-server mid-drag must bypass fast-path and drop has-server / server line
+    const originalTabs = navInputRef.current.tabs;
+    navInputRef.current.tabs = [
+      { name: 's1::cd', label: 'cd', project: 'codedeck', serverName: null },
+      { name: 's2::solo', label: 'solo', project: 'solo', serverName: null },
+    ];
+    act(() => {
+      ref.current?.setProgress({
+        dx: -80,
+        dy: 0,
+        direction: 'right',
+        action: 'tabNext',
+        swipeAction: 'tabNext',
+        mode: 'direct_horizontal',
+        distance: 80,
+        threshold: 60,
+        progress: 1,
+        armed: true,
+        step: 1,
+        maxSteps: 1,
+        horizontalMaxSteps: 3,
+        verticalMaxSteps: 5,
+      });
+    });
+    expect(overlayView.getByTestId('mobile-swipe-edge-indicator').className).not.toContain('has-server');
+    expect(overlayView.getByTestId('mobile-swipe-edge-label').className).not.toContain('has-server');
+    expect(overlayView.getByTestId('mobile-swipe-edge-label').querySelector('.mobile-swipe-hud-target-server')).toBeNull();
+    expect(overlayView.getByTestId('mobile-swipe-edge-label').textContent).toBe('solo');
+
+    // Direction flip left edge restores multi-server target cleanly
+    navInputRef.current.tabs = originalTabs;
+    act(() => {
+      ref.current?.setProgress({
+        dx: 80,
+        dy: 0,
+        direction: 'left',
+        action: 'tabPrev',
+        swipeAction: 'tabPrev',
+        mode: 'direct_horizontal',
+        distance: 80,
+        threshold: 60,
+        progress: 1,
+        armed: true,
+        step: 1,
+        maxSteps: 1,
+        horizontalMaxSteps: 3,
+        verticalMaxSteps: 5,
+      });
+    });
+    expect(overlayView.getByTestId('mobile-swipe-edge-indicator').getAttribute('data-edge')).toBe('left');
+    expect(overlayView.getByTestId('mobile-swipe-edge-indicator').className).toContain('has-server');
+    expect(overlayView.getByTestId('mobile-swipe-edge-label').querySelector('.mobile-swipe-hud-target-name')?.textContent).toBe('cdn-m');
+    expect(overlayView.getByTestId('mobile-swipe-edge-label').querySelector('.mobile-swipe-hud-target-server')?.textContent).toBe('mini');
 
     // Commit clears with committed=true
     act(() => {

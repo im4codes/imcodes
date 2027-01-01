@@ -372,12 +372,46 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
                 document.getElementById('hud-root'),
               );
             };
-            window.__showDirectHud = () => {
-              hudRef.current?.setProgress({
-                dx: -60, dy: 0, direction: 'left', action: 'tabNext', swipeAction: 'tabNext',
-                mode: 'direct_horizontal', distance: 60, threshold: 108, progress: 0.6,
-                armed: false, step: 1, maxSteps: 1, horizontalMaxSteps: 1, verticalMaxSteps: 1,
-              });
+            window.__showDirectHud = (opts) => {
+              if (!opts) {
+                hudRef.current?.setProgress({
+                  dx: -60, dy: 0, direction: 'left', action: 'tabNext', swipeAction: 'tabNext',
+                  mode: 'direct_horizontal', distance: 60, threshold: 108, progress: 0.6,
+                  armed: false, step: 1, maxSteps: 1, horizontalMaxSteps: 1, verticalMaxSteps: 1,
+                });
+                return;
+              }
+              const edge = opts.edge ?? 'right';
+              const action = edge === 'right' ? 'tabNext' : 'tabPrev';
+              const target = { step: 1, id: 'custom-target', label: opts.label, ...(opts.serverName ? { serverName: opts.serverName } : {}) };
+              render(
+                <div class="layout layout-mobile">
+                  <MobileSwipeHud
+                    progress={{
+                      dx: edge === 'right' ? -80 : 80,
+                      dy: 0,
+                      direction: edge === 'right' ? 'left' : 'right',
+                      action,
+                      swipeAction: action,
+                      mode: 'direct_horizontal',
+                      distance: 80,
+                      threshold: 108,
+                      progress: opts.armed ? 1 : 0.6,
+                      armed: Boolean(opts.armed),
+                      step: 1,
+                      maxSteps: 1,
+                      horizontalMaxSteps: 1,
+                      verticalMaxSteps: 1,
+                    }}
+                    targets={{ left: [target], right: [target] }}
+                  />
+                </div>,
+                document.getElementById('hud-root'),
+              );
+            };
+            window.__clearHudRoot = () => {
+              render(null, document.getElementById('hud-root'));
+              hudRef.current?.setProgress(null);
             };
             return (
               <div class="layout layout-mobile" style={{ width: '320px', maxWidth: '320px', overflow: 'hidden' }}>
@@ -436,7 +470,7 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
         isMobile: true,
       });
       const page = await context.newPage();
-      await page.setContent(`<!doctype html><html><head><style>${css}\n${lightCss}</style></head><body style="margin:0;background:#0f172a;"><div id="app"></div></body></html>`);
+      await page.setContent(`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}\n${lightCss}</style></head><body style="margin:0;background:#0f172a;"><div id="app"></div></body></html>`);
       await page.addScriptTag({ content: compiled.outputFiles[0].text });
       await page.waitForSelector('.tab-bar [role="tab"]');
 
@@ -545,21 +579,198 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
       expect(commitResult.events).toEqual(['commit:tabPrev:2', 'progress:null', 'action:tabPrev:2']);
       expect(commitResult.scrollCalls.some((c) => c?.left === 0 && c?.behavior === 'smooth')).toBe(false);
 
-      // 4. At 320px viewport, BOTH direct_horizontal edge indicator and long-press HUD rows keep (server) visible
+      // 4. At 320px and 375px viewports, across dark & light themes and both edges,
+      // direct_horizontal edge pill stacks session name (line 1) over clean server name (line 2) with zero clipping.
+      for (const viewportWidth of [320, 375]) {
+        await page.setViewportSize({ width: viewportWidth, height: 640 });
+        for (const themeMode of ['dark', 'light-attr', 'light-media'] as const) {
+          await page.emulateMedia({ colorScheme: themeMode === 'light-media' ? 'light' : 'dark' });
+          await page.evaluate((mode) => {
+            if (mode === 'light-attr') {
+              document.documentElement.setAttribute('data-theme', 'light');
+            } else {
+              document.documentElement.removeAttribute('data-theme');
+            }
+          }, themeMode);
+
+          for (const edge of ['left', 'right'] as const) {
+            for (const sample of [
+              { label: 'cd', serverName: 'mini', armed: false },
+              { label: 'cd', serverName: 'server', armed: true },
+              { label: 'cd', serverName: 'k1-srv', armed: true },
+            ]) {
+              await page.evaluate((cfg) => {
+                (window as unknown as { __showDirectHud: (o: unknown) => void }).__showDirectHud(cfg);
+              }, { ...sample, edge });
+              await page.waitForTimeout(20);
+              const m = await page.evaluate(() => {
+                const ind = document.querySelector('#hud-root [data-testid="mobile-swipe-edge-indicator"]') as HTMLElement;
+                const arrow = ind.querySelector('[data-testid="mobile-swipe-edge-arrow"]') as HTMLElement;
+                const label = ind.querySelector('[data-testid="mobile-swipe-edge-label"]') as HTMLElement;
+                const name = label.querySelector('.mobile-swipe-hud-target-name') as HTMLElement;
+                const server = label.querySelector('.mobile-swipe-hud-target-server') as HTMLElement;
+                const ir = ind.getBoundingClientRect();
+                const ar = arrow.getBoundingClientRect();
+                const lr = label.getBoundingClientRect();
+                const nr = name.getBoundingClientRect();
+                const sr = server.getBoundingClientRect();
+                const csLabel = getComputedStyle(label);
+                return {
+                  hasServerInd: ind.classList.contains('has-server'),
+                  hasServerLabel: label.classList.contains('has-server'),
+                  nameText: name.textContent,
+                  serverText: server.textContent,
+                  indLeft: ir.left,
+                  indRight: ir.right,
+                  arrowCenterY: ar.top + ar.height / 2,
+                  indCenterY: ir.top + ir.height / 2,
+                  labelLeft: lr.left,
+                  labelRight: lr.right,
+                  nameLeft: nr.left,
+                  nameRight: nr.right,
+                  nameBottom: nr.bottom,
+                  nameScrollW: name.scrollWidth,
+                  nameClientW: name.clientWidth,
+                  serverLeft: sr.left,
+                  serverTop: sr.top,
+                  serverRight: sr.right,
+                  serverScrollW: server.scrollWidth,
+                  serverClientW: server.clientWidth,
+                  textAlign: csLabel.textAlign,
+                  alignItems: csLabel.alignItems,
+                  serverColor: getComputedStyle(server).color,
+                };
+              });
+              const tag = `${viewportWidth}px/${themeMode}/${edge}/${sample.label}/${sample.serverName}`;
+              expect(m.hasServerInd, tag).toBe(true);
+              expect(m.hasServerLabel, tag).toBe(true);
+              expect(m.nameText, tag).toBe(sample.label);
+              expect(m.serverText, tag).toBe(sample.serverName);
+              expect(m.serverTop, `${tag}: server must sit on line 2 below name`).toBeGreaterThanOrEqual(m.nameBottom - 1);
+              expect(m.serverScrollW, `${tag}: server must not truncate`).toBeLessThanOrEqual(m.serverClientW + 1);
+              expect(m.nameScrollW, `${tag}: short name must not truncate`).toBeLessThanOrEqual(m.nameClientW + 1);
+              expect(m.serverRight, tag).toBeLessThanOrEqual(m.labelRight + 1);
+              expect(m.indLeft, tag).toBeGreaterThanOrEqual(0);
+              expect(m.indRight, tag).toBeLessThanOrEqual(viewportWidth);
+              expect(Math.abs(m.arrowCenterY - m.indCenterY), `${tag}: arrow vertically centered`).toBeLessThanOrEqual(2);
+              if (edge === 'right') {
+                expect(m.textAlign, tag).toBe('right');
+                expect(Math.abs(m.nameRight - m.labelRight), `${tag}: name right-aligned`).toBeLessThanOrEqual(1);
+                expect(Math.abs(m.serverRight - m.labelRight), `${tag}: server right-aligned`).toBeLessThanOrEqual(1);
+              } else {
+                expect(Math.abs(m.nameLeft - m.labelLeft), `${tag}: name left-aligned`).toBeLessThanOrEqual(1);
+                expect(Math.abs(m.serverLeft - m.labelLeft), `${tag}: server left-aligned`).toBeLessThanOrEqual(1);
+              }
+            }
+          }
+        }
+      }
+
+      // Reset to 320px dark theme for overlay, long-name, ultra-long, single-server, and 4-way HUD checks
+      await page.setViewportSize({ width: 320, height: 640 });
+      await page.emulateMedia({ colorScheme: 'dark' });
+      await page.evaluate(() => {
+        document.documentElement.removeAttribute('data-theme');
+        (window as unknown as { __clearHudRoot: () => void }).__clearHudRoot();
+      });
+
+      // Overlay fast-path direct_horizontal with long session name keeps line 2 "mini" unclipped
       await page.evaluate(() => {
         (window as unknown as { __showDirectHud: () => void }).__showDirectHud();
       });
-      await page.waitForTimeout(40);
+      await page.waitForTimeout(30);
       const directClip = await page.evaluate(() => {
+        const ind = document.querySelector('[data-testid="mobile-swipe-edge-indicator"]')!;
         const label = document.querySelector('[data-testid="mobile-swipe-edge-label"]')!;
+        const name = label.querySelector('.mobile-swipe-hud-target-name')!;
         const server = label.querySelector('.mobile-swipe-hud-target-server')!;
+        const ir = ind.getBoundingClientRect();
         const lr = label.getBoundingClientRect();
+        const nr = name.getBoundingClientRect();
         const sr = server.getBoundingClientRect();
-        return { text: server.textContent, labelRight: lr.right, serverLeft: sr.left, serverRight: sr.right };
+        return {
+          text: server.textContent,
+          indLeft: ir.left,
+          indRight: ir.right,
+          labelRight: lr.right,
+          nameBottom: nr.bottom,
+          nameRight: nr.right,
+          serverTop: sr.top,
+          serverLeft: sr.left,
+          serverRight: sr.right,
+          serverScrollW: server.scrollWidth,
+          serverClientW: server.clientWidth,
+        };
       });
-      expect(directClip.text).toBe('(mini)');
+      expect(directClip.text).toBe('mini');
+      expect(directClip.serverTop).toBeGreaterThanOrEqual(directClip.nameBottom - 1);
+      expect(directClip.serverScrollW).toBeLessThanOrEqual(directClip.serverClientW + 1);
+      expect(directClip.nameRight).toBeLessThanOrEqual(directClip.labelRight + 1);
       expect(directClip.serverRight).toBeLessThanOrEqual(directClip.labelRight + 1);
-      expect(directClip.serverLeft).toBeGreaterThanOrEqual(0);
+      expect(directClip.indLeft).toBeGreaterThanOrEqual(0);
+      expect(directClip.indRight).toBeLessThanOrEqual(320);
+
+      // Ultra-long session name + ultra-long server name both ellipsis-clip independently inside viewport at 320px
+      await page.evaluate(() => {
+        (window as unknown as { __showDirectHud: (o: unknown) => void }).__showDirectHud({
+          label: 'ultra-long-workspace-session-identifier-overflow-check',
+          serverName: 'ultra-long-production-cluster-node-hostname-overflow-check',
+          edge: 'right',
+          armed: true,
+        });
+      });
+      await page.waitForTimeout(20);
+      const ultraClip = await page.evaluate(() => {
+        const ind = document.querySelector('#hud-root [data-testid="mobile-swipe-edge-indicator"]')!;
+        const label = ind.querySelector('[data-testid="mobile-swipe-edge-label"]')!;
+        const name = label.querySelector('.mobile-swipe-hud-target-name')!;
+        const server = label.querySelector('.mobile-swipe-hud-target-server')!;
+        const ir = ind.getBoundingClientRect();
+        const lr = label.getBoundingClientRect();
+        const nr = name.getBoundingClientRect();
+        const sr = server.getBoundingClientRect();
+        return {
+          indLeft: ir.left,
+          indRight: ir.right,
+          labelRight: lr.right,
+          nameRight: nr.right,
+          serverRight: sr.right,
+          serverTop: sr.top,
+          nameBottom: nr.bottom,
+          nameOverflow: getComputedStyle(name).textOverflow,
+          serverOverflow: getComputedStyle(server).textOverflow,
+        };
+      });
+      expect(ultraClip.indLeft).toBeGreaterThanOrEqual(0);
+      expect(ultraClip.indRight).toBeLessThanOrEqual(320);
+      expect(ultraClip.nameRight).toBeLessThanOrEqual(ultraClip.labelRight + 1);
+      expect(ultraClip.serverRight).toBeLessThanOrEqual(ultraClip.labelRight + 1);
+      expect(ultraClip.serverTop).toBeGreaterThanOrEqual(ultraClip.nameBottom - 1);
+      expect(ultraClip.nameOverflow).toBe('ellipsis');
+      expect(ultraClip.serverOverflow).toBe('ellipsis');
+
+      // Single-server target renders compact 1-line pill with no .mobile-swipe-hud-target-server
+      await page.evaluate(() => {
+        (window as unknown as { __showDirectHud: (o: unknown) => void }).__showDirectHud({
+          label: 'solo',
+          serverName: null,
+          edge: 'left',
+          armed: false,
+        });
+      });
+      await page.waitForTimeout(20);
+      const solo = await page.evaluate(() => {
+        const ind = document.querySelector('#hud-root [data-testid="mobile-swipe-edge-indicator"]')!;
+        const label = ind.querySelector('[data-testid="mobile-swipe-edge-label"]')!;
+        return {
+          hasServerInd: ind.classList.contains('has-server'),
+          hasServerEl: Boolean(label.querySelector('.mobile-swipe-hud-target-server')),
+          text: label.textContent,
+        };
+      });
+      expect(solo.hasServerInd).toBe(false);
+      expect(solo.hasServerEl).toBe(false);
+      expect(solo.text).toBe('solo');
 
       await page.evaluate(() => {
         (window as unknown as { __showLongPressHud: () => void }).__showLongPressHud();

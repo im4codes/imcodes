@@ -306,6 +306,90 @@ describe('MobileSwipeHud', () => {
     expect(indicator.getAttribute('data-armed')).toBe('false');
     expect(screen.getByTestId('mobile-swipe-edge-arrow').textContent).toBe('→');
     expect(screen.getByTestId('mobile-swipe-edge-label').textContent).toBe('right-session');
+    expect(indicator.className).not.toContain('has-server');
+    expect(screen.getByTestId('mobile-swipe-edge-label').className).not.toContain('has-server');
+    expect(screen.getByTestId('mobile-swipe-edge-label').querySelector('.mobile-swipe-hud-target-server')).toBeNull();
+
+    // Multi-server target renders stacked 2-line session + server without redundant parentheses
+    view.rerender(
+      <MobileSwipeHud
+        progress={makeProgress({
+          mode: 'direct_horizontal',
+          dx: -60,
+          dy: 0,
+          direction: 'left',
+          action: 'tabNext',
+          swipeAction: 'tabNext',
+          distance: 60,
+          threshold: 116,
+          progress: 0.5,
+          armed: false,
+          step: 0,
+          maxSteps: 1,
+          horizontalMaxSteps: 1,
+          verticalMaxSteps: 1,
+        })}
+        targets={{
+          left: [{ step: 1, id: 'tab-left', label: 'cd (k1-srv)', serverName: 'k1-srv' }],
+          right: [{ step: 1, id: 'tab-right', label: 'cd (mini)', serverName: 'mini' }],
+        }}
+      />,
+    );
+    expect(screen.getByTestId('mobile-swipe-edge-indicator').className).toContain('has-server');
+    expect(screen.getByTestId('mobile-swipe-edge-label').className).toContain('has-server');
+    expect(screen.getByTestId('mobile-swipe-edge-label').textContent).toBe('cdmini');
+    expect(screen.getByTestId('mobile-swipe-edge-label').querySelector('.mobile-swipe-hud-target-name')?.textContent).toBe('cd');
+    expect(screen.getByTestId('mobile-swipe-edge-label').querySelector('.mobile-swipe-hud-target-server')?.textContent).toBe('mini');
+
+    // Whitespace-only serverName stays single-line with no has-server class
+    view.rerender(
+      <MobileSwipeHud
+        progress={makeProgress({
+          mode: 'direct_horizontal',
+          dx: -60,
+          dy: 0,
+          direction: 'left',
+          action: 'tabNext',
+          swipeAction: 'tabNext',
+          distance: 60,
+          threshold: 116,
+          progress: 0.5,
+          armed: false,
+          step: 0,
+          maxSteps: 1,
+          horizontalMaxSteps: 1,
+          verticalMaxSteps: 1,
+        })}
+        targets={{
+          left: [{ step: 1, id: 'tab-left', label: 'left-session', serverName: '   ' }],
+          right: [{ step: 1, id: 'tab-right', label: 'right-session', serverName: '   ' }],
+        }}
+      />,
+    );
+    expect(screen.getByTestId('mobile-swipe-edge-indicator').className).not.toContain('has-server');
+    expect(screen.getByTestId('mobile-swipe-edge-label').querySelector('.mobile-swipe-hud-target-server')).toBeNull();
+
+    // 4-way long-press HUD keeps inline parenthesized format unchanged
+    view.rerender(
+      <MobileSwipeHud
+        progress={makeProgress({
+          dx: 90,
+          dy: 0,
+          direction: 'right',
+          action: 'tabNext',
+          distance: 90,
+          progress: 1,
+          armed: true,
+          step: 1,
+        })}
+        targets={{
+          left: [{ step: 1, id: 'tab-left', label: 'cd (k1-srv)', serverName: 'k1-srv' }],
+          right: [{ step: 1, id: 'tab-right', label: 'cd (mini)', serverName: 'mini' }],
+        }}
+      />,
+    );
+    expect(screen.getByTestId('mobile-swipe-hud-dir-target-right').textContent).toBe('cd (mini)');
+    expect(screen.getByTestId('mobile-swipe-hud-dir-target-left').textContent).toBe('cd (k1-srv)');
 
     // Crossing threshold sets armed=true
     view.rerender(
