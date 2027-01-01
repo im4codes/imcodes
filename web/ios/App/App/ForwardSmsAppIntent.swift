@@ -71,6 +71,7 @@ enum ImcodesSmsForwarder {
     static let deviceIdDefaultsKey = "imcodes_sms_shortcut_device_id"
     static let ingestPath = "/api/mobile-assistant/sms/ingest"
     static let sourceName = "ios_shortcut"
+    private static let deviceIdLock = NSLock()
 
     typealias CredentialsLoader = @Sendable () -> ImcodesSmsCredentials?
     typealias Transport = @Sendable (URLRequest) async throws -> (Data, Int)
@@ -124,6 +125,8 @@ enum ImcodesSmsForwarder {
     }
 
     static func stableDeviceId(defaults: UserDefaults = .standard) -> String {
+        deviceIdLock.lock()
+        defer { deviceIdLock.unlock() }
         if let existing = defaults.string(forKey: deviceIdDefaultsKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !existing.isEmpty {
@@ -259,8 +262,19 @@ enum ImcodesSmsForwarder {
             )
         }
 
-        if decoded?.ok == false {
-            let safeDetail = sanitizeErrorText(decoded?.error, secretApiKey: secretApiKey)
+        guard let decoded else {
+            return ImcodesSmsForwardResult(
+                ok: false,
+                outcome: .failed,
+                dialog: localized("sms.intent.invalid_response", fallback: "IM.codes returned an unexpected response."),
+                accepted: 0,
+                duplicates: 0,
+                filteredCount: 0
+            )
+        }
+
+        if decoded.ok == false {
+            let safeDetail = sanitizeErrorText(decoded.error, secretApiKey: secretApiKey)
             let base = localized("sms.intent.rejected", fallback: "IM.codes could not accept this SMS")
             let dialog = safeDetail.isEmpty ? "\(base)." : "\(base): \(safeDetail)"
             return ImcodesSmsForwardResult(
@@ -273,10 +287,21 @@ enum ImcodesSmsForwarder {
             )
         }
 
-        let accepted = max(0, decoded?.accepted ?? 0)
-        let duplicates = max(0, decoded?.duplicates ?? 0)
-        let filteredOtp = max(0, decoded?.filteredOtp ?? 0)
-        let filteredByFilter = max(0, decoded?.filteredByFilter ?? 0)
+        guard decoded.ok == true else {
+            return ImcodesSmsForwardResult(
+                ok: false,
+                outcome: .failed,
+                dialog: localized("sms.intent.invalid_response", fallback: "IM.codes returned an unexpected response."),
+                accepted: 0,
+                duplicates: 0,
+                filteredCount: 0
+            )
+        }
+
+        let accepted = max(0, decoded.accepted ?? 0)
+        let duplicates = max(0, decoded.duplicates ?? 0)
+        let filteredOtp = max(0, decoded.filteredOtp ?? 0)
+        let filteredByFilter = max(0, decoded.filteredByFilter ?? 0)
         let filteredTotal = filteredOtp + filteredByFilter
 
         if accepted > 0 {
@@ -310,12 +335,12 @@ enum ImcodesSmsForwarder {
             )
         }
         return ImcodesSmsForwardResult(
-            ok: true,
-            outcome: .forwarded,
-            dialog: localized("sms.intent.forwarded", fallback: "Forwarded to IM.codes."),
-            accepted: accepted,
-            duplicates: duplicates,
-            filteredCount: filteredTotal
+            ok: false,
+            outcome: .failed,
+            dialog: localized("sms.intent.invalid_response", fallback: "IM.codes returned an unexpected response."),
+            accepted: 0,
+            duplicates: 0,
+            filteredCount: 0
         )
     }
 

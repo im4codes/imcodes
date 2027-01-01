@@ -19,6 +19,12 @@ final class LockedBox<Value>: @unchecked Sendable {
         defer { lock.unlock() }
         return storage
     }
+
+    func update(_ transform: (inout Value) -> Void) {
+        lock.lock()
+        transform(&storage)
+        lock.unlock()
+    }
 }
 
 @main
@@ -216,6 +222,78 @@ struct ForwardSmsAppIntentTests {
             defaults: defaults
         )
         expect(!netRes.ok && netRes.outcome == .failed && !netRes.dialog.contains(secretToken), "network error never leaks apiKey")
+
+        // 10. Non-JSON, empty 204, missing ok, ok:false, and all-zero 200 responses must fail cleanly without echoing raw bodies.
+        let htmlRes = ImcodesSmsForwarder.interpretResponse(
+            statusCode: 200,
+            data: Data("<!doctype html><html><body>raw secret \(secretToken)</body></html>".utf8),
+            secretApiKey: secretToken
+        )
+        expect(!htmlRes.ok && htmlRes.outcome == .failed && !htmlRes.dialog.contains("doctype") && !htmlRes.dialog.contains(secretToken), "200 HTML fails without raw body")
+
+        let empty204Res = ImcodesSmsForwarder.interpretResponse(
+            statusCode: 204,
+            data: Data(),
+            secretApiKey: secretToken
+        )
+        expect(!empty204Res.ok && empty204Res.outcome == .failed, "204 empty response fails")
+
+        let missingOkRes = ImcodesSmsForwarder.interpretResponse(
+            statusCode: 200,
+            data: Data(#"{"accepted":1,"duplicates":0,"filteredOtp":0,"filteredByFilter":0}"#.utf8),
+            secretApiKey: secretToken
+        )
+        expect(!missingOkRes.ok && missingOkRes.outcome == .failed, "missing ok field fails")
+
+        let okFalseRes = ImcodesSmsForwarder.interpretResponse(
+            statusCode: 200,
+            data: Data(#"{"ok":false,"error":"rule denied Bearer raw_tok_999"}"#.utf8),
+            secretApiKey: secretToken
+        )
+        expect(!okFalseRes.ok && okFalseRes.outcome == .failed && !okFalseRes.dialog.contains("raw_tok_999"), "ok:false fails and redacts token")
+
+        let allZeroRes = ImcodesSmsForwarder.interpretResponse(
+            statusCode: 200,
+            data: Data(#"{"ok":true,"accepted":0,"duplicates":0,"filteredOtp":0,"filteredByFilter":0}"#.utf8),
+            secretApiKey: secretToken
+        )
+        expect(!allZeroRes.ok && allZeroRes.outcome == .failed, "all-zero 200 response fails")
+
+        let malformedJsonRes = ImcodesSmsForwarder.interpretResponse(
+            statusCode: 200,
+            data: Data("{not json".utf8),
+            secretApiKey: secretToken
+        )
+        expect(!malformedJsonRes.ok && malformedJsonRes.outcome == .failed && !malformedJsonRes.dialog.contains("not json"), "malformed JSON fails without raw body")
+
+        let negativeCountRes = ImcodesSmsForwarder.interpretResponse(
+            statusCode: 200,
+            data: Data(#"{"ok":true,"accepted":-1,"duplicates":0,"filteredOtp":0,"filteredByFilter":0}"#.utf8),
+            secretApiKey: secretToken
+        )
+        expect(!negativeCountRes.ok && negativeCountRes.outcome == .failed, "negative count without positive result fails")
+
+        // 11. Concurrent first-time stableDeviceId calls on fresh defaults must all return one identical persisted ID.
+        let concurrentSuiteName = "com.im.codes.sms-forwarder-concurrent.\(UUID().uuidString)"
+        let concurrentDefaults = makeSuiteDefaults(concurrentSuiteName)
+        defer { concurrentDefaults.removePersistentDomain(forName: concurrentSuiteName) }
+
+        let resolvedIds = await withTaskGroup(of: String.self) { group in
+            for _ in 0..<32 {
+                group.addTask {
+                    let d = UserDefaults(suiteName: concurrentSuiteName)!
+                    return ImcodesSmsForwarder.stableDeviceId(defaults: d)
+                }
+            }
+            var collected: [String] = []
+            for await value in group {
+                collected.append(value)
+            }
+            return collected
+        }
+        let persistedId = concurrentDefaults.string(forKey: ImcodesSmsForwarder.deviceIdDefaultsKey) ?? ""
+        expect(resolvedIds.count == 32, "all 32 concurrent calls completed")
+        expect(Set(resolvedIds).count == 1 && resolvedIds.first == persistedId && persistedId.hasPrefix("ios_"), "concurrent first-time deviceId initialization returns single persisted ID")
 
         let passedCount = passed.get()
         let failureCount = failures.get()

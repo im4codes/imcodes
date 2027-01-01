@@ -20,4 +20,5 @@
 "sms.intent.unauthorized" = "IM.codes 登录状态已失效，请重新打开应用登录。";
 "sms.intent.server_error" = "转发短信到 IM.codes 失败";
 "sms.intent.rejected" = "IM.codes 无法接收此短信";
+"sms.intent.invalid_response" = "IM.codes 返回了无效响应。";
 "sms.intent.network_error" = "无法连接 IM.codes";

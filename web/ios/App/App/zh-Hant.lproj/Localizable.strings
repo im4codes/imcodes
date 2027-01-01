@@ -20,4 +20,5 @@
 "sms.intent.unauthorized" = "IM.codes 登入狀態已失效，請重新開啟應用程式登入。";
 "sms.intent.server_error" = "轉發簡訊到 IM.codes 失敗";
 "sms.intent.rejected" = "IM.codes 無法接收此簡訊";
+"sms.intent.invalid_response" = "IM.codes 回傳了無效回應。";
 "sms.intent.network_error" = "無法連線至 IM.codes";

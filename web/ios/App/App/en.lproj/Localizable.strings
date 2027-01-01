@@ -20,4 +20,5 @@
 "sms.intent.unauthorized" = "IM.codes session expired. Please open the app and sign in again.";
 "sms.intent.server_error" = "Failed to forward SMS to IM.codes";
 "sms.intent.rejected" = "IM.codes could not accept this SMS";
+"sms.intent.invalid_response" = "IM.codes returned an unexpected response.";
 "sms.intent.network_error" = "Unable to reach IM.codes";
