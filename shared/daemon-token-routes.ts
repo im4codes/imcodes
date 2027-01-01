@@ -47,6 +47,7 @@ import { R2_RELAY_API } from './r2-relay.js';
 import { SESSION_CONTROL_COLLAB_PATHS } from './session-mcp-control.js';
 import { CHANNEL_DAEMON_BOTS_SUBPATH } from './channel-plugins.js';
 import { MOBILE_ASSISTANT_API_PATH } from './mobile-assistant.js';
+import { MOBILE_ASSISTANT_SMS_API_PATH } from './mobile-assistant-sms.js';
 import {
   ORG_UNIT_API_PATH,
   ORG_UNIT_BATCH_INIT_API_PATH,
@@ -87,6 +88,7 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('PUT', VOICE_HOTWORDS_API_PATH),
   full('GET', MOBILE_ASSISTANT_API_PATH.DEVICES),
   full('POST', MOBILE_ASSISTANT_API_PATH.INVOKE),
+  full('GET', MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES),
   full('GET', ORG_UNIT_API_PATH),
   full('POST', ORG_UNIT_API_PATH),
   full('PATCH', `${ORG_UNIT_API_PATH}/:id`),

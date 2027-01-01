@@ -32,6 +32,7 @@ import {
 import { MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE, MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
 import { DAEMON_TOKEN_ROUTES } from '../../shared/daemon-token-routes.js';
 import { formatGeofenceDistanceLabel } from '../../shared/mobile-assistant-geofences.js';
+import { MOBILE_ASSISTANT_SMS_API_PATH } from '../../shared/mobile-assistant-sms.js';
 
 describe('shared/mobile-assistant contract', () => {
   it('maps every command to a valid capability and keeps MCP tools lazy-discoverable', () => {
@@ -53,6 +54,10 @@ describe('shared/mobile-assistant contract', () => {
     const daemonPaths = DAEMON_TOKEN_ROUTES.map((r) => `${r.method} ${r.path}`);
     expect(daemonPaths).toContain(`GET ${MOBILE_ASSISTANT_API_PATH.DEVICES}`);
     expect(daemonPaths).toContain(`POST ${MOBILE_ASSISTANT_API_PATH.INVOKE}`);
+    expect(daemonPaths).toContain(`GET ${MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES}`);
+    expect(daemonPaths).not.toContain(`POST ${MOBILE_ASSISTANT_SMS_API_PATH.INGEST}`);
+    expect(daemonPaths).not.toContain(`POST ${MOBILE_ASSISTANT_SMS_API_PATH.WEBHOOKS}`);
+    expect(daemonPaths).not.toContain(`PUT ${MOBILE_ASSISTANT_SMS_API_PATH.FILTER}`);
     expect(daemonPaths).not.toContain(`POST ${MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER}`);
     expect(daemonPaths).not.toContain(`POST ${MOBILE_ASSISTANT_API_PATH.DEVICES_LOCATION}`);
     expect(daemonPaths).not.toContain(`GET ${MOBILE_ASSISTANT_API_PATH.COMMANDS_PENDING}`);
@@ -84,12 +89,28 @@ describe('shared/mobile-assistant contract', () => {
     expect(normalizePlatform('other')).toBe('other');
     expect(normalizePlatform('windows')).toBeNull();
 
+    // Backward skew: older 5-key payloads omitting `sms` normalize safely to `sms: false`.
     expect(normalizeCapabilities({ location: true, alarm: true })).toEqual({
       location: true,
       backgroundLocation: false,
       alarm: true,
       calendar: false,
       reminders: false,
+      sms: false,
+    });
+    expect(normalizeCapabilities({
+      location: true,
+      backgroundLocation: true,
+      alarm: true,
+      calendar: true,
+      reminders: true,
+    })).toEqual({
+      location: true,
+      backgroundLocation: true,
+      alarm: true,
+      calendar: true,
+      reminders: true,
+      sms: false,
     });
     expect(normalizeCapabilities({ location: 'yes' })).toBeNull();
 
@@ -190,6 +211,33 @@ describe('shared/mobile-assistant contract', () => {
     });
     expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE, { title: 'Buy milk', priority: 5 }).ok).toBe(true);
     expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE, { title: 'Bad priority', priority: 10 }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.SMS_LIST, {
+      sinceId: 'sms-10',
+      sinceMs: 1_000,
+      untilMs: 2_000,
+      sender: '95555',
+      query: '入账',
+      limit: 50,
+      includeOtp: false,
+    })).toEqual({
+      ok: true,
+      payload: {
+        limit: 50,
+        sinceId: 'sms-10',
+        sinceMs: 1_000,
+        untilMs: 2_000,
+        sender: '95555',
+        query: '入账',
+        includeOtp: false,
+      },
+    });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.SMS_LIST, {
+      sinceMs: 5_000,
+      untilMs: 4_000,
+    }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.SMS_LIST, {
+      includeOtp: 'yes',
+    }).ok).toBe(false);
 
     expect(isMobileAssistantCommandPendingWsMessage({
       type: MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING,
@@ -367,6 +415,7 @@ describe('shared/mobile-assistant contract', () => {
     expect(MOBILE_ASSISTANT_SYSTEM_GUIDANCE).toContain('cron_create');
     expect(MOBILE_ASSISTANT_SYSTEM_GUIDANCE).toContain('mobile_calendar_manage');
     expect(MOBILE_ASSISTANT_SYSTEM_GUIDANCE).toContain('mobile_alarm_manage');
+    expect(MOBILE_ASSISTANT_SYSTEM_GUIDANCE).toContain('mobile_sms_read');
     expect(MOBILE_ASSISTANT_SYSTEM_GUIDANCE).toContain('group:mobile-assistant');
   });
 

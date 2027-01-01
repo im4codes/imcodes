@@ -37,6 +37,7 @@ export const MOBILE_ASSISTANT_CAPABILITY = Object.freeze({
   ALARM: 'alarm',
   CALENDAR: 'calendar',
   REMINDERS: 'reminders',
+  SMS: 'sms',
 } as const);
 
 export type MobileAssistantCapability =
@@ -48,6 +49,7 @@ export const MOBILE_ASSISTANT_CAPABILITY_LIST: readonly MobileAssistantCapabilit
   MOBILE_ASSISTANT_CAPABILITY.ALARM,
   MOBILE_ASSISTANT_CAPABILITY.CALENDAR,
   MOBILE_ASSISTANT_CAPABILITY.REMINDERS,
+  MOBILE_ASSISTANT_CAPABILITY.SMS,
 ]);
 
 export type MobileAssistantCapabilities = Record<MobileAssistantCapability, boolean>;
@@ -65,6 +67,7 @@ export const MOBILE_ASSISTANT_COMMAND = Object.freeze({
   REMINDERS_CREATE: 'reminders.create',
   REMINDERS_COMPLETE: 'reminders.complete',
   REMINDERS_DELETE: 'reminders.delete',
+  SMS_LIST: 'sms.list',
 } as const);
 
 export type MobileAssistantCommand =
@@ -83,6 +86,7 @@ export const MOBILE_ASSISTANT_COMMAND_LIST: readonly MobileAssistantCommand[] = 
   MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE,
   MOBILE_ASSISTANT_COMMAND.REMINDERS_COMPLETE,
   MOBILE_ASSISTANT_COMMAND.REMINDERS_DELETE,
+  MOBILE_ASSISTANT_COMMAND.SMS_LIST,
 ]);
 
 export const MOBILE_ASSISTANT_COMMAND_CAPABILITY: Readonly<
@@ -100,6 +104,7 @@ export const MOBILE_ASSISTANT_COMMAND_CAPABILITY: Readonly<
   [MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE]: MOBILE_ASSISTANT_CAPABILITY.REMINDERS,
   [MOBILE_ASSISTANT_COMMAND.REMINDERS_COMPLETE]: MOBILE_ASSISTANT_CAPABILITY.REMINDERS,
   [MOBILE_ASSISTANT_COMMAND.REMINDERS_DELETE]: MOBILE_ASSISTANT_CAPABILITY.REMINDERS,
+  [MOBILE_ASSISTANT_COMMAND.SMS_LIST]: MOBILE_ASSISTANT_CAPABILITY.SMS,
 });
 
 export const MOBILE_ASSISTANT_COMMAND_STATUS = Object.freeze({
@@ -158,6 +163,7 @@ export const MOBILE_ASSISTANT_MCP_TOOLS = Object.freeze({
   LOCATION_GET: 'mobile_location_get',
   ALARM_MANAGE: 'mobile_alarm_manage',
   CALENDAR_MANAGE: 'mobile_calendar_manage',
+  SMS_READ: 'mobile_sms_read',
 } as const);
 
 export type MobileAssistantMcpToolName =
@@ -168,6 +174,7 @@ export const MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST: readonly MobileAssistantMcpToo
   MOBILE_ASSISTANT_MCP_TOOLS.LOCATION_GET,
   MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE,
   MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE,
+  MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ,
 ]);
 
 export const MOBILE_ASSISTANT_ALARM_ACTION = Object.freeze({
@@ -551,6 +558,7 @@ export function emptyMobileAssistantCapabilities(): MobileAssistantCapabilities 
     alarm: false,
     calendar: false,
     reminders: false,
+    sms: false,
   };
 }
 
@@ -637,7 +645,7 @@ export function validateIsoTimestamp(value: unknown): string | null {
 
 /** Permanent personal mobile assistant guidance injected into managed session system prompts. */
 export const MOBILE_ASSISTANT_SYSTEM_GUIDANCE =
-  'Personal mobile assistant (discover via `mcp_tool_search` `group:mobile-assistant` if hidden): for timed reminders, schedules, or external coordination, distinguish and combine as needed: `cron_create`/`cron_create_self` for work the AI executes (checks, monitoring, summaries, reports); `mobile_calendar_manage` (events & reminders) for things the user personally attends, reviews, follows up on, or coordinates externally (meetings, calls, errands, deadlines); `mobile_alarm_manage` (loud alarm/countdown) for time-critical alerts the user must not miss (wake-ups, timers, urgent deadlines). Calendar/reminder/alarm creates auto-attach a deep link back to this session. Combine them when helpful (e.g. cron prepares a brief + calendar/alarm alerts the user). Use `mobile_assistant_status`/`mobile_location_get` for connected phones and location.';
+  'Personal mobile assistant (discover via `mcp_tool_search` `group:mobile-assistant` if hidden): for timed reminders, schedules, or external coordination, distinguish and combine as needed: `cron_create`/`cron_create_self` for work the AI executes (checks, monitoring, summaries, reports); `mobile_calendar_manage` (events & reminders) for things the user personally attends, reviews, follows up on, or coordinates externally (meetings, calls, errands, deadlines); `mobile_alarm_manage` (loud alarm/countdown) for time-critical alerts the user must not miss (wake-ups, timers, urgent deadlines). Calendar/reminder/alarm creates auto-attach a deep link back to this session. Combine them when helpful (e.g. cron prepares a brief + calendar/alarm alerts the user). Use `mobile_assistant_status`/`mobile_location_get`/`mobile_sms_read` for connected phones, location, and SMS inbox.';
 
 export type ValidateCommandPayloadResult =
   | { ok: true; payload: Record<string, unknown> }
@@ -929,6 +937,49 @@ export function validateMobileAssistantCommandPayload(
         const url = normalizeMobileAssistantDeepLinkUrl(input.url);
         if (!url) return { ok: false, error: 'invalid url' };
         out.url = url;
+      }
+      return { ok: true, payload: out };
+    }
+
+    case MOBILE_ASSISTANT_COMMAND.SMS_LIST: {
+      const out: Record<string, unknown> = {
+        limit: clampMobileAssistantListLimit(input.limit),
+      };
+      if (input.sinceId !== undefined) {
+        const sinceId = readBoundedTrimmedString(input.sinceId, MOBILE_ASSISTANT_LIMITS.MAX_ITEM_ID_CHARS);
+        if (!sinceId) return { ok: false, error: 'invalid sinceId' };
+        out.sinceId = sinceId;
+      }
+      if (input.sinceMs !== undefined) {
+        if (typeof input.sinceMs !== 'number' || !Number.isFinite(input.sinceMs) || input.sinceMs < 0) {
+          return { ok: false, error: 'invalid sinceMs' };
+        }
+        out.sinceMs = Math.trunc(input.sinceMs);
+      }
+      if (input.untilMs !== undefined) {
+        if (typeof input.untilMs !== 'number' || !Number.isFinite(input.untilMs) || input.untilMs < 0) {
+          return { ok: false, error: 'invalid untilMs' };
+        }
+        out.untilMs = Math.trunc(input.untilMs);
+      }
+      if (typeof out.sinceMs === 'number' && typeof out.untilMs === 'number' && out.untilMs < out.sinceMs) {
+        return { ok: false, error: 'untilMs must not be before sinceMs' };
+      }
+      if (input.sender !== undefined) {
+        const sender = readBoundedTrimmedString(input.sender, 128);
+        if (!sender) return { ok: false, error: 'invalid sender' };
+        out.sender = sender;
+      }
+      if (input.query !== undefined) {
+        const query = readBoundedTrimmedString(input.query, 200);
+        if (!query) return { ok: false, error: 'invalid query' };
+        out.query = query;
+      }
+      if (input.includeOtp !== undefined) {
+        if (typeof input.includeOtp !== 'boolean') {
+          return { ok: false, error: 'includeOtp must be a boolean' };
+        }
+        out.includeOtp = input.includeOtp;
       }
       return { ok: true, payload: out };
     }

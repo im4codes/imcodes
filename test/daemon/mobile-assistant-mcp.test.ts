@@ -8,12 +8,13 @@ import {
   MOBILE_ASSISTANT_MCP_TOOLS,
   MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST,
 } from '../../shared/mobile-assistant.js';
+import { MOBILE_ASSISTANT_SMS_API_PATH } from '../../shared/mobile-assistant-sms.js';
 import { MCP_TOOL_DISCOVERY_NAME } from '../../shared/mcp-tool-discovery.js';
 import { createMemoryMcpServer } from '../../src/daemon/memory-mcp-server.js';
 import { createMobileAssistantMcpToolHandlers } from '../../src/daemon/mobile-assistant-mcp.js';
 
 describe('mobile-assistant MCP tools', () => {
-  it('registers all 4 tools in lazy group:mobile-assistant and dispatches invoke/status requests', async () => {
+  it('registers all 5 tools in lazy group:mobile-assistant and dispatches invoke/status/sms requests', async () => {
     const calls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
     const fakeFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -222,6 +223,27 @@ describe('mobile-assistant MCP tools', () => {
       url: null,
     });
     expect((calls[13]?.body?.payload as Record<string, unknown>)?.url).toBe('');
+
+    const smsRes = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ]({
+      source: 'all',
+      sender: '95555',
+      query: '入账',
+      afterSeq: 12,
+      limit: 15,
+      syncLive: true,
+      timeoutMs: 9_000,
+    });
+    expect(smsRes.status).toBe('ok');
+    const smsCall = calls[14]!;
+    expect(smsCall.method).toBe('GET');
+    expect(smsCall.url).toContain(MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES);
+    expect(smsCall.url).toContain('source=all');
+    expect(smsCall.url).toContain('sender=95555');
+    expect(smsCall.url).toContain('afterSeq=12');
+    expect(smsCall.url).toContain('limit=15');
+    expect(smsCall.url).toContain('syncLive=1');
+    expect(smsCall.url).toContain('timeoutMs=9000');
+    expect(smsCall.url).toContain('serverId=srv-1');
   });
 
   it('stays hidden from initial dynamic bootstrap and is discoverable via group:mobile-assistant', async () => {

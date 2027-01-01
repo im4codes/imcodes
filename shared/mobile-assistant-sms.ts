@@ -1,0 +1,798 @@
+/**
+ * Shared, platform-agnostic contract for personal mobile assistant SMS inbox,
+ * per-user iPhone Shortcuts / webhook ingest, Android batch ingest, OTP
+ * filtering, deduplication, and optional automation rules.
+ *
+ * Pure JS only (no node:crypto imports) so daemon, server, and web share the
+ * exact same validation, limits, and OTP classification logic.
+ */
+
+import {
+  AUTOMATION_WEBHOOK_CLUSTER_MAX_ENVELOPE_BYTES,
+  AUTOMATION_WEBHOOK_SESSION_NAME_PATTERN,
+  AUTOMATION_WEBHOOK_SKIP_INLINE_ROUTING_FIELD,
+} from './automation-webhook-providers.js';
+import {
+  MOBILE_ASSISTANT_API_PREFIX,
+  normalizeDeviceId,
+} from './mobile-assistant.js';
+import { SHARE_BROWSER_COMMANDS } from './tab-sharing.js';
+
+export const MOBILE_ASSISTANT_SMS_SUBPATH = Object.freeze({
+  WEBHOOKS: '/sms/webhooks',
+  WEBHOOK_BY_ID: '/sms/webhooks/:id',
+  WEBHOOK_ROTATE: '/sms/webhooks/:id/rotate',
+  WEBHOOK_INGEST: '/sms/webhook/:token',
+  INGEST: '/sms/ingest',
+  FILTER: '/sms/filter',
+  MESSAGES: '/sms/messages',
+  MESSAGE_BY_ID: '/sms/messages/:id',
+  RULES: '/sms/rules',
+  RULE_BY_ID: '/sms/rules/:id',
+} as const);
+
+export const MOBILE_ASSISTANT_SMS_API_PATH = Object.freeze({
+  WEBHOOKS: `${MOBILE_ASSISTANT_API_PREFIX}${MOBILE_ASSISTANT_SMS_SUBPATH.WEBHOOKS}`,
+  webhookById: (id: string): string =>
+    `${MOBILE_ASSISTANT_API_PREFIX}${MOBILE_ASSISTANT_SMS_SUBPATH.WEBHOOKS}/${encodeURIComponent(id)}`,
+  webhookRotate: (id: string): string =>
+    `${MOBILE_ASSISTANT_API_PREFIX}${MOBILE_ASSISTANT_SMS_SUBPATH.WEBHOOKS}/${encodeURIComponent(id)}/rotate`,
+  webhookIngest: (token: string): string =>
+    `${MOBILE_ASSISTANT_API_PREFIX}/sms/webhook/${encodeURIComponent(token)}`,
+  INGEST: `${MOBILE_ASSISTANT_API_PREFIX}${MOBILE_ASSISTANT_SMS_SUBPATH.INGEST}`,
+  FILTER: `${MOBILE_ASSISTANT_API_PREFIX}${MOBILE_ASSISTANT_SMS_SUBPATH.FILTER}`,
+  MESSAGES: `${MOBILE_ASSISTANT_API_PREFIX}${MOBILE_ASSISTANT_SMS_SUBPATH.MESSAGES}`,
+  messageById: (id: string): string =>
+    `${MOBILE_ASSISTANT_API_PREFIX}${MOBILE_ASSISTANT_SMS_SUBPATH.MESSAGES}/${encodeURIComponent(id)}`,
+  RULES: `${MOBILE_ASSISTANT_API_PREFIX}${MOBILE_ASSISTANT_SMS_SUBPATH.RULES}`,
+  ruleById: (id: string): string =>
+    `${MOBILE_ASSISTANT_API_PREFIX}${MOBILE_ASSISTANT_SMS_SUBPATH.RULES}/${encodeURIComponent(id)}`,
+} as const);
+
+export const MOBILE_ASSISTANT_SMS_FILTER_MODE = Object.freeze({
+  BLACKLIST: 'blacklist',
+  WHITELIST: 'whitelist',
+} as const);
+
+export type MobileAssistantSmsFilterMode =
+  (typeof MOBILE_ASSISTANT_SMS_FILTER_MODE)[keyof typeof MOBILE_ASSISTANT_SMS_FILTER_MODE];
+
+export const MOBILE_ASSISTANT_SMS_FILTER_REASON = Object.freeze({
+  OK: 'ok',
+  OTP: 'otp',
+  DENY_SENDER: 'deny_sender',
+  DENY_KEYWORD: 'deny_keyword',
+  WHITELIST_MISS: 'whitelist_miss',
+} as const);
+
+export type MobileAssistantSmsFilterReason =
+  (typeof MOBILE_ASSISTANT_SMS_FILTER_REASON)[keyof typeof MOBILE_ASSISTANT_SMS_FILTER_REASON];
+
+export const MOBILE_ASSISTANT_SMS_DEFAULT_FILTER_SCOPE = 'default' as const;
+
+export const MOBILE_ASSISTANT_SMS_SOURCE = Object.freeze({
+  ANDROID_PUSH: 'android_push',
+  ANDROID_PULL: 'android_pull',
+  IOS_SHORTCUT: 'ios_shortcut',
+  WEBHOOK: 'webhook',
+} as const);
+
+export type MobileAssistantSmsSource =
+  (typeof MOBILE_ASSISTANT_SMS_SOURCE)[keyof typeof MOBILE_ASSISTANT_SMS_SOURCE];
+
+export const MOBILE_ASSISTANT_SMS_SOURCE_LIST: readonly MobileAssistantSmsSource[] = Object.freeze([
+  MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_PUSH,
+  MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_PULL,
+  MOBILE_ASSISTANT_SMS_SOURCE.IOS_SHORTCUT,
+  MOBILE_ASSISTANT_SMS_SOURCE.WEBHOOK,
+]);
+
+export const MOBILE_ASSISTANT_SMS_READ_SOURCE = Object.freeze({
+  ALL: 'all',
+  CLOUD: 'cloud',
+  DEVICE: 'device',
+} as const);
+
+export type MobileAssistantSmsReadSource =
+  (typeof MOBILE_ASSISTANT_SMS_READ_SOURCE)[keyof typeof MOBILE_ASSISTANT_SMS_READ_SOURCE];
+
+export const MOBILE_ASSISTANT_SMS_READ_SOURCE_LIST: readonly MobileAssistantSmsReadSource[] = Object.freeze([
+  MOBILE_ASSISTANT_SMS_READ_SOURCE.ALL,
+  MOBILE_ASSISTANT_SMS_READ_SOURCE.CLOUD,
+  MOBILE_ASSISTANT_SMS_READ_SOURCE.DEVICE,
+]);
+
+export const MOBILE_ASSISTANT_SMS_RULE_STATUS = Object.freeze({
+  DISPATCHED: 'dispatched',
+  DAEMON_OFFLINE: 'daemon_offline',
+  SKIPPED_OTP: 'skipped_otp',
+  INVALID_TARGET: 'invalid_target',
+} as const);
+
+export type MobileAssistantSmsRuleStatus =
+  (typeof MOBILE_ASSISTANT_SMS_RULE_STATUS)[keyof typeof MOBILE_ASSISTANT_SMS_RULE_STATUS];
+
+export const MOBILE_ASSISTANT_SMS_LIVE_SYNC_STATUS = Object.freeze({
+  SKIPPED: 'skipped',
+  SYNCED: 'synced',
+  NO_DEVICE: 'no_device',
+  CAPABILITY_DISABLED: 'capability_disabled',
+  TIMEOUT: 'timeout',
+  FAILED: 'failed',
+} as const);
+
+export type MobileAssistantSmsLiveSyncStatus =
+  (typeof MOBILE_ASSISTANT_SMS_LIVE_SYNC_STATUS)[keyof typeof MOBILE_ASSISTANT_SMS_LIVE_SYNC_STATUS];
+
+export const MOBILE_ASSISTANT_SMS_TRIGGER_SOURCE = 'mobile_assistant_sms' as const;
+export const MOBILE_ASSISTANT_SMS_DAEMON_SEND_TYPE = SHARE_BROWSER_COMMANDS.SESSION_SEND;
+export const MOBILE_ASSISTANT_SMS_SKIP_INLINE_ROUTING_FIELD = AUTOMATION_WEBHOOK_SKIP_INLINE_ROUTING_FIELD;
+export const MOBILE_ASSISTANT_SMS_CLUSTER_MAX_ENVELOPE_BYTES = AUTOMATION_WEBHOOK_CLUSTER_MAX_ENVELOPE_BYTES;
+export const MOBILE_ASSISTANT_SMS_SESSION_NAME_PATTERN = AUTOMATION_WEBHOOK_SESSION_NAME_PATTERN;
+
+export const MOBILE_ASSISTANT_SMS_LIMITS = Object.freeze({
+  MAX_WEBHOOKS_PER_USER: 20,
+  MAX_RULES_PER_USER: 30,
+  MAX_INGEST_BATCH: 100,
+  MAX_BODY_CHARS: 2_000,
+  MAX_SENDER_CHARS: 128,
+  MAX_SOURCE_MSG_ID_CHARS: 128,
+  MAX_DEVICE_LABEL_CHARS: 120,
+  MAX_WEBHOOK_NAME_CHARS: 80,
+  MAX_WEBHOOK_BODY_BYTES: 16_384,
+  MAX_STORED_MESSAGES_PER_USER: 5_000,
+  MAX_LIST_LIMIT: 100,
+  DEFAULT_LIST_LIMIT: 20,
+  MAX_QUERY_CHARS: 200,
+  MAX_RULE_NAME_CHARS: 80,
+  MAX_FILTER_CHARS: 512,
+  MAX_FILTER_ENTRIES: 100,
+  MAX_FILTER_ENTRY_CHARS: 64,
+  MAX_PROMPT_CHARS: 1_000,
+  MAX_ID_CHARS: 128,
+  MAX_SERVER_ID_CHARS: 128,
+  MAX_SESSION_NAME_CHARS: 128,
+  WEBHOOK_RATE_LIMIT_PER_MIN: 60,
+  WEBHOOK_DEDUP_BUCKET_MS: 60_000,
+  WEBHOOK_TOKEN_PREFIX: 'imsms_',
+  WEBHOOK_TOKEN_DISPLAY_LEN: 12,
+  WEBHOOK_TOKEN_MIN_CHARS: 16,
+  WEBHOOK_TOKEN_MAX_CHARS: 160,
+} as const);
+
+export interface MobileAssistantSmsFilterConfig {
+  filterMode: MobileAssistantSmsFilterMode;
+  blockOtp: boolean;
+  allowSenders: string[];
+  allowKeywords: string[];
+  denySenders: string[];
+  denyKeywords: string[];
+}
+
+export interface MobileAssistantSmsFilterResult {
+  allow: boolean;
+  reason: MobileAssistantSmsFilterReason;
+}
+
+export interface MobileAssistantSmsWebhook {
+  id: string;
+  name: string;
+  tokenPrefix: string;
+  deviceLabel: string | null;
+  blockOtp: boolean;
+  filterConfig: MobileAssistantSmsFilterConfig | null;
+  enabled: boolean;
+  lastReceivedAt: number | null;
+  receiveCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MobileAssistantSmsMessage {
+  seq: number;
+  id: string;
+  source: MobileAssistantSmsSource;
+  deviceId: string | null;
+  deviceName: string | null;
+  webhookId: string | null;
+  sourceMsgId: string | null;
+  sender: string;
+  body: string;
+  receivedAt: number;
+  createdAt: number;
+}
+
+export interface MobileAssistantSmsRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  deviceId: string | null;
+  webhookId: string | null;
+  senderContains: string | null;
+  bodyContains: string | null;
+  skipOtp: boolean;
+  targetServerId: string;
+  targetSessionName: string;
+  prompt: string;
+  lastTriggeredAt: number | null;
+  lastStatus: MobileAssistantSmsRuleStatus | string | null;
+  triggerCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface NormalizedSmsIngestItem {
+  sourceMsgId: string | null;
+  sender: string;
+  body: string;
+  receivedAt: number;
+  deviceName: string | null;
+}
+
+const SOURCE_SET: ReadonlySet<string> = new Set(MOBILE_ASSISTANT_SMS_SOURCE_LIST);
+const READ_SOURCE_SET: ReadonlySet<string> = new Set(MOBILE_ASSISTANT_SMS_READ_SOURCE_LIST);
+const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const SAFE_WEBHOOK_TOKEN_RE = /^[A-Za-z0-9_-]{16,160}$/;
+const utf8Encoder = new TextEncoder();
+
+// Strip generic anti-fraud disclaimer footers so bank transaction alerts like
+// "尾号1234入账50000元。切勿向陌生人泄露短信验证码。" are never misclassified as OTPs.
+const OTP_DISCLAIMER_CLAUSE_RE = /(?:请勿|切勿|不要)(?:向(?:他人|陌生人|任何人|旁人))?(?:泄露|告知|告诉|转发|提供)[^。！!；;\n]{0,24}(?:验证码|校验码|动态码|动态密码|短信码|安全码|密码|口令)/g;
+const EN_OTP_DISCLAIMER_CLAUSE_RE = /(?:do\s+not|never)\s+share\s+(?:this|your)\s+(?:code|otp|verification\s+code|passcode|password)[^.\n]{0,40}/gi;
+
+// Strong explicit authentication / login / payment OTP phrasing.
+const STRONG_OTP_CUE_RE = /(?:验证码|校验码|动态码|动态密码|登录码|确认码|安全码|口令码|短信码|一次性密码|認証コード|確認コード|ワンタイムパスワード|セキュリティコード|인증번호|인증코드|일회용\s*비밀번호|보안코드)|\b(?:verification\s+code|verif(?:y|ication)\s+otp|one[- ]time\s+(?:password|passcode|code)|otp|security\s+code|login\s+code|sign[- ]?in\s+code|passcode|2fa(?:\s+code)?|mfa(?:\s+code)?|auth(?:entication)?\s+code|confirm(?:ation)?\s+code)\b/i;
+
+// 4-8 digit numeric code OR alphanumeric code attached to a code label (e.g. G-482910 or code: AB12CD).
+const NUMERIC_CODE_TOKEN_RE = /(?<![\dA-Za-z])\d{4,8}(?![\dA-Za-z])/;
+const LABELED_ALNUM_CODE_RE = /(?:验证码|校验码|动态码|动态密码|登录码|确认码|安全码|口令码|短信码|code|otp|passcode|認証コード|인증번호)[:：是为\s\[\(（-]{1,6}[A-Za-z0-9]{4,8}(?![\dA-Za-z])/i;
+const OTP_EXPIRY_PHRASE_RE = /(?:切勿|请勿|不要)(?:向?(?:他人|陌生人|任何人))?(?:泄露|告知|告诉|转发)|(?:分钟|秒|分間|분)(?:内|以内)?有效|有效期|expires?\s+in\s+\d+\s*(?:min|minute|sec|second)|valid\s+for\s+\d+\s*(?:min|minute|sec|second)|do\s+not\s+share|never\s+share/i;
+
+// Parcel/pickup notifications MUST pass unless they also contain a real login/auth OTP cue.
+const PARCEL_PICKUP_RE = /(?:取件码|提货码|取货码|提取码|快递柜|菜鸟驿站|菜鸟|丰巢|驿站|自提柜|代收点|parcel\s+pickup|pickup\s+code|locker\s+code)/i;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Classify login, 2FA, and payment OTP messages while allowing parcel pickup
+ * codes (`取件码` / `提货码`) and bank transaction alerts (`入账` / `转入` / `余额`).
+ */
+export function isLikelyOtpSms(sender: string, body: string): boolean {
+  const rawCombined = `${sender ?? ''}\n${body ?? ''}`;
+  if (!rawCombined.trim()) return false;
+
+  const strippedForCue = rawCombined
+    .replace(OTP_DISCLAIMER_CLAUSE_RE, ' ')
+    .replace(EN_OTP_DISCLAIMER_CLAUSE_RE, ' ');
+
+  const hasOtpCue = STRONG_OTP_CUE_RE.test(strippedForCue);
+  if (!hasOtpCue) {
+    // Parcel pickup codes and normal bank/itinerary alerts never trigger without an explicit OTP cue.
+    return false;
+  }
+
+  // Real OTP SMS containing both a parcel mention and an explicit auth OTP cue are still blocked.
+  const hasCodeToken = NUMERIC_CODE_TOKEN_RE.test(strippedForCue) || LABELED_ALNUM_CODE_RE.test(strippedForCue);
+  if (hasCodeToken) return true;
+
+  // Even without a numeric token, explicit auth-only OTP phrasing (e.g. "登录验证码，请勿告知他人")
+  // is filtered unless it is strictly a parcel pickup notice without expiry/share warnings.
+  if (OTP_EXPIRY_PHRASE_RE.test(rawCombined) && !PARCEL_PICKUP_RE.test(strippedForCue)) {
+    return true;
+  }
+  return false;
+}
+
+export function defaultMobileAssistantSmsFilterConfig(): MobileAssistantSmsFilterConfig {
+  return {
+    filterMode: MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST,
+    blockOtp: true,
+    allowSenders: [],
+    allowKeywords: [],
+    denySenders: [],
+    denyKeywords: [],
+  };
+}
+
+/**
+ * Normalize a sender phone number or display label for matching:
+ * strips whitespace/dashes/parens, lowercases text, and strips leading
+ * China country code prefixes (`+86`, `0086`, or `86` before >=5 digits).
+ */
+export function normalizeSmsSenderForMatch(sender: string): string {
+  const compact = String(sender ?? '')
+    .trim()
+    .replace(/[\s\-()（）]/g, '')
+    .toLowerCase();
+  if (!compact) return '';
+  const explicitIntl = /^(?:\+86|0086)(\d+)$/.exec(compact);
+  if (explicitIntl) return explicitIntl[1]!;
+  const bareIntl = /^86(\d{5,})$/.exec(compact);
+  if (bareIntl) return bareIntl[1]!;
+  return compact;
+}
+
+function normalizeFilterEntryList(
+  raw: unknown,
+  fieldName: string,
+): { ok: true; value: string[] } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: [] };
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: `${fieldName} must be an array of strings` };
+  }
+  if (raw.length > MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_ENTRIES) {
+    return { ok: false, error: `${fieldName} exceeds max ${MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_ENTRIES} entries` };
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      return { ok: false, error: `${fieldName} entries must be strings` };
+    }
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    if (trimmed.length > MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_ENTRY_CHARS) {
+      return { ok: false, error: `${fieldName} entry exceeds max ${MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_ENTRY_CHARS} chars` };
+    }
+    const dedupKey = trimmed.toLowerCase();
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    out.push(trimmed);
+  }
+  return { ok: true, value: out };
+}
+
+export function normalizeSmsFilterConfig(
+  raw: unknown,
+): { ok: true; value: MobileAssistantSmsFilterConfig } | { ok: false; error: string } {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, error: 'filter config must be an object' };
+  }
+  const defaults = defaultMobileAssistantSmsFilterConfig();
+  let filterMode: MobileAssistantSmsFilterMode = defaults.filterMode;
+  if (raw.filterMode !== undefined) {
+    if (
+      raw.filterMode !== MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST
+      && raw.filterMode !== MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST
+    ) {
+      return { ok: false, error: 'filterMode must be "blacklist" or "whitelist"' };
+    }
+    filterMode = raw.filterMode;
+  }
+  let blockOtp = defaults.blockOtp;
+  if (raw.blockOtp !== undefined) {
+    if (typeof raw.blockOtp !== 'boolean') {
+      return { ok: false, error: 'blockOtp must be a boolean' };
+    }
+    blockOtp = raw.blockOtp;
+  }
+  const allowSenders = normalizeFilterEntryList(raw.allowSenders, 'allowSenders');
+  if (!allowSenders.ok) return allowSenders;
+  const allowKeywords = normalizeFilterEntryList(raw.allowKeywords, 'allowKeywords');
+  if (!allowKeywords.ok) return allowKeywords;
+  const denySenders = normalizeFilterEntryList(raw.denySenders, 'denySenders');
+  if (!denySenders.ok) return denySenders;
+  const denyKeywords = normalizeFilterEntryList(raw.denyKeywords, 'denyKeywords');
+  if (!denyKeywords.ok) return denyKeywords;
+
+  return {
+    ok: true,
+    value: {
+      filterMode,
+      blockOtp,
+      allowSenders: allowSenders.value,
+      allowKeywords: allowKeywords.value,
+      denySenders: denySenders.value,
+      denyKeywords: denyKeywords.value,
+    },
+  };
+}
+
+function matchesAnySender(sender: string, patterns: readonly string[]): boolean {
+  if (patterns.length === 0) return false;
+  const normSender = normalizeSmsSenderForMatch(sender);
+  if (!normSender) return false;
+  for (const rawPattern of patterns) {
+    const normPattern = normalizeSmsSenderForMatch(rawPattern);
+    if (!normPattern) continue;
+    if (normSender === normPattern || normSender.includes(normPattern)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesAnyKeyword(body: string, keywords: readonly string[]): boolean {
+  if (keywords.length === 0) return false;
+  const lowerBody = String(body ?? '').toLowerCase();
+  if (!lowerBody) return false;
+  for (const kw of keywords) {
+    const needle = kw.trim().toLowerCase();
+    if (needle && lowerBody.includes(needle)) return true;
+  }
+  return false;
+}
+
+/**
+ * Evaluate the unified SMS filter policy with strict precedence:
+ *   1. `blockOtp` (always blocks detected login/2FA/payment OTPs first)
+ *   2. `denySenders` / `denyKeywords` (blacklist always overrides whitelist)
+ *   3. `whitelist` mode requires matching `allowSenders` OR `allowKeywords`
+ *      (empty whitelist fails closed)
+ *   4. Otherwise allow.
+ */
+export function evaluateSmsFilter(
+  config: MobileAssistantSmsFilterConfig,
+  sender: string,
+  body: string,
+): MobileAssistantSmsFilterResult {
+  if (config.blockOtp && isLikelyOtpSms(sender, body)) {
+    return { allow: false, reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.OTP };
+  }
+  if (matchesAnySender(sender, config.denySenders)) {
+    return { allow: false, reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.DENY_SENDER };
+  }
+  if (matchesAnyKeyword(body, config.denyKeywords)) {
+    return { allow: false, reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.DENY_KEYWORD };
+  }
+  if (config.filterMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST) {
+    if (config.allowSenders.length === 0 && config.allowKeywords.length === 0) {
+      return { allow: false, reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.WHITELIST_MISS };
+    }
+    if (
+      !matchesAnySender(sender, config.allowSenders)
+      && !matchesAnyKeyword(body, config.allowKeywords)
+    ) {
+      return { allow: false, reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.WHITELIST_MISS };
+    }
+  }
+  return { allow: true, reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.OK };
+}
+
+export function normalizeSmsId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MOBILE_ASSISTANT_SMS_LIMITS.MAX_ID_CHARS) return null;
+  return SAFE_ID_RE.test(trimmed) ? trimmed : null;
+}
+
+export function normalizeSmsWebhookToken(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (
+    trimmed.length < MOBILE_ASSISTANT_SMS_LIMITS.WEBHOOK_TOKEN_MIN_CHARS
+    || trimmed.length > MOBILE_ASSISTANT_SMS_LIMITS.WEBHOOK_TOKEN_MAX_CHARS
+  ) {
+    return null;
+  }
+  return SAFE_WEBHOOK_TOKEN_RE.test(trimmed) ? trimmed : null;
+}
+
+export function normalizeSmsSource(value: unknown): MobileAssistantSmsSource | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().toLowerCase();
+  return SOURCE_SET.has(trimmed) ? (trimmed as MobileAssistantSmsSource) : null;
+}
+
+export function normalizeSmsReadSource(value: unknown): MobileAssistantSmsReadSource {
+  if (typeof value !== 'string') return MOBILE_ASSISTANT_SMS_READ_SOURCE.ALL;
+  const trimmed = value.trim().toLowerCase();
+  return READ_SOURCE_SET.has(trimmed)
+    ? (trimmed as MobileAssistantSmsReadSource)
+    : MOBILE_ASSISTANT_SMS_READ_SOURCE.ALL;
+}
+
+export function normalizeSmsSender(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MOBILE_ASSISTANT_SMS_LIMITS.MAX_SENDER_CHARS) return null;
+  return trimmed;
+}
+
+export function normalizeSmsBody(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.replace(/\r\n?/g, '\n').trim();
+  if (!trimmed || trimmed.length > MOBILE_ASSISTANT_SMS_LIMITS.MAX_BODY_CHARS) return null;
+  return trimmed;
+}
+
+export function normalizeSmsTimestampMs(value: unknown, fallbackMs: number): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    // Interpret 10-digit epoch seconds from Shortcuts/automation tools automatically.
+    return value < 100_000_000_000 ? Math.trunc(value * 1_000) : Math.trunc(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return Math.trunc(fallbackMs);
+    if (/^\d+$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (Number.isFinite(num) && num >= 0) {
+        return num < 100_000_000_000 ? Math.trunc(num * 1_000) : Math.trunc(num);
+      }
+    }
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed) && parsed >= 0) return Math.trunc(parsed);
+  }
+  return Math.trunc(fallbackMs);
+}
+
+export function normalizeSmsOptionalText(value: unknown, maxLen: number): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.length <= maxLen ? trimmed : null;
+}
+
+export function normalizeSmsRequiredText(value: unknown, maxLen: number): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > maxLen) return null;
+  return trimmed;
+}
+
+export function normalizeSmsServerId(value: unknown): string | null {
+  return normalizeSmsRequiredText(value, MOBILE_ASSISTANT_SMS_LIMITS.MAX_SERVER_ID_CHARS);
+}
+
+export function normalizeSmsSessionName(value: unknown): string | null {
+  const trimmed = normalizeSmsRequiredText(value, MOBILE_ASSISTANT_SMS_LIMITS.MAX_SESSION_NAME_CHARS);
+  if (!trimmed) return null;
+  return MOBILE_ASSISTANT_SMS_SESSION_NAME_PATTERN.test(trimmed) ? trimmed : null;
+}
+
+export function normalizeSmsOptionalDeviceId(
+  raw: unknown,
+): { ok: true; value: string | null | undefined } | { ok: false } {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (raw === null) return { ok: true, value: null };
+  if (typeof raw === 'string' && raw.trim() === '') return { ok: true, value: null };
+  const deviceId = normalizeDeviceId(raw);
+  if (!deviceId) return { ok: false };
+  return { ok: true, value: deviceId };
+}
+
+export function clampSmsListLimit(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return MOBILE_ASSISTANT_SMS_LIMITS.DEFAULT_LIST_LIMIT;
+  }
+  const rounded = Math.trunc(value);
+  if (rounded < 1) return 1;
+  if (rounded > MOBILE_ASSISTANT_SMS_LIMITS.MAX_LIST_LIMIT) {
+    return MOBILE_ASSISTANT_SMS_LIMITS.MAX_LIST_LIMIT;
+  }
+  return rounded;
+}
+
+/**
+ * Build a deterministic deduplication key across push/pull and webhook retries.
+ * Server persists SHA-256(key) under `UNIQUE (user_id, dedup_hash)`.
+ */
+export function computeSmsDedupKey(input: {
+  source: MobileAssistantSmsSource;
+  deviceId?: string | null;
+  webhookId?: string | null;
+  sourceMsgId?: string | null;
+  sender: string;
+  body: string;
+  receivedAt: number;
+}): string {
+  const sourceMsgId = input.sourceMsgId?.trim() || '';
+  const deviceId = input.deviceId?.trim() || '';
+  if (sourceMsgId) {
+    // Collapse android_push and android_pull of the same device SMS into one row.
+    if (deviceId) {
+      return `dev:${deviceId}:${sourceMsgId}`;
+    }
+    return `src:${input.source}:${sourceMsgId}`;
+  }
+  const webhookId = input.webhookId?.trim() || '';
+  const senderNorm = input.sender.trim().replace(/\s+/g, ' ').toLowerCase();
+  const bodyNorm = input.body.replace(/\r\n?/g, '\n').trim().replace(/[ \t]+/g, ' ');
+  const bucket = Math.floor(Math.max(0, input.receivedAt) / MOBILE_ASSISTANT_SMS_LIMITS.WEBHOOK_DEDUP_BUCKET_MS);
+  const scope = webhookId ? `wh:${webhookId}` : deviceId ? `dev:${deviceId}` : `src:${input.source}`;
+  return `${scope}:${bucket}:${senderNorm}\0${bodyNorm}`;
+}
+
+/**
+ * Accept flat JSON from Apple Shortcuts (`Get Contents of URL`) or generic
+ * webhooks using camelCase, snake_case, or common alias field names.
+ */
+export function normalizeSmsWebhookPayload(
+  raw: unknown,
+  fallbackNowMs = Date.now(),
+): { ok: true; item: NormalizedSmsIngestItem } | { ok: false; error: string } {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, error: 'payload must be a JSON object' };
+  }
+  const rawSender = raw.sender ?? raw.from;
+  const rawBody = raw.body ?? raw.text ?? raw.content ?? raw.message;
+  const rawTs = raw.receivedAt ?? raw.received_at ?? raw.receivedAtMs ?? raw.received_at_ms ?? raw.timestamp;
+  const rawDeviceName = raw.deviceName ?? raw.device_name;
+  const rawSourceMsgId = raw.sourceMsgId ?? raw.source_msg_id ?? raw.messageId ?? raw.message_id;
+
+  const sender = normalizeSmsSender(rawSender);
+  if (!sender) {
+    return { ok: false, error: 'valid sender is required' };
+  }
+  const body = normalizeSmsBody(rawBody);
+  if (!body) {
+    return { ok: false, error: 'valid body is required' };
+  }
+  let deviceName: string | null = null;
+  if (rawDeviceName !== undefined && rawDeviceName !== null) {
+    if (typeof rawDeviceName !== 'string') {
+      return { ok: false, error: 'invalid deviceName' };
+    }
+    const trimmed = rawDeviceName.trim();
+    if (trimmed.length > MOBILE_ASSISTANT_SMS_LIMITS.MAX_DEVICE_LABEL_CHARS) {
+      return { ok: false, error: 'deviceName too long' };
+    }
+    deviceName = trimmed || null;
+  }
+  let sourceMsgId: string | null = null;
+  if (rawSourceMsgId !== undefined && rawSourceMsgId !== null) {
+    if (typeof rawSourceMsgId !== 'string') {
+      return { ok: false, error: 'invalid sourceMsgId' };
+    }
+    const trimmed = rawSourceMsgId.trim();
+    if (trimmed.length > MOBILE_ASSISTANT_SMS_LIMITS.MAX_SOURCE_MSG_ID_CHARS) {
+      return { ok: false, error: 'sourceMsgId too long' };
+    }
+    sourceMsgId = trimmed || null;
+  }
+  const receivedAt = normalizeSmsTimestampMs(rawTs, fallbackNowMs);
+  return {
+    ok: true,
+    item: {
+      sourceMsgId,
+      sender,
+      body,
+      receivedAt,
+      deviceName,
+    },
+  };
+}
+
+export function normalizeSmsBatchItem(
+  raw: unknown,
+  fallbackNowMs = Date.now(),
+): { ok: true; item: NormalizedSmsIngestItem } | { ok: false; error: string } {
+  return normalizeSmsWebhookPayload(raw, fallbackNowMs);
+}
+
+/**
+ * Split a rule filter field by English/Chinese commas or newlines into
+ * trimmed non-empty match tokens (OR semantics within a single field).
+ */
+export function splitSmsRulePatterns(raw: string | null | undefined): string[] {
+  if (typeof raw !== 'string') return [];
+  return raw
+    .split(/[,，\r\n]+/)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+export function matchesSmsRuleFilter(
+  rule: Pick<MobileAssistantSmsRule, 'deviceId' | 'webhookId' | 'senderContains' | 'bodyContains' | 'skipOtp'>,
+  msg: Pick<MobileAssistantSmsMessage, 'deviceId' | 'webhookId' | 'sender' | 'body'>,
+): boolean {
+  if (rule.deviceId && rule.deviceId !== msg.deviceId) return false;
+  if (rule.webhookId && rule.webhookId !== msg.webhookId) return false;
+  const senderPatterns = splitSmsRulePatterns(rule.senderContains);
+  if (senderPatterns.length > 0 && !matchesAnySender(msg.sender, senderPatterns)) {
+    return false;
+  }
+  const bodyPatterns = splitSmsRulePatterns(rule.bodyContains);
+  if (bodyPatterns.length > 0 && !matchesAnyKeyword(msg.body, bodyPatterns)) {
+    return false;
+  }
+  if (rule.skipOtp && isLikelyOtpSms(msg.sender, msg.body)) return false;
+  return true;
+}
+
+export interface SmsRuleTriggerMessageInput {
+  ruleName: string;
+  source: MobileAssistantSmsSource;
+  deviceName: string | null;
+  sender: string;
+  body: string;
+  receivedAt: number;
+  prompt: string;
+}
+
+export function formatSmsRuleTriggerMessage(input: SmsRuleTriggerMessageInput): string {
+  const iso = new Date(input.receivedAt).toISOString();
+  const lines = [
+    `[SMS Rule Trigger: ${input.ruleName}]`,
+    `Source: ${input.source}`,
+    ...(input.deviceName ? [`Device: ${input.deviceName}`] : []),
+    `From: ${input.sender}`,
+    `Time: ${iso}`,
+    `Message: ${input.body}`,
+    '',
+    input.prompt,
+  ];
+  return lines.join('\n');
+}
+
+function smsUtf8ByteLength(value: string): number {
+  return utf8Encoder.encode(value).byteLength;
+}
+
+/**
+ * Build a daemon `session.send` JSON wire payload for an SMS rule trigger
+ * while staying within the PostgreSQL cluster NOTIFY envelope byte budget.
+ */
+export function buildBoundedSmsRuleDaemonPayload(input: {
+  serverId: string;
+  sessionName: string;
+  commandId: string;
+  message: SmsRuleTriggerMessageInput;
+  maxEnvelopeBytes?: number;
+}): { payload: string; text: string; envelopeBytes: number } {
+  const maxBytes = input.maxEnvelopeBytes ?? MOBILE_ASSISTANT_SMS_CLUSTER_MAX_ENVELOPE_BYTES;
+  const encodeEnvelope = (msg: SmsRuleTriggerMessageInput) => {
+    const text = formatSmsRuleTriggerMessage(msg);
+    const payload = JSON.stringify({
+      type: MOBILE_ASSISTANT_SMS_DAEMON_SEND_TYPE,
+      session: input.sessionName,
+      sessionName: input.sessionName,
+      text,
+      commandId: input.commandId,
+      [MOBILE_ASSISTANT_SMS_SKIP_INLINE_ROUTING_FIELD]: true,
+      externalEventSource: MOBILE_ASSISTANT_SMS_TRIGGER_SOURCE,
+    });
+    const envelopeJson = JSON.stringify({
+      originPodId: 'x'.repeat(64),
+      serverId: input.serverId,
+      requestId: '0'.repeat(36),
+      payload,
+    });
+    return { payload, text, envelopeBytes: smsUtf8ByteLength(envelopeJson) };
+  };
+
+  const full = encodeEnvelope(input.message);
+  if (full.envelopeBytes <= maxBytes) return full;
+
+  // First truncate SMS body while preserving rule prompt, then truncate prompt if still oversized.
+  let lo = 0;
+  let hi = input.message.body.length;
+  let bestBody: typeof full | null = null;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidate = encodeEnvelope({
+      ...input.message,
+      body: input.message.body.slice(0, mid),
+    });
+    if (candidate.envelopeBytes <= maxBytes) {
+      bestBody = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (bestBody) return bestBody;
+
+  lo = 0;
+  hi = input.message.prompt.length;
+  let bestPrompt: typeof full | null = null;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidate = encodeEnvelope({
+      ...input.message,
+      body: '',
+      prompt: input.message.prompt.slice(0, mid),
+    });
+    if (candidate.envelopeBytes <= maxBytes) {
+      bestPrompt = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return bestPrompt ?? encodeEnvelope({ ...input.message, body: '', prompt: '' });
+}

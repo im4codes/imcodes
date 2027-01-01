@@ -15,6 +15,11 @@ import {
   type MobileAssistantCommand,
   type MobileAssistantMcpToolName,
 } from '../../shared/mobile-assistant.js';
+import {
+  MOBILE_ASSISTANT_SMS_API_PATH,
+  MOBILE_ASSISTANT_SMS_LIMITS,
+  MOBILE_ASSISTANT_SMS_READ_SOURCE_LIST,
+} from '../../shared/mobile-assistant-sms.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
@@ -75,6 +80,7 @@ const descriptions: Readonly<Record<MobileAssistantMcpToolName, string>> = {
   [MOBILE_ASSISTANT_MCP_TOOLS.LOCATION_GET]: 'Get phone location (cached on timeout).',
   [MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]: 'User loud alarm/timer (not AI cron).',
   [MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]: 'User calendar/reminders (not AI cron).',
+  [MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ]: 'Read non-OTP SMS inbox.',
 };
 
 const commonFields = {
@@ -120,6 +126,17 @@ const schemas: Record<MobileAssistantMcpToolName, z.ZodTypeAny> = {
     completed: z.boolean().optional(),
     includeCompleted: z.boolean().optional(),
     limit: z.number().int().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_LIST_LIMIT).optional(),
+  }),
+  [MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ]: z.strictObject({
+    ...commonFields,
+    source: z.enum(MOBILE_ASSISTANT_SMS_READ_SOURCE_LIST as readonly ['all', 'cloud', 'device']).optional(),
+    sender: z.string().min(1).max(MOBILE_ASSISTANT_SMS_LIMITS.MAX_SENDER_CHARS).optional(),
+    query: z.string().min(1).max(MOBILE_ASSISTANT_SMS_LIMITS.MAX_QUERY_CHARS).optional(),
+    sinceMs: z.number().int().nonnegative().optional(),
+    untilMs: z.number().int().nonnegative().optional(),
+    afterSeq: z.number().int().nonnegative().optional(),
+    limit: z.number().int().min(1).max(MOBILE_ASSISTANT_SMS_LIMITS.MAX_LIST_LIMIT).optional(),
+    syncLive: z.boolean().optional(),
   }),
 };
 
@@ -411,6 +428,27 @@ export function createMobileAssistantMcpToolHandlers(
         default:
           return { status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED, message: 'invalid calendar action' };
       }
+    },
+
+    [MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ]: async (input) => {
+      const args = asRecord(input);
+      const params = new URLSearchParams();
+      if (typeof args.source === 'string') params.set('source', args.source);
+      if (typeof args.deviceId === 'string') params.set('deviceId', args.deviceId);
+      if (typeof args.sender === 'string') params.set('sender', args.sender);
+      if (typeof args.query === 'string') params.set('query', args.query);
+      if (typeof args.sinceMs === 'number') params.set('sinceMs', String(Math.trunc(args.sinceMs)));
+      if (typeof args.untilMs === 'number') params.set('untilMs', String(Math.trunc(args.untilMs)));
+      if (typeof args.afterSeq === 'number') params.set('afterSeq', String(Math.trunc(args.afterSeq)));
+      if (typeof args.limit === 'number') params.set('limit', String(Math.trunc(args.limit)));
+      if (typeof args.syncLive === 'boolean') params.set('syncLive', args.syncLive ? '1' : '0');
+      if (typeof args.timeoutMs === 'number') params.set('timeoutMs', String(Math.trunc(args.timeoutMs)));
+      const qs = params.toString();
+      const path = qs ? `${MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES}?${qs}` : MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES;
+      const timeoutMs = typeof args.timeoutMs === 'number'
+        ? args.timeoutMs + 5_000
+        : MOBILE_ASSISTANT_LIMITS.DEFAULT_TIMEOUT_MS + 5_000;
+      return mobileAssistantHttpRequest('GET', path, undefined, options, timeoutMs);
     },
   };
 

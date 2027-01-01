@@ -28,6 +28,10 @@ import {
   type NativePersonalAssistantStatus,
 } from '../mobile-assistant-bridge.js';
 
+const SETTINGS_CAPABILITY_LIST: readonly MobileAssistantCapability[] = MOBILE_ASSISTANT_CAPABILITY_LIST.filter(
+  (cap) => cap !== MOBILE_ASSISTANT_CAPABILITY.SMS,
+);
+
 function isPermissionReady(cap: MobileAssistantCapability, perm?: string): boolean {
   const normalized = normalizeMobileAssistantPermissionKey(perm);
   if (!normalized) return false;
@@ -200,12 +204,12 @@ export function MobileAssistantSettingsCard() {
       if (checked) {
         seqRef.current += 1;
         setStatus((prev) => mergeAuthorizedStatusLocation(prev, checked));
-        const readyCount = MOBILE_ASSISTANT_CAPABILITY_LIST.filter(
+        const readyCount = SETTINGS_CAPABILITY_LIST.filter(
           (cap) => isPermissionReady(cap, checked.permissions?.[cap]?.permission),
         ).length;
         setSelfCheckMsg(t('mobile_assistant.self_check_result', {
           ready: readyCount,
-          total: MOBILE_ASSISTANT_CAPABILITY_LIST.length,
+          total: SETTINGS_CAPABILITY_LIST.length,
         }));
       }
     } finally {
@@ -347,7 +351,7 @@ export function MobileAssistantSettingsCard() {
       )}
 
       <div class="ma-cap-list">
-        {MOBILE_ASSISTANT_CAPABILITY_LIST.map((cap) => {
+        {SETTINGS_CAPABILITY_LIST.map((cap) => {
           const info = status?.permissions?.[cap];
           const enabled = Boolean(info?.enabled);
           const perm = normalizeMobileAssistantPermissionKey(info?.permission ?? 'denied');

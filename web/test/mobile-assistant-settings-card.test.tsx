@@ -191,7 +191,7 @@ describe('MobileAssistantSettingsCard', () => {
     const { getByTestId } = render(<MobileAssistantSettingsCard />);
     await waitFor(() => expect(getByTestId('mobile-assistant-settings-card')).toBeTruthy());
 
-    for (const cap of MOBILE_ASSISTANT_CAPABILITY_LIST) {
+    for (const cap of MOBILE_ASSISTANT_CAPABILITY_LIST.filter((c) => c !== 'sms')) {
       const toggle = getByTestId(`mobile-assistant-toggle-${cap}`) as HTMLInputElement;
       expect(toggle.checked).toBe(false);
     }

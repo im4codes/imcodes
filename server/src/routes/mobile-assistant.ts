@@ -1,14 +1,11 @@
-import crypto from 'node:crypto';
 import { Hono, type Context } from 'hono';
 import {
   MOBILE_ASSISTANT_COMMAND,
-  MOBILE_ASSISTANT_COMMAND_CAPABILITY,
   MOBILE_ASSISTANT_COMMAND_STATUS,
   MOBILE_ASSISTANT_ERROR,
   MOBILE_ASSISTANT_LIMITS,
   MOBILE_ASSISTANT_SUBPATH,
   clampMobileAssistantListLimit,
-  clampMobileAssistantTimeoutMs,
   emptyMobileAssistantCapabilities,
   exceedsJsonByteLimit,
   isMobileAssistantCommand,
@@ -33,11 +30,11 @@ import { requireAuth } from '../security/authorization.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import {
   publishMobileAssistantCommandResult,
-  publishMobileAssistantWake,
-  registerMobileAssistantWaiter,
 } from '../services/mobile-assistant-hub.js';
+import { invokeMobileAssistantDeviceCommand } from '../services/mobile-assistant-invoke.js';
 import { evaluateMobileAssistantGeofences } from '../services/mobile-assistant-geofences.js';
 import { mobileAssistantGeofenceRoutes } from './mobile-assistant-geofences.js';
+import { mobileAssistantSmsRoutes } from './mobile-assistant-sms.js';
 import logger from '../util/logger.js';
 import { dispatchMobileAssistantWakePush, isValidApnsDeviceToken } from './push.js';
 
@@ -47,6 +44,7 @@ export const mobileAssistantRoutes = new Hono<{
 }>();
 
 mobileAssistantRoutes.route('/', mobileAssistantGeofenceRoutes);
+mobileAssistantRoutes.route('/', mobileAssistantSmsRoutes);
 
 interface DeviceRow {
   user_id: string;
@@ -112,15 +110,6 @@ function parseObjectJson(raw: string | null | undefined): Record<string, unknown
       : {};
   } catch {
     return {};
-  }
-}
-
-function parseAnyJson(raw: string | null | undefined): unknown {
-  if (raw === null || raw === undefined) return undefined;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return undefined;
   }
 }
 
@@ -444,7 +433,6 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.INVOKE, requireAuth(), async
     return c.json({ ok: false, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'invalid command' }, 400);
   }
   const command = body.command;
-  const requiredCapability = MOBILE_ASSISTANT_COMMAND_CAPABILITY[command];
 
   const payloadCheck = validateMobileAssistantCommandPayload(command, body.payload);
   if (!payloadCheck.ok) {
@@ -462,193 +450,19 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.INVOKE, requireAuth(), async
     }
   }
 
-  const timeoutMs = clampMobileAssistantTimeoutMs(body.timeoutMs);
-  const allowCached = body.allowCached !== false;
-
-  const devices = await c.env.DB.query<DeviceRow>(
-    requestedDeviceId
-      ? `SELECT user_id, device_id, platform, device_name, os_version, capabilities_json,
-                push_token, push_bundle_id, cached_location_json, cached_location_at,
-                last_seen_at, created_at, updated_at
-           FROM mobile_assistant_devices
-          WHERE user_id = $1 AND device_id = $2`
-      : `SELECT user_id, device_id, platform, device_name, os_version, capabilities_json,
-                push_token, push_bundle_id, cached_location_json, cached_location_at,
-                last_seen_at, created_at, updated_at
-           FROM mobile_assistant_devices
-          WHERE user_id = $1
-          ORDER BY last_seen_at DESC`,
-    requestedDeviceId ? [auth.actorUserId, requestedDeviceId] : [auth.actorUserId],
-  );
-
-  if (devices.length === 0) {
-    return c.json({
-      ok: false,
-      errorCode: MOBILE_ASSISTANT_ERROR.NO_DEVICE_REGISTERED,
-      error: 'No personal mobile device registered for this user',
-    }, 404);
-  }
-
-  const targetDevice = devices.find((row) => parseCapabilitiesJson(row.capabilities_json)[requiredCapability] === true);
-  if (!targetDevice) {
-    return c.json({
-      ok: false,
-      errorCode: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED,
-      error: `Capability "${requiredCapability}" is disabled on the target mobile device`,
-    }, 403);
-  }
-
-  const commandId = `macmd_${crypto.randomUUID()}`;
-  const now = Date.now();
-  const expiresAt = now + timeoutMs;
-
-  await c.env.DB.execute(
-    `INSERT INTO mobile_assistant_commands (
-       id, user_id, device_id, command, payload_json, status, created_at, expires_at
-     )
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-    [
-      commandId,
-      auth.actorUserId,
-      targetDevice.device_id,
-      command,
-      JSON.stringify(payloadCheck.payload),
-      MOBILE_ASSISTANT_COMMAND_STATUS.PENDING,
-      now,
-      expiresAt,
-    ],
-  );
-
-  // Register waiter BEFORE waking the device so a fast foreground reply never races ahead.
-  const waiter = registerMobileAssistantWaiter({
-    commandId,
+  const outcome = await invokeMobileAssistantDeviceCommand({
+    db: c.env.DB,
+    env: c.env,
     userId: auth.actorUserId,
-    timeoutMs,
-  });
-
-  // Wake path 1: live mobile WebSockets on this pod and peer pods via pubsub.
-  void publishMobileAssistantWake({
-    userId: auth.actorUserId,
-    commandId,
-    deviceId: targetDevice.device_id,
     command,
-    expiresAt,
-  }).catch((err) => {
-    logger.debug({ err, commandId, userId: auth.actorUserId }, 'Mobile assistant wake broadcast error');
+    payload: payloadCheck.payload,
+    deviceId: requestedDeviceId,
+    timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
+    allowCached: body.allowCached !== false,
+    dispatchWakePush: dispatchMobileAssistantWakePush,
   });
 
-  // Wake path 2: silent background push / SSE wake (best-effort, never blocks or fails invoke).
-  void dispatchMobileAssistantWakePush(
-    {
-      userId: auth.actorUserId,
-      deviceId: targetDevice.device_id,
-      platform: normalizePlatform(targetDevice.platform) ?? 'other',
-      commandId,
-      command,
-      pushToken: targetDevice.push_token,
-      pushBundleId: targetDevice.push_bundle_id,
-      expiresAt,
-    },
-    c.env,
-  ).catch((err) => {
-    logger.debug({ err, commandId, userId: auth.actorUserId }, 'Mobile assistant wake push error');
-  });
-
-  const outcome = await waiter.promise;
-
-  if (outcome) {
-    // When a cross-pod pubsub message omits oversized result data, fetch the settled row from DB.
-    if (outcome.ok && outcome.data === undefined) {
-      const settled = await c.env.DB.queryOne<CommandRow>(
-        `SELECT id, user_id, device_id, command, payload_json, status, result_json,
-                error_code, error_message, created_at, expires_at, completed_at
-           FROM mobile_assistant_commands
-          WHERE id = $1 AND user_id = $2`,
-        [commandId, auth.actorUserId],
-      );
-      if (settled) {
-        return c.json({
-          ok: settled.status === MOBILE_ASSISTANT_COMMAND_STATUS.COMPLETED,
-          commandId,
-          deviceId: targetDevice.device_id,
-          deviceName: targetDevice.device_name,
-          data: parseAnyJson(settled.result_json),
-          ...(settled.error_code ? { errorCode: settled.error_code } : {}),
-          ...(settled.error_message ? { error: settled.error_message } : {}),
-        });
-      }
-    }
-    return c.json({
-      ok: outcome.ok,
-      commandId,
-      deviceId: targetDevice.device_id,
-      deviceName: targetDevice.device_name,
-      ...(outcome.data !== undefined ? { data: outcome.data } : {}),
-      ...(outcome.errorCode ? { errorCode: outcome.errorCode } : {}),
-      ...(outcome.errorMessage ? { error: outcome.errorMessage } : {}),
-    });
-  }
-
-  // Timeout: atomically mark expired ONLY if still pending so we never overwrite a racing reply.
-  const expiredRow = await c.env.DB.queryOne<{ id: string }>(
-    `UPDATE mobile_assistant_commands
-        SET status = $3, completed_at = $4
-      WHERE id = $1 AND user_id = $2 AND status = $5
-      RETURNING id`,
-    [
-      commandId,
-      auth.actorUserId,
-      MOBILE_ASSISTANT_COMMAND_STATUS.EXPIRED,
-      Date.now(),
-      MOBILE_ASSISTANT_COMMAND_STATUS.PENDING,
-    ],
-  );
-  if (!expiredRow) {
-    const settled = await c.env.DB.queryOne<CommandRow>(
-      `SELECT id, user_id, device_id, command, payload_json, status, result_json,
-              error_code, error_message, created_at, expires_at, completed_at
-         FROM mobile_assistant_commands
-        WHERE id = $1 AND user_id = $2`,
-      [commandId, auth.actorUserId],
-    );
-    if (settled && (settled.status === MOBILE_ASSISTANT_COMMAND_STATUS.COMPLETED || settled.status === MOBILE_ASSISTANT_COMMAND_STATUS.FAILED)) {
-      return c.json({
-        ok: settled.status === MOBILE_ASSISTANT_COMMAND_STATUS.COMPLETED,
-        commandId,
-        deviceId: targetDevice.device_id,
-        deviceName: targetDevice.device_name,
-        ...(settled.result_json !== null ? { data: parseAnyJson(settled.result_json) } : {}),
-        ...(settled.error_code ? { errorCode: settled.error_code } : {}),
-        ...(settled.error_message ? { error: settled.error_message } : {}),
-      });
-    }
-  }
-
-  // Cached location fallback when requested for location.get_current.
-  if (command === MOBILE_ASSISTANT_COMMAND.LOCATION_GET_CURRENT && allowCached) {
-    const cachedAt = toNumberOrNull(targetDevice.cached_location_at);
-    const cachedLocation = parseCachedLocationJson(targetDevice.cached_location_json, cachedAt);
-    if (cachedLocation) {
-      return c.json({
-        ok: true,
-        stale: true,
-        commandId,
-        deviceId: targetDevice.device_id,
-        deviceName: targetDevice.device_name,
-        data: cachedLocation,
-        cachedAt: cachedAt ?? cachedLocation.timestampMs,
-      });
-    }
-  }
-
-  return c.json({
-    ok: false,
-    commandId,
-    deviceId: targetDevice.device_id,
-    deviceName: targetDevice.device_name,
-    errorCode: MOBILE_ASSISTANT_ERROR.DEVICE_TIMEOUT,
-    error: 'Mobile device did not respond before timeout',
-  });
+  return c.json(outcome.body, outcome.httpStatus);
 });
 
 mobileAssistantRoutes.get(MOBILE_ASSISTANT_SUBPATH.COMMANDS_PENDING, requireAuth(), async (c) => {
