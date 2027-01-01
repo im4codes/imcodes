@@ -226,6 +226,74 @@ describe('AtPicker, QuickCollabAgentsModal, and capsule council isolation', () =
     expect(second.queryByTestId('at-picker-council-section')).toBeNull();
   });
 
+  it('hides raw session keys, sub IDs, and fallback server IDs in council tooltips, missing quick chips, and delegate rows', () => {
+    const missingQuickAgent: QuickCollabAgentDto = {
+      ...extAgent,
+      id: 'qa_missing_sub',
+      targetServerId: 'srv_dead_id',
+      serverName: 'srv_dead_id',
+      targetSessionKey: 'deck_sub_xyz999',
+      targetKind: QUICK_COLLAB_TARGET_KINDS.SUB,
+      customAlias: null,
+      defaultName: 'srv_dead_id:deck_sub_xyz999:xyz999',
+      effectiveAlias: 'srv_dead_id:deck_sub_xyz999:xyz999',
+      sessionLabel: null,
+      projectName: null,
+      subLabel: null,
+      missing: true,
+    };
+    const { getByTestId } = render(
+      <AtPicker
+        visible
+        query=""
+        sessions={[{ name: 'deck_sub_unlabeled123', parentSession: 'deck_app_brain', label: '', project: 'codedeck', agentType: 'codex-sdk', state: 'idle' } as any]}
+        rootSession="deck_app_brain"
+        wsClient={{ onMessage: () => () => {} }}
+        quickCollabAgents={[missingQuickAgent]}
+        councilMembers={councilMembers}
+        onSelectFile={vi.fn()}
+        onSelectAgent={vi.fn()}
+        onSelectDelegateAgent={vi.fn()}
+        onSelectQuickCollabAll={vi.fn()}
+        onSelectQuickCollabAgent={vi.fn()}
+        onSelectCouncilAll={vi.fn()}
+        onSelectCouncilMember={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const councilRow = getByTestId('at-picker-council-member-slot_1');
+    expect(councilRow.getAttribute('title')).toBe('@风控架构参谋');
+    expect(councilRow.getAttribute('title')).not.toContain('deck_sub_adv1');
+
+    const missingChip = getByTestId('at-picker-quick-agent-qa_missing_sub');
+    expect(missingChip.textContent).toContain('@quick_collab_approval.kind_sub');
+    expect(missingChip.textContent).not.toContain('srv_dead_id');
+    expect(missingChip.textContent).not.toContain('deck_sub_xyz999');
+    expect(missingChip.textContent).not.toContain('xyz999');
+    expect(missingChip.getAttribute('title')).toBe('@quick_collab_approval.kind_sub');
+  });
+
+  it('uses localized sub fallback instead of raw sub session suffix in AtPicker delegate rows', () => {
+    const { container, getByText } = render(
+      <AtPicker
+        visible
+        query=""
+        sessions={[{ name: 'deck_sub_unlabeled123', parentSession: 'deck_app_brain', label: '', project: 'codedeck', agentType: 'codex-sdk', state: 'idle' } as any]}
+        rootSession="deck_app_brain"
+        wsClient={{ onMessage: () => () => {} }}
+        onSelectFile={vi.fn()}
+        onSelectAgent={vi.fn()}
+        onSelectDelegateAgent={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.click(getByText('delegation.picker.agents'));
+    expect(container.textContent).toContain('quick_collab_approval.kind_sub');
+    expect(container.textContent).not.toContain('unlabeled123');
+    expect(container.textContent).not.toContain('deck_sub_unlabeled123');
+  });
+
   it('excludes Advisory Council sub-sessions from QuickCollabAgentsModal pinned list and candidates', async () => {
     const { queryByTestId, findByTestId } = render(
       <QuickCollabAgentsModal

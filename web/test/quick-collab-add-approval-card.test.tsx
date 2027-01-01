@@ -227,6 +227,51 @@ describe('QuickCollabAddApprovalCard', () => {
     });
   });
 
+  it('omits the server row when targetServerName is null or equals targetServerId and hides raw sub keys', () => {
+    const first = render(
+      <QuickCollabAddApprovalCard
+        eventId="qcaa:null_srv"
+        initialApproval={makeApproval({
+          id: 'qcaa_null_srv',
+          targetServerId: 'srv_opaque_9',
+          targetServerName: null,
+          targetSessionKey: 'deck_sub_raw999',
+          targetKind: QUICK_COLLAB_TARGET_KINDS.SUB,
+          targetLabel: '',
+          targetProjectName: 'u8463_u4e8b_u957f_u529e_u516c_u5ba4',
+          customAlias: null,
+        })}
+        serverId="srv_host_1"
+      />,
+    );
+    expect(first.queryByText('srv_opaque_9')).toBeNull();
+    expect(first.queryByText('quick_collab_approval.field_server')).toBeNull();
+    expect(first.queryByText('deck_sub_raw999')).toBeNull();
+    expect(first.getByText('董事长办公室')).toBeTruthy();
+    expect(first.getAllByText('quick_collab_approval.kind_sub').length).toBeGreaterThanOrEqual(1);
+    cleanup();
+
+    const second = render(
+      <QuickCollabAddApprovalCard
+        eventId="qcaa:same_srv"
+        initialApproval={makeApproval({
+          id: 'qcaa_same_srv',
+          targetServerId: 'srv_opaque_9',
+          targetServerName: 'srv_opaque_9',
+          targetSessionKey: 'deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain',
+          targetKind: QUICK_COLLAB_TARGET_KINDS.MAIN,
+          targetLabel: 'srv_opaque_9:deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain',
+          targetProjectName: null,
+          customAlias: null,
+        })}
+        serverId="srv_host_1"
+      />,
+    );
+    expect(second.queryByText('srv_opaque_9')).toBeNull();
+    expect(second.queryByText('quick_collab_approval.field_server')).toBeNull();
+    expect(second.getByText('董事长办公室')).toBeTruthy();
+  });
+
   it('derives external relay origin and companion account from ws when props are omitted', async () => {
     let listener: ((msg: unknown) => void) | null = null;
     const ws = {

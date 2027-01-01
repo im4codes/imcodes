@@ -14,6 +14,7 @@ import {
 import {
   decodeSanitizedProjectSlug,
   extractRawMainSessionProjectSlug,
+  extractRawSubSessionId,
   formatReadableSessionDisplayName,
   isRawSessionNameToken,
 } from '@shared/sanitize-project-name.js';
@@ -314,32 +315,59 @@ export function formatAgentDefaultDisplayName(a: QuickCollabAgentDto): string {
   });
 }
 
-export function formatAgentDisplayAlias(a: QuickCollabAgentDto): string {
-  if (a.customAlias?.trim()) return a.effectiveAlias;
-  if (a.isSubordinateOrgUnit && a.orgUnitName?.trim() && a.effectiveAlias?.trim()) {
+export function formatAgentServerDisplay(
+  serverName: string | null | undefined,
+  serverId: string | null | undefined,
+): string {
+  const cleanName = serverName?.trim() ?? '';
+  const cleanId = serverId?.trim() ?? '';
+  if (!cleanName || (cleanId && cleanName === cleanId)) return '';
+  return cleanName;
+}
+
+export function formatAgentDisplayAlias(a: QuickCollabAgentDto, subFallbackLabel?: string): string {
+  if (a.customAlias?.trim() && !isRawSessionNameToken(a.effectiveAlias)) return a.effectiveAlias;
+  if (a.isSubordinateOrgUnit && a.orgUnitName?.trim() && a.effectiveAlias?.trim() && !isRawSessionNameToken(a.effectiveAlias)) {
     return a.effectiveAlias;
   }
-  return formatDisplayDefaultName({
+  const formatted = formatDisplayDefaultName({
     defaultName: a.effectiveAlias || a.defaultName,
-    serverName: a.serverName,
+    serverName: formatAgentServerDisplay(a.serverName, a.targetServerId) || null,
     serverId: a.targetServerId,
     sessionKey: a.targetSessionKey,
     parentSession: a.parentSession,
     sessionLabel: a.sessionLabel,
+    subLabel: a.subLabel,
     projectName: a.projectName,
+    subFallbackLabel,
   });
+  return formatReadableSessionDisplayName({
+    sessionName: a.targetSessionKey,
+    label: formatted,
+    projectName: a.projectName,
+    serverId: a.targetServerId,
+    subFallbackLabel,
+  }) || subFallbackLabel?.trim() || formatted;
 }
 
 export function formatAgentSubtitle(a: QuickCollabAgentDto, subFallbackLabel?: string): string {
+  const serverDisplay = formatAgentServerDisplay(a.serverName, a.targetServerId);
   if (a.targetKind === QUICK_COLLAB_TARGET_KINDS.SUB) {
     const parentDisplay = formatMainDisplayLabel(a.parentSession, a.sessionLabel, a.projectName);
-    const subDisplay = a.subLabel?.trim() || subFallbackLabel?.trim() || '';
-    return [a.serverName, parentDisplay, subDisplay]
+    const rawSubLabel = a.subLabel?.trim() ?? '';
+    const subId = extractRawSubSessionId(a.targetSessionKey);
+    const safeSubLabel = rawSubLabel && !isRawSessionNameToken(rawSubLabel) && (!subId || rawSubLabel !== subId)
+      ? rawSubLabel
+      : '';
+    const subDisplay = safeSubLabel || subFallbackLabel?.trim() || '';
+    return [serverDisplay, parentDisplay, subDisplay]
       .filter((part): part is string => Boolean(part))
       .join(' · ');
   }
   const mainDisplay = formatMainDisplayLabel(a.targetSessionKey, a.sessionLabel, a.projectName);
-  return `${a.serverName} · ${mainDisplay}`;
+  return [serverDisplay, mainDisplay]
+    .filter((part): part is string => Boolean(part))
+    .join(' · ');
 }
 
 export function candidateMatches(c: QuickCollabCandidateSession, needle: string): boolean {

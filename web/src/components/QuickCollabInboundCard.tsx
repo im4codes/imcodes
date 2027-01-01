@@ -2,7 +2,7 @@ import { useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import {
-  resolveQuickCollabMainSessionDisplayName,
+  formatQuickCollabSessionDisplayName,
   type ParsedQuickCollabInboundMessage,
 } from '@shared/quick-collab-agents.js';
 import type { ChatLocalImagePreviewLoader } from './ChatLocalImagePreview.js';
@@ -60,20 +60,24 @@ export function QuickCollabInboundCard({
     requireOnline: true,
   };
   const subFallbackLabel = t('quick_collab_approval.kind_sub');
-  const visibleFromAlias = resolveQuickCollabMainSessionDisplayName(
+  const visibleFromAlias = formatQuickCollabSessionDisplayName(
     message.fromSessionKey,
     message.fromSessionAlias,
     null,
     subFallbackLabel,
+    message.fromServerId,
   );
-  const visibleToAlias = resolveQuickCollabMainSessionDisplayName(
+  const visibleToAlias = formatQuickCollabSessionDisplayName(
     message.toAlias,
     message.toAlias,
     null,
     subFallbackLabel,
   );
+  const visibleFromServerName = message.fromServerName?.trim() && message.fromServerName.trim() !== message.fromServerId
+    ? message.fromServerName.trim()
+    : '';
   const jumpDisplayLabel = [
-    message.fromServerName,
+    visibleFromServerName,
     visibleFromAlias,
   ].filter((part): part is string => typeof part === 'string' && part.length > 0).join(' · ');
   const canJump = Boolean(onCollabJump && message.fromServerId && message.fromSessionKey);

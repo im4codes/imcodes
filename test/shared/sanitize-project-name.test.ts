@@ -71,6 +71,13 @@ describe('decodeSanitizedProjectSlug', () => {
   });
 });
 
+import {
+  buildQuickCollabGroupRosterPreamble,
+  buildQuickCollabInboundText,
+  formatQuickCollabSessionDisplayName,
+  resolveQuickCollabMainSessionDisplayName,
+} from '../../shared/quick-collab-agents.js';
+
 describe('formatReadableSessionDisplayName', () => {
   it('prefers explicit readable label, decodes Chinese main slugs, and hides raw deck_sub_* IDs', () => {
     expect(isRawSessionNameToken('deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain')).toBe(true);
@@ -108,5 +115,97 @@ describe('formatReadableSessionDisplayName', () => {
       sessionName: 'deck_cd_brain',
       projectName: 'unknown-project',
     })).toBe('cd');
+  });
+
+  it('decodes legacy bare slugs, server-generated composite aliases, and over-length (>128 char) keys', () => {
+    // Legacy bare slug emitted by baseline From line
+    expect(formatReadableSessionDisplayName({
+      sessionName: 'deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain',
+      label: 'u8463_u4e8b_u957f_u529e_u516c_u5ba4',
+    })).toBe('董事长办公室');
+
+    // Pure orphan multi-token encoded CJK slug
+    expect(formatQuickCollabSessionDisplayName(
+      'u8463_u4e8b_u957f_u529e_u516c_u5ba4',
+      'u8463_u4e8b_u957f_u529e_u516c_u5ba4',
+    )).toBe('董事长办公室');
+
+    // Server-generated composite aliases from buildQuickCollabDefaultName
+    expect(formatReadableSessionDisplayName({
+      sessionName: 'deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain',
+      label: 'host:deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain',
+      subFallbackLabel: '子会话',
+    })).toBe('host:董事长办公室');
+
+    expect(formatReadableSessionDisplayName({
+      sessionName: 'deck_sub_abc123',
+      label: 'host:deck_sub_abc123:abc123',
+      subFallbackLabel: '子会话',
+    })).toBe('host:子会话');
+
+    expect(formatReadableSessionDisplayName({
+      sessionName: 'deck_sub_abc123',
+      label: 'srv_dead:deck_sub_abc123:abc123',
+      serverId: 'srv_dead',
+      subFallbackLabel: '子会话',
+    })).toBe('子会话');
+
+    expect(formatReadableSessionDisplayName({
+      sessionName: 'deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain',
+      label: 'host:deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain:Coder',
+    })).toBe('host:董事长办公室:Coder');
+
+    // Custom user label with colon must remain intact
+    expect(formatReadableSessionDisplayName({
+      sessionName: 'deck_cd_brain',
+      label: 'My Team: Notes',
+    })).toBe('My Team: Notes');
+
+    // Over-length (>128 char) valid delegation key must match `_brain` BEFORE display truncation
+    const longCjkProject = '董事长办公室'.repeat(4); // 24 CJK chars -> 143-char slug
+    const longSlug = sanitizeProjectName(longCjkProject);
+    const longSessionKey = `deck_${longSlug}_brain`;
+    expect(longSessionKey.length).toBeGreaterThan(128);
+    const formattedLong = formatReadableSessionDisplayName({ sessionName: longSessionKey });
+    expect(formattedLong).toBe(longCjkProject);
+    expect(formattedLong).not.toContain('deck_');
+  });
+
+  it('keeps AI-facing quick-collab wire envelopes byte-identical to baseline raw slug output', () => {
+    const rawChineseSlug = 'u8463_u4e8b_u957f_u529e_u516c_u5ba4';
+    const rawChineseKey = `deck_${rawChineseSlug}_brain`;
+    expect(resolveQuickCollabMainSessionDisplayName(rawChineseKey, rawChineseKey)).toBe(rawChineseSlug);
+    expect(formatQuickCollabSessionDisplayName(rawChineseKey, rawChineseKey)).toBe('董事长办公室');
+
+    const inbound = buildQuickCollabInboundText({
+      messageId: 'm1',
+      correlationId: 'c1',
+      originServerId: 'srv-a',
+      originServerName: 'host',
+      originSessionKey: rawChineseKey,
+      originAlias: rawChineseKey,
+      hostServerId: 'srv-h',
+      hostSessionKey: rawChineseKey,
+      hostLabel: rawChineseKey,
+      targetServerId: 'srv-b',
+      targetSessionKey: 'deck_cd_brain',
+      targetKind: 'main',
+      targetAlias: 'cd',
+      body: 'hello',
+      hopCount: 1,
+      expiresAt: 2,
+      createdAt: 1,
+    });
+    expect(inbound).toContain(`From: host / ${rawChineseSlug} (serverId=srv-a, session=${rawChineseKey})`);
+    expect(inbound).toContain(`Host: @${rawChineseSlug} (serverId=srv-h, session=${rawChineseKey})`);
+    expect(inbound).not.toContain('From: host / 董事长办公室');
+
+    const roster = buildQuickCollabGroupRosterPreamble(
+      { serverId: 'srv-h', sessionKey: rawChineseKey, alias: rawChineseKey, label: rawChineseKey },
+      [],
+      { serverId: 'srv-b', sessionKey: 'deck_cd_brain' },
+    );
+    expect(roster).toContain(`[Host] @${rawChineseSlug}`);
+    expect(roster).not.toContain('[Host] @董事长办公室');
   });
 });

@@ -172,9 +172,8 @@ export function OrgDispatchInboundCard({
       if (unit?.name?.trim()) return unit.name.trim();
     }
     if (matchedDispatch?.fromUnitName?.trim()) return matchedDispatch.fromUnitName.trim();
-    if (leadingSender?.label?.trim()) return leadingSender.label.trim();
     return null;
-  }, [leadingSender?.label, matchedDispatch?.fromUnitId, matchedDispatch?.fromUnitName, orgState.units, parsed.envelope.fromUnitId]);
+  }, [matchedDispatch?.fromUnitId, matchedDispatch?.fromUnitName, orgState.units, parsed.envelope.fromUnitId]);
 
   const senderDisplay = fromUnitName
     || formatReadableSessionDisplayName({

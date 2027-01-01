@@ -182,6 +182,29 @@ describe('OrgDispatchInboundCard & preview stripping', () => {
     expect(getByTestId('org-dispatch-inbound-sender').textContent).not.toContain('deck_ceo');
   });
 
+  it('formats raw Chinese session keys and legacy bare slugs in leadingSender.label when unit name is absent', () => {
+    const parsed = parseOrgDispatchDeliveryMessage(makeDeliveryMessage({
+      dispatchId: 'od_raw_sender',
+      fromUnitId: undefined,
+      title: 'Raw Sender Dispatch',
+      details: '',
+    }))!;
+    const { getByTestId } = render(
+      <OrgDispatchInboundCard
+        parsed={parsed}
+        leadingSender={{
+          kind: 'sender',
+          sessionName: 'deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain',
+          label: 'u8463_u4e8b_u957f_u529e_u516c_u5ba4',
+        }}
+        eventId="ev_raw_sender"
+      />,
+    );
+    expect(getByTestId('org-dispatch-inbound-sender').textContent).toContain('董事长办公室');
+    expect(getByTestId('org-dispatch-inbound-sender').textContent).not.toContain('u8463');
+    expect(getByTestId('org-dispatch-inbound-sender').textContent).not.toContain('deck_');
+  });
+
   it('renders cross-server org dispatches cleanly inside CollabMessageCard while preserving jump and raw envelope details', () => {
     const delivery = makeDeliveryMessage({ dispatchId: 'od_cross_1', title: '跨机巡检任务' });
     const wrapped = buildCollabInboundMessageText({

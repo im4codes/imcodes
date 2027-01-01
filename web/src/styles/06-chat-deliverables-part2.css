@@ -329,7 +329,7 @@
   cursor: pointer;
   list-style: none;
   user-select: none;
-  color: #64748b;
+  color: #94a3b8;
 }
 .delegation-protocol-card > summary::-webkit-details-marker { display: none; }
 .delegation-protocol-card > summary::before { content: '▸ '; }

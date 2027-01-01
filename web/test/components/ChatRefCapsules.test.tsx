@@ -258,6 +258,35 @@ describe('Unified chat reference capsules', () => {
     expect(writeText).toHaveBeenCalledWith('@(srv1/deck_app_w1)-(Alice)');
   });
 
+  it('strips raw serverId, deck_* main slugs, and deck_sub_* composite aliases in visible capsule labels while keeping exact copy markers', () => {
+    const { container: mainContainer } = render(
+      renderQuickCollabRefAction({
+        key: 'qc-main-composite',
+        serverId: 'srv_raw',
+        sessionKey: 'deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain',
+        alias: 'srv_raw:deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain',
+      }),
+    );
+    const mainText = mainContainer.textContent ?? '';
+    expect(mainText).toContain('董事长办公室');
+    expect(mainText).not.toContain('srv_raw');
+    expect(mainText).not.toContain('deck_u8463');
+
+    const { container: subContainer } = render(
+      renderQuickCollabRefAction({
+        key: 'qc-sub-composite',
+        serverId: 'srv_raw',
+        sessionKey: 'deck_sub_abc123',
+        alias: 'srv_raw:deck_sub_abc123:abc123',
+      }),
+    );
+    const subText = subContainer.textContent ?? '';
+    expect(subText).toContain('quick_collab_approval.kind_sub');
+    expect(subText).not.toContain('srv_raw');
+    expect(subText).not.toContain('deck_sub_abc123');
+    expect(subText).not.toContain('abc123');
+  });
+
   it('renders remote desktop, skill, server, and alias references with unified capsule wrappers and trailing copy/quote buttons', () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', {

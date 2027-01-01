@@ -376,7 +376,7 @@ export function QuickCollabAgentsModal({
     const isBusy = busyKey === key;
     const displayName = formatCandidateDisplayName(c);
     const mentionAlias = sanitizeQuickCollabAlias(aliasDraft[key])
-      ?? (pinnedAgent ? formatAgentDisplayAlias(pinnedAgent) : displayName);
+      ?? (pinnedAgent ? formatAgentDisplayAlias(pinnedAgent, t('quick_collab_approval.kind_sub')) : displayName);
     return (
       <div
         key={key}
@@ -559,7 +559,7 @@ export function QuickCollabAgentsModal({
                 {visibleAgents.map((a) => {
                   const isEditing = editingId === a.id;
                   const isBusy = busyKey === a.id;
-                  const displayAlias = formatAgentDisplayAlias(a);
+                  const displayAlias = formatAgentDisplayAlias(a, t('quick_collab_approval.kind_sub'));
                   const displayDefaultName = formatAgentDefaultDisplayName(a);
                   return (
                     <div key={a.id} class="quick-collab-pinned-row" data-testid={`quick-collab-pinned-${a.id}`}>
@@ -761,7 +761,7 @@ export function QuickCollabAgentsModal({
         </div>
       )}
       {identityAgent && (() => {
-        const identityDisplayAlias = formatAgentDisplayAlias(identityAgent);
+        const identityDisplayAlias = formatAgentDisplayAlias(identityAgent, t('quick_collab_approval.kind_sub'));
         return (
         <div
           class="quick-collab-modal-backdrop quick-collab-identity-backdrop"

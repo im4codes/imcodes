@@ -76,9 +76,9 @@ describe('AtPicker', () => {
         query={query}
         sessions={[
           { name: 'deck_proj_brain', agentType: 'claude-code', state: 'idle', parentSession: null, isSelf: true },
-          { name: 'deck_sub_worker1', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
-          { name: 'deck_sub_worker2', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
-          { name: 'deck_sub_other9', agentType: 'codex', state: 'idle', parentSession: 'deck_other_brain' },
+          { name: 'deck_sub_worker1', label: 'Worker 1', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
+          { name: 'deck_sub_worker2', label: 'Worker 2', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
+          { name: 'deck_sub_other9', label: 'Other 9', agentType: 'codex', state: 'idle', parentSession: 'deck_other_brain' },
           { name: 'deck_other_brain', agentType: 'claude-code', state: 'idle', parentSession: null },
         ]}
         rootSession="deck_proj_brain"
@@ -222,9 +222,9 @@ describe('AtPicker', () => {
     // row is clearer than silently dropping it, and it must be non-selectable.
     expect(screen.getByText('proj')).toBeDefined();
     expect(screen.getByText('proj').closest('div')?.getAttribute('aria-disabled')).toBe('true');
-    expect(screen.getByText('worker1')).toBeDefined();
-    expect(screen.getByText('worker2')).toBeDefined();
-    expect(screen.queryByText('other9')).toBeNull();
+    expect(screen.getByText('Worker 1')).toBeDefined();
+    expect(screen.getByText('Worker 2')).toBeDefined();
+    expect(screen.queryByText('Other 9')).toBeNull();
   });
 
   it('keeps a long @ agent list visible, wraps, and skips the disabled self row', async () => {
@@ -236,6 +236,7 @@ describe('AtPicker', () => {
           { name: 'deck_proj_brain', agentType: 'claude-code', state: 'idle', parentSession: null, isSelf: true },
           ...Array.from({ length: 10 }, (_, index) => ({
             name: `deck_sub_worker${index + 1}`,
+            label: `Worker ${index + 1}`,
             agentType: 'codex',
             state: 'idle',
             parentSession: 'deck_proj_brain',
@@ -253,7 +254,7 @@ describe('AtPicker', () => {
     );
     fireEvent.click(screen.getByText('agents'));
 
-    const target = screen.getByText('worker9').closest('div') as HTMLElement;
+    const target = screen.getByText('Worker 9').closest('div') as HTMLElement;
     const scrollIntoView = vi.fn();
     target.scrollIntoView = scrollIntoView;
     for (let index = 0; index < 8; index += 1) fireEvent.keyDown(document, { key: 'ArrowDown' });
@@ -263,10 +264,10 @@ describe('AtPicker', () => {
 
     fireEvent.keyDown(document, { key: 'Home' });
     fireEvent.keyDown(document, { key: 'ArrowUp' });
-    expect(screen.getByText('worker10').closest('div')?.getAttribute('data-hl')).toBe('true');
+    expect(screen.getByText('Worker 10').closest('div')?.getAttribute('data-hl')).toBe('true');
     expect(screen.getByText('proj').closest('div')?.getAttribute('data-hl')).toBeNull();
     fireEvent.keyDown(document, { key: 'ArrowDown' });
-    expect(screen.getByText('worker1').closest('div')?.getAttribute('data-hl')).toBe('true');
+    expect(screen.getByText('Worker 1').closest('div')?.getAttribute('data-hl')).toBe('true');
   });
 
   it('agents step includes SDK transport agents and keeps shell/script out', () => {
@@ -278,10 +279,10 @@ describe('AtPicker', () => {
         query=""
         sessions={[
           { name: 'deck_proj_brain', agentType: 'claude-code', state: 'idle', parentSession: null, isSelf: true },
-          { name: 'deck_sub_worker1', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
-          { name: 'deck_sub_shell', agentType: 'shell', state: 'idle', parentSession: 'deck_proj_brain' },
-          { name: 'deck_sub_transport', agentType: 'codex-sdk', state: 'idle', parentSession: 'deck_proj_brain' },
-          { name: 'deck_sub_stopped', agentType: 'gemini', state: 'stopped', parentSession: 'deck_proj_brain' },
+          { name: 'deck_sub_worker1', label: 'Worker 1', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
+          { name: 'deck_sub_shell', label: 'Shell', agentType: 'shell', state: 'idle', parentSession: 'deck_proj_brain' },
+          { name: 'deck_sub_transport', label: 'Transport', agentType: 'codex-sdk', state: 'idle', parentSession: 'deck_proj_brain' },
+          { name: 'deck_sub_stopped', label: 'Stopped', agentType: 'gemini', state: 'stopped', parentSession: 'deck_proj_brain' },
         ]}
         rootSession="deck_proj_brain"
         wsClient={wsClient as any}
@@ -296,15 +297,15 @@ describe('AtPicker', () => {
 
     fireEvent.click(screen.getByText('agents'));
 
-    expect(screen.getByText('worker1')).toBeDefined();
+    expect(screen.getByText('Worker 1')).toBeDefined();
     expect(screen.getByText('proj').closest('div')?.getAttribute('aria-disabled')).toBe('true');
-    expect(screen.queryByText('shell')).toBeNull();
+    expect(screen.queryByText('Shell')).toBeNull();
     fireEvent.keyDown(document, { key: 'Enter' });
     expect(onSelectDelegateAgent).toHaveBeenCalledWith('deck_sub_worker1');
     onSelectDelegateAgent.mockClear();
-    fireEvent.click(screen.getByText('transport'));
+    fireEvent.click(screen.getByText('Transport'));
     expect(onSelectDelegateAgent).toHaveBeenCalledWith('deck_sub_transport');
-    expect(screen.getByText('stopped')).toBeDefined();
+    expect(screen.getByText('Stopped')).toBeDefined();
     expect(screen.queryByText('All Agents')).toBeNull();
   });
 
@@ -326,8 +327,8 @@ describe('AtPicker', () => {
         query=""
         sessions={[
           { name: 'deck_proj_brain', agentType: 'claude-code', state: 'idle', parentSession: null, isSelf: true },
-          { name: 'deck_sub_w1', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
-          { name: 'deck_sub_w2', agentType: 'gemini', state: 'idle', parentSession: 'deck_proj_brain' },
+          { name: 'deck_sub_w1', label: 'W1', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
+          { name: 'deck_sub_w2', label: 'W2', agentType: 'gemini', state: 'idle', parentSession: 'deck_proj_brain' },
         ]}
         rootSession="deck_proj_brain"
         wsClient={wsClient as any}
@@ -408,9 +409,9 @@ describe('AtPicker', () => {
         query=""
         sessions={[
           { name: 'deck_proj_brain', agentType: 'claude-code', state: 'idle', parentSession: null, isSelf: true },
-          { name: 'deck_sub_w1', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
-          { name: 'deck_sub_w2', agentType: 'gemini', state: 'idle', parentSession: 'deck_proj_brain' },
-          { name: 'deck_sub_w3', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
+          { name: 'deck_sub_w1', label: 'W1', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
+          { name: 'deck_sub_w2', label: 'W2', agentType: 'gemini', state: 'idle', parentSession: 'deck_proj_brain' },
+          { name: 'deck_sub_w3', label: 'W3', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
         ]}
         rootSession="deck_proj_brain"
         wsClient={wsClient as any}
@@ -434,9 +435,9 @@ describe('AtPicker', () => {
     fireEvent.click(screen.getByText('agents'));
 
     // All agents visible regardless of config enabled state
-    expect(screen.getByText('w1')).toBeDefined();
-    expect(screen.getByText('w2')).toBeDefined();
-    expect(screen.getByText('w3')).toBeDefined();
+    expect(screen.getByText('W1')).toBeDefined();
+    expect(screen.getByText('W2')).toBeDefined();
+    expect(screen.getByText('W3')).toBeDefined();
   });
 
   it('with p2pConfig, agents not in config are still shown individually', () => {
@@ -447,8 +448,8 @@ describe('AtPicker', () => {
         query=""
         sessions={[
           { name: 'deck_proj_brain', agentType: 'claude-code', state: 'idle', parentSession: null, isSelf: true },
-          { name: 'deck_sub_w1', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
-          { name: 'deck_sub_w2', agentType: 'gemini', state: 'idle', parentSession: 'deck_proj_brain' },
+          { name: 'deck_sub_w1', label: 'W1', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
+          { name: 'deck_sub_w2', label: 'W2', agentType: 'gemini', state: 'idle', parentSession: 'deck_proj_brain' },
         ]}
         rootSession="deck_proj_brain"
         wsClient={wsClient as any}
@@ -470,8 +471,8 @@ describe('AtPicker', () => {
 
     fireEvent.click(screen.getByText('agents'));
 
-    expect(screen.getByText('w1')).toBeDefined();
-    expect(screen.getByText('w2')).toBeDefined();
+    expect(screen.getByText('W1')).toBeDefined();
+    expect(screen.getByText('W2')).toBeDefined();
   });
 
   it('shows localized empty-state labels in agents step', () => {
@@ -517,7 +518,7 @@ describe('AtPicker', () => {
         query=""
         sessions={[
           { name: 'deck_proj_brain', agentType: 'claude-code', state: 'idle', parentSession: null },
-          { name: 'deck_sub_worker1', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
+          { name: 'deck_sub_worker1', label: 'Worker 1', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
         ]}
         rootSession="deck_proj_brain"
         wsClient={wsClient as any}
@@ -531,7 +532,7 @@ describe('AtPicker', () => {
     );
 
     fireEvent.click(screen.getByText('agents'));
-    fireEvent.click(screen.getByText('worker1'));
+    fireEvent.click(screen.getByText('Worker 1'));
 
     expect(onSelectDelegateAgent).toHaveBeenCalledWith('deck_sub_worker1');
     expect(onSelectAgent).not.toHaveBeenCalled();
@@ -922,7 +923,7 @@ describe('AtPicker', () => {
         query=""
         sessions={[
           { name: 'deck_proj_brain', agentType: 'claude-code', state: 'idle', parentSession: null, isSelf: true },
-          { name: 'deck_sub_worker1', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
+          { name: 'deck_sub_worker1', label: 'Worker 1', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
         ]}
         rootSession="deck_proj_brain"
         wsClient={wsClient as any}
@@ -963,7 +964,7 @@ describe('AtPicker', () => {
 
     // 1. Populated Agents
     fireEvent.click(screen.getByText('agents'));
-    expect(screen.getByText('worker1')).toBeDefined();
+    expect(screen.getByText('Worker 1')).toBeDefined();
     assertFocusedBackPreservesKeys('files');
 
     // 2. Populated Team

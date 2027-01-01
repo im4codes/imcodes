@@ -58,6 +58,7 @@ export function buildDefaultProjectDir(rawProject: string): string {
 const ENCODED_UNICODE_TOKEN_RE = /^u([0-9a-f]{2,6})$/;
 const RAW_MAIN_SESSION_NAME_RE = /^deck_(.+)_(brain|w\d+)$/;
 const RAW_SUB_SESSION_NAME_RE = /^deck_sub_/;
+const RAW_SUB_SESSION_ID_RE = /^deck_sub_([A-Za-z0-9_-]+)$/;
 const DISPLAY_CONTROL_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
 
 function decodeUnicodeToken(token: string): string | null {
@@ -120,11 +121,29 @@ export function decodeSanitizedProjectSlug(slug: string): string {
   return hasDecoded ? result.trim() : trimmed;
 }
 
-function cleanDisplaySegmentValue(raw: string | null | undefined, maxChars = 128): string {
+function normalizeDisplayValue(raw: string | null | undefined): string {
   if (typeof raw !== 'string') return '';
-  const cleaned = raw.replace(DISPLAY_CONTROL_BIDI_RE, ' ').replace(/\s+/g, ' ').trim();
-  if (!cleaned) return '';
-  return [...cleaned].slice(0, maxChars).join('');
+  return raw.replace(DISPLAY_CONTROL_BIDI_RE, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function truncateDisplayValue(value: string, maxChars: number): string {
+  if (!value) return '';
+  return [...value].slice(0, maxChars).join('');
+}
+
+function isPureEncodedUnicodeSlug(raw: string): boolean {
+  const tokens = raw.split('_');
+  if (tokens.length < 2) return false;
+  return tokens.every((token) => decodeUnicodeToken(token) !== null);
+}
+
+/** Return the opaque sub-session ID from `deck_sub_<id>`, or null. */
+export function extractRawSubSessionId(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = RAW_SUB_SESSION_ID_RE.exec(trimmed);
+  return match?.[1] ?? null;
 }
 
 /** Return the project slug from a raw `deck_<slug>_(brain|w<n>)` session name, or null. */
@@ -144,57 +163,203 @@ export function isRawSessionNameToken(raw: string | null | undefined): boolean {
   return RAW_SUB_SESSION_NAME_RE.test(trimmed) || RAW_MAIN_SESSION_NAME_RE.test(trimmed);
 }
 
+function maybeDecodeBareSlug(raw: string, sessionMainSlug: string | null): string | null {
+  if (!raw) return null;
+  if (sessionMainSlug && raw === sessionMainSlug) {
+    return decodeSanitizedProjectSlug(raw);
+  }
+  if (isPureEncodedUnicodeSlug(raw)) {
+    return decodeSanitizedProjectSlug(raw);
+  }
+  return null;
+}
+
+function formatCompositeAliasIfRaw(input: {
+  label: string;
+  sessionName: string;
+  sessionMainSlug: string | null;
+  sessionSubId: string | null;
+  projectName: string;
+  subFallbackLabel: string;
+  serverId: string;
+}): string | null {
+  if (!input.label.includes(':')) return null;
+  const parts = input.label.split(':').map((p) => p.trim()).filter(Boolean);
+  if (parts.length < 2) return null;
+
+  const decodedProject = input.projectName && input.projectName !== 'unknown-project' && !isRawSessionNameToken(input.projectName)
+    ? decodeSanitizedProjectSlug(input.projectName)
+    : '';
+  const detectedSubIds = new Set<string>();
+  if (input.sessionSubId) detectedSubIds.add(input.sessionSubId);
+  for (const part of parts) {
+    const id = extractRawSubSessionId(part);
+    if (id) detectedSubIds.add(id);
+  }
+
+  let modified = false;
+  let sawSubSegment = false;
+  const outParts: string[] = [];
+
+  for (let i = 0; i < parts.length; i += 1) {
+    const seg = parts[i]!;
+    if (input.serverId && i === 0 && seg === input.serverId) {
+      modified = true;
+      continue;
+    }
+    if (RAW_SUB_SESSION_NAME_RE.test(seg)) {
+      modified = true;
+      sawSubSegment = true;
+      if (decodedProject) {
+        outParts.push(decodedProject);
+      }
+      continue;
+    }
+    const mainSlug = extractRawMainSessionProjectSlug(seg);
+    if (mainSlug) {
+      modified = true;
+      outParts.push(decodedProject || decodeSanitizedProjectSlug(mainSlug));
+      continue;
+    }
+    if (
+      seg.startsWith('deck_')
+      && input.sessionName
+      && isRawSessionNameToken(input.sessionName)
+      && input.sessionName.startsWith(seg)
+    ) {
+      modified = true;
+      if (RAW_SUB_SESSION_NAME_RE.test(input.sessionName)) {
+        sawSubSegment = true;
+        if (decodedProject) outParts.push(decodedProject);
+      } else if (input.sessionMainSlug) {
+        outParts.push(decodedProject || decodeSanitizedProjectSlug(input.sessionMainSlug));
+      }
+      continue;
+    }
+    if (detectedSubIds.has(seg)) {
+      modified = true;
+      sawSubSegment = true;
+      continue;
+    }
+    const bareDecoded = maybeDecodeBareSlug(seg, input.sessionMainSlug);
+    if (bareDecoded && bareDecoded !== seg) {
+      modified = true;
+      outParts.push(bareDecoded);
+      continue;
+    }
+    outParts.push(seg);
+  }
+
+  if (!modified) return null;
+  if (sawSubSegment) {
+    const hasDistinctReadableSub = outParts.some((seg, idx) => (
+      idx > 0
+      && !detectedSubIds.has(seg)
+      && seg.toLowerCase() !== decodedProject.toLowerCase()
+    ));
+    if (!hasDistinctReadableSub && input.subFallbackLabel) {
+      const alreadyHasFallback = outParts.some((seg) => seg.toLowerCase() === input.subFallbackLabel.toLowerCase());
+      if (!alreadyHasFallback) outParts.push(input.subFallbackLabel);
+    }
+  }
+  const deduped = outParts.filter((seg, idx) => (
+    idx === 0 || seg.toLowerCase() !== outParts[idx - 1]!.toLowerCase()
+  ));
+  return deduped.join(':') || input.subFallbackLabel || '';
+}
+
 /**
  * Format a clean human-readable display name for a session without leaking raw
- * `deck_*` / `deck_sub_*` identifiers or Unicode-escaped project slugs.
- * Priority: explicit readable `label` -> `subFallbackLabel` (for `deck_sub_*`) ->
- * decoded `projectName` -> decoded `deck_<slug>_(brain|w<n>)` -> non-raw fallback.
+ * `deck_*` / `deck_sub_*` identifiers, legacy bare encoded slugs, composite
+ * `server:session[:sub]` auto-aliases, or over-length truncated keys.
+ * All pattern matching runs on full untruncated values; truncation applies only to the result.
  */
 export function formatReadableSessionDisplayName(input: {
   sessionName?: string | null;
   label?: string | null;
   projectName?: string | null;
   subFallbackLabel?: string;
+  serverId?: string | null;
   maxChars?: number;
 }): string {
   const maxChars = input.maxChars ?? 128;
-  const cleanSession = cleanDisplaySegmentValue(input.sessionName, maxChars);
-  const cleanLabel = cleanDisplaySegmentValue(input.label, maxChars);
-  const cleanSubFallback = cleanDisplaySegmentValue(input.subFallbackLabel, maxChars);
+  const fullSession = normalizeDisplayValue(input.sessionName);
+  const fullLabel = normalizeDisplayValue(input.label);
+  const fullProject = normalizeDisplayValue(input.projectName);
+  const fullSubFallback = normalizeDisplayValue(input.subFallbackLabel);
+  const fullServerId = normalizeDisplayValue(input.serverId);
 
-  if (cleanLabel && cleanLabel !== cleanSession && !isRawSessionNameToken(cleanLabel)) {
-    return cleanLabel;
-  }
+  const sessionMainSlug = extractRawMainSessionProjectSlug(fullSession);
+  const sessionSubId = extractRawSubSessionId(fullSession);
 
-  if (cleanSession && RAW_SUB_SESSION_NAME_RE.test(cleanSession)) {
-    return cleanSubFallback;
-  }
+  if (fullLabel && fullLabel !== fullSession) {
+    const compositeFormatted = formatCompositeAliasIfRaw({
+      label: fullLabel,
+      sessionName: fullSession,
+      sessionMainSlug,
+      sessionSubId,
+      projectName: fullProject,
+      subFallbackLabel: fullSubFallback,
+      serverId: fullServerId,
+    });
+    if (compositeFormatted !== null) {
+      return truncateDisplayValue(compositeFormatted, maxChars);
+    }
 
-  const cleanProject = cleanDisplaySegmentValue(input.projectName, maxChars);
-  if (cleanProject && cleanProject !== 'unknown-project' && !isRawSessionNameToken(cleanProject)) {
-    const decodedProject = decodeSanitizedProjectSlug(cleanProject);
-    return [...decodedProject].slice(0, maxChars).join('');
-  }
-
-  if (cleanSession) {
-    const mainMatch = RAW_MAIN_SESSION_NAME_RE.exec(cleanSession);
-    if (mainMatch?.[1]) {
-      const decoded = decodeSanitizedProjectSlug(mainMatch[1]);
-      return [...decoded].slice(0, maxChars).join('');
+    if (!isRawSessionNameToken(fullLabel)) {
+      if (sessionSubId && fullLabel === sessionSubId) {
+        return truncateDisplayValue(fullSubFallback, maxChars);
+      }
+      const decodedBare = maybeDecodeBareSlug(fullLabel, sessionMainSlug);
+      if (decodedBare) {
+        return truncateDisplayValue(decodedBare, maxChars);
+      }
+      return truncateDisplayValue(fullLabel, maxChars);
     }
   }
 
-  if (cleanLabel) {
-    if (RAW_SUB_SESSION_NAME_RE.test(cleanLabel)) {
-      return cleanSubFallback;
+  if (fullLabel && fullLabel.includes(':')) {
+    const compositeFormatted = formatCompositeAliasIfRaw({
+      label: fullLabel,
+      sessionName: fullSession,
+      sessionMainSlug,
+      sessionSubId,
+      projectName: fullProject,
+      subFallbackLabel: fullSubFallback,
+      serverId: fullServerId,
+    });
+    if (compositeFormatted !== null) {
+      return truncateDisplayValue(compositeFormatted, maxChars);
     }
-    const labelMainMatch = RAW_MAIN_SESSION_NAME_RE.exec(cleanLabel);
-    if (labelMainMatch?.[1]) {
-      const decoded = decodeSanitizedProjectSlug(labelMainMatch[1]);
-      return [...decoded].slice(0, maxChars).join('');
-    }
-    return cleanLabel;
   }
 
-  return cleanSession;
+  if (fullSession && RAW_SUB_SESSION_NAME_RE.test(fullSession)) {
+    return truncateDisplayValue(fullSubFallback, maxChars);
+  }
+
+  if (fullProject && fullProject !== 'unknown-project' && !isRawSessionNameToken(fullProject)) {
+    const decodedProject = decodeSanitizedProjectSlug(fullProject);
+    return truncateDisplayValue(decodedProject, maxChars);
+  }
+
+  if (sessionMainSlug) {
+    return truncateDisplayValue(decodeSanitizedProjectSlug(sessionMainSlug), maxChars);
+  }
+
+  if (fullLabel) {
+    if (RAW_SUB_SESSION_NAME_RE.test(fullLabel)) {
+      return truncateDisplayValue(fullSubFallback, maxChars);
+    }
+    const labelMainSlug = extractRawMainSessionProjectSlug(fullLabel);
+    if (labelMainSlug) {
+      return truncateDisplayValue(decodeSanitizedProjectSlug(labelMainSlug), maxChars);
+    }
+    const decodedBare = maybeDecodeBareSlug(fullLabel, null);
+    if (decodedBare) {
+      return truncateDisplayValue(decodedBare, maxChars);
+    }
+    return truncateDisplayValue(fullLabel, maxChars);
+  }
+
+  return truncateDisplayValue(fullSession, maxChars);
 }

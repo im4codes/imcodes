@@ -30,12 +30,15 @@ import { useListboxNavigation } from '../hooks/useListboxNavigation.js';
 import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
 import { listAgentSkills } from '../api/agent-skills.js';
 import {
+  formatQuickCollabSessionDisplayName,
   isQuickCollabAllToken,
   isQuickCollabCouncilToken,
-  isQuickCollabSubSessionKey,
-  resolveQuickCollabMainSessionDisplayName,
   type QuickCollabAgentDto,
 } from '@shared/quick-collab-agents.js';
+import {
+  formatAgentDisplayAlias,
+  formatAgentServerDisplay,
+} from '../util/agent-session-picker.js';
 import { filterQuickCollabAgents } from '../hooks/useQuickCollabAgents.js';
 import {
   filterAdvisoryCouncilMembers,
@@ -383,9 +386,13 @@ export function AtPicker({
     return [...seen.values()]
       .map((s) => {
         const disabled = selfNames.has(s.name) || !!s.isSelf;
-        const shortName = isQuickCollabSubSessionKey(s.name)
-          ? (s.label || s.name.split('_').pop() || s.name)
-          : resolveQuickCollabMainSessionDisplayName(s.name, s.label, s.project);
+        const subFallbackLabel = t('quick_collab_approval.kind_sub');
+        const shortName = formatQuickCollabSessionDisplayName(
+          s.name,
+          s.label,
+          s.project,
+          subFallbackLabel,
+        ) || subFallbackLabel;
         return {
           session: s.name,
           shortName,
@@ -398,7 +405,7 @@ export function AtPicker({
       .filter((a) => !query || a.shortName.toLowerCase().includes(query.toLowerCase()) || a.session.toLowerCase().includes(query.toLowerCase()))
       // Selectable agents first; the disabled self row sinks to the bottom.
       .sort((a, b) => Number(a.disabled) - Number(b.disabled));
-  }, [sessions, query, rootSession]);
+  }, [sessions, query, rootSession, t]);
 
   const filteredSkills = useMemo(() => filterAgentSkills(skillResults, query), [query, skillResults]);
 
@@ -831,6 +838,12 @@ export function AtPicker({
           {filteredQuickAgents.map((agent, idx) => {
             const slotIdx = quickAllOffset + idx;
             const hl = isQuickZone && quickAgentIdx === slotIdx;
+            const subFallbackLabel = t('quick_collab_approval.kind_sub');
+            const readableAlias = formatAgentDisplayAlias(agent, subFallbackLabel);
+            const readableServer = formatAgentServerDisplay(agent.serverName, agent.targetServerId);
+            const chipTitle = readableServer
+              ? `${readableServer} · @${readableAlias}`
+              : `@${readableAlias}`;
             return (
               <button
                 key={agent.id}
@@ -840,7 +853,7 @@ export function AtPicker({
                 data-quick-hl={hl ? 'true' : undefined}
                 data-testid={`at-picker-quick-agent-${agent.id}`}
                 class={`quick-collab-strip-chip${hl ? ' is-active' : ''}${agent.missing ? ' is-missing' : ''}`}
-                title={`${agent.serverName} · @${agent.effectiveAlias}`}
+                title={chipTitle}
                 onMouseDown={(e) => e.preventDefault()}
                 onMouseEnter={() => {
                   setFocusZone('quick_agents');
@@ -849,7 +862,7 @@ export function AtPicker({
                 onClick={() => onSelectQuickCollabAgent?.(agent)}
               >
                 <span class={`quick-collab-dot${agent.online && !agent.missing ? ' is-online' : ''}`} aria-hidden="true" />
-                <span class="quick-collab-strip-chip-label">@{agent.effectiveAlias}</span>
+                <span class="quick-collab-strip-chip-label">@{readableAlias}</span>
               </button>
             );
           })}
@@ -920,6 +933,14 @@ export function AtPicker({
               {filteredCouncilMembers.map((member, idx) => {
                 const slotIdx = councilAllOffset + idx;
                 const hl = isCouncilZone && councilIdx === slotIdx;
+                const subFallbackLabel = t('quick_collab_approval.kind_sub');
+                const readableAlias = formatQuickCollabSessionDisplayName(
+                  member.sessionKey,
+                  member.effectiveAlias,
+                  null,
+                  subFallbackLabel,
+                  member.serverId,
+                ) || subFallbackLabel;
                 return (
                   <button
                     key={member.slotId + ':' + member.sessionKey}
@@ -929,7 +950,7 @@ export function AtPicker({
                     data-council-hl={hl ? 'true' : undefined}
                     data-testid={`at-picker-council-member-${member.slotId}`}
                     class={`at-picker-council-row${hl ? ' is-active' : ''}`}
-                    title={member.sessionKey}
+                    title={`@${readableAlias}`}
                     onMouseDown={(e) => e.preventDefault()}
                     onMouseEnter={() => {
                       setFocusZone('council');
@@ -939,7 +960,7 @@ export function AtPicker({
                   >
                     <span class={`quick-collab-dot${member.online ? ' is-online' : ''}`} aria-hidden="true" />
                     <span class="at-picker-council-badge">{t('advisoryCouncil.member_badge')}</span>
-                    <span class="at-picker-council-label">@{member.effectiveAlias}</span>
+                    <span class="at-picker-council-label">@{readableAlias}</span>
                     {member.agentType && <span class="at-picker-council-meta">{member.agentType}</span>}
                   </button>
                 );

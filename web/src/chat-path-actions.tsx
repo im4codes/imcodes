@@ -564,6 +564,7 @@ function ChatQuickCollabRefChip({
   const displayAlias = formatReadableSessionDisplayName({
     sessionName: sessionKey,
     label: alias,
+    serverId,
     subFallbackLabel: t('quick_collab_approval.kind_sub'),
   }) || t('quick_collab_approval.kind_sub');
   const isAllCapsule = isQuickCollabAllMarker(serverId, sessionKey);

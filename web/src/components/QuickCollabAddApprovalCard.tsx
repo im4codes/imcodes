@@ -339,9 +339,13 @@ export function QuickCollabAddApprovalCard({
     sessionName: approval.targetSessionKey,
     label: approval.targetLabel,
     projectName: projectDisplay,
+    serverId: approval.targetServerId,
     subFallbackLabel: kindLabel,
   });
-  const serverDisplay = approval.targetServerName || approval.targetServerId;
+  const rawServerName = approval.targetServerName?.trim() ?? '';
+  const serverDisplay = rawServerName && rawServerName !== approval.targetServerId
+    ? rawServerName
+    : '';
 
   const terminalSummary = effectiveStatus === QUICK_COLLAB_ADD_APPROVAL_STATUS.APPROVED
     ? t('quick_collab_approval.terminal_approved')
@@ -374,12 +378,14 @@ export function QuickCollabAddApprovalCard({
       </div>
 
       <dl class="chat-quick-collab-approval-details">
-        <div class="chat-quick-collab-approval-row">
-          <dt class="chat-quick-collab-approval-label">{t('quick_collab_approval.field_server')}</dt>
-          <dd class="chat-quick-collab-approval-value">
-            <span class="chat-quick-collab-approval-primary">{serverDisplay}</span>
-          </dd>
-        </div>
+        {serverDisplay && (
+          <div class="chat-quick-collab-approval-row">
+            <dt class="chat-quick-collab-approval-label">{t('quick_collab_approval.field_server')}</dt>
+            <dd class="chat-quick-collab-approval-value">
+              <span class="chat-quick-collab-approval-primary">{serverDisplay}</span>
+            </dd>
+          </div>
+        )}
 
         {projectDisplay && (
           <div class="chat-quick-collab-approval-row">

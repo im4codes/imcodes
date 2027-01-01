@@ -240,6 +240,7 @@ html[data-theme="light"] :is(.layout .task-pair-status-panel, .layout .supervisi
 html[data-theme="light"] .delegation-claim,
 html[data-theme="light"] .delegation-claim-substantiated,
 html[data-theme="light"] .delegation-protocol-card,
+html[data-theme="light"] .delegation-protocol-card > summary,
 html[data-theme="light"] .delegation-reply-card-head span,
 html[data-theme="light"] .delegation-reply-task.is-fallback .delegation-reply-task-ids {
   color: var(--light-text-secondary);
