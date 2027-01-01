@@ -17,6 +17,7 @@ import {
   normalizeDeviceId,
 } from './mobile-assistant.js';
 import { SHARE_BROWSER_COMMANDS } from './tab-sharing.js';
+import { sanitizeUploadFilename } from './upload-filename.js';
 
 export const MOBILE_ASSISTANT_SMS_SUBPATH = Object.freeze({
   WEBHOOKS: '/sms/webhooks',
@@ -27,6 +28,7 @@ export const MOBILE_ASSISTANT_SMS_SUBPATH = Object.freeze({
   FILTER: '/sms/filter',
   MESSAGES: '/sms/messages',
   MESSAGE_BY_ID: '/sms/messages/:id',
+  ATTACHMENT_BY_ID: '/sms/attachments/:id',
   RULES: '/sms/rules',
   RULE_BY_ID: '/sms/rules/:id',
 } as const);
@@ -44,6 +46,8 @@ export const MOBILE_ASSISTANT_SMS_API_PATH = Object.freeze({
   MESSAGES: `${MOBILE_ASSISTANT_API_PREFIX}${MOBILE_ASSISTANT_SMS_SUBPATH.MESSAGES}`,
   messageById: (id: string): string =>
     `${MOBILE_ASSISTANT_API_PREFIX}${MOBILE_ASSISTANT_SMS_SUBPATH.MESSAGES}/${encodeURIComponent(id)}`,
+  attachmentById: (id: string): string =>
+    `${MOBILE_ASSISTANT_API_PREFIX}/sms/attachments/${encodeURIComponent(id)}`,
   RULES: `${MOBILE_ASSISTANT_API_PREFIX}${MOBILE_ASSISTANT_SMS_SUBPATH.RULES}`,
   ruleById: (id: string): string =>
     `${MOBILE_ASSISTANT_API_PREFIX}${MOBILE_ASSISTANT_SMS_SUBPATH.RULES}/${encodeURIComponent(id)}`,
@@ -140,6 +144,11 @@ export const MOBILE_ASSISTANT_SMS_LIMITS = Object.freeze({
   MAX_DEVICE_LABEL_CHARS: 120,
   MAX_WEBHOOK_NAME_CHARS: 80,
   MAX_WEBHOOK_BODY_BYTES: 16_384,
+  MAX_ATTACHMENTS_PER_MESSAGE: 5,
+  MAX_ATTACHMENT_BYTES: 15 * 1024 * 1024,
+  MAX_MULTIPART_INGEST_BYTES: 25 * 1024 * 1024,
+  MAX_ATTACHMENT_FILENAME_CHARS: 180,
+  MAX_ATTACHMENT_MIME_CHARS: 128,
   MAX_STORED_MESSAGES_PER_USER: 5_000,
   MAX_LIST_LIMIT: 100,
   DEFAULT_LIST_LIMIT: 20,
@@ -188,6 +197,17 @@ export interface MobileAssistantSmsWebhook {
   updatedAt: number;
 }
 
+export interface MobileAssistantSmsAttachment {
+  id: string;
+  messageId: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  downloadPath: string;
+  createdAt: number;
+}
+
 export interface MobileAssistantSmsMessage {
   seq: number;
   id: string;
@@ -200,6 +220,7 @@ export interface MobileAssistantSmsMessage {
   body: string;
   receivedAt: number;
   createdAt: number;
+  attachments?: MobileAssistantSmsAttachment[];
 }
 
 export interface MobileAssistantSmsRule {
@@ -232,6 +253,7 @@ export interface NormalizedSmsIngestItem {
 const SOURCE_SET: ReadonlySet<string> = new Set(MOBILE_ASSISTANT_SMS_SOURCE_LIST);
 const READ_SOURCE_SET: ReadonlySet<string> = new Set(MOBILE_ASSISTANT_SMS_READ_SOURCE_LIST);
 const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const SAFE_ATTACHMENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const SAFE_WEBHOOK_TOKEN_RE = /^[A-Za-z0-9_-]{16,160}$/;
 const utf8Encoder = new TextEncoder();
 
@@ -495,18 +517,28 @@ function matchesAnyKeyword(body: string, keywords: readonly string[]): boolean {
   return false;
 }
 
+function joinSmsKeywordText(
+  body: string,
+  attachmentFilenames?: readonly string[],
+): string {
+  const names = (attachmentFilenames ?? []).filter((name) => Boolean(name && name.trim()));
+  if (names.length === 0) return body;
+  return body ? `${body}\n${names.join('\n')}` : names.join('\n');
+}
+
 /**
  * Evaluate the unified SMS filter policy with strict precedence:
- *   1. `blockOtp` (always blocks detected login/2FA/payment OTPs first)
- *   2. `denySenders` / `denyKeywords` (blacklist always overrides whitelist)
+ *   1. `blockOtp` (always blocks detected login/2FA/payment OTPs first, inspecting sender + body only)
+ *   2. `denySenders` / `denyKeywords` (blacklist always overrides whitelist; checks body + attachment filenames)
  *   3. `whitelist` mode requires matching `allowSenders` OR `allowKeywords`
- *      (empty whitelist fails closed)
+ *      (empty whitelist fails closed; keyword matching checks body + attachment filenames)
  *   4. Otherwise allow.
  */
 export function evaluateSmsFilter(
   config: MobileAssistantSmsFilterConfig,
   sender: string,
   body: string,
+  attachmentFilenames?: readonly string[],
 ): MobileAssistantSmsFilterResult {
   if (config.blockOtp && isLikelyOtpSms(sender, body)) {
     return { allow: false, reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.OTP };
@@ -514,7 +546,8 @@ export function evaluateSmsFilter(
   if (matchesAnySender(sender, config.denySenders)) {
     return { allow: false, reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.DENY_SENDER };
   }
-  if (matchesAnyKeyword(body, config.denyKeywords)) {
+  const keywordText = joinSmsKeywordText(body, attachmentFilenames);
+  if (matchesAnyKeyword(keywordText, config.denyKeywords)) {
     return { allow: false, reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.DENY_KEYWORD };
   }
   if (config.filterMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST) {
@@ -523,7 +556,7 @@ export function evaluateSmsFilter(
     }
     if (
       !matchesAnySender(sender, config.allowSenders)
-      && !matchesAnyKeyword(body, config.allowKeywords)
+      && !matchesAnyKeyword(keywordText, config.allowKeywords)
     ) {
       return { allow: false, reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.WHITELIST_MISS };
     }
@@ -536,6 +569,38 @@ export function normalizeSmsId(value: unknown): string | null {
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > MOBILE_ASSISTANT_SMS_LIMITS.MAX_ID_CHARS) return null;
   return SAFE_ID_RE.test(trimmed) ? trimmed : null;
+}
+
+/**
+ * Strict attachment ID validator (no dots, slashes, colons, or whitespace) so
+ * IDs are safe in URL segments, blob storage keys, and local download paths.
+ */
+export function normalizeSmsAttachmentId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MOBILE_ASSISTANT_SMS_LIMITS.MAX_ID_CHARS) return null;
+  return SAFE_ATTACHMENT_ID_RE.test(trimmed) ? trimmed : null;
+}
+
+/**
+ * Sanitize an attachment basename and clamp it to `MAX_ATTACHMENT_FILENAME_CHARS`
+ * while preserving the file extension whenever possible.
+ */
+export function clampSmsAttachmentFilename(raw: string | undefined | null): string {
+  const safe = sanitizeUploadFilename(raw);
+  const chars = Array.from(safe);
+  const maxChars = MOBILE_ASSISTANT_SMS_LIMITS.MAX_ATTACHMENT_FILENAME_CHARS;
+  if (chars.length <= maxChars) return safe;
+
+  const dotIdx = safe.lastIndexOf('.');
+  const rawExt = dotIdx > 0 ? safe.slice(dotIdx) : '';
+  const extChars = Array.from(rawExt);
+  if (extChars.length > 0 && extChars.length <= 32 && extChars.length < maxChars - 1) {
+    const stemChars = Array.from(safe.slice(0, dotIdx));
+    const maxStemChars = Math.max(1, maxChars - extChars.length);
+    return `${stemChars.slice(0, maxStemChars).join('')}${rawExt}`;
+  }
+  return chars.slice(0, maxChars).join('');
 }
 
 export function normalizeSmsWebhookToken(value: unknown): string | null {
@@ -659,22 +724,33 @@ export function computeSmsDedupKey(input: {
   sender: string;
   body: string;
   receivedAt: number;
+  attachmentSha256s?: readonly string[];
 }): string {
+  const attDigests = (input.attachmentSha256s ?? [])
+    .map((digest) => digest.trim().toLowerCase())
+    .filter(Boolean)
+    .sort();
+  const attSuffix = attDigests.length > 0 ? `\0att:${attDigests.join(',')}` : '';
+
   const sourceMsgId = input.sourceMsgId?.trim() || '';
   const deviceId = input.deviceId?.trim() || '';
   if (sourceMsgId) {
     // Collapse android_push and android_pull of the same device SMS into one row.
     if (deviceId) {
-      return `dev:${deviceId}:${sourceMsgId}`;
+      return `dev:${deviceId}:${sourceMsgId}${attSuffix}`;
     }
-    return `src:${input.source}:${sourceMsgId}`;
+    return `src:${input.source}:${sourceMsgId}${attSuffix}`;
   }
   const webhookId = input.webhookId?.trim() || '';
   const senderNorm = input.sender.trim().replace(/\s+/g, ' ').toLowerCase();
   const bodyNorm = input.body.replace(/\r\n?/g, '\n').trim().replace(/[ \t]+/g, ' ');
   const bucket = Math.floor(Math.max(0, input.receivedAt) / MOBILE_ASSISTANT_SMS_LIMITS.WEBHOOK_DEDUP_BUCKET_MS);
   const scope = webhookId ? `wh:${webhookId}` : deviceId ? `dev:${deviceId}` : `src:${input.source}`;
-  return `${scope}:${bucket}:${senderNorm}\0${bodyNorm}`;
+  return `${scope}:${bucket}:${senderNorm}\0${bodyNorm}${attSuffix}`;
+}
+
+export interface NormalizeSmsPayloadOptions {
+  allowEmptyBody?: boolean;
 }
 
 /**
@@ -684,6 +760,7 @@ export function computeSmsDedupKey(input: {
 export function normalizeSmsWebhookPayload(
   raw: unknown,
   fallbackNowMs = Date.now(),
+  options?: NormalizeSmsPayloadOptions,
 ): { ok: true; item: NormalizedSmsIngestItem } | { ok: false; error: string } {
   if (!isPlainRecord(raw)) {
     return { ok: false, error: 'payload must be a JSON object' };
@@ -698,8 +775,20 @@ export function normalizeSmsWebhookPayload(
   if (!sender) {
     return { ok: false, error: 'valid sender is required' };
   }
-  const body = normalizeSmsBody(rawBody);
-  if (!body) {
+  let body: string | null;
+  if (options?.allowEmptyBody) {
+    if (rawBody === undefined || rawBody === null) {
+      body = '';
+    } else if (typeof rawBody !== 'string') {
+      body = null;
+    } else {
+      const trimmed = rawBody.replace(/\r\n?/g, '\n').trim();
+      body = trimmed.length <= MOBILE_ASSISTANT_SMS_LIMITS.MAX_BODY_CHARS ? trimmed : null;
+    }
+  } else {
+    body = normalizeSmsBody(rawBody);
+  }
+  if (body === null) {
     return { ok: false, error: 'valid body is required' };
   }
   let deviceName: string | null = null;
@@ -740,8 +829,9 @@ export function normalizeSmsWebhookPayload(
 export function normalizeSmsBatchItem(
   raw: unknown,
   fallbackNowMs = Date.now(),
+  options?: NormalizeSmsPayloadOptions,
 ): { ok: true; item: NormalizedSmsIngestItem } | { ok: false; error: string } {
-  return normalizeSmsWebhookPayload(raw, fallbackNowMs);
+  return normalizeSmsWebhookPayload(raw, fallbackNowMs, options);
 }
 
 /**
@@ -752,9 +842,13 @@ export function splitSmsRulePatterns(raw: string | null | undefined): string[] {
   return parseSmsMatchTokens(raw);
 }
 
+type SmsRuleMatchableMessage = Pick<MobileAssistantSmsMessage, 'deviceId' | 'webhookId' | 'sender' | 'body'> & {
+  attachments?: readonly Pick<MobileAssistantSmsAttachment, 'filename'>[];
+};
+
 export function matchesSmsRuleFilter(
   rule: Pick<MobileAssistantSmsRule, 'deviceId' | 'webhookId' | 'senderContains' | 'bodyContains' | 'skipOtp'>,
-  msg: Pick<MobileAssistantSmsMessage, 'deviceId' | 'webhookId' | 'sender' | 'body'>,
+  msg: SmsRuleMatchableMessage,
 ): boolean {
   if (rule.deviceId && rule.deviceId !== msg.deviceId) return false;
   if (rule.webhookId && rule.webhookId !== msg.webhookId) return false;
@@ -763,8 +857,12 @@ export function matchesSmsRuleFilter(
     return false;
   }
   const bodyPatterns = parseSmsMatchTokens(rule.bodyContains);
-  if (bodyPatterns.length > 0 && !matchesAnyKeyword(msg.body, bodyPatterns)) {
-    return false;
+  if (bodyPatterns.length > 0) {
+    const haystack = joinSmsKeywordText(
+      msg.body,
+      msg.attachments?.map((att) => att.filename),
+    );
+    if (!matchesAnyKeyword(haystack, bodyPatterns)) return false;
   }
   if (rule.skipOtp && isLikelyOtpSms(msg.sender, msg.body)) return false;
   return true;
@@ -779,7 +877,7 @@ export function matchSmsDispatchRules<
   T extends Pick<MobileAssistantSmsRule, 'enabled' | 'deviceId' | 'webhookId' | 'senderContains' | 'bodyContains' | 'skipOtp'>,
 >(
   rules: readonly T[],
-  msg: Pick<MobileAssistantSmsMessage, 'deviceId' | 'webhookId' | 'sender' | 'body'>,
+  msg: SmsRuleMatchableMessage,
   options?: { enforceSkipOtp?: boolean },
 ): T[] {
   const enforceSkipOtp = options?.enforceSkipOtp !== false;
@@ -793,6 +891,11 @@ export function matchSmsDispatchRules<
   );
 }
 
+export type SmsRuleTriggerAttachmentSummary = Pick<
+  MobileAssistantSmsAttachment,
+  'id' | 'filename' | 'mimeType' | 'sizeBytes'
+>;
+
 export interface SmsRuleTriggerMessageInput {
   ruleName: string;
   source: MobileAssistantSmsSource;
@@ -801,20 +904,35 @@ export interface SmsRuleTriggerMessageInput {
   body: string;
   receivedAt: number;
   prompt: string;
+  attachments?: readonly SmsRuleTriggerAttachmentSummary[];
 }
 
-export function formatSmsRuleTriggerMessage(input: SmsRuleTriggerMessageInput): string {
+export function formatSmsRuleTriggerMessage(
+  input: SmsRuleTriggerMessageInput,
+  omittedAttachmentCount = 0,
+): string {
   const iso = new Date(input.receivedAt).toISOString();
+  const attachments = input.attachments ?? [];
+  const totalAttachments = attachments.length + omittedAttachmentCount;
+  const displayBody = input.body || (totalAttachments > 0 ? '(attachment only)' : '');
   const lines = [
     `[SMS Rule Trigger: ${input.ruleName}]`,
     `Source: ${input.source}`,
     ...(input.deviceName ? [`Device: ${input.deviceName}`] : []),
     `From: ${input.sender}`,
     `Time: ${iso}`,
-    `Message: ${input.body}`,
-    '',
-    input.prompt,
+    `Message: ${displayBody}`,
   ];
+  if (totalAttachments > 0) {
+    lines.push(`Attachments (${totalAttachments}):`);
+    for (const att of attachments) {
+      lines.push(`- ${att.filename} (${att.mimeType}, ${att.sizeBytes} B) -> mobile_sms_read({ attachmentId: "${att.id}" })`);
+    }
+    if (omittedAttachmentCount > 0) {
+      lines.push(`- (+${omittedAttachmentCount} more; list via mobile_sms_read)`);
+    }
+  }
+  lines.push('', input.prompt);
   return lines.join('\n');
 }
 
@@ -831,11 +949,18 @@ export function buildBoundedSmsRuleDaemonPayload(input: {
   sessionName: string;
   commandId: string;
   message: SmsRuleTriggerMessageInput;
+  attachments?: readonly SmsRuleTriggerAttachmentSummary[];
   maxEnvelopeBytes?: number;
 }): { payload: string; text: string; envelopeBytes: number } {
   const maxBytes = input.maxEnvelopeBytes ?? MOBILE_ASSISTANT_SMS_CLUSTER_MAX_ENVELOPE_BYTES;
-  const encodeEnvelope = (msg: SmsRuleTriggerMessageInput) => {
-    const text = formatSmsRuleTriggerMessage(msg);
+  const baseMessage: SmsRuleTriggerMessageInput =
+    input.attachments !== undefined && input.message.attachments === undefined
+      ? { ...input.message, attachments: input.attachments }
+      : input.message;
+  const allAttachments = baseMessage.attachments ?? [];
+
+  const encodeEnvelope = (msg: SmsRuleTriggerMessageInput, omittedAttachmentCount = 0) => {
+    const text = formatSmsRuleTriggerMessage(msg, omittedAttachmentCount);
     const payload = JSON.stringify({
       type: MOBILE_ASSISTANT_SMS_DAEMON_SEND_TYPE,
       session: input.sessionName,
@@ -854,18 +979,18 @@ export function buildBoundedSmsRuleDaemonPayload(input: {
     return { payload, text, envelopeBytes: smsUtf8ByteLength(envelopeJson) };
   };
 
-  const full = encodeEnvelope(input.message);
+  const full = encodeEnvelope(baseMessage);
   if (full.envelopeBytes <= maxBytes) return full;
 
-  // First truncate SMS body while preserving rule prompt, then truncate prompt if still oversized.
+  // First truncate SMS body while preserving rule prompt and attachment manifest.
   let lo = 0;
-  let hi = input.message.body.length;
+  let hi = baseMessage.body.length;
   let bestBody: typeof full | null = null;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
     const candidate = encodeEnvelope({
-      ...input.message,
-      body: input.message.body.slice(0, mid),
+      ...baseMessage,
+      body: baseMessage.body.slice(0, mid),
     });
     if (candidate.envelopeBytes <= maxBytes) {
       bestBody = candidate;
@@ -876,15 +1001,43 @@ export function buildBoundedSmsRuleDaemonPayload(input: {
   }
   if (bestBody) return bestBody;
 
+  // Next trim attachment manifest entries while keeping prompt intact.
+  if (allAttachments.length > 0) {
+    lo = 0;
+    hi = allAttachments.length;
+    let bestAtt: typeof full | null = null;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const omitted = allAttachments.length - mid;
+      const candidate = encodeEnvelope(
+        {
+          ...baseMessage,
+          body: '',
+          attachments: allAttachments.slice(0, mid),
+        },
+        omitted,
+      );
+      if (candidate.envelopeBytes <= maxBytes) {
+        bestAtt = candidate;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (bestAtt) return bestAtt;
+  }
+
+  // Finally truncate prompt without attachment manifest if still oversized.
   lo = 0;
-  hi = input.message.prompt.length;
+  hi = baseMessage.prompt.length;
   let bestPrompt: typeof full | null = null;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
     const candidate = encodeEnvelope({
-      ...input.message,
+      ...baseMessage,
       body: '',
-      prompt: input.message.prompt.slice(0, mid),
+      attachments: [],
+      prompt: baseMessage.prompt.slice(0, mid),
     });
     if (candidate.envelopeBytes <= maxBytes) {
       bestPrompt = candidate;
@@ -893,5 +1046,5 @@ export function buildBoundedSmsRuleDaemonPayload(input: {
       hi = mid - 1;
     }
   }
-  return bestPrompt ?? encodeEnvelope({ ...input.message, body: '', prompt: '' });
+  return bestPrompt ?? encodeEnvelope({ ...baseMessage, body: '', attachments: [], prompt: '' });
 }

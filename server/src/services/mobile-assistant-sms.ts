@@ -30,7 +30,16 @@ import {
   type NormalizedSmsIngestItem,
 } from '../../../shared/mobile-assistant-sms.js';
 import type { Database } from '../db/client.js';
+import type { BlobStorageService } from '../storage/blob-storage.js';
 import logger from '../util/logger.js';
+import {
+  deleteAttachmentBlobsBestEffort,
+  hydrateMessagesAttachments,
+  listAttachmentBlobRefsByMessageIds,
+  persistMessageAttachments,
+  resolveMobileAssistantSmsBlobStorage,
+  type PendingSmsAttachment,
+} from './mobile-assistant-sms-attachments.js';
 import {
   dispatchMatchingSmsRules,
   isSmsOwnedDevice as isOwnedDevice,
@@ -89,6 +98,7 @@ export type SmsServiceResult<T> = SmsRuleServiceResult<T>;
 
 export interface SmsIngestSummary {
   accepted: number;
+  attachmentsAccepted: number;
   deduped: number;
   duplicates: number;
   filteredOtp: number;
@@ -554,21 +564,38 @@ export async function deleteSmsWebhook(
 // Core ingest + dedup + pruning + rule dispatch
 // ---------------------------------------------------------------------------
 
-async function pruneOldSmsMessages(db: Database, userId: string): Promise<void> {
-  await db.execute(
-    `DELETE FROM mobile_assistant_sms_messages
-      WHERE user_id = $1
-        AND id IN (
-          SELECT id
-            FROM mobile_assistant_sms_messages
-           WHERE user_id = $1
-           ORDER BY received_at DESC, seq DESC
-           OFFSET $2
-        )`,
-    [userId, MOBILE_ASSISTANT_SMS_LIMITS.MAX_STORED_MESSAGES_PER_USER],
-  ).catch((err) => {
+async function pruneOldSmsMessages(
+  db: Database,
+  userId: string,
+  blobStorage?: BlobStorageService,
+): Promise<void> {
+  try {
+    const staleRows = await db.query<{ id: string }>(
+      `SELECT id
+         FROM mobile_assistant_sms_messages
+        WHERE user_id = $1
+        ORDER BY received_at DESC, seq DESC
+        OFFSET $2`,
+      [userId, MOBILE_ASSISTANT_SMS_LIMITS.MAX_STORED_MESSAGES_PER_USER],
+    );
+    const staleIds = staleRows.map((row) => row.id);
+    if (staleIds.length === 0) return;
+
+    const blobRefs = await listAttachmentBlobRefsByMessageIds(db, userId, staleIds);
+    await db.execute(
+      `DELETE FROM mobile_assistant_sms_messages
+        WHERE user_id = $1 AND id = ANY($2)`,
+      [userId, staleIds],
+    );
+    if (blobRefs.length > 0) {
+      await deleteAttachmentBlobsBestEffort(
+        blobStorage ?? resolveMobileAssistantSmsBlobStorage(),
+        blobRefs,
+      );
+    }
+  } catch (err) {
     logger.debug({ userId, err }, 'SMS retention prune skipped');
-  });
+  }
 }
 
 export async function ingestSmsItems(input: {
@@ -579,6 +606,8 @@ export async function ingestSmsItems(input: {
   deviceName?: string | null;
   webhookId?: string | null;
   items: readonly NormalizedSmsIngestItem[];
+  attachments?: readonly PendingSmsAttachment[];
+  blobStorage?: BlobStorageService;
   filterConfig: MobileAssistantSmsFilterConfig;
   dispatchRules?: boolean;
   now?: number;
@@ -591,12 +620,16 @@ export async function ingestSmsItems(input: {
     whitelist_miss: 0,
   };
   const insertedMessages: MobileAssistantSmsMessage[] = [];
+  const attachedFiles = input.items.length === 1 ? (input.attachments ?? []) : [];
+  const attachmentFilenames = attachedFiles.map((att) => att.filename);
+  const attachmentSha256s = attachedFiles.map((att) => att.sha256);
+  let attachmentsAccepted = 0;
   let deduped = 0;
   let filteredOtp = 0;
   let filteredByRule = 0;
 
   for (const item of input.items) {
-    const decision = evaluateSmsFilter(input.filterConfig, item.sender, item.body);
+    const decision = evaluateSmsFilter(input.filterConfig, item.sender, item.body, attachmentFilenames);
     if (!decision.allow) {
       if (decision.reason === MOBILE_ASSISTANT_SMS_FILTER_REASON.OTP) {
         filteredOtp += 1;
@@ -618,6 +651,7 @@ export async function ingestSmsItems(input: {
       sender: item.sender,
       body: item.body,
       receivedAt: item.receivedAt,
+      ...(attachmentSha256s.length > 0 ? { attachmentSha256s } : {}),
     });
     const dedupHash = hashSmsDedupKey(dedupKey);
     const id = `msg_${crypto.randomBytes(12).toString('hex')}`;
@@ -650,11 +684,35 @@ export async function ingestSmsItems(input: {
       deduped += 1;
       continue;
     }
-    insertedMessages.push(toSmsMessage(inserted));
+    const msg = toSmsMessage(inserted);
+    if (attachedFiles.length > 0) {
+      const storage = input.blobStorage ?? resolveMobileAssistantSmsBlobStorage();
+      try {
+        const saved = await persistMessageAttachments({
+          db: input.db,
+          blobStorage: storage,
+          userId: input.userId,
+          messageId: msg.id,
+          attachments: attachedFiles,
+          now,
+        });
+        msg.attachments = saved;
+        attachmentsAccepted += saved.length;
+      } catch (err) {
+        // Remove the newly inserted message row if attachment persistence fails so
+        // retries are not silently deduplicated into an attachment-less message.
+        await input.db.execute(
+          'DELETE FROM mobile_assistant_sms_messages WHERE id = $1 AND user_id = $2',
+          [msg.id, input.userId],
+        ).catch(() => undefined);
+        throw err;
+      }
+    }
+    insertedMessages.push(msg);
   }
 
   if (insertedMessages.length > 0) {
-    await pruneOldSmsMessages(input.db, input.userId);
+    await pruneOldSmsMessages(input.db, input.userId, input.blobStorage);
   }
 
   let rulesTriggered = 0;
@@ -672,6 +730,7 @@ export async function ingestSmsItems(input: {
 
   return {
     accepted: insertedMessages.length,
+    attachmentsAccepted,
     deduped,
     duplicates: deduped,
     filteredOtp,
@@ -685,12 +744,11 @@ export async function ingestSmsItems(input: {
   };
 }
 
-export async function ingestSmsViaWebhookToken(
+export async function resolveEnabledSmsWebhookByToken(
   db: Database,
   rawToken: string,
-  rawPayload: unknown,
   now = Date.now(),
-): Promise<SmsServiceResult<SmsIngestSummary & { webhookId: string }>> {
+): Promise<SmsServiceResult<MobileAssistantSmsWebhookRow>> {
   const tokenHash = hashSmsWebhookToken(rawToken);
   const webhook = await db.queryOne<MobileAssistantSmsWebhookRow>(
     `SELECT ${WEBHOOK_SELECT_COLUMNS}
@@ -707,8 +765,31 @@ export async function ingestSmsViaWebhookToken(
   if (!consumeSmsWebhookRateLimit(tokenHash, now)) {
     return { ok: false, status: 429, errorCode: MOBILE_ASSISTANT_ERROR.LIMIT_REACHED, error: 'rate limit exceeded' };
   }
+  return { ok: true, value: webhook };
+}
 
-  const parsed = normalizeSmsWebhookPayload(rawPayload, now);
+export async function ingestSmsViaWebhookToken(
+  db: Database,
+  rawToken: string,
+  rawPayload: unknown,
+  now = Date.now(),
+  options?: {
+    attachments?: readonly PendingSmsAttachment[];
+    blobStorage?: BlobStorageService;
+    preResolvedWebhook?: MobileAssistantSmsWebhookRow;
+  },
+): Promise<SmsServiceResult<SmsIngestSummary & { webhookId: string }>> {
+  let webhook: MobileAssistantSmsWebhookRow;
+  if (options?.preResolvedWebhook) {
+    webhook = options.preResolvedWebhook;
+  } else {
+    const resolved = await resolveEnabledSmsWebhookByToken(db, rawToken, now);
+    if (!resolved.ok) return resolved;
+    webhook = resolved.value;
+  }
+
+  const hasAttachments = (options?.attachments?.length ?? 0) > 0;
+  const parsed = normalizeSmsWebhookPayload(rawPayload, now, { allowEmptyBody: hasAttachments });
   if (!parsed.ok) {
     return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: parsed.error };
   }
@@ -737,6 +818,8 @@ export async function ingestSmsViaWebhookToken(
     webhookId: webhook.id,
     deviceName: parsed.item.deviceName ?? webhook.device_label ?? webhook.name,
     items: [parsed.item],
+    attachments: options?.attachments,
+    blobStorage: options?.blobStorage,
     filterConfig: effectiveConfig,
     dispatchRules: true,
     now,
@@ -759,6 +842,10 @@ export async function ingestAndroidSmsBatch(
   userId: string,
   body: Record<string, unknown>,
   now = Date.now(),
+  options?: {
+    attachments?: readonly PendingSmsAttachment[];
+    blobStorage?: BlobStorageService;
+  },
 ): Promise<SmsServiceResult<SmsIngestSummary>> {
   const rawSource = body.source !== undefined ? normalizeSmsSource(body.source) : MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_PUSH;
   if (
@@ -806,9 +893,19 @@ export async function ingestAndroidSmsBatch(
     };
   }
 
+  const hasAttachments = (options?.attachments?.length ?? 0) > 0;
+  if (hasAttachments && body.messages.length !== 1) {
+    return {
+      ok: false,
+      status: 400,
+      errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST,
+      error: 'multipart attachments require exactly one message per request',
+    };
+  }
+
   const items: NormalizedSmsIngestItem[] = [];
   for (let i = 0; i < body.messages.length; i += 1) {
-    const parsed = normalizeSmsBatchItem(body.messages[i], now);
+    const parsed = normalizeSmsBatchItem(body.messages[i], now, { allowEmptyBody: hasAttachments });
     if (!parsed.ok) {
       return {
         ok: false,
@@ -832,6 +929,8 @@ export async function ingestAndroidSmsBatch(
     deviceId: resolvedDeviceId,
     deviceName: resolvedDeviceName,
     items,
+    attachments: options?.attachments,
+    blobStorage: options?.blobStorage,
     filterConfig: effectiveConfig,
     dispatchRules: true,
     now,
@@ -933,9 +1032,9 @@ export async function listSmsMessages(
     );
     if (rows.length === 0) break;
 
-    for (const row of rows) {
+    const batchMessages = await hydrateMessagesAttachments(db, userId, rows.map(toSmsMessage));
+    for (const msg of batchMessages) {
       scanned += 1;
-      const msg = toSmsMessage(row);
       if (useCursorAsc) {
         scanAfterSeq = msg.seq;
         lastScannedSeq = msg.seq;
@@ -962,7 +1061,8 @@ export async function listSmsMessages(
       }
       if (params.query) {
         const q = params.query.toLowerCase();
-        if (!msg.sender.toLowerCase().includes(q) && !msg.body.toLowerCase().includes(q)) continue;
+        const attMatch = (msg.attachments ?? []).some((att) => att.filename.toLowerCase().includes(q));
+        if (!msg.sender.toLowerCase().includes(q) && !msg.body.toLowerCase().includes(q) && !attMatch) continue;
       }
 
       filtered.push(msg);
@@ -996,18 +1096,28 @@ export async function deleteSmsMessage(
   db: Database,
   userId: string,
   messageId: string,
+  blobStorage?: BlobStorageService,
 ): Promise<boolean> {
+  const blobRefs = await listAttachmentBlobRefsByMessageIds(db, userId, [messageId]);
   const deleted = await db.queryOne<{ id: string }>(
     'DELETE FROM mobile_assistant_sms_messages WHERE id = $1 AND user_id = $2 RETURNING id',
     [messageId, userId],
   );
-  return Boolean(deleted);
+  if (!deleted) return false;
+  if (blobRefs.length > 0) {
+    await deleteAttachmentBlobsBestEffort(
+      blobStorage ?? resolveMobileAssistantSmsBlobStorage(),
+      blobRefs,
+    );
+  }
+  return true;
 }
 
 export async function clearSmsMessages(
   db: Database,
   userId: string,
   filter: { deviceId?: string | null; webhookId?: string | null; beforeMs?: number | null },
+  blobStorage?: BlobStorageService,
 ): Promise<void> {
   const conditions: string[] = ['user_id = $1'];
   const values: unknown[] = [userId];
@@ -1024,10 +1134,24 @@ export async function clearSmsMessages(
   if (typeof filter.beforeMs === 'number' && Number.isFinite(filter.beforeMs)) {
     conditions.push(`received_at <= ${pushParam(Math.trunc(filter.beforeMs))}`);
   }
-  await db.execute(
-    `DELETE FROM mobile_assistant_sms_messages WHERE ${conditions.join(' AND ')}`,
+  const matched = await db.query<{ id: string }>(
+    `SELECT id FROM mobile_assistant_sms_messages WHERE ${conditions.join(' AND ')}`,
     values,
   );
+  const messageIds = matched.map((row) => row.id);
+  if (messageIds.length === 0) return;
+
+  const blobRefs = await listAttachmentBlobRefsByMessageIds(db, userId, messageIds);
+  await db.execute(
+    `DELETE FROM mobile_assistant_sms_messages WHERE user_id = $1 AND id = ANY($2)`,
+    [userId, messageIds],
+  );
+  if (blobRefs.length > 0) {
+    await deleteAttachmentBlobsBestEffort(
+      blobStorage ?? resolveMobileAssistantSmsBlobStorage(),
+      blobRefs,
+    );
+  }
 }
 
 export function normalizeLivePulledSmsMessages(

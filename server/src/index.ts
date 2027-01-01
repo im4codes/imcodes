@@ -197,6 +197,7 @@ import {
   type CloudDocStorage,
 } from './storage/cloud-doc-storage.js';
 import { createBlobStorageFromEnv, type BlobStorageService } from './storage/blob-storage.js';
+import { registerMobileAssistantSmsBlobStorage } from './services/mobile-assistant-sms-attachments.js';
 import { documentSharingRoutes } from './routes/document-sharing.js';
 import { preferencesRoutes } from './routes/preferences.js';
 import { ttsRoutes } from './routes/tts.js';
@@ -1163,6 +1164,8 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route(`/api/server/:serverId/${CRON_MANAGED_ROUTE_SEGMENT}`, cronManagedApiRoutes);
   app.route(`/api/server/:serverId/${CRON_RESTRICTED_MANAGED_ROUTE_SEGMENT}`, cronManagedRestrictedApiRoutes);
   app.route('/api/push', pushRoutes);
+  const mobileSmsBlobStorage = options.blobStorage ?? createBlobStorageFromEnv(env);
+  registerMobileAssistantSmsBlobStorage(mobileSmsBlobStorage);
   app.route(MOBILE_ASSISTANT_API_PREFIX, mobileAssistantRoutes);
   app.route('/api/quick-data', quickDataRoutes);
   app.route('/api', watchRoutes);

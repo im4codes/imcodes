@@ -202,6 +202,7 @@ export async function dispatchMatchingSmsRules(
           body: msg.body,
           receivedAt: msg.receivedAt,
           prompt: rule.prompt,
+          ...(msg.attachments && msg.attachments.length > 0 ? { attachments: msg.attachments } : {}),
         },
       });
 

@@ -138,6 +138,30 @@ function createFakeSmsDb() {
           .filter((r) => r.user_id === params[0])
           .sort((a, b) => b.created_at - a.created_at) as T[];
       }
+      if (s.startsWith('SELECT id FROM mobile_assistant_sms_messages WHERE user_id = $1 ORDER BY received_at DESC, seq DESC OFFSET $2')) {
+        const userId = String(params[0]);
+        const offset = Number(params[1]);
+        return Array.from(messages.values())
+          .filter((m) => m.user_id === userId)
+          .sort((a, b) => (b.received_at - a.received_at) || (b.seq - a.seq))
+          .slice(offset)
+          .map((m) => ({ id: m.id })) as T[];
+      }
+      if (s.startsWith('SELECT id FROM mobile_assistant_sms_messages WHERE')) {
+        const userId = String(params[0]);
+        return Array.from(messages.values())
+          .filter((m) => {
+            if (m.user_id !== userId) return false;
+            const devMatch = /device_id = \$(\d+)/.exec(s);
+            if (devMatch && m.device_id !== params[Number(devMatch[1]) - 1]) return false;
+            const whMatch = /webhook_id = \$(\d+)/.exec(s);
+            if (whMatch && m.webhook_id !== params[Number(whMatch[1]) - 1]) return false;
+            const beforeMatch = /received_at <= \$(\d+)/.exec(s);
+            if (beforeMatch && m.received_at > Number(params[Number(beforeMatch[1]) - 1])) return false;
+            return true;
+          })
+          .map((m) => ({ id: m.id })) as T[];
+      }
       if (s.includes('FROM mobile_assistant_sms_messages WHERE')) {
         let rows = Array.from(messages.values()).filter((m) => m.user_id === params[0]);
         if (s.includes('source IN ($2, $3)')) {
@@ -407,6 +431,15 @@ function createFakeSmsDb() {
         if (r && r.user_id === params[1]) {
           r.last_status = String(params[2]);
           r.updated_at = Number(params[3]);
+        }
+        return;
+      }
+      if (s.startsWith('DELETE FROM mobile_assistant_sms_messages WHERE user_id = $1 AND id = ANY($2)')) {
+        const userId = String(params[0]);
+        const ids = new Set((params[1] as string[]) ?? []);
+        for (const id of ids) {
+          const m = messages.get(id);
+          if (m && m.user_id === userId) messages.delete(id);
         }
         return;
       }

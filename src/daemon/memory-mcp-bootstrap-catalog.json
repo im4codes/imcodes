@@ -9605,7 +9605,7 @@
     },
     {
       "name": "mobile_sms_read",
-      "description": "Read non-OTP SMS inbox.",
+      "description": "Read SMS inbox or download attachment.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -9659,6 +9659,11 @@
           },
           "syncLive": {
             "type": "boolean"
+          },
+          "attachmentId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
           }
         },
         "$schema": "http://json-schema.org/draft-07/schema#",

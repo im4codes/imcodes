@@ -1,3 +1,6 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { z } from 'zod';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { McpServer, RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -19,10 +22,13 @@ import {
   MOBILE_ASSISTANT_SMS_API_PATH,
   MOBILE_ASSISTANT_SMS_LIMITS,
   MOBILE_ASSISTANT_SMS_READ_SOURCE_LIST,
+  clampSmsAttachmentFilename,
+  normalizeSmsAttachmentId,
 } from '../../shared/mobile-assistant-sms.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
+import { imcodesHomeDir } from './hook-port.js';
 import type { McpRuntimeCaller } from './memory-mcp-caller.js';
 import {
   isSharedMachineAuthorityInvalidationResponse,
@@ -43,6 +49,7 @@ export interface MobileAssistantEndpoint {
 export interface MobileAssistantClientOptions {
   endpoint?: MobileAssistantEndpoint | null;
   fetchImpl?: typeof fetch;
+  imcodesHome?: string;
   loadSharedMachineAuthority?: () => Promise<string | null>;
   refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
 }
@@ -80,7 +87,7 @@ const descriptions: Readonly<Record<MobileAssistantMcpToolName, string>> = {
   [MOBILE_ASSISTANT_MCP_TOOLS.LOCATION_GET]: 'Get phone location (cached on timeout).',
   [MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]: 'User loud alarm/timer (not AI cron).',
   [MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]: 'User calendar/reminders (not AI cron).',
-  [MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ]: 'Read non-OTP SMS inbox.',
+  [MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ]: 'Read SMS inbox or download attachment.',
 };
 
 const commonFields = {
@@ -137,6 +144,7 @@ const schemas: Record<MobileAssistantMcpToolName, z.ZodTypeAny> = {
     afterSeq: z.number().int().nonnegative().optional(),
     limit: z.number().int().min(1).max(MOBILE_ASSISTANT_SMS_LIMITS.MAX_LIST_LIMIT).optional(),
     syncLive: z.boolean().optional(),
+    attachmentId: z.string().min(1).max(MOBILE_ASSISTANT_SMS_LIMITS.MAX_ID_CHARS).optional(),
   }),
 };
 
@@ -235,6 +243,187 @@ async function mobileAssistantHttpRequest(
         }
         return {
           result: { status: 'ok', ...(parsed ?? {}) },
+          authorityInvalidated: false,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+  } catch (err) {
+    return {
+      status: 'error',
+      reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
+      message: sanitizeMcpErrorMessage(err instanceof Error ? err.message : String(err)),
+    };
+  }
+}
+
+function parseFilenameFromContentDisposition(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const utf8Match = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim().replace(/^"(.*)"$/, '$1'));
+    } catch {
+      // Fall through to plain filename token.
+    }
+  }
+  const plainMatch = /filename\s*=\s*"((?:\\.|[^"\\])*)"|filename\s*=\s*([^;\s]+)/i.exec(header);
+  const raw = plainMatch?.[1]?.replace(/\\(.)/g, '$1') ?? plainMatch?.[2];
+  return raw && raw.trim() ? raw.trim() : fallback;
+}
+
+async function readBoundedResponseBytes(
+  res: Response,
+  maxBytes: number,
+  controller: AbortController,
+): Promise<Buffer> {
+  const contentLengthHeader = res.headers.get('content-length');
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      controller.abort('attachment_too_large');
+      await res.body?.cancel?.('attachment_too_large').catch(() => {});
+      throw new Error(`attachment exceeds max ${maxBytes} bytes`);
+    }
+  }
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength > maxBytes) throw new Error(`attachment exceeds max ${maxBytes} bytes`);
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        controller.abort('attachment_too_large');
+        await reader.cancel('attachment_too_large').catch(() => {});
+        throw new Error(`attachment exceeds max ${maxBytes} bytes`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function downloadSmsAttachmentToLocal(
+  rawAttachmentId: unknown,
+  options: MobileAssistantClientOptions,
+  timeoutMs: number,
+): Promise<ToolResult> {
+  const attachmentId = normalizeSmsAttachmentId(rawAttachmentId);
+  if (!attachmentId) {
+    return {
+      status: 'error',
+      reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+      message: 'invalid attachmentId',
+    };
+  }
+  const endpoint = await resolveEndpoint(options);
+  if (!endpoint?.serverId || !endpoint.workerUrl || !endpoint.token) {
+    return {
+      status: 'error',
+      reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
+      message: 'mobile assistant MCP requires a bound daemon server credential',
+    };
+  }
+  const fetchFn = options.fetchImpl ?? fetch;
+  const apiPath = MOBILE_ASSISTANT_SMS_API_PATH.attachmentById(attachmentId);
+  const url = buildStickyUrl(endpoint, 'GET', apiPath);
+
+  try {
+    return await withSharedMachineAuthorityRetry<ToolResult>(options, async (authority) => {
+      const authHeaders = await resolveDaemonServerAuthHeaders(
+        authority !== null || options.loadSharedMachineAuthority
+          ? { ...endpoint, sharedMachineAuthority: authority }
+          : endpoint,
+      );
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.max(5_000, timeoutMs));
+      timer.unref?.();
+      try {
+        const res = await fetchFn(url, {
+          method: 'GET',
+          headers: authHeaders,
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          const parsed = await res.json().catch(() => null) as Record<string, unknown> | null;
+          return {
+            result: {
+              status: 'error',
+              reason: res.status === 400
+                ? MCP_ERROR_REASONS.VALIDATION_FAILED
+                : res.status === 401 || res.status === 403
+                  ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+                  : MCP_ERROR_REASONS.INTERNAL_ERROR,
+              ...(typeof parsed?.errorCode === 'string' ? { errorCode: parsed.errorCode } : {}),
+              message: sanitizeMcpErrorMessage(
+                typeof parsed?.error === 'string' ? parsed.error : `HTTP ${res.status}`,
+              ),
+            },
+            authorityInvalidated: isSharedMachineAuthorityInvalidationResponse(res, parsed),
+          };
+        }
+
+        const bytes = await readBoundedResponseBytes(
+          res,
+          MOBILE_ASSISTANT_SMS_LIMITS.MAX_ATTACHMENT_BYTES,
+          controller,
+        );
+        const rawFilename = parseFilenameFromContentDisposition(
+          res.headers.get('content-disposition'),
+          attachmentId,
+        );
+        const safeFilename = clampSmsAttachmentFilename(rawFilename);
+        const mimeType = res.headers.get('content-type')?.trim() || 'application/octet-stream';
+
+        const baseDir = path.resolve(options.imcodesHome ?? imcodesHomeDir(), 'uploads', 'mobile-sms');
+        const targetDir = path.resolve(baseDir, attachmentId);
+        const localPath = path.resolve(targetDir, safeFilename);
+        const basePrefix = `${baseDir}${path.sep}`;
+        const targetPrefix = `${targetDir}${path.sep}`;
+        if (!targetDir.startsWith(basePrefix) || !localPath.startsWith(targetPrefix)) {
+          return {
+            result: {
+              status: 'error',
+              reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+              message: 'invalid attachment path',
+            },
+            authorityInvalidated: false,
+          };
+        }
+
+        await fs.mkdir(targetDir, { recursive: true });
+        const tmpPath = `${localPath}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+        try {
+          await fs.writeFile(tmpPath, bytes, { mode: 0o600 });
+          await fs.rename(tmpPath, localPath);
+        } catch (writeErr) {
+          await fs.unlink(tmpPath).catch(() => undefined);
+          throw writeErr;
+        }
+
+        return {
+          result: {
+            status: 'ok',
+            ok: true,
+            attachment: {
+              id: attachmentId,
+              filename: safeFilename,
+              mimeType,
+              sizeBytes: bytes.byteLength,
+              localPath,
+            },
+          },
           authorityInvalidated: false,
         };
       } finally {
@@ -432,6 +621,12 @@ export function createMobileAssistantMcpToolHandlers(
 
     [MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ]: async (input) => {
       const args = asRecord(input);
+      const timeoutMs = typeof args.timeoutMs === 'number'
+        ? args.timeoutMs + 5_000
+        : MOBILE_ASSISTANT_LIMITS.DEFAULT_TIMEOUT_MS + 5_000;
+      if (args.attachmentId !== undefined) {
+        return downloadSmsAttachmentToLocal(args.attachmentId, options, timeoutMs);
+      }
       const params = new URLSearchParams();
       if (typeof args.source === 'string') params.set('source', args.source);
       if (typeof args.deviceId === 'string') params.set('deviceId', args.deviceId);
@@ -445,9 +640,6 @@ export function createMobileAssistantMcpToolHandlers(
       if (typeof args.timeoutMs === 'number') params.set('timeoutMs', String(Math.trunc(args.timeoutMs)));
       const qs = params.toString();
       const path = qs ? `${MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES}?${qs}` : MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES;
-      const timeoutMs = typeof args.timeoutMs === 'number'
-        ? args.timeoutMs + 5_000
-        : MOBILE_ASSISTANT_LIMITS.DEFAULT_TIMEOUT_MS + 5_000;
       return mobileAssistantHttpRequest('GET', path, undefined, options, timeoutMs);
     },
   };

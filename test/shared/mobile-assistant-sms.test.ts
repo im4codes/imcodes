@@ -1,23 +1,28 @@
 import { describe, expect, it } from 'vitest';
 import {
+  MOBILE_ASSISTANT_SMS_API_PATH,
   MOBILE_ASSISTANT_SMS_CLUSTER_MAX_ENVELOPE_BYTES,
   MOBILE_ASSISTANT_SMS_FILTER_MODE,
   MOBILE_ASSISTANT_SMS_FILTER_REASON,
   MOBILE_ASSISTANT_SMS_LIMITS,
   MOBILE_ASSISTANT_SMS_SOURCE,
   buildBoundedSmsRuleDaemonPayload,
+  clampSmsAttachmentFilename,
   computeSmsDedupKey,
   defaultMobileAssistantSmsFilterConfig,
   evaluateSmsFilter,
   isLikelyOtpSms,
   matchSmsDispatchRules,
   matchesSmsRuleFilter,
+  normalizeSmsAttachmentId,
   normalizeSmsFilterConfig,
   normalizeSmsSenderForMatch,
   normalizeSmsWebhookPayload,
   parseSmsMatchTokens,
   splitSmsRulePatterns,
 } from '../../shared/mobile-assistant-sms.js';
+import { matchDaemonTokenRoute } from '../../shared/daemon-token-routes.js';
+import { NODE_ROLE } from '../../shared/remote-exec.js';
 
 describe('shared/mobile-assistant-sms contract', () => {
   it('filters CN/EN/JA/KO OTP SMS while allowing bank alerts and parcel pickup codes', () => {
@@ -336,5 +341,143 @@ describe('shared/mobile-assistant-sms contract', () => {
       sender: '10086',
       body: '普通通知',
     })).toBe(true);
+  });
+
+  it('supports attachment IDs, filename sanitization, empty-body attachment dedup, rule matching, bounded manifests, and daemon route allowlist', () => {
+    // Strict attachment ID validation rejects path traversal and invalid chars.
+    expect(normalizeSmsAttachmentId('smsatt_0123456789abcdef01234567')).toBe('smsatt_0123456789abcdef01234567');
+    for (const badId of ['', '../foo', '..', '.hidden', 'a/b', 'a\\b', 'a:b', 'id with space', 'x'.repeat(129)]) {
+      expect(normalizeSmsAttachmentId(badId)).toBeNull();
+    }
+
+    // Filename sanitization strips traversal and clamps length while keeping extension.
+    expect(clampSmsAttachmentFilename('../../etc/passwd')).toBe('passwd');
+    const longName = clampSmsAttachmentFilename(`${'报'.repeat(220)}.pdf`);
+    expect(longName.endsWith('.pdf')).toBe(true);
+    expect(Array.from(longName).length).toBeLessThanOrEqual(MOBILE_ASSISTANT_SMS_LIMITS.MAX_ATTACHMENT_FILENAME_CHARS);
+
+    // Empty body rejected without attachments, allowed with allowEmptyBody=true.
+    expect(normalizeSmsWebhookPayload({ sender: '95555', body: '' }).ok).toBe(false);
+    expect(normalizeSmsWebhookPayload({ sender: '95555', body: '' }, 1_000, { allowEmptyBody: true })).toEqual({
+      ok: true,
+      item: {
+        sourceMsgId: null,
+        sender: '95555',
+        body: '',
+        receivedAt: 1_000,
+        deviceName: null,
+      },
+    });
+    expect(normalizeSmsWebhookPayload({ sender: '95555' }, 1_000, { allowEmptyBody: true }).ok).toBe(true);
+    expect(normalizeSmsWebhookPayload({
+      sender: '95555',
+      body: 'x'.repeat(MOBILE_ASSISTANT_SMS_LIMITS.MAX_BODY_CHARS + 1),
+    }, 1_000, { allowEmptyBody: true }).ok).toBe(false);
+
+    // Attachment-aware dedup distinguishes different files and collapses retries regardless of order.
+    const baseDedup = {
+      source: MOBILE_ASSISTANT_SMS_SOURCE.IOS_SHORTCUT,
+      webhookId: 'wh-1',
+      sender: '95555',
+      body: '',
+      receivedAt: 60_000 * 5,
+    };
+    const fileA = computeSmsDedupKey({ ...baseDedup, attachmentSha256s: ['aaa'] });
+    const fileB = computeSmsDedupKey({ ...baseDedup, attachmentSha256s: ['bbb'] });
+    const pair1 = computeSmsDedupKey({ ...baseDedup, attachmentSha256s: ['aaa', 'bbb'] });
+    const pair2 = computeSmsDedupKey({ ...baseDedup, attachmentSha256s: ['BBB', 'AAA'] });
+    expect(fileA).not.toBe(fileB);
+    expect(pair1).toBe(pair2);
+
+    // Filenames participate in allow/deny keywords, never trigger OTP classification.
+    const whitelistCfg = normalizeSmsFilterConfig({
+      filterMode: 'whitelist',
+      blockOtp: true,
+      allowKeywords: ['invoice', '报销'],
+      denyKeywords: ['spam'],
+    });
+    expect(whitelistCfg.ok).toBe(true);
+    if (whitelistCfg.ok) {
+      expect(evaluateSmsFilter(whitelistCfg.value, 'Mail', '', ['invoice-123456.pdf'])).toEqual({
+        allow: true,
+        reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.OK,
+      });
+      expect(evaluateSmsFilter(whitelistCfg.value, 'Mail', '', ['invoice-spam-123456.pdf'])).toEqual({
+        allow: false,
+        reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.DENY_KEYWORD,
+      });
+      // Filename containing numeric code with empty body is never treated as OTP.
+      expect(evaluateSmsFilter(whitelistCfg.value, 'Bank', '', ['验证码_654321.pdf'])).toEqual({
+        allow: false,
+        reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.WHITELIST_MISS,
+      });
+    }
+
+    // Dispatch rules match attachment filenames cleanly.
+    const invoiceRule = {
+      enabled: true,
+      deviceId: null,
+      webhookId: null,
+      senderContains: null,
+      bodyContains: 'invoice 发票',
+      skipOtp: true,
+    };
+    expect(matchSmsDispatchRules([invoiceRule], {
+      deviceId: null,
+      webhookId: 'wh-1',
+      sender: 'finance',
+      body: '',
+      attachments: [{ filename: '2026_发票_654321.pdf' }],
+    })).toHaveLength(1);
+
+    // Bounded daemon payload includes attachment manifest and stays <= 8 KiB even with huge filenames.
+    const manifestPayload = buildBoundedSmsRuleDaemonPayload({
+      serverId: 'srv-1',
+      sessionName: 'deck_finance_brain',
+      commandId: 'cmd-att',
+      message: {
+        ruleName: 'Invoice',
+        source: MOBILE_ASSISTANT_SMS_SOURCE.IOS_SHORTCUT,
+        deviceName: 'iPhone',
+        sender: '95555',
+        body: '',
+        receivedAt: 1_700_000_000_000,
+        prompt: 'Process attached invoice',
+        attachments: [
+          { id: 'smsatt_0123456789abcdef01234567', filename: 'invoice.pdf', mimeType: 'application/pdf', sizeBytes: 2048 },
+        ],
+      },
+    });
+    expect(manifestPayload.envelopeBytes).toBeLessThanOrEqual(MOBILE_ASSISTANT_SMS_CLUSTER_MAX_ENVELOPE_BYTES);
+    expect(manifestPayload.text).toContain('(attachment only)');
+    expect(manifestPayload.text).toContain('mobile_sms_read({ attachmentId: "smsatt_0123456789abcdef01234567" })');
+
+    const hugeManifest = buildBoundedSmsRuleDaemonPayload({
+      serverId: 'srv-1',
+      sessionName: 'deck_finance_brain',
+      commandId: 'cmd-huge',
+      message: {
+        ruleName: 'Huge',
+        source: MOBILE_ASSISTANT_SMS_SOURCE.IOS_SHORTCUT,
+        deviceName: 'iPhone',
+        sender: '95555',
+        body: '文'.repeat(2_000),
+        receivedAt: 1_700_000_000_000,
+        prompt: 'Keep prompt intact '.repeat(40),
+        attachments: Array.from({ length: 5 }, (_, i) => ({
+          id: `smsatt_${String(i).padStart(24, '0')}`,
+          filename: `${'发'.repeat(175)}.pdf`,
+          mimeType: 'application/pdf',
+          sizeBytes: 999999,
+        })),
+      },
+    });
+    expect(hugeManifest.envelopeBytes).toBeLessThanOrEqual(MOBILE_ASSISTANT_SMS_CLUSTER_MAX_ENVELOPE_BYTES);
+
+    // Daemon token route allowlist permits FULL owner daemon on attachment download, denies CONTROLLED.
+    const downloadPath = MOBILE_ASSISTANT_SMS_API_PATH.attachmentById('smsatt_0123456789abcdef01234567');
+    expect(matchDaemonTokenRoute('GET', downloadPath, NODE_ROLE.FULL)).toBeDefined();
+    expect(matchDaemonTokenRoute('GET', downloadPath, NODE_ROLE.CONTROLLED)).toBeUndefined();
+    expect(matchDaemonTokenRoute('DELETE', downloadPath, NODE_ROLE.FULL)).toBeUndefined();
   });
 });

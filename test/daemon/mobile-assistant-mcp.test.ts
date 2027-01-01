@@ -1,3 +1,6 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it, vi } from 'vitest';
@@ -8,7 +11,7 @@ import {
   MOBILE_ASSISTANT_MCP_TOOLS,
   MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST,
 } from '../../shared/mobile-assistant.js';
-import { MOBILE_ASSISTANT_SMS_API_PATH } from '../../shared/mobile-assistant-sms.js';
+import { MOBILE_ASSISTANT_SMS_API_PATH, MOBILE_ASSISTANT_SMS_LIMITS } from '../../shared/mobile-assistant-sms.js';
 import { MCP_TOOL_DISCOVERY_NAME } from '../../shared/mcp-tool-discovery.js';
 import { createMemoryMcpServer } from '../../src/daemon/memory-mcp-server.js';
 import { createMobileAssistantMcpToolHandlers } from '../../src/daemon/mobile-assistant-mcp.js';
@@ -274,6 +277,84 @@ describe('mobile-assistant MCP tools', () => {
       expect((alarmTool?.inputSchema as { properties?: { url?: { maxLength?: number } } })?.properties?.url?.maxLength).toBe(512);
     } finally {
       await client.close();
+    }
+  });
+
+  it('downloads SMS attachments locally via mobile_sms_read({ attachmentId }) and blocks traversal/oversize', async () => {
+    const tmpHome = await fs.mkdtemp(path.join(os.tmpdir(), 'imcodes-mcp-sms-att-'));
+    try {
+      const pdfBytes = Buffer.from('%PDF-1.7\nreceipt\n%%EOF\n');
+      const fakeFetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('smsatt_missing')) {
+          return new Response(JSON.stringify({ ok: false, error: 'attachment not found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('smsatt_toobig')) {
+          return new Response(new Uint8Array(10), {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/pdf',
+              'Content-Length': String(MOBILE_ASSISTANT_SMS_LIMITS.MAX_ATTACHMENT_BYTES + 1),
+            },
+          });
+        }
+        return new Response(pdfBytes, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/pdf',
+            'Content-Disposition': `attachment; filename="receipt.pdf"; filename*=UTF-8''${encodeURIComponent('../../etc/发票.pdf')}`,
+          },
+        });
+      });
+
+      const handlers = createMobileAssistantMcpToolHandlers(
+        { sessionName: 'deck_test_brain', serverId: 'srv-1', transport: 'stdio' },
+        {
+          mobileAssistantClientOptions: {
+            endpoint: { serverId: 'srv-1', workerUrl: 'https://example.invalid', token: 'tok-123' },
+            fetchImpl: fakeFetch as unknown as typeof fetch,
+            imcodesHome: tmpHome,
+          },
+        },
+      );
+
+      // Traversal / malformed IDs rejected before calling fetch.
+      const callsBefore = fakeFetch.mock.calls.length;
+      for (const badId of ['../secret', '..', 'a/b', 'a\\b', '.hidden']) {
+        const res = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ]({ attachmentId: badId });
+        expect(res).toMatchObject({ status: 'error', reason: 'validation_failed' });
+      }
+      expect(fakeFetch.mock.calls.length).toBe(callsBefore);
+
+      // Valid download sanitizes UTF-8 traversal filename and persists inside uploads/mobile-sms/<id>/.
+      const okRes = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ]({
+        attachmentId: 'smsatt_0123456789abcdef01234567',
+      }) as {
+        status: string;
+        ok: boolean;
+        attachment: { id: string; filename: string; mimeType: string; sizeBytes: number; localPath: string };
+      };
+      expect(okRes.status).toBe('ok');
+      expect(okRes.ok).toBe(true);
+      expect(okRes.attachment.filename).toBe('发票.pdf');
+      expect(okRes.attachment.mimeType).toBe('application/pdf');
+      expect(okRes.attachment.sizeBytes).toBe(pdfBytes.byteLength);
+      const expectedDir = path.join(tmpHome, 'uploads', 'mobile-sms', 'smsatt_0123456789abcdef01234567');
+      expect(okRes.attachment.localPath).toBe(path.join(expectedDir, '发票.pdf'));
+      expect((await fs.readFile(okRes.attachment.localPath)).equals(pdfBytes)).toBe(true);
+
+      // Oversized Content-Length rejected cleanly without writing a file.
+      const bigRes = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ]({ attachmentId: 'smsatt_toobig' });
+      expect(bigRes).toMatchObject({ status: 'error' });
+
+      // 404 propagated as tool error.
+      const missingRes = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ]({ attachmentId: 'smsatt_missing' });
+      expect(missingRes).toMatchObject({ status: 'error' });
+    } finally {
+      await fs.rm(tmpHome, { recursive: true, force: true });
     }
   });
 });
