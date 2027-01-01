@@ -673,12 +673,13 @@ describe('UsageFooter', () => {
     expect(container.querySelectorAll('.session-usage-codex-line-compact')).toHaveLength(1);
   });
 
-  it('does not hide a 7d-only quota merely because its reset timestamp has elapsed', () => {
-    render(
+  it('hides a 7d-only quota once its reset timestamp has elapsed', () => {
+    const { rerender } = render(
       <UsageFooter
         usage={{ inputTokens: 190_000, cacheTokens: 0, contextWindow: 258_400 }}
         sessionName="deck_jdzj_brain"
         agentType="codex-sdk"
+        quotaLabel="7d 55% stale"
         quotaMeta={{
           secondary: { usedPercent: 55, windowDurationMins: 10_080, resetsAt: 1_700_000_000 },
         }}
@@ -686,7 +687,21 @@ describe('UsageFooter', () => {
       />,
     );
 
-    expect(screen.getByText(/7d 55% 0m/)).toBeDefined();
+    expect(screen.queryByText(/7d 55%/)).toBeNull();
+
+    // Still renders while the reset timestamp is in the future.
+    rerender(
+      <UsageFooter
+        usage={{ inputTokens: 190_000, cacheTokens: 0, contextWindow: 258_400 }}
+        sessionName="deck_jdzj_brain"
+        agentType="codex-sdk"
+        quotaMeta={{
+          secondary: { usedPercent: 55, windowDurationMins: 10_080, resetsAt: 1_800_003_600 },
+        }}
+        now={1_800_000_000_000}
+      />,
+    );
+    expect(screen.getByText(/7d 55%/)).toBeDefined();
   });
 
   it('uses provider-sourced context window before model-family inference', () => {

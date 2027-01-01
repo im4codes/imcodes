@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import {
   formatProviderQuotaLabel,
+  pruneExpiredProviderQuotaMeta,
   stripPercentDecimals,
   type ProviderQuotaMeta,
 } from '@shared/provider-quota.js';
@@ -66,15 +67,25 @@ export function useProviderQuotaLabel({
   return useMemo(() => {
     const isNarrow = isMobile ?? mobileLayout;
     const targetPrecision = precision !== undefined ? precision : (isNarrow ? 0 : undefined);
+    const currentNow = now ?? quotaNow;
     if (!quotaMeta) {
       return isNarrow ? stripPercentDecimals(quotaLabel) : quotaLabel;
     }
+    const pruned = pruneExpiredProviderQuotaMeta(quotaMeta, currentNow);
+    if (pruned.hadWindows && !pruned.meta) {
+      // Every structured window has expired: never fall back to a stale quotaLabel.
+      return null;
+    }
+    if (!pruned.meta) {
+      return isNarrow ? stripPercentDecimals(quotaLabel) : quotaLabel;
+    }
     const formatted = formatProviderQuotaLabel(
-      quotaMeta,
-      now ?? quotaNow,
+      pruned.meta,
+      currentNow,
       targetPrecision !== undefined ? { precision: targetPrecision } : undefined,
     );
     if (formatted) return formatted;
+    if (pruned.hadExpiredWindows) return null;
     return isNarrow ? stripPercentDecimals(quotaLabel) : quotaLabel;
   }, [isMobile, mobileLayout, now, precision, quotaLabel, quotaMeta, quotaNow]);
 }

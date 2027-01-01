@@ -41,6 +41,97 @@ import {
   isWorkerSessionName,
   parseMainSessionName,
 } from '@shared/session-scope.js';
+import {
+  pruneExpiredSessionQuotaFields,
+  type ProviderQuotaMeta,
+} from '@shared/provider-quota.js';
+
+/**
+ * Resolve quota label/meta fields when merging an incoming session/subsession
+ * snapshot onto an existing client record.
+ *
+ * - Keeps active preserved windows when the incoming frame omits them.
+ * - Drops expired windows (returning `null` for `quotaLabel`/`quotaMeta`) even
+ *   when the incoming frame omits those fields, without dropping `quotaUsageLabel`.
+ * - Regenerates `quotaLabel` from pruned `incoming.quotaMeta` when an incoming
+ *   frame carries structured windows without a label.
+ */
+export function resolveMergedSessionQuotaFields(
+  incoming: {
+    quotaLabel?: string | null;
+    quotaUsageLabel?: string | null;
+    quotaMeta?: ProviderQuotaMeta | null;
+  },
+  existing: {
+    quotaLabel?: string | null;
+    quotaUsageLabel?: string | null;
+    quotaMeta?: ProviderQuotaMeta | null;
+  } | undefined,
+  preserveQuota: boolean,
+  options?: { nullWhenMissing?: boolean; nowMs?: number },
+): {
+  quotaLabel?: string | null;
+  quotaUsageLabel?: string | null;
+  quotaMeta?: ProviderQuotaMeta | null;
+} {
+  const nowMs = options?.nowMs ?? Date.now();
+  const patch: {
+    quotaLabel?: string | null;
+    quotaUsageLabel?: string | null;
+    quotaMeta?: ProviderQuotaMeta | null;
+  } = {};
+
+  if (incoming.quotaUsageLabel != null || (!preserveQuota && incoming.quotaUsageLabel === null)) {
+    patch.quotaUsageLabel = incoming.quotaUsageLabel;
+  } else if (options?.nullWhenMissing && preserveQuota && existing) {
+    patch.quotaUsageLabel = existing.quotaUsageLabel ?? null;
+  }
+
+  const incomingMetaProvided = incoming.quotaMeta != null || (!preserveQuota && incoming.quotaMeta === null);
+  const incomingLabelProvided = incoming.quotaLabel != null || (!preserveQuota && incoming.quotaLabel === null);
+
+  if (incomingMetaProvided) {
+    if (incoming.quotaMeta != null) {
+      const prunedIncoming = pruneExpiredSessionQuotaFields({
+        quotaLabel: incoming.quotaLabel ?? null,
+        quotaMeta: incoming.quotaMeta,
+      }, nowMs);
+      patch.quotaMeta = prunedIncoming.quotaMeta;
+      patch.quotaLabel = incomingLabelProvided
+        ? (prunedIncoming.hadExpiredWindows ? prunedIncoming.quotaLabel : incoming.quotaLabel)
+        : prunedIncoming.quotaLabel;
+    } else {
+      patch.quotaMeta = incoming.quotaMeta;
+      if (incomingLabelProvided) patch.quotaLabel = incoming.quotaLabel;
+    }
+    return patch;
+  }
+
+  if (incomingLabelProvided) {
+    patch.quotaLabel = incoming.quotaLabel;
+    if (preserveQuota && existing?.quotaMeta != null) {
+      patch.quotaMeta = pruneExpiredSessionQuotaFields({ quotaMeta: existing.quotaMeta }, nowMs).quotaMeta;
+    } else if (options?.nullWhenMissing && preserveQuota && existing) {
+      patch.quotaMeta = existing.quotaMeta ?? null;
+    }
+    return patch;
+  }
+
+  if (preserveQuota && existing) {
+    if (existing.quotaMeta != null) {
+      const prunedExisting = pruneExpiredSessionQuotaFields({
+        quotaLabel: existing.quotaLabel ?? null,
+        quotaMeta: existing.quotaMeta,
+      }, nowMs);
+      patch.quotaMeta = prunedExisting.quotaMeta;
+      patch.quotaLabel = prunedExisting.quotaLabel;
+    } else if (options?.nullWhenMissing) {
+      patch.quotaMeta = existing.quotaMeta ?? null;
+      patch.quotaLabel = existing.quotaLabel ?? null;
+    }
+  }
+  return patch;
+}
 
 export {
   isNavigableMainSession,
@@ -174,6 +265,15 @@ export function mergeSessionListEntry(
     }, incoming as unknown as Record<string, unknown>, incoming.name)
     : {};
   const hasPendingSyncPatch = Object.keys(pendingSyncPatch).length > 0;
+  const mergedQuota = preservesProviderQuota
+    ? resolveMergedSessionQuotaFields(incoming, existing, true)
+    : {};
+  const resolvedQuotaMeta = incoming.quotaMeta !== undefined && incoming.quotaMeta !== null
+    ? mergedQuota.quotaMeta ?? undefined
+    : (preservesProviderQuota ? (mergedQuota.quotaMeta ?? undefined) : undefined);
+  const resolvedQuotaLabel = incoming.quotaLabel !== undefined && incoming.quotaLabel !== null
+    ? (mergedQuota.quotaLabel ?? undefined)
+    : (preservesProviderQuota ? (mergedQuota.quotaLabel ?? undefined) : undefined);
   const nextPendingMessages = hasPendingSyncPatch
     ? pendingSyncPatch.transportPendingMessages ?? []
     : existing?.transportPendingMessages ?? [];
@@ -229,9 +329,9 @@ export function mergeSessionListEntry(
     cursorAvailableModels: incoming.cursorAvailableModels ?? existing?.cursorAvailableModels,
     modelDisplay: incoming.modelDisplay ?? incoming.activeModel ?? (providerChanged ? undefined : existing?.modelDisplay),
     planLabel: incoming.planLabel ?? (preservesProviderQuota ? existing?.planLabel : undefined),
-    quotaLabel: incoming.quotaLabel ?? (preservesProviderQuota ? existing?.quotaLabel : undefined),
+    quotaLabel: resolvedQuotaLabel,
     quotaUsageLabel: incoming.quotaUsageLabel ?? (preservesProviderQuota ? existing?.quotaUsageLabel : undefined),
-    quotaMeta: incoming.quotaMeta ?? (preservesProviderQuota ? existing?.quotaMeta : undefined),
+    quotaMeta: resolvedQuotaMeta,
     codexCreditsBalance: incoming.codexCreditsBalance ?? (preservesProviderQuota ? existing?.codexCreditsBalance : undefined),
     codexCreditsHasCredits: incoming.codexCreditsHasCredits ?? (preservesProviderQuota ? existing?.codexCreditsHasCredits : undefined),
     codexCreditsUnlimited: incoming.codexCreditsUnlimited ?? (preservesProviderQuota ? existing?.codexCreditsUnlimited : undefined),

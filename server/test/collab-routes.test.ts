@@ -354,19 +354,19 @@ function makeCollabTestEnv() {
         const ids = new Set((params[0] as string[]) ?? []);
         return sessions.filter((s) => ids.has(s.server_id)) as T[];
       }
-      if (sql.startsWith('SELECT name AS entity_key, quota_meta, quota_usage_label FROM sessions WHERE server_id = $1 AND name IN (')) {
+      if (sql.startsWith('SELECT name AS entity_key, quota_meta, quota_usage_label, quota_updated_at FROM sessions WHERE server_id = $1 AND name IN (')) {
         const serverId = String(params[0]);
         const keys = new Set(params.slice(1).map(String));
         return sessions
           .filter((s) => s.server_id === serverId && keys.has(s.name))
-          .map((s) => ({ entity_key: s.name, quota_meta: s.quota_meta ?? null, quota_usage_label: s.quota_usage_label ?? null })) as T[];
+          .map((s) => ({ entity_key: s.name, quota_meta: s.quota_meta ?? null, quota_usage_label: s.quota_usage_label ?? null, quota_updated_at: s.quota_updated_at ?? null })) as T[];
       }
-      if (sql.startsWith('SELECT id AS entity_key, quota_meta, quota_usage_label FROM sub_sessions WHERE server_id = $1 AND id IN (')) {
+      if (sql.startsWith('SELECT id AS entity_key, quota_meta, quota_usage_label, quota_updated_at FROM sub_sessions WHERE server_id = $1 AND id IN (')) {
         const serverId = String(params[0]);
         const keys = new Set(params.slice(1).map(String));
         return subSessions
           .filter((s) => s.server_id === serverId && keys.has(s.id))
-          .map((s) => ({ entity_key: s.id, quota_meta: s.quota_meta ?? null, quota_usage_label: s.quota_usage_label ?? null })) as T[];
+          .map((s) => ({ entity_key: s.id, quota_meta: s.quota_meta ?? null, quota_usage_label: s.quota_usage_label ?? null, quota_updated_at: s.quota_updated_at ?? null })) as T[];
       }
       if (sql.includes('FROM sessions') && sql.includes('WHERE server_id = $1')) {
         const [serverId] = params as [string];
@@ -408,7 +408,7 @@ function makeCollabTestEnv() {
       if (sql.startsWith('UPDATE sessions AS t') && sql.includes('RETURNING t.name AS entity_key')) {
         const serverId = String(params[0]);
         const updatedKeys: Array<{ entity_key: string; quota_updated_at: number }> = [];
-        for (let i = 1; i < params.length; i += 7) {
+        for (let i = 1; i < params.length; i += 9) {
           const key = String(params[i]);
           const qLabel = params[i + 1] as string | null;
           const qUsage = params[i + 2] as string | null;
@@ -416,7 +416,10 @@ function makeCollabTestEnv() {
           const qUpdatedAt = Number(params[i + 4]);
           const expectedAgentType = params[i + 5] as string | null;
           const expectedSwitchVersion = params[i + 6] == null ? null : Number(params[i + 6]);
+          const checkExistingTs = Boolean(params[i + 7]);
+          const expectedExistingUpdatedAt = params[i + 8] == null ? null : Number(params[i + 8]);
           const row = sessions.find((s) => s.server_id === serverId && s.name === key);
+          const casOk = !checkExistingTs || ((row?.quota_updated_at ?? null) === expectedExistingUpdatedAt);
           const tieByExpectedVersion =
             expectedSwitchVersion != null
             && row?.quota_switch_version != null
@@ -429,6 +432,7 @@ function makeCollabTestEnv() {
             && row.quota_switch_version === qUpdatedAt;
           if (
             row
+            && casOk
             && (
               row.quota_updated_at == null
               || row.quota_updated_at < qUpdatedAt
@@ -459,7 +463,7 @@ function makeCollabTestEnv() {
       if (sql.startsWith('UPDATE sub_sessions AS t') && sql.includes('RETURNING t.id AS entity_key')) {
         const serverId = String(params[0]);
         const updatedKeys: Array<{ entity_key: string; quota_updated_at: number }> = [];
-        for (let i = 1; i < params.length; i += 7) {
+        for (let i = 1; i < params.length; i += 9) {
           const key = String(params[i]);
           const qLabel = params[i + 1] as string | null;
           const qUsage = params[i + 2] as string | null;
@@ -467,7 +471,10 @@ function makeCollabTestEnv() {
           const qUpdatedAt = Number(params[i + 4]);
           const expectedAgentType = params[i + 5] as string | null;
           const expectedSwitchVersion = params[i + 6] == null ? null : Number(params[i + 6]);
+          const checkExistingTs = Boolean(params[i + 7]);
+          const expectedExistingUpdatedAt = params[i + 8] == null ? null : Number(params[i + 8]);
           const row = subSessions.find((s) => s.server_id === serverId && s.id === key);
+          const casOk = !checkExistingTs || ((row?.quota_updated_at ?? null) === expectedExistingUpdatedAt);
           const tieByExpectedVersion =
             expectedSwitchVersion != null
             && row?.quota_switch_version != null
@@ -480,6 +487,7 @@ function makeCollabTestEnv() {
             && row.quota_switch_version === qUpdatedAt;
           if (
             row
+            && casOk
             && (
               row.quota_updated_at == null
               || row.quota_updated_at < qUpdatedAt
@@ -3094,6 +3102,198 @@ describe('cross-server collaboration routes and guards', () => {
       expect(cleared?.quota_usage_label).toBeNull();
       expect(cleared?.quota_meta).toBeNull();
     });
+  });
+
+  it('guards pruned/older-cycle writes atomically with CAS and keeps queued window writes when usage-label-only frame follows immediately', async () => {
+    const ctx = makeCollabTestEnv();
+    const now = Date.now();
+    const nowSec = Math.floor(now / 1000);
+    const activeReset = nowSec + 5 * 86_400;
+    const sameCycleReset = activeReset + 10; // within 900s jitter
+    const olderCycleReset = nowSec + 2 * 86_400; // >900s older cycle
+    const tok = registerServer(ctx, { id: 'srv-r3', name: 'r3-srv', status: 'online', heartbeatAt: now });
+    ctx.sessions.push(
+      {
+        server_id: 'srv-r3',
+        name: 'deck_r3_pruned',
+        project_name: 'imcodes',
+        project_dir: '/home/k/codedeck',
+        label: 'Pruned',
+        role: 'brain',
+        agent_type: 'codex-sdk',
+        state: 'idle',
+        created_at: now - 10_000,
+        quota_label: '7d 33%',
+        quota_usage_label: '1/5',
+        quota_meta: { primary: { usedPercent: 33, windowDurationMins: 10_080, resetsAt: activeReset } },
+        quota_updated_at: now - 5_000,
+      },
+      {
+        server_id: 'srv-r3',
+        name: 'deck_r3_pair',
+        project_name: 'imcodes',
+        project_dir: '/home/k/codedeck',
+        label: 'Pair',
+        role: 'w1',
+        agent_type: 'codex-sdk',
+        state: 'idle',
+        created_at: now - 10_000,
+        quota_label: '7d 33%',
+        quota_usage_label: '1/5',
+        quota_meta: { primary: { usedPercent: 33, windowDurationMins: 10_080, resetsAt: activeReset } },
+        quota_updated_at: now - 5_000,
+      },
+      {
+        server_id: 'srv-r3',
+        name: 'deck_r3_cas',
+        project_name: 'imcodes',
+        project_dir: '/home/k/codedeck',
+        label: 'CAS',
+        role: 'w2',
+        agent_type: 'codex-sdk',
+        state: 'idle',
+        created_at: now - 10_000,
+        quota_label: '7d 33%',
+        quota_usage_label: '1/5',
+        quota_meta: { primary: { usedPercent: 33, windowDurationMins: 10_080, resetsAt: activeReset } },
+        quota_updated_at: now - 5_000,
+      },
+    );
+
+    // Inject a concurrent pod write strictly between SELECT and UPDATE for deck_r3_cas
+    let injectedCasRace = false;
+    const origQuery = ctx.db.query!;
+    ctx.db.query = async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+      const res = await origQuery<T>(sql, params);
+      if (
+        !injectedCasRace
+        && sql.startsWith('SELECT name AS entity_key, quota_meta, quota_usage_label, quota_updated_at FROM sessions')
+        && params.includes('deck_r3_cas')
+      ) {
+        injectedCasRace = true;
+        const casRow = ctx.sessions.find((s) => s.name === 'deck_r3_cas')!;
+        casRow.quota_label = '7d 49% peer';
+        casRow.quota_meta = { primary: { usedPercent: 49, windowDurationMins: 10_080, resetsAt: activeReset } };
+        casRow.quota_updated_at = now + 50_000;
+      }
+      return res;
+    };
+
+    const conn = await attachMockDaemonBridge(ctx, 'srv-r3', tok);
+    // 1. New daemon pruned same-cycle (quotaPruned: true) AND older-cycle without flag MUST NOT overwrite 7d 33%
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [
+        {
+          name: 'deck_r3_pruned',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'codex-sdk',
+          quotaLabel: '7d 28%',
+          quotaMeta: { primary: { usedPercent: 28, windowDurationMins: 10_080, resetsAt: sameCycleReset } },
+          quotaPruned: true,
+        },
+        {
+          name: 'deck_r3_cas',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'codex-sdk',
+          quotaLabel: '7d 35%',
+          quotaMeta: { primary: { usedPercent: 35, windowDurationMins: 10_080, resetsAt: sameCycleReset } },
+        },
+      ],
+    });
+    // 2. Two back-to-back frames: valid 7d 38% immediately followed by usage-label-only '4/5'
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [
+        {
+          name: 'deck_r3_pair',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'codex-sdk',
+          quotaLabel: '7d 38%',
+          quotaMeta: { primary: { usedPercent: 38, windowDurationMins: 10_080, resetsAt: activeReset } },
+        },
+      ],
+    });
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [
+        {
+          name: 'deck_r3_pair',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'codex-sdk',
+          quotaUsageLabel: '4/5',
+        },
+      ],
+    });
+
+    await vi.waitFor(() => {
+      const pairRow = ctx.sessions.find((s) => s.name === 'deck_r3_pair');
+      expect(pairRow?.quota_label).toBe('7d 38%');
+      expect(pairRow?.quota_usage_label).toBe('4/5');
+    });
+
+    // Superseding full frame with an explicit usage label clears any older queued usage-label-only update.
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [
+        {
+          name: 'deck_r3_pair',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'codex-sdk',
+          quotaUsageLabel: '4/5-stale',
+        },
+      ],
+    });
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [
+        {
+          name: 'deck_r3_pair',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'codex-sdk',
+          quotaLabel: '7d 39%',
+          quotaUsageLabel: '5/5',
+          quotaMeta: { primary: { usedPercent: 39, windowDurationMins: 10_080, resetsAt: activeReset + 60 } },
+        },
+      ],
+    });
+    await vi.waitFor(() => {
+      const pairRow = ctx.sessions.find((s) => s.name === 'deck_r3_pair');
+      expect(pairRow?.quota_label).toBe('7d 39%');
+      expect(pairRow?.quota_usage_label).toBe('5/5');
+    });
+
+    // Older-cycle frame WITHOUT quotaPruned flag is still rejected universally
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [
+        {
+          name: 'deck_r3_pruned',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'codex-sdk',
+          quotaLabel: '7d 20%',
+          quotaMeta: { primary: { usedPercent: 20, windowDurationMins: 10_080, resetsAt: olderCycleReset } },
+        },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 60));
+
+    const prunedRow = ctx.sessions.find((s) => s.name === 'deck_r3_pruned');
+    expect(prunedRow?.quota_label).toBe('7d 33%');
+    expect(prunedRow?.quota_updated_at).toBe(now - 5_000);
+
+    // Concurrent peer pod's newer write MUST survive CAS race
+    expect(injectedCasRace).toBe(true);
+    const casRow = ctx.sessions.find((s) => s.name === 'deck_r3_cas');
+    expect(casRow?.quota_label).toBe('7d 49% peer');
+    expect(casRow?.quota_updated_at).toBe(now + 50_000);
   });
 
   it('prevents A->B->A fast queue drop, preserves omitted quota fields, executes cold explicit clear once, clears on provider switch, and isolates subsession quota failures', async () => {

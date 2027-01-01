@@ -17,7 +17,7 @@ import type {
 import { EXECUTION_CLONE_KIND } from '../../../shared/execution-clone.js';
 import { MACHINE_PRESENCE_STALENESS_MS, NODE_ROLE, type NodeRole } from '../../../shared/remote-exec.js';
 import {
-  shouldReplaceActiveQuotaWithPartialSnapshot,
+  shouldReplaceActiveQuotaSnapshot,
   type ProviderQuotaMeta,
 } from '../../../shared/provider-quota.js';
 import { deleteTokenUsageFactsForServer, deleteTokenUsageFactsForUser } from './token-usage-queries.js';
@@ -2673,7 +2673,7 @@ export interface SessionQuotaPersistItem {
   partialExpiredGuard?: boolean;
 }
 
-async function updateEntityQuotaUsageLabelOnlyBatch(
+export async function updateEntityQuotaUsageLabelOnlyBatch(
   db: Database,
   table: 'sessions' | 'sub_sessions',
   serverId: string,
@@ -2723,77 +2723,107 @@ async function updateEntityQuotaBatch(
   const keyCol = table === 'sessions' ? 'name' : 'id';
   const agentCol = table === 'sessions' ? 'agent_type' : 'type';
   const usageLabelOnlyItems: SessionQuotaPersistItem[] = [];
-  const partialItems: SessionQuotaPersistItem[] = [];
-  const items: SessionQuotaPersistItem[] = [];
+  const guardedItems: SessionQuotaPersistItem[] = [];
+  const unguardedItems: SessionQuotaPersistItem[] = [];
 
   for (const item of allItems) {
     if (item.usageLabelOnly) {
       usageLabelOnlyItems.push(item);
-    } else if (item.partialExpiredGuard) {
-      partialItems.push(item);
+    } else if (item.quotaMeta !== null && item.expectedSwitchVersion == null) {
+      // Uniformly guard all structured window writes (old or new daemon, partial or full)
+      // against replacing an active DB row with an older cycle or pruned same-cycle snapshot.
+      guardedItems.push(item);
     } else {
-      items.push(item);
+      unguardedItems.push(item);
     }
   }
 
-  // Guard partially expired mixed snapshots: only replace an existing active DB
-  // window when the DB has no active windows or the remaining incoming cycle is
-  // strictly newer (> 900s ahead). Otherwise preserve the DB window & timestamp
-  // and update only quota_usage_label if present and changed.
-  if (partialItems.length > 0 && typeof db.query === 'function') {
-    const placeholders = partialItems.map((_, idx) => `$${idx + 2}`).join(', ');
-    const existingRows = await db.query<{
-      entity_key?: unknown;
-      quota_meta?: unknown;
-      quota_usage_label?: unknown;
-    }>(
-      `SELECT ${keyCol} AS entity_key, quota_meta, quota_usage_label FROM ${table} WHERE server_id = $1 AND ${keyCol} IN (${placeholders})`,
-      [serverId, ...partialItems.map((i) => i.key)],
-    );
-    const existingByKey = new Map<string, { quota_meta?: unknown; quota_usage_label?: unknown }>();
-    for (const row of existingRows) {
-      if (typeof row?.entity_key === 'string') existingByKey.set(row.entity_key, row);
-    }
-    for (const item of partialItems) {
-      const existing = existingByKey.get(item.key);
-      if (!existing || shouldReplaceActiveQuotaWithPartialSnapshot(existing.quota_meta, item.quotaMeta)) {
-        items.push(item);
-      } else if (item.quotaUsageLabel !== null && item.quotaUsageLabel !== (existing.quota_usage_label ?? null)) {
-        usageLabelOnlyItems.push({ ...item, usageLabelOnly: true });
+  const runWindowBatch = async (execDb: Database): Promise<Set<string> | null> => {
+    const itemsToWrite: Array<{ item: SessionQuotaPersistItem; expectedExistingUpdatedAt?: number | null; checkExistingTs: boolean }> =
+      unguardedItems.map((item) => ({ item, checkExistingTs: false }));
+    const localUsageOnly: SessionQuotaPersistItem[] = [];
+
+    if (guardedItems.length > 0 && typeof execDb.query === 'function') {
+      const placeholders = guardedItems.map((_, idx) => `$${idx + 2}`).join(', ');
+      const lockClause = typeof execDb.transaction === 'function' ? ' FOR UPDATE' : '';
+      const existingRows = await execDb.query<{
+        entity_key?: unknown;
+        quota_meta?: unknown;
+        quota_usage_label?: unknown;
+        quota_updated_at?: unknown;
+      }>(
+        `SELECT ${keyCol} AS entity_key, quota_meta, quota_usage_label, quota_updated_at FROM ${table} WHERE server_id = $1 AND ${keyCol} IN (${placeholders})${lockClause}`,
+        [serverId, ...guardedItems.map((i) => i.key)],
+      );
+      const existingByKey = new Map<string, {
+        quota_meta?: unknown;
+        quota_usage_label?: unknown;
+        quota_updated_at?: unknown;
+      }>();
+      for (const row of existingRows) {
+        if (typeof row?.entity_key === 'string') existingByKey.set(row.entity_key, row);
+      }
+      for (const item of guardedItems) {
+        const existing = existingByKey.get(item.key);
+        if (!existing) {
+          itemsToWrite.push({ item, checkExistingTs: false });
+          continue;
+        }
+        const canReplace = shouldReplaceActiveQuotaSnapshot(
+          existing.quota_meta,
+          item.quotaMeta,
+          { isPartialOrPruned: Boolean(item.partialExpiredGuard) },
+        );
+        if (canReplace) {
+          const existingTsRaw = existing.quota_updated_at;
+          const existingTs = existingTsRaw == null ? null : Number(existingTsRaw);
+          itemsToWrite.push({
+            item,
+            expectedExistingUpdatedAt: Number.isFinite(existingTs) ? existingTs : null,
+            checkExistingTs: true,
+          });
+        } else if (item.quotaUsageLabel !== null && item.quotaUsageLabel !== (existing.quota_usage_label ?? null)) {
+          localUsageOnly.push({ ...item, usageLabelOnly: true });
+        }
+      }
+    } else if (guardedItems.length > 0) {
+      // Fallback when only execute() is available: never let partial/pruned frames overwrite active windows.
+      for (const item of guardedItems) {
+        if (item.partialExpiredGuard) {
+          if (item.quotaUsageLabel !== null) localUsageOnly.push({ ...item, usageLabelOnly: true });
+        } else {
+          itemsToWrite.push({ item, checkExistingTs: false });
+        }
       }
     }
-  } else if (partialItems.length > 0) {
-    // Fallback when only execute() is available: never let partial-expired frames
-    // overwrite active windows blindly; preserve window fields and update usage label only.
-    for (const item of partialItems) {
-      if (item.quotaUsageLabel !== null) usageLabelOnlyItems.push({ ...item, usageLabelOnly: true });
+
+    const combinedUsageOnly = [...usageLabelOnlyItems, ...localUsageOnly];
+    if (combinedUsageOnly.length > 0) {
+      await updateEntityQuotaUsageLabelOnlyBatch(execDb, table, serverId, combinedUsageOnly);
     }
-  }
+    if (itemsToWrite.length === 0) return new Set();
 
-  if (usageLabelOnlyItems.length > 0) {
-    await updateEntityQuotaUsageLabelOnlyBatch(db, table, serverId, usageLabelOnlyItems);
-  }
-  if (items.length === 0) return new Set();
-
-  const params: unknown[] = [serverId];
-  const tuples: string[] = [];
-  for (let i = 0; i < items.length; i += 1) {
-    const item = items[i]!;
-    const base = 1 + i * 7;
-    tuples.push(
-      `($${base + 1}::text, $${base + 2}::text, $${base + 3}::text, $${base + 4}::jsonb, $${base + 5}::bigint, $${base + 6}::text, $${base + 7}::bigint)`,
-    );
-    params.push(
-      item.key,
-      item.quotaLabel,
-      item.quotaUsageLabel,
-      item.quotaMeta == null ? null : JSON.stringify(item.quotaMeta),
-      item.quotaUpdatedAt,
-      item.expectedAgentType ?? null,
-      item.expectedSwitchVersion ?? null,
-    );
-  }
-  const baseSql = `UPDATE ${table} AS t
+    const params: unknown[] = [serverId];
+    const tuples: string[] = [];
+    for (let i = 0; i < itemsToWrite.length; i += 1) {
+      const { item, expectedExistingUpdatedAt, checkExistingTs } = itemsToWrite[i]!;
+      const base = 1 + i * 9;
+      tuples.push(
+        `($${base + 1}::text, $${base + 2}::text, $${base + 3}::text, $${base + 4}::jsonb, $${base + 5}::bigint, $${base + 6}::text, $${base + 7}::bigint, $${base + 8}::boolean, $${base + 9}::bigint)`,
+      );
+      params.push(
+        item.key,
+        item.quotaLabel,
+        item.quotaUsageLabel,
+        item.quotaMeta == null ? null : JSON.stringify(item.quotaMeta),
+        item.quotaUpdatedAt,
+        item.expectedAgentType ?? null,
+        item.expectedSwitchVersion ?? null,
+        checkExistingTs,
+        checkExistingTs ? (expectedExistingUpdatedAt ?? null) : null,
+      );
+    }
+    const baseSql = `UPDATE ${table} AS t
      SET quota_label = v.quota_label,
          quota_usage_label = v.quota_usage_label,
          quota_meta = v.quota_meta,
@@ -2807,9 +2837,10 @@ async function updateEntityQuotaBatch(
            END
          ),
          quota_switch_version = NULL
-    FROM (VALUES ${tuples.join(', ')}) AS v(entity_key, quota_label, quota_usage_label, quota_meta, quota_updated_at, expected_agent_type, expected_switch_version)
+    FROM (VALUES ${tuples.join(', ')}) AS v(entity_key, quota_label, quota_usage_label, quota_meta, quota_updated_at, expected_agent_type, expected_switch_version, check_existing_ts, expected_existing_updated_at)
    WHERE t.server_id = $1
      AND t.${keyCol} = v.entity_key
+     AND (NOT v.check_existing_ts OR t.quota_updated_at IS NOT DISTINCT FROM v.expected_existing_updated_at)
      AND (
        t.quota_updated_at IS NULL
        OR t.quota_updated_at < v.quota_updated_at
@@ -2834,28 +2865,34 @@ async function updateEntityQuotaBatch(
      )
      AND (v.expected_agent_type IS NULL OR t.${agentCol} = v.expected_agent_type)`;
 
-  if (typeof db.query === 'function') {
-    const rows = await db.query<{ entity_key?: unknown; quota_updated_at?: unknown }>(
-      `${baseSql} RETURNING t.${keyCol} AS entity_key, t.quota_updated_at AS quota_updated_at`,
-      params,
-    );
-    const updatedKeys = new Set<string>();
-    for (const row of rows) {
-      if (typeof row?.entity_key === 'string' && row.entity_key) {
-        updatedKeys.add(row.entity_key);
-        if (committedWatermarks) {
-          const committedTs = Number(row.quota_updated_at);
-          if (Number.isFinite(committedTs)) {
-            committedWatermarks.set(row.entity_key, committedTs);
+    if (typeof execDb.query === 'function') {
+      const rows = await execDb.query<{ entity_key?: unknown; quota_updated_at?: unknown }>(
+        `${baseSql} RETURNING t.${keyCol} AS entity_key, t.quota_updated_at AS quota_updated_at`,
+        params,
+      );
+      const updatedKeys = new Set<string>();
+      for (const row of rows) {
+        if (typeof row?.entity_key === 'string' && row.entity_key) {
+          updatedKeys.add(row.entity_key);
+          if (committedWatermarks) {
+            const committedTs = Number(row.quota_updated_at);
+            if (Number.isFinite(committedTs)) {
+              committedWatermarks.set(row.entity_key, committedTs);
+            }
           }
         }
       }
+      return updatedKeys;
     }
-    return updatedKeys;
-  }
 
-  await db.execute(baseSql, params);
-  return null;
+    await execDb.execute(baseSql, params);
+    return null;
+  };
+
+  if (guardedItems.length > 0 && typeof db.transaction === 'function') {
+    return db.transaction((tx) => runWindowBatch(tx));
+  }
+  return runWindowBatch(db);
 }
 
 export function updateSessionsQuotaBatch(

@@ -25,6 +25,7 @@ import { isIncognitoSession } from '../../shared/session-incognito-types.js';
 import { isIncognitoSessionName } from '../../shared/session-incognito-context.js';
 import { peekSessionLabelVersion } from './session-rename.js';
 import {
+  pruneExpiredProviderQuotaMeta,
   pruneExpiredSessionQuotaFields,
   pruneLiveQuotaCandidate,
 } from '../../shared/provider-quota.js';
@@ -284,6 +285,7 @@ export async function buildSubSessionSyncPayload(
   }
 
   const nowMs = Date.now();
+  const rHadExpired = pruneExpiredProviderQuotaMeta(r.quotaMeta, nowMs).hadExpiredWindows;
   const fallbackQuota = pruneExpiredSessionQuotaFields({
     quotaLabel: freshDisplay.quotaLabel ?? r.quotaLabel ?? null,
     quotaUsageLabel: freshDisplay.quotaUsageLabel ?? r.quotaUsageLabel ?? null,
@@ -301,6 +303,7 @@ export async function buildSubSessionSyncPayload(
         quotaLabel: liveQuota.quotaLabel,
         quotaUsageLabel: fallbackQuota.quotaUsageLabel,
         quotaMeta: liveQuota.quotaMeta,
+        ...(liveQuota.hadExpiredWindows ? { quotaPruned: true } : {}),
       }
     : fallbackQuota.allExpired
       ? {
@@ -310,6 +313,7 @@ export async function buildSubSessionSyncPayload(
           quotaLabel: fallbackQuota.quotaLabel,
           quotaUsageLabel: fallbackQuota.quotaUsageLabel,
           quotaMeta: fallbackQuota.quotaMeta,
+          ...((fallbackQuota.hadExpiredWindows || rHadExpired) ? { quotaPruned: true } : {}),
         };
 
   return {

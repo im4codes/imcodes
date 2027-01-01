@@ -26,6 +26,7 @@ import type { WsClient } from '../ws-client.js';
 import { isRunningTimelineEvent } from '../timeline-running.js';
 import { isOlderActivityGeneration, isWorkingSessionState, type ActivityGenerationLike } from '@shared/session-activity-types.js';
 import { mergeTransportConfigPreservingSupervision, normalizeTransportConfigVersion, resolveVersionedTransportConfig } from '@shared/supervision-config.js';
+import { resolveMergedSessionQuotaFields } from '../session-list-merge.js';
 import {
   buildTransportQueueEventPatch,
   buildTransportPendingSyncPatch,
@@ -129,9 +130,7 @@ export function mergeLoadedSubSession(s: SubSessionData, existing?: SubSession):
       activeModel: base.activeModel ?? existing.activeModel ?? null,
       modelDisplay: base.modelDisplay ?? existing.modelDisplay ?? null,
       planLabel: base.planLabel ?? existing.planLabel ?? null,
-      quotaLabel: base.quotaLabel ?? existing.quotaLabel ?? null,
-      quotaUsageLabel: base.quotaUsageLabel ?? existing.quotaUsageLabel ?? null,
-      quotaMeta: base.quotaMeta ?? existing.quotaMeta ?? null,
+      ...resolveMergedSessionQuotaFields(base, existing, true, { nullWhenMissing: true }),
     } : {}),
   };
 }
@@ -735,9 +734,7 @@ export function useSubSessions(
                   ...(m.requestedModel !== undefined && { requestedModel: m.requestedModel }),
                   ...(m.activeModel !== undefined && { activeModel: m.activeModel }),
                   ...((m.planLabel != null || (!preserveQuota && m.planLabel === null)) ? { planLabel: m.planLabel } : {}),
-                  ...((m.quotaLabel != null || (!preserveQuota && m.quotaLabel === null)) ? { quotaLabel: m.quotaLabel } : {}),
-                  ...((m.quotaUsageLabel != null || (!preserveQuota && m.quotaUsageLabel === null)) ? { quotaUsageLabel: m.quotaUsageLabel } : {}),
-                  ...((m.quotaMeta != null || (!preserveQuota && m.quotaMeta === null)) ? { quotaMeta: m.quotaMeta } : {}),
+                  ...resolveMergedSessionQuotaFields(m, existing, preserveQuota),
                   ...(m.effort != null && { effort: m.effort }),
                   ...(m.contextNamespace !== undefined && { contextNamespace: m.contextNamespace }),
                   ...(m.contextNamespaceDiagnostics !== undefined && { contextNamespaceDiagnostics: m.contextNamespaceDiagnostics }),
@@ -930,9 +927,7 @@ export function useSubSessions(
               ...(m.activeModel !== undefined ? { activeModel: m.activeModel } : {}),
               ...(m.modelDisplay !== undefined ? { modelDisplay: m.modelDisplay } : {}),
               ...((m.planLabel != null || (!preserveQuota && m.planLabel === null)) ? { planLabel: m.planLabel } : {}),
-              ...((m.quotaLabel != null || (!preserveQuota && m.quotaLabel === null)) ? { quotaLabel: m.quotaLabel } : {}),
-              ...((m.quotaUsageLabel != null || (!preserveQuota && m.quotaUsageLabel === null)) ? { quotaUsageLabel: m.quotaUsageLabel } : {}),
-              ...((m.quotaMeta != null || (!preserveQuota && m.quotaMeta === null)) ? { quotaMeta: m.quotaMeta } : {}),
+              ...resolveMergedSessionQuotaFields(m, s, preserveQuota),
               ...(m.effort !== undefined ? { effort: m.effort } : {}),
               ...(m.contextNamespace !== undefined ? { contextNamespace: m.contextNamespace } : {}),
               ...(m.contextNamespaceDiagnostics !== undefined ? { contextNamespaceDiagnostics: m.contextNamespaceDiagnostics } : {}),

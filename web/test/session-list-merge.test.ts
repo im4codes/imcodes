@@ -759,4 +759,44 @@ describe('mergeSessionListEntry — supervision heartbeat projection', () => {
     expect(sparse.quotaLabel).toBe('5h 5% · 7d 20%');
     expect(sparse.quotaMeta).toEqual(withQuota.quotaMeta);
   });
+
+  it('drops expired cached provider quota when an omitted-field session_list arrives after resetsAt while keeping quotaUsageLabel', () => {
+    const expiredReset = Math.floor(Date.now() / 1000) - 3_600;
+    const activeReset = Math.floor(Date.now() / 1000) + 5 * 86_400;
+    const expiredSession = mergeSessionListEntry({
+      ...BASE_INCOMING,
+      agentType: 'codex-sdk',
+      quotaLabel: '7d 100% 11/20 21:54',
+      quotaUsageLabel: '4/5',
+      quotaMeta: {
+        primary: { usedPercent: 100, windowDurationMins: 10_080, resetsAt: expiredReset },
+      },
+    }, undefined);
+    const afterOmit = mergeSessionListEntry({
+      ...BASE_INCOMING,
+      agentType: 'codex-sdk',
+    }, expiredSession);
+    expect(afterOmit.quotaLabel).toBeUndefined();
+    expect(afterOmit.quotaMeta).toBeUndefined();
+    expect(afterOmit.quotaUsageLabel).toBe('4/5');
+
+    // Partial expiry drops expired 5h and keeps active 7d
+    const partialSession = mergeSessionListEntry({
+      ...BASE_INCOMING,
+      agentType: 'claude-code-sdk',
+      quotaLabel: '5h 80% 0m · 7d 33% 5d00h',
+      quotaMeta: {
+        primary: { usedPercent: 80, windowDurationMins: 300, resetsAt: expiredReset },
+        secondary: { usedPercent: 33, windowDurationMins: 10_080, resetsAt: activeReset },
+      },
+    }, undefined);
+    const partialAfterOmit = mergeSessionListEntry({
+      ...BASE_INCOMING,
+      agentType: 'claude-code-sdk',
+    }, partialSession);
+    expect(partialAfterOmit.quotaMeta?.primary).toBeUndefined();
+    expect(partialAfterOmit.quotaMeta?.secondary?.usedPercent).toBe(33);
+    expect(partialAfterOmit.quotaLabel).not.toContain('5h');
+    expect(partialAfterOmit.quotaLabel).toContain('7d 33%');
+  });
 });

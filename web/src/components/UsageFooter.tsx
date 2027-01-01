@@ -10,7 +10,11 @@ import { formatModelPresentation } from '../model-label.js';
 import { getSessionCost, getWeeklyCost, getMonthlyCost, formatCost } from '../cost-tracker.js';
 import { deriveSessionLiveStatus } from '../session-live-status.js';
 import type { UsageData } from '../usage-data.js';
-import { formatProviderQuotaTitle, type ProviderQuotaMeta } from '@shared/provider-quota.js';
+import {
+  formatProviderQuotaTitle,
+  pruneExpiredProviderQuotaMeta,
+  type ProviderQuotaMeta,
+} from '@shared/provider-quota.js';
 import { isAuthoritativeUsageContextWindowSource } from '@shared/usage-context-window.js';
 import { CAPACITY_RETRY_ACTIVITY_DETAIL_PREFIX } from '@shared/capacity-retry.js';
 import { usePref, parseBooleanish } from '../hooks/usePref.js';
@@ -355,9 +359,13 @@ function UsageFooterImpl({ usage: propUsage, sessionName, sessionState, agentTyp
   const providerQuotaText = isCompactProviderQuotaAgent(agentType)
     ? (displayQuotaLabel ?? '').trim()
     : '';
-  const isGroupedQuota = Boolean(quotaMeta?.groups && quotaMeta.groups.length > 0);
+  const activeQuotaMeta = useMemo(
+    () => pruneExpiredProviderQuotaMeta(quotaMeta, now).meta ?? null,
+    [quotaMeta, now],
+  );
+  const isGroupedQuota = Boolean(activeQuotaMeta?.groups && activeQuotaMeta.groups.length > 0);
   const providerQuotaTitle = isGroupedQuota
-    ? formatProviderQuotaTitle(quotaMeta, now)
+    ? formatProviderQuotaTitle(activeQuotaMeta, now)
     : undefined;
   // Reset credits are a codex-account or AGY-account feature.
   const isCodexSession = agentType === 'codex' || agentType === 'codex-sdk';

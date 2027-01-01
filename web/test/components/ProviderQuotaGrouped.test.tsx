@@ -324,4 +324,34 @@ describe('ProviderQuotaLine and UsageFooter grouped quota rendering', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('hides expired quota windows in useProviderQuotaLabel without falling back to stale quotaLabel', () => {
+    const expiredSec = Math.floor(fixedNowMs / 1000) - 60;
+    const futureSec = Math.floor(fixedNowMs / 1000) + 5 * 86_400;
+    function LabelProbe({ meta, label }: { meta: ProviderQuotaMeta; label: string }) {
+      const value = useProviderQuotaLabel({ quotaLabel: label, quotaMeta: meta, now: fixedNowMs, isMobile: false });
+      return <span data-testid="probe">{value ?? '__EMPTY__'}</span>;
+    }
+
+    const allExpired = render(
+      <LabelProbe
+        meta={{ primary: { usedPercent: 100, windowDurationMins: 10_080, resetsAt: expiredSec } }}
+        label="7d 100% 11/20 21:54"
+      />,
+    );
+    expect(allExpired.getByTestId('probe').textContent).toBe('__EMPTY__');
+    allExpired.unmount();
+
+    const partial = render(
+      <LabelProbe
+        meta={{
+          primary: { usedPercent: 90, windowDurationMins: 300, resetsAt: expiredSec },
+          secondary: { usedPercent: 33, windowDurationMins: 10_080, resetsAt: futureSec },
+        }}
+        label="5h 90% 0m · 7d 33% 5d00h"
+      />,
+    );
+    expect(partial.getByTestId('probe').textContent).not.toContain('5h');
+    expect(partial.getByTestId('probe').textContent).toContain('7d 33%');
+  });
 });
