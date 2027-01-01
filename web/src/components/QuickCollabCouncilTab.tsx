@@ -15,6 +15,7 @@ import {
   ADVISORY_COUNCIL_ERRORS,
   ADVISORY_COUNCIL_MAX_ADVISORS,
   ADVISORY_COUNCIL_TEMPLATES,
+  isDefaultAdvisorRoleLabel,
   type AdoptableSubSessionDto,
   type AdvisoryCouncilConfig,
   type AdvisoryCouncilSlotConfig,
@@ -56,28 +57,91 @@ export interface QuickCollabCouncilTabProps {
   onCloseModal: () => void;
 }
 
+export function formatAdvisorDisplayName(
+  slot: Pick<AdvisoryCouncilSlotConfig, 'roleKey' | 'roleLabel' | 'slotId'>,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+): string {
+  if (isDefaultAdvisorRoleLabel(slot.roleKey, slot.roleLabel)) {
+    return t(`advisoryCouncil.roles.${slot.roleKey}`, {
+      defaultValue: slot.roleLabel || slot.roleKey,
+    });
+  }
+  return slot.roleLabel || slot.roleKey || slot.slotId;
+}
+
+const KNOWN_COUNCIL_ERROR_CODES = new Set<string>(Object.values(ADVISORY_COUNCIL_ERRORS));
+
 function mapCouncilError(
   err: unknown,
   t: (key: string, opts?: Record<string, unknown>) => string,
 ): string {
-  const rawCode = (err as { body?: { error?: string }; error?: string; code?: string })?.body?.error
-    ?? (err as { error?: string })?.error
-    ?? (err as { code?: string })?.code
-    ?? '';
-  const msg = err instanceof Error ? err.message : '';
-  if (rawCode === ADVISORY_COUNCIL_ERRORS.SUBSESSION_IN_OPEN_PAIR || msg.includes(ADVISORY_COUNCIL_ERRORS.SUBSESSION_IN_OPEN_PAIR)) {
+  const errObj = err as {
+    body?: unknown;
+    error?: unknown;
+    code?: unknown;
+    serverMessage?: unknown;
+    message?: unknown;
+  };
+  let bodyCode = '';
+  let bodyMessage = '';
+  if (errObj?.body && typeof errObj.body === 'object') {
+    const b = errObj.body as { error?: unknown; message?: unknown };
+    if (typeof b.error === 'string') bodyCode = b.error;
+    if (typeof b.message === 'string') bodyMessage = b.message.trim();
+  }
+  const rawCode = (
+    bodyCode
+    || (typeof errObj?.code === 'string' ? errObj.code : '')
+    || (typeof errObj?.error === 'string' ? errObj.error : '')
+  ).trim();
+  const rawMsg = err instanceof Error
+    ? err.message
+    : (typeof errObj?.message === 'string' ? errObj.message : '');
+  const serverDetail = (
+    (typeof errObj?.serverMessage === 'string' ? errObj.serverMessage.trim() : '')
+    || bodyMessage
+    || (rawMsg && !/^API\s+\d+:/i.test(rawMsg) ? rawMsg.trim() : '')
+  );
+
+  // Detect known error codes embedded inside generic `API 502: <code>` messages too.
+  let matchedCode = rawCode;
+  if (!matchedCode) {
+    for (const code of KNOWN_COUNCIL_ERROR_CODES) {
+      if (rawMsg.includes(code)) {
+        matchedCode = code;
+        break;
+      }
+    }
+  }
+
+  if (matchedCode === ADVISORY_COUNCIL_ERRORS.SUBSESSION_IN_OPEN_PAIR) {
     return t('advisoryCouncil.modal.errorInOpenPair');
   }
-  if (rawCode === ADVISORY_COUNCIL_ERRORS.ALREADY_ADVISOR || msg.includes(ADVISORY_COUNCIL_ERRORS.ALREADY_ADVISOR)) {
+  if (matchedCode === ADVISORY_COUNCIL_ERRORS.ALREADY_ADVISOR) {
     return t('advisoryCouncil.modal.errorAlreadyAdvisor');
   }
-  if (rawCode === ADVISORY_COUNCIL_ERRORS.MAX_ADVISORS_REACHED || msg.includes(ADVISORY_COUNCIL_ERRORS.MAX_ADVISORS_REACHED)) {
+  if (matchedCode === ADVISORY_COUNCIL_ERRORS.MAX_ADVISORS_REACHED) {
     return t('advisoryCouncil.modal.errorMaxReached', { max: ADVISORY_COUNCIL_MAX_ADVISORS });
   }
-  if (rawCode === ADVISORY_COUNCIL_ERRORS.INVALID_SUBSESSION || msg.includes(ADVISORY_COUNCIL_ERRORS.INVALID_SUBSESSION)) {
+  if (matchedCode === ADVISORY_COUNCIL_ERRORS.INVALID_SUBSESSION) {
     return t('advisoryCouncil.modal.errorInvalidSubSession');
   }
-  return msg || t('advisoryCouncil.modal.errorGeneric');
+
+  if (matchedCode && KNOWN_COUNCIL_ERROR_CODES.has(matchedCode)) {
+    const localized = t(`advisoryCouncil.errors.${matchedCode}`, {
+      defaultValue: t('advisoryCouncil.errors.generic'),
+    });
+    if (serverDetail && serverDetail !== matchedCode && !localized.includes(serverDetail)) {
+      const clipped = serverDetail.length > 140 ? `${serverDetail.slice(0, 140)}…` : serverDetail;
+      return `${localized}（${clipped}）`;
+    }
+    return localized;
+  }
+
+  if (serverDetail && !/^API\s+\d+:/i.test(serverDetail)) {
+    return serverDetail;
+  }
+  return t('advisoryCouncil.errors.generic');
 }
 
 export function QuickCollabCouncilTab({
@@ -272,7 +336,7 @@ export function QuickCollabCouncilTab({
         configSeqRef.current += 1;
         onConfigUpdated(res.config);
       }
-      setNoticeMsg(t('advisoryCouncil.modal.detachedNotice', { name: slot.roleLabel || slot.slotId }));
+      setNoticeMsg(t('advisoryCouncil.modal.detachedNotice', { name: formatAdvisorDisplayName(slot, t) }));
       void loadAdoptable({ silent: true });
       void onRefreshQuickCollab?.();
     } catch (err) {
@@ -282,19 +346,32 @@ export function QuickCollabCouncilTab({
     }
   };
 
+  const activeTemplate = useMemo(
+    () => (activeCount > 0 && config?.templateId
+      ? ADVISORY_COUNCIL_TEMPLATES.find((tpl) => tpl.id === config.templateId) ?? null
+      : null),
+    [activeCount, config?.templateId],
+  );
+  const isApplyingTemplate = Boolean(busyKey?.startsWith('tpl:'));
+
   return (
     <div class="council-modal-tab-body" data-testid="quick-collab-council-panel">
       {errorMsg && (
         <div class="quick-collab-error" role="alert" data-testid="council-modal-error">{errorMsg}</div>
       )}
-      {noticeMsg && !errorMsg && (
+      {isApplyingTemplate && (
+        <div class="advisory-council-feedback-ok council-modal-applying" role="status" data-testid="council-modal-applying">
+          {t('advisoryCouncil.modal.applyingTemplate')}
+        </div>
+      )}
+      {noticeMsg && !errorMsg && !isApplyingTemplate && (
         <div class="advisory-council-feedback-ok" role="status" data-testid="council-modal-notice">{noticeMsg}</div>
       )}
 
-      {/* Quick Actions: @council broadcast + templates */}
+      {/* Quick Actions: preset template switcher + @council broadcast */}
       <section class="quick-collab-section council-modal-quick-section">
         <div class="council-modal-quick-header">
-          <h3 class="quick-collab-section-title">{t('advisoryCouncil.modal.quickActionsTitle')}</h3>
+          <h3 class="quick-collab-section-title">{t('advisoryCouncil.modal.presetsSectionTitle')}</h3>
           {activeCount > 0 && onMentionCouncil && (
             <button
               type="button"
@@ -310,15 +387,22 @@ export function QuickCollabCouncilTab({
             </button>
           )}
         </div>
+        <p class="advisory-council-settings-help council-modal-presets-hint">
+          {t('advisoryCouncil.modal.presetsSectionHint')}
+        </p>
         <div class="advisory-council-preset-grid" role="group" aria-label={t('advisoryCouncil.settings.presetsLabel')}>
           {ADVISORY_COUNCIL_TEMPLATES.map((tpl) => {
             const active = config?.templateId === tpl.id && activeCount > 0;
+            const tplLabel = t(tpl.labelKey, { defaultValue: tpl.defaultLabel });
+            const tplDesc = t(tpl.descriptionKey, { defaultValue: tpl.defaultDescription });
             return (
               <button
                 key={tpl.id}
                 type="button"
                 class={`advisory-council-preset-chip${active ? ' is-active' : ''}`}
                 disabled={busyKey !== null}
+                title={`${tplLabel} — ${tplDesc}`}
+                aria-pressed={active}
                 data-testid={`council-modal-template-${tpl.id}`}
                 onClick={() => void handleApplyTemplate(tpl.id)}
               >
@@ -327,6 +411,27 @@ export function QuickCollabCouncilTab({
             );
           })}
         </div>
+        {activeTemplate ? (
+          <div class="council-modal-active-template" data-testid="council-modal-active-template">
+            <div class="council-modal-active-template-title">
+              {t(activeTemplate.labelKey, { defaultValue: activeTemplate.defaultLabel })}
+            </div>
+            <div class="council-modal-active-template-desc">
+              {t(activeTemplate.descriptionKey, { defaultValue: activeTemplate.defaultDescription })}
+            </div>
+            <div class="council-modal-active-template-roles">
+              {activeTemplate.roles.map((role) => (
+                <span key={role.slotId} class="council-modal-template-role-pill">
+                  {t(role.labelKey, { defaultValue: role.defaultLabel })}
+                </span>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div class="council-modal-active-template is-idle" data-testid="council-modal-active-template">
+            {t('advisoryCouncil.modal.presetsIdleHint')}
+          </div>
+        )}
       </section>
 
       {/* Current Advisors */}
@@ -347,17 +452,19 @@ export function QuickCollabCouncilTab({
               const sessionKey = slot.sessionName ?? '';
               const member = sessionKey ? memberBySession.get(sessionKey) : undefined;
               const isOnline = member ? member.online : Boolean(sessionKey);
-              const displayAlias = sanitizeQuickCollabAlias(slot.roleLabel)
+              const localizedName = formatAdvisorDisplayName(slot, t);
+              const displayAlias = sanitizeQuickCollabAlias(localizedName)
                 ?? sanitizeQuickCollabAlias(slot.roleKey)
-                ?? sessionKey
                 ?? slot.slotId;
-              const subtitle = [slot.agentType, slot.model, sessionKey].filter(Boolean).join(' · ');
+              // Never expose raw internal `deck_sub_*` session IDs in visible advisor subtitles.
+              const subtitle = [slot.agentType, slot.model].filter(Boolean).join(' · ');
               const isBusy = busyKey === `detach:${slot.slotId}`;
               return (
                 <div
                   key={slot.slotId}
                   class="quick-collab-pinned-row council-modal-advisor-row"
                   data-testid={`council-modal-advisor-${slot.slotId}`}
+                  data-session-key={sessionKey || undefined}
                 >
                   <span
                     class={`quick-collab-dot${isOnline ? ' is-online' : ''}`}
@@ -365,7 +472,7 @@ export function QuickCollabCouncilTab({
                   />
                   <div class="quick-collab-pinned-info">
                     <div class="council-modal-advisor-name-line">
-                      <span class="quick-collab-pinned-alias">{slot.roleLabel || slot.roleKey}</span>
+                      <span class="quick-collab-pinned-alias">{localizedName}</span>
                       <span class="advisory-council-role-tag">{t('advisoryCouncil.modal.advisorBadge')}</span>
                       {slot.adopted && (
                         <span class="council-modal-adopted-badge">{t('advisoryCouncil.modal.adoptedBadge')}</span>
@@ -475,7 +582,7 @@ export function QuickCollabCouncilTab({
           <div class="quick-collab-pinned-list" data-testid="council-modal-adopt-list">
             {filteredAdoptable.map((sub) => {
               const displayName = sub.label?.trim() || sub.sessionName;
-              const subtitle = [sub.agentType, sub.model, sub.sessionName].filter(Boolean).join(' · ');
+              const subtitle = [sub.agentType, sub.model].filter(Boolean).join(' · ');
               const isBusy = busyKey === `adopt:${sub.sessionName}`;
               const disabled = sub.inOpenPair || isFull || isBusy || busyKey !== null;
               return (

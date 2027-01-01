@@ -5,6 +5,7 @@ import {
   ORG_UNIT_BINDINGS_SUBPATH,
   ORG_UNIT_DELETE_MODES,
   ORG_UNIT_ERRORS,
+  ORG_UNIT_SYNC_QUICK_COLLAB_SUBPATH,
   type OrgUnitBatchInitNodeInput,
   type OrgUnitTreeSnapshot,
 } from '../../../shared/org-units.js';
@@ -23,6 +24,28 @@ import {
   fanoutOrgUnitsSnapshot,
   resolveEffectiveOrgUnitTreeSnapshot,
 } from '../ws/org-units-notify.js';
+import { syncOrgUnitChildrenToParentQuickCollab } from '../services/org-unit-quick-collab-sync.js';
+import { broadcastQuickCollabAgentsUpdated } from './quick-collab.js';
+import logger from '../util/logger.js';
+
+async function syncParentQuickCollabBestEffort(
+  db: Database,
+  userId: string,
+  snapshot: OrgUnitTreeSnapshot,
+): Promise<void> {
+  try {
+    await syncOrgUnitChildrenToParentQuickCollab(db, {
+      userId,
+      snapshot,
+      now: Date.now(),
+      onHostUpdated: async (hostServerId, hostSessionKey) => {
+        await broadcastQuickCollabAgentsUpdated(db, userId, hostServerId, hostSessionKey);
+      },
+    });
+  } catch (err) {
+    logger.warn({ err, userId }, 'org-units: failed to auto-link subordinate departments to quick collab');
+  }
+}
 
 export const orgUnitsRoutes = new Hono<{
   Bindings: Env;
@@ -109,6 +132,9 @@ orgUnitsRoutes.post('/', async (c) => {
       result.snapshot,
       !result.idempotentReused,
     );
+    if (!result.idempotentReused) {
+      await syncParentQuickCollabBestEffort(c.env.DB, actor.userId, effectiveSnapshot);
+    }
     return c.json({ ...result, snapshot: effectiveSnapshot }, result.idempotentReused ? 200 : 201);
   } catch (err) {
     return handleOrgUnitError(c, err);
@@ -136,6 +162,7 @@ orgUnitsRoutes.put(ORG_UNIT_BINDINGS_SUBPATH, async (c) => {
       unitId: body.unitId,
     });
     const effectiveSnapshot = await resolveWriteSnapshot(c.env.DB, actor.userId, result.snapshot, true);
+    await syncParentQuickCollabBestEffort(c.env.DB, actor.userId, effectiveSnapshot);
     return c.json({ ...result, snapshot: effectiveSnapshot });
   } catch (err) {
     return handleOrgUnitError(c, err);
@@ -155,10 +182,33 @@ orgUnitsRoutes.post(ORG_UNIT_BATCH_INIT_SUBPATH, async (c) => {
       nodes: body.nodes as OrgUnitBatchInitNodeInput[],
     });
     const effectiveSnapshot = await resolveWriteSnapshot(c.env.DB, actor.userId, result.snapshot, true);
+    await syncParentQuickCollabBestEffort(c.env.DB, actor.userId, effectiveSnapshot);
     return c.json({ ...result, snapshot: effectiveSnapshot }, 201);
   } catch (err) {
     return handleOrgUnitError(c, err);
   }
+});
+
+orgUnitsRoutes.post(ORG_UNIT_SYNC_QUICK_COLLAB_SUBPATH, async (c) => {
+  const actor = await resolveOrgUnitsActorUserId(c);
+  if (!actor.ok) return actor.response;
+  const body = await c.req.json().catch(() => ({})) as Record<string, unknown> | null;
+  const hostServerId = typeof body?.hostServerId === 'string' && body.hostServerId.trim()
+    ? body.hostServerId.trim()
+    : undefined;
+  const hostSessionKey = typeof body?.hostSessionKey === 'string' && body.hostSessionKey.trim()
+    ? body.hostSessionKey.trim()
+    : undefined;
+  const result = await syncOrgUnitChildrenToParentQuickCollab(c.env.DB, {
+    userId: actor.userId,
+    ...(hostServerId ? { hostServerId } : {}),
+    ...(hostSessionKey ? { hostSessionKey } : {}),
+    now: Date.now(),
+    onHostUpdated: async (srvId, sessKey) => {
+      await broadcastQuickCollabAgentsUpdated(c.env.DB, actor.userId, srvId, sessKey);
+    },
+  });
+  return c.json({ ok: true, ...result });
 });
 
 orgUnitsRoutes.patch('/:id', async (c) => {
@@ -184,6 +234,7 @@ orgUnitsRoutes.patch('/:id', async (c) => {
       ...(Object.prototype.hasOwnProperty.call(body, 'identityContent') ? { identityContent: body.identityContent } : {}),
     });
     const effectiveSnapshot = await resolveWriteSnapshot(c.env.DB, actor.userId, result.snapshot, true);
+    await syncParentQuickCollabBestEffort(c.env.DB, actor.userId, effectiveSnapshot);
     return c.json({ ...result, snapshot: effectiveSnapshot });
   } catch (err) {
     return handleOrgUnitError(c, err);
@@ -203,6 +254,7 @@ orgUnitsRoutes.delete('/:id', async (c) => {
       mode: modeParam,
     });
     const effectiveSnapshot = await resolveWriteSnapshot(c.env.DB, actor.userId, result.snapshot, true);
+    await syncParentQuickCollabBestEffort(c.env.DB, actor.userId, effectiveSnapshot);
     return c.json({ ...result, snapshot: effectiveSnapshot });
   } catch (err) {
     return handleOrgUnitError(c, err);

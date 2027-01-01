@@ -9,6 +9,7 @@ import {
   type QuickCollabSendRequest,
   type QuickCollabSendResponse,
 } from '@shared/quick-collab-agents.js';
+import { ORG_UNIT_SYNC_QUICK_COLLAB_API_PATH } from '@shared/org-units.js';
 import { relayApiFetch } from '../multi-relay.js';
 
 export interface QuickCollabRequestOptions {
@@ -130,6 +131,23 @@ export async function removeQuickCollabAgent(
     opts?.relayOrigin,
     `${QUICK_COLLAB_API_PATH}/agents/${encodeURIComponent(id)}`,
     buildRequestInit({ method: 'DELETE' }, opts),
+  );
+}
+
+export async function syncOrgUnitQuickCollab(
+  hostServerId: string,
+  hostSessionKey: string,
+  opts?: QuickCollabRequestOptions,
+): Promise<{ ok: boolean; addedCount: number; skippedDismissed: number; skippedMissing: number }> {
+  const qs = `?${new URLSearchParams({ serverId: hostServerId }).toString()}`;
+  return relayApiFetch<{ ok: boolean; addedCount: number; skippedDismissed: number; skippedMissing: number }>(
+    opts?.relayOrigin,
+    `${ORG_UNIT_SYNC_QUICK_COLLAB_API_PATH}${qs}`,
+    buildRequestInit({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hostServerId, hostSessionKey }),
+    }, opts),
   );
 }
 

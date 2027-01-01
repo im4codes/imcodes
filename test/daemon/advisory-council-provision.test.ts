@@ -403,7 +403,12 @@ describe('daemon/advisory-council-provision', () => {
     const failedReplace = await applyAdvisoryCouncilConfig(
       'deck_app_brain',
       {
-        slots: Array.from({ length: 5 }, (_, i) => ({ slotId: `rep_${i + 1}`, roleKey: `rk_${i + 1}`, roleLabel: `Rep ${i + 1}` })),
+        slots: Array.from({ length: 5 }, (_, i) => ({
+          slotId: `rep_${i + 1}`,
+          roleKey: `rk_${i + 1}`,
+          roleLabel: `Rep ${i + 1}`,
+          agentType: 'claude-code',
+        })),
       },
       hReplace.deps,
     );
@@ -746,6 +751,60 @@ describe('daemon/advisory-council-provision', () => {
       const advisor = [...h.sessions.values()].find((s) => s.parentSession === 'deck_app_brain');
       expect(advisor?.agentType).toBe('agy-sdk');
       expect(advisor?.requestedModel).toBe('claude-sonnet');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('excludes opencode-sdk from auto-selection, allows explicit opencode-sdk, and falls back to next candidate on create failure', async () => {
+    const h = makeHarness();
+    h.sessions.set('deck_app_brain', makeBrainSession({
+      agentType: 'agy-sdk',
+      requestedModel: 'gemini-pro',
+    }));
+    const probeModule = await import('../../src/daemon/sdk-execution-pool-probe.js');
+    const spy = vi.spyOn(probeModule, 'probeExecutionPoolSdks').mockResolvedValue({
+      currentBrain: { agentType: 'agy-sdk', model: 'gemini-pro' },
+      sdks: [
+        { provider: 'opencode-sdk', providerFamily: 'opencode', loggedIn: true, models: ['opencode/big-pickle'] },
+        { provider: 'codex-sdk', providerFamily: 'openai', loggedIn: true, models: ['gpt-broken'] },
+        { provider: 'claude-code-sdk', providerFamily: 'anthropic', loggedIn: true, models: ['claude-ok'] },
+      ],
+    } as never);
+    try {
+      const depsNoOverride = { ...h.deps };
+      delete depsNoOverride.listAvailableModels;
+      const tried: string[] = [];
+      const baseCreate = depsNoOverride.createSubSession!;
+      depsNoOverride.createSubSession = async (input, createDeps) => {
+        tried.push(`${input.agentType}:${input.model ?? ''}`);
+        if (input.agentType === 'codex-sdk') {
+          return { ok: false, error: 'provider_unavailable', message: 'codex down' };
+        }
+        return baseCreate(input, createDeps);
+      };
+
+      const autoRes = await applyAdvisoryCouncilConfig('deck_app_brain', { templateId: 'lightweight_1' }, depsNoOverride);
+      expect(autoRes.ok).toBe(true);
+      if (!autoRes.ok) return;
+      // opencode-sdk must NEVER be auto-picked; codex failure falls back cleanly to claude-code-sdk.
+      expect(tried.some((t) => t.startsWith('opencode-sdk:'))).toBe(false);
+      expect(tried).toEqual(['codex-sdk:gpt-broken', 'claude-code-sdk:claude-ok']);
+      expect(autoRes.config?.slots[0]?.agentType).toBe('claude-code-sdk');
+      expect(autoRes.config?.slots[0]?.model).toBe('claude-ok');
+
+      // Explicit slot.agentType = 'opencode-sdk' MUST still be honored when requested by the user.
+      const explicitRes = await applyAdvisoryCouncilConfig(
+        'deck_app_brain',
+        {
+          slots: [{ slotId: 'slot_oc', roleKey: 'custom', roleLabel: 'OC Slot', agentType: 'opencode-sdk', model: 'opencode/big-pickle' }],
+        },
+        depsNoOverride,
+      );
+      expect(explicitRes.ok).toBe(true);
+      if (!explicitRes.ok) return;
+      expect(explicitRes.config?.slots[0]?.agentType).toBe('opencode-sdk');
+      expect(explicitRes.config?.slots[0]?.model).toBe('opencode/big-pickle');
     } finally {
       spy.mockRestore();
     }

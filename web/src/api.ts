@@ -3202,26 +3202,33 @@ export async function exchangeNonceWithRetry(serverUrl: string, nonce: string, m
 export class ApiError extends Error {
   public code: string | null;
   public errorCode: string | null;
+  public serverMessage: string | null;
 
   constructor(public status: number, public body: string) {
-    const { code, errorCode } = parseApiErrorDetails(body);
+    const { code, errorCode, serverMessage } = parseApiErrorDetails(body);
     const detail = (code ?? body ?? '').trim();
     super(detail ? `API ${status}: ${detail}` : `API ${status}`);
     this.name = 'ApiError';
     this.code = code;
     this.errorCode = errorCode;
+    this.serverMessage = serverMessage;
   }
 }
 
-function parseApiErrorDetails(body: string): { code: string | null; errorCode: string | null } {
+function parseApiErrorDetails(body: string): {
+  code: string | null;
+  errorCode: string | null;
+  serverMessage: string | null;
+} {
   try {
-    const parsed = JSON.parse(body) as { error?: unknown; errorCode?: unknown };
+    const parsed = JSON.parse(body) as { error?: unknown; errorCode?: unknown; message?: unknown };
     return {
       code: typeof parsed.error === 'string' ? parsed.error : null,
       errorCode: typeof parsed.errorCode === 'string' ? parsed.errorCode : null,
+      serverMessage: typeof parsed.message === 'string' && parsed.message.trim() ? parsed.message.trim() : null,
     };
   } catch {
-    return { code: null, errorCode: null };
+    return { code: null, errorCode: null, serverMessage: null };
   }
 }
 

@@ -845,12 +845,19 @@ describe('daemon two-layer Advisory Council identities', () => {
       { ...s2!, roleGuidance: 'NEW1' },
     ];
     const refreshFailRes = await applyAdvisoryCouncilConfig('deck_app_brain', { slots: guidSlots }, h.deps);
-    expect(refreshFailRes.ok).toBe(false);
+    // Post-save runtime identity refresh failure is non-fatal (returns ok: true with refreshWarnings, never HTTP 502).
+    expect(refreshFailRes.ok).toBe(true);
+    if (refreshFailRes.ok) {
+      expect(refreshFailRes.refreshWarnings?.some((w) => w.includes('transient refresh fail'))).toBe(true);
+    }
 
     failRefresh = false;
     h.refreshed.length = 0;
     const refreshRetryRes = await applyAdvisoryCouncilConfig('deck_app_brain', { slots: guidSlots }, h.deps);
     expect(refreshRetryRes.ok).toBe(true);
+    if (refreshRetryRes.ok) {
+      expect(refreshRetryRes.refreshWarnings).toBeUndefined();
+    }
     expect(h.refreshed).toContain(sub1);
   });
 

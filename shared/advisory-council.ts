@@ -451,6 +451,48 @@ export function getAdvisoryCouncilTemplateById(templateId: string | null | undef
   return ADVISORY_COUNCIL_TEMPLATES.find((t) => t.id === templateId);
 }
 
+const DEFAULT_ROLE_LABEL_BY_KEY = new Map<string, string>();
+const DEFAULT_ROLE_GUIDANCE_BY_KEY = new Map<string, string>();
+for (const tpl of ADVISORY_COUNCIL_TEMPLATES) {
+  for (const role of tpl.roles) {
+    if (!DEFAULT_ROLE_LABEL_BY_KEY.has(role.roleKey)) {
+      DEFAULT_ROLE_LABEL_BY_KEY.set(role.roleKey, role.defaultLabel);
+    }
+    if (!DEFAULT_ROLE_GUIDANCE_BY_KEY.has(role.roleKey)) {
+      DEFAULT_ROLE_GUIDANCE_BY_KEY.set(role.roleKey, role.roleGuidance);
+    }
+  }
+}
+
+export function hasBuiltInAdvisorRoleKey(roleKey: string | null | undefined): boolean {
+  if (!roleKey) return false;
+  return DEFAULT_ROLE_LABEL_BY_KEY.has(roleKey.trim());
+}
+
+/** True when `roleLabel` is empty or matches the built-in English default for `roleKey` (so UI may localize without overriding custom user labels). */
+export function isDefaultAdvisorRoleLabel(
+  roleKey: string | null | undefined,
+  roleLabel: string | null | undefined,
+): boolean {
+  if (!roleKey) return false;
+  const trimmedKey = roleKey.trim();
+  const defaultLabel = DEFAULT_ROLE_LABEL_BY_KEY.get(trimmedKey);
+  if (!defaultLabel) return false;
+  const trimmedLabel = (roleLabel ?? '').trim();
+  return !trimmedLabel || trimmedLabel === defaultLabel || trimmedLabel === trimmedKey;
+}
+
+/** True when `guidance` matches the built-in English default guidance for `roleKey` (preserving custom user edits verbatim). */
+export function isDefaultAdvisorRoleGuidance(
+  roleKey: string | null | undefined,
+  guidance: string | null | undefined,
+): boolean {
+  if (!roleKey || !guidance) return false;
+  const defaultGuidance = DEFAULT_ROLE_GUIDANCE_BY_KEY.get(roleKey.trim());
+  if (!defaultGuidance) return false;
+  return guidance.trim() === defaultGuidance.trim();
+}
+
 export function resolveAdvisoryCouncilTimeoutSec(raw: unknown):
   | { ok: true; timeoutSec: number }
   | { ok: false; message: string } {

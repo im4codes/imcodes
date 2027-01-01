@@ -348,3 +348,34 @@ html[data-theme="light"] .advisory-council-identity-panel {
 html[data-theme="light"] .advisory-council-identity-counter {
   color: #475569;
 }
+
+html[data-theme="light"] .council-modal-active-template {
+  border-color: rgba(79, 70, 229, 0.24);
+  background: rgba(238, 242, 255, 0.85);
+}
+
+html[data-theme="light"] .council-modal-active-template.is-idle {
+  border-color: rgba(100, 116, 139, 0.24);
+  background: rgba(248, 250, 252, 0.9);
+  color: #475569;
+}
+
+html[data-theme="light"] .council-modal-active-template-title {
+  color: #312e81;
+}
+
+html[data-theme="light"] .council-modal-active-template-desc {
+  color: #334155;
+}
+
+html[data-theme="light"] .council-modal-template-role-pill {
+  background: rgba(79, 70, 229, 0.1);
+  border-color: rgba(79, 70, 229, 0.24);
+  color: #3730a3;
+}
+
+html[data-theme="light"] .quick-collab-dept-badge {
+  background: rgba(5, 150, 105, 0.12);
+  border-color: rgba(5, 150, 105, 0.3);
+  color: #065f46;
+}

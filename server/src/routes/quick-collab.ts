@@ -46,6 +46,10 @@ import {
   ensureSameProjectMainQuickCollabAgents,
   removeQuickCollabAgentWithDismissal,
 } from './quick-collab-auto-sync.js';
+import {
+  getSubordinateOrgUnitNamesMap,
+  syncSubordinateOrgUnitsForHost,
+} from '../services/org-unit-quick-collab-sync.js';
 import { ADVISORY_COUNCIL_REVIEW_KIND } from '../../../shared/advisory-council.js';
 import {
   QUICK_COLLAB_COUNCIL_CORRELATION_PREFIX,
@@ -1036,6 +1040,12 @@ async function enrichQuickCollabAgents(
   // flip to missing without leaking live metadata from other sessions on the same server.
   const accessCache = new Map<string, CollabAuthorizedServerAccess | null>();
   const viewerDowngradesCache = new Map<string, Set<string>>();
+  let subordinateOrgUnitNames = new Map<string, string>();
+  try {
+    subordinateOrgUnitNames = await getSubordinateOrgUnitNamesMap(db, userId);
+  } catch {
+    // Non-fatal metadata enrichment.
+  }
   const results: QuickCollabAgentDto[] = [];
   for (const row of rows) {
     const subId = row.target_kind === QUICK_COLLAB_TARGET_KINDS.SUB
@@ -1134,6 +1144,9 @@ async function enrichQuickCollabAgents(
       targetKind: row.target_kind,
     });
     const customAlias = sanitizeQuickCollabAlias(row.custom_alias);
+    const orgUnitName = subordinateOrgUnitNames.get(
+      `${row.host_server_id}\0${row.host_session_key}\0${row.target_server_id}\0${row.target_session_key}`,
+    ) ?? null;
     results.push({
       id: row.id,
       hostServerId: row.host_server_id,
@@ -1154,6 +1167,7 @@ async function enrichQuickCollabAgents(
       state,
       agentType,
       missing,
+      ...(orgUnitName ? { isSubordinateOrgUnit: true, orgUnitName } : {}),
       sortOrder: row.sort_order,
       createdAt: toNum(row.created_at),
       updatedAt: toNum(row.updated_at),
@@ -2688,6 +2702,19 @@ quickCollabRoutes.get('/agents', requireAuth(), async (c) => {
     resolveOnline: resolveServerOnline,
     onAdded: async () => {
       await broadcastQuickCollabAgentsUpdated(c.env.DB, userId, hostServerId, hostSessionKey);
+    },
+  });
+  await syncSubordinateOrgUnitsForHost(c.env.DB, {
+    userId,
+    hostServerId,
+    hostSessionKey,
+    now,
+    onAdded: async () => {
+      await broadcastQuickCollabAgentsUpdated(c.env.DB, userId, hostServerId, hostSessionKey);
+    },
+    resolveTarget: async (db, uid, tSrvId, tSessKey, ts) => {
+      const auth = await authorizeQuickCollabSession(db, uid, tSrvId, tSessKey, ts);
+      return auth.ok ? { ok: true, sessionId: auth.info.sessionId } : { ok: false };
     },
   });
 
@@ -4293,6 +4320,19 @@ quickCollabRoutes.post('/mcp/list', async (c) => {
     resolveOnline: resolveServerOnline,
     onAdded: async () => {
       await broadcastQuickCollabAgentsUpdated(c.env.DB, resolved.actingUserId, resolved.serverId, resolved.hostSessionKey);
+    },
+  });
+  await syncSubordinateOrgUnitsForHost(c.env.DB, {
+    userId: resolved.actingUserId,
+    hostServerId: resolved.serverId,
+    hostSessionKey: resolved.hostSessionKey,
+    now: resolved.now,
+    onAdded: async () => {
+      await broadcastQuickCollabAgentsUpdated(c.env.DB, resolved.actingUserId, resolved.serverId, resolved.hostSessionKey);
+    },
+    resolveTarget: async (db, uid, tSrvId, tSessKey, ts) => {
+      const auth = await authorizeQuickCollabSession(db, uid, tSrvId, tSessKey, ts);
+      return auth.ok ? { ok: true, sessionId: auth.info.sessionId } : { ok: false };
     },
   });
 

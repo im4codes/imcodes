@@ -7571,7 +7571,11 @@
     "mention_title": "Mention @{{target}} in message",
     "error_all_and_council_conflict": "Cannot combine @all and @council in the same message.",
     "error_empty_roster": "No quick-collab members are configured in this window.",
-    "tab_quick_collab": "Quick Collab"
+    "tab_quick_collab": "Quick Collab",
+    "subordinate_dept_badge": "Group department",
+    "sync_subordinate_depts": "Sync group departments ({{count}})",
+    "sync_subordinate_depts_done": "Synced {{count}} group department(s) into Quick Collab.",
+    "sync_subordinate_depts_none": "No new group departments to sync (removed departments stay hidden)."
   },
   "workReports": {
     "title": "Work Reports",
@@ -9527,7 +9531,11 @@
       "errorAlreadyAdvisor": "This sub-session is already in Advisory Council.",
       "errorMaxReached": "Advisory Council has reached the limit of {{max}} advisors.",
       "errorInvalidSubSession": "Only active sub-sessions belonging to this main session can join Advisory Council.",
-      "errorGeneric": "Advisory Council operation failed."
+      "errorGeneric": "Advisory Council operation failed.",
+      "presetsSectionTitle": "One-Click Council Templates (switch / auto-build)",
+      "presetsSectionHint": "Click a preset to auto-create or adjust advisors for this window (existing seats are reused). Use @Council to message all advisors.",
+      "applyingTemplate": "Adjusting advisory council seats from template…",
+      "presetsIdleHint": "Select any preset above to view its role lineup and build the council automatically."
     },
     "identity": {
       "sharedTitle": "Shared Council Identity",
@@ -9547,6 +9555,25 @@
       "saveFailed": "Could not update council identity. Please try again.",
       "overLimitHint": "This advisor's existing individual identity exceeds {{max}} characters. It is shown read-only here to avoid truncation; edit it from the session identity editor.",
       "saveSlotFirstHint": "Save the council slot list before editing this new advisor's individual identity."
+    },
+    "roleGuidance": {
+      "devils_advocate": "Inspect concrete evidence directly and flag P0/P1 defects, hidden assumptions, or unmet criteria. Do not nitpick style or wording.",
+      "reliability_ops": "Focus on rollout/rollback safety, retries, timeouts, idempotency, and production blast radius.",
+      "security_boundary": "Focus on authentication, authorization, secret exposure, cross-tenant boundaries, and safe defaults.",
+      "architect": "Evaluate interface boundaries, cross-file coupling, backward compatibility, and minimal clean design.",
+      "risk_auditor": "Look for concrete regressions, concurrency races, missing boundary guards, and unverified assumptions.",
+      "pragmatist": "Verify the proposal solves the exact user goal with minimal scope, clear acceptance proof, and low friction.",
+      "systems_architect": "Check shared contracts, state machines, schema evolution, and whether new code avoids bloating existing hosts.",
+      "qa_verifier": "Verify causal tests exist for normal, boundary, error, and concurrency paths; spot flaky or missing assertions.",
+      "compat_ops": "Check older daemon/server/client compatibility, migration safety, cleanup on shutdown, and operational diagnostics.",
+      "user_advocate": "Evaluate end-to-end user friction, confusing states, empty/error handling, and cross-device consistency.",
+      "scope_keeper": "Challenge scope creep, unnecessary settings, or multi-step flows that fail to serve the core user outcome.",
+      "risk_compliance": "Verify permissions, honest feedback, data safety, and graceful degradation when downstream services fail.",
+      "strategy_chair": "Evaluate strategic alignment, trade-offs, reversibility, and whether this solves the highest-leverage problem.",
+      "architecture_lead": "Assess system architecture, shared contracts, version skew, and maintenance burden over time.",
+      "security_compliance": "Scrutinize authz, tenant/session isolation, secrets, injection surfaces, and fail-closed error handling.",
+      "reliability_sre": "Probe races, partial failures, timeout/retry semantics, DB lock ordering, and recovery guarantees.",
+      "delivery_pragmatist": "Keep the team converging toward shippable outcomes with objective verification and zero speculative busywork."
     }
   },
   "opcCapabilities": {

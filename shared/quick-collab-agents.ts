@@ -235,6 +235,8 @@ export interface QuickCollabAgentDto {
   state: string | null;
   agentType: string | null;
   missing: boolean;
+  isSubordinateOrgUnit?: boolean;
+  orgUnitName?: string | null;
   sortOrder: number;
   createdAt: number;
   updatedAt: number;

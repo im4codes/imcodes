@@ -7571,7 +7571,11 @@
     "mention_title": "Mencionar a @{{target}} en el mensaje",
     "error_all_and_council_conflict": "No se puede combinar @all y @consejo en el mismo mensaje.",
     "error_empty_roster": "No hay miembros de colaboración rápida configurados en esta ventana.",
-    "tab_quick_collab": "Colaboración rápida"
+    "tab_quick_collab": "Colaboración rápida",
+    "subordinate_dept_badge": "Depto. del grupo",
+    "sync_subordinate_depts": "Sincronizar deptos. del grupo ({{count}})",
+    "sync_subordinate_depts_done": "Se sincronizaron {{count}} departamento(s) del grupo en Colaboración rápida.",
+    "sync_subordinate_depts_none": "No hay nuevos departamentos para sincronizar (los eliminados siguen ocultos)."
   },
   "workReports": {
     "title": "Informes de trabajo",
@@ -9527,7 +9531,11 @@
       "errorAlreadyAdvisor": "Esta subsesión ya forma parte del Consejo.",
       "errorMaxReached": "El Consejo Asesor alcanzó el límite de {{max}} asesores.",
       "errorInvalidSubSession": "Solo se pueden incorporar subsesiones activas de esta sesión principal.",
-      "errorGeneric": "La operación del Consejo Asesor falló."
+      "errorGeneric": "La operación del Consejo Asesor falló.",
+      "presetsSectionTitle": "Plantillas del Consejo (cambiar / armar automáticamente)",
+      "presetsSectionHint": "Haz clic en una plantilla para crear o ajustar asesores de esta ventana (se reutilizan los existentes). Usa @Consejo para escribir a todos.",
+      "applyingTemplate": "Ajustando asesores según la plantilla…",
+      "presetsIdleHint": "Elige cualquier plantilla arriba para ver su composición y armar el consejo automáticamente."
     },
     "identity": {
       "sharedTitle": "Identidad compartida del Consejo",
@@ -9547,6 +9555,25 @@
       "saveFailed": "No se pudo actualizar la identidad del consejo. Inténtalo de nuevo.",
       "overLimitHint": "La identidad individual actual de este asesor supera los {{max}} caracteres. Se muestra en solo lectura para evitar truncarla; edítala desde el editor de identidad de sesión.",
       "saveSlotFirstHint": "Guarda primero la lista de puestos del consejo antes de editar la identidad individual de este nuevo asesor."
+    },
+    "roleGuidance": {
+      "devils_advocate": "Revisa evidencia concreta y señala defectos P0/P1, supuestos ocultos o criterios incumplidos sin detenerte en estilo.",
+      "reliability_ops": "Céntrate en seguridad de despliegue/reversión, reintentos, tiempos de espera, idempotencia y radio de impacto.",
+      "security_boundary": "Céntrate en autenticación, autorización, secretos, aislamiento entre inquilinos y valores seguros.",
+      "architect": "Evalúa límites de interfaz, acoplamiento, compatibilidad hacia atrás y diseño limpio mínimo.",
+      "risk_auditor": "Busca regresiones reales, carreras de concurrencia, guardas ausentes y supuestos no verificados.",
+      "pragmatist": "Verifica que la propuesta resuelva el objetivo exacto del usuario con alcance mínimo y pruebas claras.",
+      "systems_architect": "Revisa contratos compartidos, máquinas de estado, esquemas y modularidad sin sobrecargar archivos grandes.",
+      "qa_verifier": "Comprueba pruebas causales para rutas normales, límite, error y concurrencia.",
+      "compat_ops": "Revisa compatibilidad con versiones anteriores, migraciones seguras, limpieza al cerrar y diagnósticos.",
+      "user_advocate": "Evalúa fricción real, estados confusos, manejo de errores/vacíos y coherencia entre dispositivos.",
+      "scope_keeper": "Cuestiona ampliaciones innecesarias de alcance, ajustes superfluos o flujos excesivos.",
+      "risk_compliance": "Verifica permisos, mensajes honestos, seguridad de datos y degradación elegante.",
+      "strategy_chair": "Evalúa alineación estratégica, compensaciones, reversibilidad e impacto prioritario.",
+      "architecture_lead": "Analiza la arquitectura, contratos compartidos, desfase de versiones y carga de mantenimiento.",
+      "security_compliance": "Revisa autorización, aislamiento, secretos, vectores de inyección y fallo cerrado.",
+      "reliability_sre": "Examina carreras, fallos parciales, reintentos/timeouts, orden de bloqueos y recuperación.",
+      "delivery_pragmatist": "Mantén la convergencia hacia resultados entregables con verificación objetiva."
     }
   },
   "opcCapabilities": {

@@ -20,8 +20,9 @@ import {
 } from '@shared/quick-collab-agents.js';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import { SESSION_IDENTITY_SCOPES } from '@shared/session-identity.js';
-import { listQuickCollabCandidates } from '../api/quick-collab.js';
+import { listQuickCollabCandidates, syncOrgUnitQuickCollab } from '../api/quick-collab.js';
 import type { AddQuickCollabAgentInput, UpdateQuickCollabAgentInput } from '../api/quick-collab.js';
+import { useOrgUnitsSnapshot } from '../stores/org-units-store.js';
 import {
   formatAgentDefaultDisplayName,
   formatAgentDisplayAlias,
@@ -126,7 +127,9 @@ export function QuickCollabAgentsModal({
   const [editingAlias, setEditingAlias] = useState('');
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const [identityAgent, setIdentityAgent] = useState<QuickCollabAgentDto | null>(null);
+  const orgUnitsState = useOrgUnitsSnapshot({ accountUserId, relayOrigin });
 
   const scopeKey = `${relayCacheScope ?? relayOrigin ?? ''}\0${accountScope ?? ''}\0${accountUserId ?? ''}\0${hostServerId}\0${hostSessionKey}`;
   const scopeKeyRef = useRef(scopeKey);
@@ -258,6 +261,51 @@ export function QuickCollabAgentsModal({
     () => new Map(visibleAgents.map((a) => [`${a.targetServerId}\0${a.targetSessionKey}`, a])),
     [visibleAgents],
   );
+
+  const unlinkedSubDeptCount = useMemo(() => {
+    if (!isMainSession || relayOrigin || !hostServerId || !hostSessionKey) return 0;
+    const units = orgUnitsState.units ?? [];
+    if (units.length === 0) return 0;
+    const parentIds = new Set(
+      units
+        .filter((u) => u.headServerId === hostServerId && u.headSessionKey === hostSessionKey)
+        .map((u) => u.id),
+    );
+    if (parentIds.size === 0) return 0;
+    let count = 0;
+    for (const u of units) {
+      if (!u.parentId || !parentIds.has(u.parentId)) continue;
+      if (!u.headServerId || !u.headSessionKey) continue;
+      if (u.headServerId === hostServerId && u.headSessionKey === hostSessionKey) continue;
+      const key = `${u.headServerId}\0${u.headSessionKey}`;
+      if (!pinnedByKey.has(key)) count += 1;
+    }
+    return count;
+  }, [hostServerId, hostSessionKey, isMainSession, orgUnitsState.units, pinnedByKey, relayOrigin]);
+
+  const handleSyncSubDepts = async () => {
+    if (!hostServerId || !hostSessionKey) return;
+    setBusyKey('sync-depts');
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const res = await syncOrgUnitQuickCollab(hostServerId, hostSessionKey, {
+        relayOrigin,
+        ...(accountUserId !== undefined ? { accountUserId } : {}),
+      });
+      await onRefreshAgentsRef.current?.();
+      void loadCandidates({ silent: true });
+      setNoticeMsg(
+        res.addedCount > 0
+          ? t('quick_collab.sync_subordinate_depts_done', { count: res.addedCount })
+          : t('quick_collab.sync_subordinate_depts_none'),
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : t('quick_collab.error_generic'));
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   const handleAdd = async (c: QuickCollabCandidateSession) => {
     const key = `${c.serverId}\0${c.sessionKey}`;
@@ -474,7 +522,25 @@ export function QuickCollabAgentsModal({
           <>
           {/* Pinned Members */}
           <section class="quick-collab-section">
-            <h3 class="quick-collab-section-title">{t('quick_collab.pinned_section')}</h3>
+            <div class="council-modal-section-header">
+              <h3 class="quick-collab-section-title">{t('quick_collab.pinned_section')}</h3>
+              {unlinkedSubDeptCount > 0 && (
+                <button
+                  type="button"
+                  class="quick-collab-btn is-primary"
+                  disabled={busyKey !== null}
+                  data-testid="quick-collab-sync-depts-btn"
+                  onClick={() => void handleSyncSubDepts()}
+                >
+                  {busyKey === 'sync-depts'
+                    ? t('common.loading')
+                    : t('quick_collab.sync_subordinate_depts', { count: unlinkedSubDeptCount })}
+                </button>
+              )}
+            </div>
+            {noticeMsg && !errorMsg && (
+              <div class="advisory-council-feedback-ok" role="status" data-testid="quick-collab-sync-notice">{noticeMsg}</div>
+            )}
             {loading && visibleAgents.length === 0 ? (
               <div class="quick-collab-empty">{t('common.loading')}</div>
             ) : visibleAgents.length === 0 ? (
@@ -544,6 +610,15 @@ export function QuickCollabAgentsModal({
                               }}
                             >
                               <span class="quick-collab-pinned-alias">@{displayAlias}</span>
+                              {a.isSubordinateOrgUnit && (
+                                <span
+                                  class="quick-collab-dept-badge"
+                                  title={a.orgUnitName ?? undefined}
+                                  data-testid={`quick-collab-dept-badge-${a.id}`}
+                                >
+                                  {t('quick_collab.subordinate_dept_badge')}
+                                </span>
+                              )}
                               {a.missing && <span class="quick-collab-missing-tag">{t('quick_collab.target_missing')}</span>}
                             </button>
                             <div class="quick-collab-pinned-sub">{formatAgentSubtitle(a)}</div>

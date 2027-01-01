@@ -818,6 +818,71 @@
   margin: 0 0 6px;
 }
 
+.council-modal-presets-hint {
+  margin: 0;
+}
+
+.council-modal-active-template {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(99, 102, 241, 0.28);
+  background: rgba(99, 102, 241, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.council-modal-active-template.is-idle {
+  border-color: rgba(148, 163, 184, 0.22);
+  background: rgba(15, 23, 42, 0.26);
+  color: #94a3b8;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.council-modal-active-template-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #e0e7ff;
+}
+
+.council-modal-active-template-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #cbd5e1;
+}
+
+.council-modal-active-template-roles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.council-modal-template-role-pill {
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(129, 140, 248, 0.16);
+  border: 1px solid rgba(129, 140, 248, 0.3);
+  color: #c7d2fe;
+}
+
+.council-modal-applying {
+  font-size: 12px;
+}
+
+.quick-collab-dept-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(16, 185, 129, 0.34);
+  color: #6ee7b7;
+  white-space: nowrap;
+}
+
 .council-modal-adopt-row.is-in-pair {
   opacity: 0.68;
 }
@@ -833,8 +898,31 @@
   }
 
   .council-modal-advisor-row,
-  .council-modal-adopt-row {
+  .council-modal-adopt-row,
+  .quick-collab-pinned-row {
     flex-wrap: wrap;
+    align-items: flex-start;
+  }
+
+  .quick-collab-pinned-row > .quick-collab-dot {
+    margin-top: 6px;
+  }
+
+  .quick-collab-pinned-row > .quick-collab-pinned-info {
+    flex: 1 1 calc(100% - 20px);
+    min-width: 0;
+  }
+
+  .quick-collab-pinned-row .quick-collab-pinned-jump {
+    flex-wrap: wrap;
+    max-width: 100%;
+    text-align: left;
+  }
+
+  .quick-collab-pinned-row > .quick-collab-pinned-actions {
+    width: 100%;
+    justify-content: flex-end;
+    margin-top: 4px;
   }
 }
 

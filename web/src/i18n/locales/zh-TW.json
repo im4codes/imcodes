@@ -7571,7 +7571,11 @@
     "mention_title": "在訊息中 @{{target}}",
     "error_all_and_council_conflict": "同一則訊息不能同時包含 @所有人 與 @參謀團。",
     "error_empty_roster": "目前視窗尚未加入一般快速協作成員。",
-    "tab_quick_collab": "快速協作"
+    "tab_quick_collab": "快速協作",
+    "subordinate_dept_badge": "集團下屬部門",
+    "sync_subordinate_depts": "同步集團下屬部門 ({{count}})",
+    "sync_subordinate_depts_done": "已同步 {{count}} 個集團下屬部門至快速協作。",
+    "sync_subordinate_depts_none": "目前沒有可同步的新增集團下屬部門（手動移除的部門不會自動恢復）。"
   },
   "workReports": {
     "title": "工作匯報",
@@ -9527,7 +9531,11 @@
       "errorAlreadyAdvisor": "此子工作階段已在參謀團中。",
       "errorMaxReached": "參謀團已達 {{max}} 位上限。",
       "errorInvalidSubSession": "僅支援將此主工作階段下線上的子工作階段加入參謀團。",
-      "errorGeneric": "參謀團操作失敗。"
+      "errorGeneric": "參謀團操作失敗。",
+      "presetsSectionTitle": "一鍵套用參謀團範本（點擊切換／自動組建）",
+      "presetsSectionHint": "點擊範本會自動為目前視窗建立或調整參謀席位（盡可能重用既有參謀）；輸入 @參謀團 可群發給所有參謀。",
+      "applyingTemplate": "正在依範本調整參謀席位…",
+      "presetsIdleHint": "點擊上方任一範本，即可自動組建對應席位的參謀團並檢視職責分工。"
     },
     "identity": {
       "sharedTitle": "參謀團統一身分（全團共用）",
@@ -9547,6 +9555,25 @@
       "saveFailed": "更新參謀身分失敗，請重試。",
       "overLimitHint": "該參謀目前的獨立身分超過 {{max}} 字，此處以唯讀方式顯示以避免截斷；如需修改請在工作階段身分編輯器中調整。",
       "saveSlotFirstHint": "請先儲存參謀席位清單，再編輯此新增參謀的獨立身分。"
+    },
+    "roleGuidance": {
+      "devils_advocate": "直接檢查具體證據，指出 P0/P1 缺陷、隱藏假設或未滿足的標準；避免挑剔風格或措辭。",
+      "reliability_ops": "聚焦發布／回滾安全、重試、逾時、冪等性與生產影響範圍。",
+      "security_boundary": "聚焦驗證、授權、金鑰保護、跨租戶隔離與安全預設值。",
+      "architect": "評估介面邊界、跨檔案耦合、向後相容性與簡潔設計。",
+      "risk_auditor": "排查實際回歸、並行競態、缺失邊界防護與未驗證假設。",
+      "pragmatist": "確認方案是否以最小範圍精準解決使用者目標，並具清晰驗收證據。",
+      "systems_architect": "檢查共享契約、狀態機與資料結構演進，避免膨脹既有宿主檔案。",
+      "qa_verifier": "確認正常、邊界、錯誤與並行路徑皆有因果測試覆蓋。",
+      "compat_ops": "檢查舊版 daemon/server/用戶端相容性、遷移安全、清理與維運診斷。",
+      "user_advocate": "從真實使用者角度評估阻力、易混狀態、空／錯誤處理與跨裝置一致性。",
+      "scope_keeper": "控管範圍擴張、多餘設定與無助核心成果的多步驟流程。",
+      "risk_compliance": "核實權限、誠實回饋、資料安全及下游異常時的優雅降級。",
+      "strategy_chair": "評估策略一致性、取捨、可逆性與問題槓桿效益。",
+      "architecture_lead": "評估系統架構、共享契約、版本落差與長期維護負擔。",
+      "security_compliance": "嚴格審查授權、隔離、金鑰、注入風險與 fail-closed 錯誤處理。",
+      "reliability_sre": "檢查競態、部分失敗、逾時重試語意、鎖順序與恢復保證。",
+      "delivery_pragmatist": "推動團隊快速收斂至可交付成果，以客觀驗證取代臆測。"
     }
   },
   "opcCapabilities": {

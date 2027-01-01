@@ -7571,7 +7571,11 @@
     "mention_title": "메시지에서 @{{target}} 멘션",
     "error_all_and_council_conflict": "같은 메시지에서 @all 과 @자문단 을 함께 사용할 수 없습니다.",
     "error_empty_roster": "이 창에 빠른 협업 멤버가 설정되어 있지 않습니다.",
-    "tab_quick_collab": "빠른 협업"
+    "tab_quick_collab": "빠른 협업",
+    "subordinate_dept_badge": "그룹 하위 부서",
+    "sync_subordinate_depts": "하위 부서 동기화 ({{count}})",
+    "sync_subordinate_depts_done": "그룹 하위 부서 {{count}}개를 빠른 협업에 동기화했습니다.",
+    "sync_subordinate_depts_none": "새로 동기화할 그룹 하위 부서가 없습니다 (삭제한 부서는 자동 복구되지 않습니다)."
   },
   "workReports": {
     "title": "업무 보고",
@@ -9527,7 +9531,11 @@
       "errorAlreadyAdvisor": "이미 참모단에 포함된 하위 세션입니다.",
       "errorMaxReached": "참모단 최대 인원({{max}}명)에 도달했습니다.",
       "errorInvalidSubSession": "이 메인 세션의 활성 하위 세션만 추가할 수 있습니다.",
-      "errorGeneric": "참모단 작업에 실패했습니다."
+      "errorGeneric": "참모단 작업에 실패했습니다.",
+      "presetsSectionTitle": "자문단 템플릿 원클릭 적용 (전환 / 자동 구성)",
+      "presetsSectionHint": "템플릿을 클릭하면 이 창의 자문 좌석을 자동 생성·조정합니다(기존 좌석 최대한 재사용). @자문단 으로 전체 전송할 수 있습니다.",
+      "applyingTemplate": "템플릿에 따라 자문 좌석을 조정하는 중…",
+      "presetsIdleHint": "위 템플릿을 선택하면 역할 구성을 보고 자문단을 자동으로 구성할 수 있습니다."
     },
     "identity": {
       "sharedTitle": "참모단 공통 정체성",
@@ -9547,6 +9555,25 @@
       "saveFailed": "정체성 업데이트에 실패했습니다. 다시 시도해 주세요.",
       "overLimitHint": "이 참모의 기존 개별 정체성이 {{max}}자를 초과했습니다. 잘림을 방지하기 위해 읽기 전용으로 표시됩니다. 세션 정체성 편집기에서 수정하세요.",
       "saveSlotFirstHint": "이 새 참모의 개별 정체성을 편집하기 전에 먼저 좌석 목록을 저장하세요."
+    },
+    "roleGuidance": {
+      "devils_advocate": "구체적 근거를 직접 점검하고 P0/P1 결함, 숨은 가정, 미충족 기준을 지적하세요. 스타일 지적은 피하세요.",
+      "reliability_ops": "배포/롤백 안전성, 재시도, 타임아웃, 멱등성, 영향 범위에 집중하세요.",
+      "security_boundary": "인증, 인가, 시크릿 보호, 테넌트 격리, 안전한 기본값에 집중하세요.",
+      "architect": "인터페이스 경계, 파일 간 결합, 하위 호환성, 간결한 설계를 평가하세요.",
+      "risk_auditor": "실제 회귀, 동시성 경쟁, 누락된 경계 보호, 미검증 가정을 찾으세요.",
+      "pragmatist": "최소 범위와 명확한 검증 근거로 사용자 목표를 정확히 해결하는지 확인하세요.",
+      "systems_architect": "공유 계약, 상태 머신, 스키마 진화, 기존 파일 비대화 방지를 확인하세요.",
+      "qa_verifier": "정상·경계·오류·동시성 경로의 인과 테스트 존재 여부를 검증하세요.",
+      "compat_ops": "구버전 호환성, 마이그레이션 안전성, 종료 정리, 운영 진단성을 점검하세요.",
+      "user_advocate": "실제 사용자 마찰, 혼란스러운 상태, 빈/오류 처리, 기기 간 일관성을 평가하세요.",
+      "scope_keeper": "범위 확장, 불필요한 설정, 핵심 목표와 무관한 다단계 흐름을 제어하세요.",
+      "risk_compliance": "권한, 정직한 피드백, 데이터 안전, 하위 서비스 장애 시 우아한 저하를 확인하세요.",
+      "strategy_chair": "전략적 정렬, 트레이드오프, 가역성, 가장 중요한 문제인지 평가하세요.",
+      "architecture_lead": "시스템 아키텍처, 공유 계약, 버전 편차, 장기 유지비 부담을 평가하세요.",
+      "security_compliance": "인가, 테넌트/세션 격리, 시크릿, 인젝션 표면, fail-closed 오류 처리를 면밀히 검토하세요.",
+      "reliability_sre": "경쟁 상태, 부분 실패, 타임아웃/재시도 의미론, DB 락 순서, 복구 보장을 점검하세요.",
+      "delivery_pragmatist": "객관적 검증을 통해 출시 가능한 결과로 신속히 수렴시키세요."
     }
   },
   "opcCapabilities": {

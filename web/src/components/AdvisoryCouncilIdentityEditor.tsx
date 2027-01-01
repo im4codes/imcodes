@@ -16,6 +16,8 @@ import { useTranslation } from 'react-i18next';
 import {
   ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS,
   ADVISORY_COUNCIL_SHARED_IDENTITY_MAX_CHARS,
+  isDefaultAdvisorRoleGuidance,
+  isDefaultAdvisorRoleLabel,
   type AdvisoryCouncilConfig,
   type AdvisoryCouncilSlotConfig,
   type AdvisoryCouncilSlotIdentitySnapshot,
@@ -84,21 +86,45 @@ export function resolveSlotServerValue(
   return { value: slot.roleGuidance ?? '', overLimit: false };
 }
 
+function localizedSlotLabel(
+  slot: AdvisoryCouncilSlotConfig,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+): string {
+  if (isDefaultAdvisorRoleLabel(slot.roleKey, slot.roleLabel)) {
+    return t(`advisoryCouncil.roles.${slot.roleKey}`, { defaultValue: slot.roleLabel || slot.roleKey });
+  }
+  return slot.roleLabel || slot.roleKey || slot.slotId;
+}
+
+function localizedGuidanceValue(
+  slot: AdvisoryCouncilSlotConfig,
+  rawValue: string,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+): string {
+  if (isDefaultAdvisorRoleGuidance(slot.roleKey, rawValue)) {
+    return t(`advisoryCouncil.roleGuidance.${slot.roleKey}`, { defaultValue: rawValue });
+  }
+  return rawValue;
+}
+
 function resolveIdentityError(
   err: unknown,
   t: (key: string, opts?: Record<string, unknown>) => string,
 ): string {
-  const code = (err as { body?: { error?: string }; error?: string; code?: string })?.body?.error
-    ?? (err as { error?: string })?.error
-    ?? (err as { code?: string })?.code
-    ?? '';
+  const errObj = err as { body?: { error?: string; message?: string }; error?: string; code?: string; serverMessage?: string | null };
+  const code = errObj?.body?.error ?? errObj?.error ?? errObj?.code ?? '';
   if (typeof code === 'string' && code.startsWith('advisory_council_')) {
-    return t(`advisoryCouncil.errors.${code}`, {
+    const localized = t(`advisoryCouncil.errors.${code}`, {
       defaultValue: t('advisoryCouncil.errors.generic'),
     });
+    const detail = (errObj?.serverMessage ?? errObj?.body?.message ?? '').trim();
+    if (detail && detail !== code && !localized.includes(detail)) {
+      return `${localized}（${detail.length > 140 ? `${detail.slice(0, 140)}…` : detail}）`;
+    }
+    return localized;
   }
   const msg = err instanceof Error ? err.message : '';
-  return msg || t('advisoryCouncil.identity.saveFailed');
+  return (msg && !/^API\s+\d+:/i.test(msg)) ? msg : t('advisoryCouncil.identity.saveFailed');
 }
 
 function pruneMapByKeys<T>(prev: Record<string, T>, liveKeys: ReadonlySet<string>): Record<string, T> {
@@ -349,7 +375,7 @@ export function AdvisoryCouncilIdentityEditor({
         onConfigUpdated(nextConfig, res?.slotIdentities);
       }
       setNoticeText(t('advisoryCouncil.identity.individualSavedNotice', {
-        name: slot.roleLabel || slot.roleKey,
+        name: localizedSlotLabel(slot, t),
       }));
     } catch (err) {
       if (
@@ -450,9 +476,11 @@ export function AdvisoryCouncilIdentityEditor({
             const isOpen = Boolean(openSlots[bindingKey]);
             const resolved = resolveSlotServerValue(slot, slotIdentities);
             const serverVal = resolved.value;
-            const draft = slotDrafts[bindingKey] ?? serverVal;
-            const len = codePointLen(draft);
+            const displayServerVal = resolved.overLimit ? serverVal : localizedGuidanceValue(slot, serverVal, t);
             const isDirty = Boolean(slotDirty[bindingKey]);
+            const draft = isDirty ? (slotDrafts[bindingKey] ?? displayServerVal) : displayServerVal;
+            const len = codePointLen(draft);
+            const slotName = localizedSlotLabel(slot, t);
             const isPersisted = !persistedSlotIds || persistedSlotIds.has(slot.slotId);
             const canEdit = isPersisted && !resolved.overLimit;
             const isSlotSaving = Boolean(savingKeys[`slot:${bindingKey}`]);
@@ -473,13 +501,13 @@ export function AdvisoryCouncilIdentityEditor({
                     <span aria-hidden="true">{isOpen ? '▾' : '▸'}</span>
                     <span>
                       {t('advisoryCouncil.identity.individualToggle', {
-                        name: slot.roleLabel || slot.roleKey,
+                        name: slotName,
                       })}
                     </span>
                   </span>
                   <span class={`advisory-council-identity-badge${serverVal ? ' is-set' : ''}`}>
                     {serverVal
-                      ? t('advisoryCouncil.identity.configuredBadge', { count: codePointLen(serverVal) })
+                      ? t('advisoryCouncil.identity.configuredBadge', { count: codePointLen(displayServerVal) })
                       : t('advisoryCouncil.identity.unsetBadge')}
                   </span>
                 </button>
@@ -501,7 +529,7 @@ export function AdvisoryCouncilIdentityEditor({
                       maxLength={resolved.overLimit ? undefined : ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS}
                       readOnly={resolved.overLimit}
                       aria-label={t('advisoryCouncil.identity.individualToggle', {
-                        name: slot.roleLabel || slot.roleKey,
+                        name: slotName,
                       })}
                       data-testid={`${testIdPrefix}-slot-textarea-${slot.slotId}`}
                       placeholder={t('advisoryCouncil.identity.individualPlaceholder')}
@@ -543,7 +571,7 @@ export function AdvisoryCouncilIdentityEditor({
                             busy
                             || !canEdit
                             || len > ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS
-                            || (!isDirty && draft === serverVal)
+                            || (!isDirty && draft === displayServerVal)
                           }
                           onClick={() => { void handleSaveSlot(slot); }}
                         >

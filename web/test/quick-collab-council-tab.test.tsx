@@ -211,14 +211,112 @@ describe('QuickCollabAgentsModal top-level Advisory Council tab', () => {
     const expectedKeys = Object.keys(en.advisoryCouncil.modal).sort();
 
     expect(en.advisoryCouncil.modal.tabLabel).toBe('Advisory Council');
+    const expectedGuidanceKeys = Object.keys(en.advisoryCouncil.roleGuidance).sort();
+    expect(expectedGuidanceKeys.length).toBeGreaterThanOrEqual(17);
     for (const loc of locales) {
       const data = JSON.parse(readFileSync(path.join(localesDir, `${loc}.json`), 'utf8'));
       expect(typeof data.quick_collab.tab_quick_collab).toBe('string');
+      expect(typeof data.quick_collab.subordinate_dept_badge).toBe('string');
+      expect(typeof data.quick_collab.sync_subordinate_depts).toBe('string');
       expect(Object.keys(data.advisoryCouncil.modal).sort()).toEqual(expectedKeys);
+      expect(Object.keys(data.advisoryCouncil.roleGuidance).sort()).toEqual(expectedGuidanceKeys);
       const serialized = JSON.stringify(data.advisoryCouncil.modal);
       expect(serialized).not.toMatch(/\bL[012]\b/);
       expect(serialized).not.toContain('副脑');
       expect(serialized).not.toContain('副腦');
     }
+  });
+
+  it('localizes preset guidance, built-in advisor names, hides raw deck_sub_* subtitles, and maps API 502 errors', async () => {
+    const { ApiError } = await import('../src/api.js');
+    apiMocks.fetchAdoptableSubSessions.mockResolvedValue({ adoptableSubSessions: [], daemonOffline: false });
+    apiMocks.fetchAdvisoryCouncilConfig.mockResolvedValue({ ok: true, config: null, slotIdentities: {} });
+    apiMocks.applyAdvisoryCouncilConfig.mockRejectedValueOnce(
+      new ApiError(502, JSON.stringify({ error: 'advisory_council_internal_error', message: 'Upstream slot spawn failed' })),
+    );
+
+    const councilConfig = {
+      templateId: 'ops_infra_2',
+      slots: [
+        {
+          slotId: 'slot_1',
+          roleKey: 'reliability_ops',
+          roleLabel: 'Reliability Advisor',
+          agentType: 'claude-code-sdk',
+          model: 'claude-sonnet',
+          sessionName: 'deck_sub_secret_raw_id_1',
+        },
+        {
+          slotId: 'slot_2',
+          roleKey: 'security_boundary',
+          roleLabel: 'My Custom Security Lead',
+          agentType: 'codex-sdk',
+          model: 'gpt-6.2-sol',
+          sessionName: 'deck_sub_secret_raw_id_2',
+        },
+      ],
+      updatedAt: 5000,
+    };
+
+    const { getByTestId, queryByTestId } = render(h(QuickCollabAgentsModal, {
+      open: true,
+      hostServerId: 'srv_1',
+      hostSessionKey: 'deck_app_brain',
+      isMainSession: true,
+      agents: [],
+      councilConfig,
+      councilMembers: [],
+      onClose: vi.fn(),
+      onAdd: vi.fn(),
+      onUpdate: vi.fn(),
+      onRemove: vi.fn(),
+      onCouncilConfigUpdated: vi.fn(),
+    }));
+
+    fireEvent.click(getByTestId('quick-collab-top-tab-council'));
+    await waitFor(() => {
+      expect(getByTestId('council-modal-active-template')).toBeTruthy();
+    });
+
+    // Preset template description and role lineup use localized template/role keys.
+    const activeTplText = getByTestId('council-modal-active-template').textContent ?? '';
+    expect(activeTplText).toContain('advisoryCouncil.templates.ops_infra_2.label');
+    expect(activeTplText).toContain('advisoryCouncil.templates.ops_infra_2.description');
+    expect(activeTplText).toContain('advisoryCouncil.roles.reliability_ops');
+    expect(activeTplText).toContain('advisoryCouncil.roles.security_boundary');
+
+    // Visible advisor subtitles never leak raw internal `deck_sub_*` session IDs,
+    // and built-in role labels resolve through `advisoryCouncil.roles.<roleKey>`.
+    const row1 = getByTestId('council-modal-advisor-slot_1');
+    expect(row1.textContent).toContain('advisoryCouncil.roles.reliability_ops');
+    expect(row1.textContent).not.toContain('deck_sub_secret_raw_id_1');
+    expect(row1.textContent).toContain('claude-code-sdk · claude-sonnet');
+    expect(row1.getAttribute('data-session-key')).toBe('deck_sub_secret_raw_id_1');
+
+    // User-customized role label is preserved verbatim.
+    const row2 = getByTestId('council-modal-advisor-slot_2');
+    expect(row2.textContent).toContain('My Custom Security Lead');
+    expect(row2.textContent).not.toContain('deck_sub_secret_raw_id_2');
+
+    // API 502 maps to localized error key with concise diagnostic detail — never raw `API 502: advisory_council_internal_error`.
+    fireEvent.click(getByTestId('council-modal-template-general_3'));
+    await waitFor(() => {
+      expect(getByTestId('council-modal-error')).toBeTruthy();
+    });
+    const errText = getByTestId('council-modal-error').textContent ?? '';
+    expect(errText).toContain('advisoryCouncil.errors.advisory_council_internal_error');
+    expect(errText).not.toContain('API 502');
+    expect(errText).toContain('Upstream slot spawn failed');
+    expect(queryByTestId('council-modal-applying')).toBeNull();
+
+    // Shared default-detection helpers preserve custom user labels and guidance verbatim.
+    const shared = await import('@shared/advisory-council.js');
+    expect(shared.isDefaultAdvisorRoleLabel('reliability_ops', 'Reliability Advisor')).toBe(true);
+    expect(shared.isDefaultAdvisorRoleLabel('reliability_ops', 'My Custom Security Lead')).toBe(false);
+    expect(shared.isDefaultAdvisorRoleGuidance(
+      'reliability_ops',
+      'Focus on rollout/rollback safety, retries, timeouts, idempotency, and production blast radius.',
+    )).toBe(true);
+    expect(shared.isDefaultAdvisorRoleGuidance('reliability_ops', 'Custom company SLO rules')).toBe(false);
   });
 });

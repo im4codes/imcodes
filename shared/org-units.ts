@@ -56,8 +56,10 @@ export const ORG_UNIT_PROVISION_HOOK_PATH = '/org-units/provision' as const;
 export const ORG_UNIT_API_PATH = '/api/org-units' as const;
 export const ORG_UNIT_BINDINGS_SUBPATH = '/bindings' as const;
 export const ORG_UNIT_BATCH_INIT_SUBPATH = '/batch-init' as const;
+export const ORG_UNIT_SYNC_QUICK_COLLAB_SUBPATH = '/sync-quick-collab' as const;
 export const ORG_UNIT_BINDINGS_API_PATH = `${ORG_UNIT_API_PATH}${ORG_UNIT_BINDINGS_SUBPATH}` as const;
 export const ORG_UNIT_BATCH_INIT_API_PATH = `${ORG_UNIT_API_PATH}${ORG_UNIT_BATCH_INIT_SUBPATH}` as const;
+export const ORG_UNIT_SYNC_QUICK_COLLAB_API_PATH = `${ORG_UNIT_API_PATH}${ORG_UNIT_SYNC_QUICK_COLLAB_SUBPATH}` as const;
 
 export const ORG_UNIT_WS = {
   PUSH: 'org_units.push',

@@ -126,6 +126,7 @@ export type AdvisoryCouncilManageResult =
       removedSlots?: string[];
       rosterSynced?: boolean;
       rosterErrors?: string[];
+      refreshWarnings?: string[];
     }
   | {
       ok: false;
@@ -228,6 +229,13 @@ function inferProviderFamily(agentType: string): string {
   return t;
 }
 
+// Providers excluded from automatic heterogeneous advisor selection (explicit user slot choice still allowed).
+const AUTO_ADVISOR_EXCLUDED_AGENT_TYPES = new Set(['opencode-sdk', 'shell', 'script']);
+
+function isAutoAdvisorEligibleProvider(agentType: string): boolean {
+  return Boolean(agentType) && !AUTO_ADVISOR_EXCLUDED_AGENT_TYPES.has(agentType.trim().toLowerCase());
+}
+
 async function defaultListAvailableModels(brain: SessionRecord): Promise<AdvisorModelCandidate[]> {
   const candidates: AdvisorModelCandidate[] = [];
   try {
@@ -235,6 +243,7 @@ async function defaultListAvailableModels(brain: SessionRecord): Promise<Advisor
     const probe = await probeExecutionPoolSdks({ callerSessionName: brain.name });
     for (const sdk of probe.sdks) {
       if (!sdk.loggedIn || !Array.isArray(sdk.models) || sdk.models.length === 0) continue;
+      if (!isAutoAdvisorEligibleProvider(sdk.provider)) continue;
       for (const model of sdk.models) {
         if (typeof model === 'string' && model.trim()) {
           candidates.push({
@@ -704,11 +713,12 @@ async function applyAdvisoryCouncilConfigUnlocked(
       };
     }
   }
+  const autoEligibleModels = availableModels.filter((c) => isAutoAdvisorEligibleProvider(c.agentType));
   const autoSlotsNeeded = missingSlots.filter((s) => !s.agentType).length;
   const autoModels = autoSlotsNeeded > 0
     ? selectHeterogeneousAdvisorModels(
         autoSlotsNeeded,
-        availableModels,
+        autoEligibleModels,
         {
           agentType: brain.agentType ?? 'claude-code',
           providerFamily: inferProviderFamily(brain.agentType ?? 'claude-code'),
@@ -971,51 +981,87 @@ async function applyAdvisoryCouncilConfigUnlocked(
     }
 
     // Never inherit another provider's model when slot.agentType is explicitly provided.
-    let agentType: string;
-    let model: string | undefined;
+    // For auto-selected slots, try remaining eligible candidates and finally Brain's own
+    // working model if the preferred candidate fails to launch.
+    let candidateAttempts: Array<{ agentType: string; model?: string }>;
     if (slot.agentType) {
-      agentType = slot.agentType;
-      model = slot.model ?? availableModels.find((c) => c.agentType === slot.agentType)?.model;
+      const explicitModel = slot.model ?? availableModels.find((c) => c.agentType === slot.agentType)?.model;
+      candidateAttempts = [{ agentType: slot.agentType, ...(explicitModel ? { model: explicitModel } : {}) }];
     } else {
       const chosen = autoModels[autoModelIdx] ?? {
         agentType: brain.agentType ?? 'claude-code',
-        model: undefined,
+        model: brain.requestedModel?.trim() || undefined,
       };
       autoModelIdx += 1;
-      agentType = chosen.agentType;
-      model = slot.model ?? chosen.model;
+      const seenAttempt = new Set<string>();
+      candidateAttempts = [];
+      const pushAttempt = (agentType: string, model: string | undefined) => {
+        if (!agentType) return;
+        const key = `${agentType}\0${model ?? ''}`;
+        if (seenAttempt.has(key)) return;
+        seenAttempt.add(key);
+        candidateAttempts.push({ agentType, ...(model ? { model } : {}) });
+      };
+      pushAttempt(chosen.agentType, slot.model ?? chosen.model);
+      for (const alt of autoEligibleModels) {
+        pushAttempt(alt.agentType, slot.model ?? alt.model);
+      }
+      if (brain.agentType) {
+        pushAttempt(brain.agentType, slot.model ?? (brain.requestedModel?.trim() || undefined));
+      }
     }
 
-    let createRes: Awaited<ReturnType<typeof createSubSessionFromMcp>>;
-    try {
-      createRes = await createFn(
-        {
-          callerName: brain.name,
-          agentType,
-          ...(model ? { model } : {}),
-          ...(slot.effort ? { effort: slot.effort } : {}),
-          label: slot.roleLabel,
-          pin: true,
-          identity,
-          advisorMetadata: {
-            slotId: slot.slotId,
-            roleKey: slot.roleKey,
-            roleLabel: slot.roleLabel,
-            templateId,
-            stance: slot.stance,
-            parentBrainSession: brain.name,
-            hasManagedSharedBlock: Boolean(effectiveSharedIdentity),
-            hasManagedIndividualBlock: true,
+    let createRes: Awaited<ReturnType<typeof createSubSessionFromMcp>> = {
+      ok: false,
+      error: 'session_create_internal_error',
+      message: 'No candidate models available for advisor slot',
+    };
+    for (let attemptIdx = 0; attemptIdx < candidateAttempts.length; attemptIdx += 1) {
+      const candidate = candidateAttempts[attemptIdx]!;
+      try {
+        createRes = await createFn(
+          {
+            callerName: brain.name,
+            agentType: candidate.agentType,
+            ...(candidate.model ? { model: candidate.model } : {}),
+            ...(slot.effort ? { effort: slot.effort } : {}),
+            label: slot.roleLabel,
+            pin: true,
+            identity,
+            advisorMetadata: {
+              slotId: slot.slotId,
+              roleKey: slot.roleKey,
+              roleLabel: slot.roleLabel,
+              templateId,
+              stance: slot.stance,
+              parentBrainSession: brain.name,
+              hasManagedSharedBlock: Boolean(effectiveSharedIdentity),
+              hasManagedIndividualBlock: true,
+            },
           },
-        },
-        deps.createSubSessionDeps,
-      );
-    } catch (err) {
-      createRes = {
-        ok: false,
-        error: 'session_create_internal_error',
-        message: err instanceof Error ? err.message : String(err),
-      };
+          deps.createSubSessionDeps,
+        );
+      } catch (err) {
+        createRes = {
+          ok: false,
+          error: 'session_create_internal_error',
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
+      if (createRes.ok) break;
+      if (attemptIdx + 1 < candidateAttempts.length) {
+        logger.warn(
+          {
+            brain: brain.name,
+            slotId: slot.slotId,
+            failedAgentType: candidate.agentType,
+            failedModel: candidate.model,
+            error: createRes.error,
+            message: createRes.message,
+          },
+          'advisory-council: auto-picked advisor candidate failed; trying next fallback',
+        );
+      }
     }
 
     if (!createRes.ok) {
@@ -1076,12 +1122,10 @@ async function applyAdvisoryCouncilConfigUnlocked(
     }
   }
   if (refreshFailures.length > 0) {
-    return {
-      ok: false,
-      error: ADVISORY_COUNCIL_ERRORS.INTERNAL_ERROR,
-      message: `Config saved, but runtime identity refresh failed: ${refreshFailures.join('; ')}`,
-      config: nextConfig,
-    };
+    logger.warn(
+      { brain: brain.name, templateId, refreshFailures },
+      'advisory-council: config saved with runtime identity refresh warnings',
+    );
   }
 
   const rosterSynced = rosterErrors.length === 0;
@@ -1093,6 +1137,7 @@ async function applyAdvisoryCouncilConfigUnlocked(
     removedSlots,
     rosterSynced,
     ...(rosterErrors.length > 0 ? { rosterErrors } : {}),
+    ...(refreshFailures.length > 0 ? { refreshWarnings: refreshFailures } : {}),
   };
 }
 
@@ -1376,6 +1421,13 @@ export async function handleAdvisoryCouncilWsApplyRequest(
         ...(msg.driftWatchdogMode !== undefined ? { driftWatchdogMode: msg.driftWatchdogMode as AdvisoryDriftWatchdogMode } : {}),
       },
       applyDeps,
+    );
+  }
+
+  if (!result.ok) {
+    logger.warn(
+      { action, requestId, sessionName, error: result.error, message: result.message },
+      'advisory-council: apply request failed',
     );
   }
 

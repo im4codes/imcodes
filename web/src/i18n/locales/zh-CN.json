@@ -7571,7 +7571,11 @@
     "mention_title": "在消息中 @{{target}}",
     "error_all_and_council_conflict": "同一条消息不能同时包含 @所有人 与 @参谋团。",
     "error_empty_roster": "当前窗口尚未添加普通快速协作成员。",
-    "tab_quick_collab": "快速协作"
+    "tab_quick_collab": "快速协作",
+    "subordinate_dept_badge": "集团下属部门",
+    "sync_subordinate_depts": "同步集团下属部门 ({{count}})",
+    "sync_subordinate_depts_done": "已同步 {{count}} 个集团下属部门到快速协作。",
+    "sync_subordinate_depts_none": "暂无新增集团下属部门可同步（手动移除的部门不会自动恢复）。"
   },
   "workReports": {
     "title": "工作汇报",
@@ -9527,7 +9531,11 @@
       "errorAlreadyAdvisor": "该子会话已在参谋团中。",
       "errorMaxReached": "参谋团已达 {{max}} 位上限。",
       "errorInvalidSubSession": "仅支持将本主会话下在线的子会话加入参谋团。",
-      "errorGeneric": "参谋团操作失败。"
+      "errorGeneric": "参谋团操作失败。",
+      "presetsSectionTitle": "一键套用参谋团模板（点击切换/自动组建）",
+      "presetsSectionHint": "点击模板会自动为当前窗口创建或调整参谋席位（尽可能复用已有参谋）；输入 @参谋团 可群发给全部参谋。",
+      "applyingTemplate": "正在按模板调整参谋席位…",
+      "presetsIdleHint": "点击上方任意模板，即可自动组建对应席位的参谋团并查看职责分工。"
     },
     "identity": {
       "sharedTitle": "参谋团统一身份（全团共享）",
@@ -9547,6 +9555,25 @@
       "saveFailed": "更新参谋身份失败，请重试。",
       "overLimitHint": "该参谋当前独立身份超过 {{max}} 字，此处以只读方式展示以避免截断；如需修改请在会话身份编辑器中调整。",
       "saveSlotFirstHint": "请先保存参谋席位列表，再编辑此新增参谋的独立身份。"
+    },
+    "roleGuidance": {
+      "devils_advocate": "直接检查具体证据，指出 P0/P1 缺陷、隐藏假设或未满足的标准；不要挑剔代码风格或措辞。",
+      "reliability_ops": "聚焦发布/回滚安全、重试、超时、幂等性与生产影响范围。",
+      "security_boundary": "聚焦鉴权、授权、密钥保护、跨租户隔离与安全默认值。",
+      "architect": "评估接口边界、跨文件耦合、向后兼容性与简洁清晰的设计。",
+      "risk_auditor": "排查可复现回归、并发竞态、缺失边界保护及未经验证的假设。",
+      "pragmatist": "核实方案是否以最小范围精准解决用户目标，验收证据清晰且摩擦最低。",
+      "systems_architect": "检查共享契约、状态机、数据结构演进，避免给现有宿主文件堆砌新代码。",
+      "qa_verifier": "确认正常、边界、异常与并发路径均有因果测试覆盖，指出缺失或不稳定断言。",
+      "compat_ops": "检查旧版 daemon/server/客户端兼容性、迁移安全、退出清理与运维诊断能力。",
+      "user_advocate": "从真实用户视角评估操作阻力、易混状态、空/错误态与跨设备一致性。",
+      "scope_keeper": "警惕范围扩张、多余配置项及无助于核心目标的繁琐步骤。",
+      "risk_compliance": "核实权限控制、诚实提示、数据安全以及下游异常时的优雅降级。",
+      "strategy_chair": "评估战略一致性、权衡取舍、可逆性，判断是否在解决最关键的问题。",
+      "architecture_lead": "评估系统架构、共享契约、版本偏差与长期维护成本。",
+      "security_compliance": "严格审查授权、租户/会话隔离、密钥、注入面与失败封闭错误处理。",
+      "reliability_sre": "深挖竞态、部分失败、超时重试语义、数据库锁顺序与故障恢复保障。",
+      "delivery_pragmatist": "推动团队围绕可交付成果快速收敛，依赖客观验证而非猜测性工作。"
     }
   },
   "opcCapabilities": {
