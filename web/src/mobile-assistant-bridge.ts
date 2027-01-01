@@ -150,11 +150,11 @@ interface NativePersonalAssistantPluginContract {
   clearAuth?: () => Promise<{ ok?: boolean }>;
   openSystemSettings?: (args?: { section?: string }) => Promise<{ ok?: boolean }>;
   runPermissionSelfCheck?: () => Promise<NativePersonalAssistantStatus>;
-  setPersonalAssistantSmsOptions?: (args: {
-    filterConfig: MobileAssistantSmsFilterConfig;
-  }) => Promise<{
+  setPersonalAssistantSmsOptions?: (args: MobileAssistantSmsFilterConfig) => Promise<{
     ok?: boolean;
+    smsBlockOtp?: boolean;
     smsFilter?: MobileAssistantSmsFilterConfig;
+    errorCode?: string;
   }>;
   syncPersonalAssistantSmsNow?: () => Promise<{
     ok?: boolean;
@@ -580,6 +580,7 @@ export function hasNativePersonalAssistantDeviceName(): boolean {
 }
 
 export function hasNativePersonalAssistantSmsOptions(): boolean {
+  if (getNativePersonalAssistantPlatform() !== 'android') return false;
   const plugin = getOptionalAssistantPlugin();
   return Boolean(plugin && typeof plugin.setPersonalAssistantSmsOptions === 'function');
 }
@@ -591,14 +592,25 @@ export function hasNativePersonalAssistantSmsSync(): boolean {
 
 export async function setNativePersonalAssistantSmsOptions(
   filterConfig: MobileAssistantSmsFilterConfig,
-): Promise<{ ok: boolean; smsFilter?: MobileAssistantSmsFilterConfig } | null> {
+): Promise<{ ok: boolean; smsFilter?: MobileAssistantSmsFilterConfig; errorCode?: string } | null> {
+  // Native Android MobileAssistantPlugin.setPersonalAssistantSmsOptions merges
+  // top-level fields directly from call.getData() into SmsFilterConfig.
+  if (getNativePersonalAssistantPlatform() !== 'android') return null;
   const plugin = getOptionalAssistantPlugin();
   if (!plugin || typeof plugin.setPersonalAssistantSmsOptions !== 'function') return null;
   try {
-    const res = await plugin.setPersonalAssistantSmsOptions({ filterConfig });
+    const res = await plugin.setPersonalAssistantSmsOptions({
+      filterMode: filterConfig.filterMode,
+      blockOtp: filterConfig.blockOtp,
+      allowSenders: [...filterConfig.allowSenders],
+      allowKeywords: [...filterConfig.allowKeywords],
+      denySenders: [...filterConfig.denySenders],
+      denyKeywords: [...filterConfig.denyKeywords],
+    });
     return {
       ok: res?.ok !== false,
       ...(res?.smsFilter ? { smsFilter: res.smsFilter } : {}),
+      ...(typeof res?.errorCode === 'string' && res.errorCode.trim() ? { errorCode: res.errorCode.trim() } : {}),
     };
   } catch {
     return { ok: false };

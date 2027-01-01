@@ -10045,7 +10045,10 @@
       "error_name_required": "Укажите имя.",
       "error_save": "Не удалось сохранить webhook.",
       "error_rotate": "Не удалось обновить ключ.",
-      "error_delete": "Не удалось удалить webhook."
+      "error_delete": "Не удалось удалить webhook.",
+      "sample_sender": "Отправитель",
+      "sample_body": "Текст сообщения",
+      "test_sms_sender": "Тест IM.codes"
     },
     "rules": {
       "title": "3. Необязательные правила автоотправки",

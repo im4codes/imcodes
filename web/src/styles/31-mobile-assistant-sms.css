@@ -189,6 +189,13 @@
   font-family: inherit;
 }
 
+.mas-token-textarea {
+  min-height: 36px;
+  resize: vertical;
+  line-height: 1.4;
+  font-family: inherit;
+}
+
 .mas-btn-compact {
   padding: 5px 10px;
   font-size: 12px;

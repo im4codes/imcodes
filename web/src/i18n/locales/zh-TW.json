@@ -10045,7 +10045,10 @@
       "error_name_required": "請輸入 Webhook 名稱。",
       "error_save": "儲存 Webhook 失敗。",
       "error_rotate": "輪換金鑰失敗。",
-      "error_delete": "刪除 Webhook 失敗。"
+      "error_delete": "刪除 Webhook 失敗。",
+      "sample_sender": "寄件人範例",
+      "sample_body": "簡訊內容範例",
+      "test_sms_sender": "IM.codes 測試"
     },
     "rules": {
       "title": "3. 選填自動派發規則",

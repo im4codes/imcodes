@@ -1125,21 +1125,55 @@ describe('web/src/mobile-assistant-bridge', () => {
     });
   });
 
-  it('safely degrades SMS native helpers when absent and forwards filter/sync calls when present', async () => {
+  it('safely degrades SMS native helpers when absent or on iOS, and sends flat top-level fields on Android', async () => {
     expect(hasNativePersonalAssistantSmsOptions()).toBe(false);
     expect(hasNativePersonalAssistantSmsSync()).toBe(false);
     const sampleFilter = {
-      filterMode: 'blacklist' as const,
+      filterMode: 'whitelist' as const,
       blockOtp: true,
-      allowSenders: [],
-      allowKeywords: [],
+      allowSenders: ['95555'],
+      allowKeywords: ['credit card'],
       denySenders: ['10690001'],
       denyKeywords: ['退订'],
     };
     expect(await setNativePersonalAssistantSmsOptions(sampleFilter)).toBeNull();
     expect(await syncNativePersonalAssistantSmsNow()).toBeNull();
 
-    const setSmsOptionsMock = vi.fn(async ({ filterConfig }) => ({ ok: true, smsFilter: filterConfig }));
+    // Non-Android platform MUST NOT call setPersonalAssistantSmsOptions even if present.
+    const iosSetOptions = vi.fn(async () => ({ ok: true }));
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          setPersonalAssistantSmsOptions: iosSetOptions,
+        },
+      },
+    };
+    expect(hasNativePersonalAssistantSmsOptions()).toBe(false);
+    expect(await setNativePersonalAssistantSmsOptions(sampleFilter)).toBeNull();
+    expect(iosSetOptions).not.toHaveBeenCalled();
+
+    // Mirror Android MobileAssistantSmsHelper.mergeFromJson: reads ONLY top-level keys.
+    let stored = {
+      filterMode: 'blacklist' as 'blacklist' | 'whitelist',
+      blockOtp: false,
+      allowSenders: [] as string[],
+      allowKeywords: [] as string[],
+      denySenders: [] as string[],
+      denyKeywords: [] as string[],
+    };
+    const setSmsOptionsMock = vi.fn(async (patch: Record<string, unknown>) => {
+      if (patch.filterMode === 'blacklist' || patch.filterMode === 'whitelist') {
+        stored.filterMode = patch.filterMode;
+      }
+      if (typeof patch.blockOtp === 'boolean') stored.blockOtp = patch.blockOtp;
+      if (Array.isArray(patch.allowSenders)) stored.allowSenders = patch.allowSenders as string[];
+      if (Array.isArray(patch.allowKeywords)) stored.allowKeywords = patch.allowKeywords as string[];
+      if (Array.isArray(patch.denySenders)) stored.denySenders = patch.denySenders as string[];
+      if (Array.isArray(patch.denyKeywords)) stored.denyKeywords = patch.denyKeywords as string[];
+      return { ok: true, smsBlockOtp: stored.blockOtp, smsFilter: { ...stored } };
+    });
     const syncSmsMock = vi.fn(async () => ({ ok: true, accepted: 4, skipped: 1 }));
     (globalThis as Record<string, unknown>).Capacitor = {
       isNativePlatform: () => true,
@@ -1154,10 +1188,19 @@ describe('web/src/mobile-assistant-bridge', () => {
 
     expect(hasNativePersonalAssistantSmsOptions()).toBe(true);
     expect(hasNativePersonalAssistantSmsSync()).toBe(true);
-    expect(await setNativePersonalAssistantSmsOptions(sampleFilter)).toEqual({ ok: true, smsFilter: sampleFilter });
-    expect(setSmsOptionsMock).toHaveBeenCalledWith({ filterConfig: sampleFilter });
+    const saveRes = await setNativePersonalAssistantSmsOptions(sampleFilter);
+    expect(setSmsOptionsMock).toHaveBeenCalledWith(sampleFilter);
+    expect('filterConfig' in (setSmsOptionsMock.mock.calls[0]?.[0] ?? {})).toBe(false);
+    expect(saveRes).toEqual({ ok: true, smsFilter: sampleFilter });
+    expect(stored).toEqual(sampleFilter);
     expect(await syncNativePersonalAssistantSmsNow()).toEqual({ ok: true, accepted: 4, skipped: 1 });
     expect(syncSmsMock).toHaveBeenCalledTimes(1);
+
+    setSmsOptionsMock.mockResolvedValueOnce({ ok: false, errorCode: 'account_mismatch' } as never);
+    expect(await setNativePersonalAssistantSmsOptions(sampleFilter)).toEqual({
+      ok: false,
+      errorCode: 'account_mismatch',
+    });
 
     setSmsOptionsMock.mockRejectedValueOnce(new Error('native fail'));
     expect(await setNativePersonalAssistantSmsOptions(sampleFilter)).toEqual({ ok: false });

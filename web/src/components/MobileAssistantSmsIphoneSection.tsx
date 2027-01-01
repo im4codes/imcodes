@@ -9,6 +9,7 @@ import {
   type MobileAssistantSmsWebhook,
 } from '@shared/mobile-assistant-sms.js';
 import {
+  formatSmsTokensForInput,
   sendSmsWebhookTest,
   type CreateSmsWebhookInput,
   type SmsWebhookSecretResponse,
@@ -26,15 +27,6 @@ export interface MobileAssistantSmsIphoneSectionProps {
   onMessageReceived: () => void;
 }
 
-const SAMPLE_JSON_TEMPLATE = JSON.stringify(
-  {
-    sender: 'Shortcut Sender',
-    body: 'Shortcut Content',
-  },
-  null,
-  2,
-);
-
 function formatTime(ms: number | null): string {
   if (!ms) return '';
   try {
@@ -42,17 +34,6 @@ function formatTime(ms: number | null): string {
   } catch {
     return '';
   }
-}
-
-function formatSmsTokensForInput(tokens: readonly string[]): string {
-  return tokens
-    .map((token) => {
-      if (!/[,，;；\s]/.test(token)) return token;
-      if (!token.includes('"')) return `"${token}"`;
-      if (!token.includes("'")) return `'${token}'`;
-      return token;
-    })
-    .join(', ');
 }
 
 export function MobileAssistantSmsIphoneSection({
@@ -226,13 +207,27 @@ export function MobileAssistantSmsIphoneSection({
     }
   };
 
+  const sampleJsonTemplate = JSON.stringify(
+    {
+      sender: t('mobile_assistant_sms.iphone.sample_sender'),
+      body: t('mobile_assistant_sms.iphone.sample_body'),
+    },
+    null,
+    2,
+  );
+
+  const isCustomWhitelistEmpty = useCustomFilter
+    && customMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST
+    && parseSmsMatchTokens(customAllowSenders).length === 0
+    && parseSmsMatchTokens(customAllowKeywords).length === 0;
+
   const handleTestSend = async () => {
     if (!revealed) return;
     setTesting(true);
     setTestOutcome(null);
     try {
       const outcome = await sendSmsWebhookTest(revealed.webhookUrl, {
-        sender: 'IM.codes Test',
+        sender: t('mobile_assistant_sms.iphone.test_sms_sender'),
         body: t('mobile_assistant_sms.iphone.test_sms_body'),
         receivedAt: Date.now(),
       });
@@ -301,12 +296,12 @@ export function MobileAssistantSmsIphoneSection({
             <button
               type="button"
               class="settings-btn-secondary mas-btn-compact"
-              onClick={() => void copyText(SAMPLE_JSON_TEMPLATE, 'json')}
+              onClick={() => void copyText(sampleJsonTemplate, 'json')}
             >
               {copiedJson ? t('mobile_assistant_sms.iphone.copied') : t('mobile_assistant_sms.iphone.copy_json')}
             </button>
           </div>
-          <pre class="mas-code">{SAMPLE_JSON_TEMPLATE}</pre>
+          <pre class="mas-code" data-testid="mas-webhook-json-template">{sampleJsonTemplate}</pre>
         </div>
 
         {error && (
@@ -439,35 +434,44 @@ export function MobileAssistantSmsIphoneSection({
                     </button>
                   </div>
                 </div>
+                {isCustomWhitelistEmpty && (
+                  <div class="mas-banner is-warn" role="alert" data-testid="mas-webhook-whitelist-empty-warning">
+                    {t('mobile_assistant_sms.filter.whitelist_empty_warning')}
+                  </div>
+                )}
                 <p class="mas-help">{t('mobile_assistant_sms.filter.separator_hint')}</p>
                 <div class="mas-grid-2">
-                  <input
-                    type="text"
-                    class="mas-input"
+                  <textarea
+                    rows={1}
+                    class="mas-input mas-token-textarea"
+                    data-testid="mas-webhook-allow-senders-input"
                     placeholder={t('mobile_assistant_sms.filter.allow_senders_placeholder')}
                     value={customAllowSenders}
-                    onInput={(e) => setCustomAllowSenders((e.currentTarget as HTMLInputElement).value)}
+                    onInput={(e) => setCustomAllowSenders((e.currentTarget as HTMLTextAreaElement).value)}
                   />
-                  <input
-                    type="text"
-                    class="mas-input"
+                  <textarea
+                    rows={1}
+                    class="mas-input mas-token-textarea"
+                    data-testid="mas-webhook-allow-keywords-input"
                     placeholder={t('mobile_assistant_sms.filter.allow_keywords_placeholder')}
                     value={customAllowKeywords}
-                    onInput={(e) => setCustomAllowKeywords((e.currentTarget as HTMLInputElement).value)}
+                    onInput={(e) => setCustomAllowKeywords((e.currentTarget as HTMLTextAreaElement).value)}
                   />
-                  <input
-                    type="text"
-                    class="mas-input"
+                  <textarea
+                    rows={1}
+                    class="mas-input mas-token-textarea"
+                    data-testid="mas-webhook-deny-senders-input"
                     placeholder={t('mobile_assistant_sms.filter.deny_senders_placeholder')}
                     value={customDenySenders}
-                    onInput={(e) => setCustomDenySenders((e.currentTarget as HTMLInputElement).value)}
+                    onInput={(e) => setCustomDenySenders((e.currentTarget as HTMLTextAreaElement).value)}
                   />
-                  <input
-                    type="text"
-                    class="mas-input"
+                  <textarea
+                    rows={1}
+                    class="mas-input mas-token-textarea"
+                    data-testid="mas-webhook-deny-keywords-input"
                     placeholder={t('mobile_assistant_sms.filter.deny_keywords_placeholder')}
                     value={customDenyKeywords}
-                    onInput={(e) => setCustomDenyKeywords((e.currentTarget as HTMLInputElement).value)}
+                    onInput={(e) => setCustomDenyKeywords((e.currentTarget as HTMLTextAreaElement).value)}
                   />
                 </div>
               </div>

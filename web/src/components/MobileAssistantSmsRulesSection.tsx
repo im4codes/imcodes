@@ -226,6 +226,7 @@ export function MobileAssistantSmsRulesSection({
               class="mas-input"
               data-testid="mas-rule-source-select"
               value={sourceScope}
+              onInput={(e) => setSourceScope((e.currentTarget as HTMLSelectElement).value)}
               onChange={(e) => setSourceScope((e.currentTarget as HTMLSelectElement).value)}
             >
               <option value="">{t('mobile_assistant_sms.rules.source_any')}</option>
@@ -236,7 +237,7 @@ export function MobileAssistantSmsRulesSection({
               ))}
               {webhooks.map((wh) => (
                 <option key={`wh:${wh.id}`} value={`wh:${wh.id}`}>
-                  Webhook: {wh.name}
+                  {t('mobile_assistant_sms.inbox.source_webhook')}: {wh.name}
                 </option>
               ))}
             </select>
@@ -246,15 +247,15 @@ export function MobileAssistantSmsRulesSection({
 
           <div class="mas-field">
             <label class="mas-label" for="mas-rule-sender">{t('mobile_assistant_sms.rules.sender_filter')}</label>
-            <input
+            <textarea
               id="mas-rule-sender"
-              type="text"
-              class="mas-input"
+              rows={1}
+              class="mas-input mas-token-textarea"
               data-testid="mas-rule-sender-input"
               maxLength={MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS}
               placeholder={t('mobile_assistant_sms.rules.sender_placeholder')}
               value={senderContains}
-              onInput={(e) => setSenderContains((e.currentTarget as HTMLInputElement).value)}
+              onInput={(e) => setSenderContains((e.currentTarget as HTMLTextAreaElement).value)}
             />
             {parsedSenderTokens.length > 0 && (
               <div class="mas-chip-list" data-testid="mas-rule-sender-chips">
@@ -267,15 +268,15 @@ export function MobileAssistantSmsRulesSection({
 
           <div class="mas-field">
             <label class="mas-label" for="mas-rule-body">{t('mobile_assistant_sms.rules.body_filter')}</label>
-            <input
+            <textarea
               id="mas-rule-body"
-              type="text"
-              class="mas-input"
+              rows={1}
+              class="mas-input mas-token-textarea"
               data-testid="mas-rule-body-input"
               maxLength={MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS}
               placeholder={t('mobile_assistant_sms.rules.body_placeholder')}
               value={bodyContains}
-              onInput={(e) => setBodyContains((e.currentTarget as HTMLInputElement).value)}
+              onInput={(e) => setBodyContains((e.currentTarget as HTMLTextAreaElement).value)}
             />
             {parsedBodyTokens.length > 0 && (
               <div class="mas-chip-list" data-testid="mas-rule-body-chips">

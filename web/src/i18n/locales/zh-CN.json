@@ -10045,7 +10045,10 @@
       "error_name_required": "请填写 Webhook 名称。",
       "error_save": "保存 Webhook 失败。",
       "error_rotate": "轮换 Webhook 密钥失败。",
-      "error_delete": "删除 Webhook 失败。"
+      "error_delete": "删除 Webhook 失败。",
+      "sample_sender": "发件人示例",
+      "sample_body": "短信内容示例",
+      "test_sms_sender": "IM.codes 测试"
     },
     "rules": {
       "title": "3. 可选自动派发规则",

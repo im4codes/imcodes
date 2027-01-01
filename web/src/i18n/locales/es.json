@@ -10045,7 +10045,10 @@
       "error_name_required": "El nombre es obligatorio.",
       "error_save": "Error al guardar webhook.",
       "error_rotate": "Error al rotar clave.",
-      "error_delete": "Error al eliminar webhook."
+      "error_delete": "Error al eliminar webhook.",
+      "sample_sender": "Remitente del atajo",
+      "sample_body": "Contenido del SMS",
+      "test_sms_sender": "Prueba de IM.codes"
     },
     "rules": {
       "title": "3. Reglas opcionales de despacho",

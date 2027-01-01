@@ -47,7 +47,13 @@ const channelsMock = vi.hoisted(() => ({
   fetchChannelSessionOptions: vi.fn(),
 }));
 
-vi.mock('../../src/api/mobile-assistant-sms.js', () => apiMock);
+vi.mock('../../src/api/mobile-assistant-sms.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/api/mobile-assistant-sms.js')>();
+  return {
+    ...actual,
+    ...apiMock,
+  };
+});
 vi.mock('../../src/api/mobile-assistant.js', () => devicesMock);
 vi.mock('../../src/api/channels.js', () => channelsMock);
 
@@ -257,9 +263,10 @@ describe('MobileAssistantSmsCard', () => {
     fireEvent.click(getByTestId('mas-mode-whitelist'));
     expect(getByTestId('mas-whitelist-empty-warning')).toBeTruthy();
 
-    // Parse mixed spaces, ASCII/Chinese commas, semicolons, and quoted phrase.
-    const allowSendersInput = getByTestId('mas-allow-senders-input') as HTMLInputElement;
-    fireEvent.input(allowSendersInput, { target: { value: '95555, 95588，10086 "Bank of China"' } });
+    // Parse mixed spaces, ASCII/Chinese commas, semicolons, quoted phrase, and LF/CRLF newlines.
+    const allowSendersInput = getByTestId('mas-allow-senders-input') as HTMLTextAreaElement;
+    expect(allowSendersInput.tagName).toBe('TEXTAREA');
+    fireEvent.input(allowSendersInput, { target: { value: '95555\n95588\r\n10086, "Bank of China"' } });
     fireEvent.click(getByTestId('mas-allow-senders-add-btn'));
 
     // Empty-whitelist warning clears once allowSenders has entries.
@@ -269,6 +276,7 @@ describe('MobileAssistantSmsCard', () => {
     expect(allowChips.textContent).toContain('95588');
     expect(allowChips.textContent).toContain('10086');
     expect(allowChips.textContent).toContain('Bank of China');
+    expect(allowChips.textContent).not.toContain('9555595588');
 
     // Preset chips append editable tokens.
     fireEvent.click(getByTestId('mas-preset-ads'));
@@ -305,13 +313,39 @@ describe('MobileAssistantSmsCard', () => {
     await waitFor(() => expect(getByTestId('mas-iphone-option-a')).toBeTruthy());
     expect(getByTestId('mas-iphone-option-b')).toBeTruthy();
 
+    // JSON template keeps protocol keys sender/body with localized sample values.
+    const templateText = getByTestId('mas-webhook-json-template').textContent ?? '';
+    expect(templateText).toContain('"sender": "mobile_assistant_sms.iphone.sample_sender"');
+    expect(templateText).toContain('"body": "mobile_assistant_sms.iphone.sample_body"');
+    expect(templateText).not.toContain('Shortcut Sender');
+    expect(templateText).not.toContain('Shortcut Content');
+
     // Create webhook.
     fireEvent.click(getByTestId('mas-webhook-add-btn'));
     fireEvent.input(getByTestId('mas-webhook-name-input'), { target: { value: 'Office iPhone' } });
     fireEvent.input(getByTestId('mas-webhook-device-input'), { target: { value: 'iPhone 13' } });
+
+    // Custom whitelist empty-list warning toggles cleanly as entries are added/cleared.
+    fireEvent.click(getByTestId('mas-webhook-custom-filter'));
+    const form = getByTestId('mas-webhook-form');
+    fireEvent.click(within(form).getByRole('button', { name: 'mobile_assistant_sms.filter.mode_whitelist' }));
+    expect(getByTestId('mas-webhook-whitelist-empty-warning')).toBeTruthy();
+    const whAllowSenders = getByTestId('mas-webhook-allow-senders-input') as HTMLTextAreaElement;
+    expect(whAllowSenders.tagName).toBe('TEXTAREA');
+    fireEvent.input(whAllowSenders, { target: { value: '95555\r\n95588' } });
+    expect(queryByTestId('mas-webhook-whitelist-empty-warning')).toBeNull();
+    fireEvent.input(whAllowSenders, { target: { value: '' } });
+    expect(getByTestId('mas-webhook-whitelist-empty-warning')).toBeTruthy();
+    fireEvent.input(whAllowSenders, { target: { value: '95555\r\n95588' } });
     fireEvent.click(getByTestId('mas-webhook-submit-btn'));
 
-    await waitFor(() => expect(apiMock.createSmsWebhook).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(apiMock.createSmsWebhook).toHaveBeenCalledWith(expect.objectContaining({
+      name: 'Office iPhone',
+      filterConfig: expect.objectContaining({
+        filterMode: 'whitelist',
+        allowSenders: ['95555', '95588'],
+      }),
+    })));
     await waitFor(() => expect(getByTestId('mas-webhook-secret-card')).toBeTruthy());
     expect(getByTestId('mas-webhook-secret-url').textContent).toContain('imsms_secret_token_123456');
 
@@ -321,7 +355,10 @@ describe('MobileAssistantSmsCard', () => {
     ));
 
     fireEvent.click(getByTestId('mas-webhook-test-btn'));
-    await waitFor(() => expect(apiMock.sendSmsWebhookTest).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(apiMock.sendSmsWebhookTest).toHaveBeenCalledWith(
+      'https://im.codes/api/mobile-assistant/sms/webhook/imsms_secret_token_123456',
+      expect.objectContaining({ sender: 'mobile_assistant_sms.iphone.test_sms_sender' }),
+    ));
     await waitFor(() => expect(getByTestId('mas-webhook-test-result').textContent).toContain('test_ok'));
 
     // Rotate with inline confirm.
@@ -384,8 +421,12 @@ describe('MobileAssistantSmsCard', () => {
     expect(modal.querySelector('#mas-rule-source')).toBeTruthy();
 
     fireEvent.input(getByTestId('mas-rule-name-input'), { target: { value: 'Flight Alerts' } });
-    fireEvent.input(getByTestId('mas-rule-sender-input'), { target: { value: '95583，CA981 "Air China"' } });
-    fireEvent.input(getByTestId('mas-rule-body-input'), { target: { value: '延误 登机口' } });
+    const ruleSenderInput = getByTestId('mas-rule-sender-input') as HTMLTextAreaElement;
+    const ruleBodyInput = getByTestId('mas-rule-body-input') as HTMLTextAreaElement;
+    expect(ruleSenderInput.tagName).toBe('TEXTAREA');
+    expect(ruleBodyInput.tagName).toBe('TEXTAREA');
+    fireEvent.input(ruleSenderInput, { target: { value: '95583\nCA981 "Air China"' } });
+    fireEvent.input(ruleBodyInput, { target: { value: '延误\r\n登机口' } });
 
     expect(getByTestId('mas-rule-sender-chips').textContent).toContain('Air China');
     expect(getByTestId('mas-rule-sender-chips').textContent).toContain('95583');
@@ -403,12 +444,60 @@ describe('MobileAssistantSmsCard', () => {
 
     await waitFor(() => expect(apiMock.createSmsRule).toHaveBeenCalledWith(expect.objectContaining({
       name: 'Flight Alerts',
-      senderContains: '95583，CA981 "Air China"',
-      bodyContains: '延误 登机口',
+      senderContains: '95583\nCA981 "Air China"',
+      bodyContains: '延误\n登机口',
       targetServerId: 'srv_1',
       targetSessionName: 'deck_proj_brain',
       prompt: 'Track flight changes.',
     })));
+  });
+
+  it('supports editing, toggling, and inline-confirmed deleting of existing dispatch rules', async () => {
+    const { getByTestId, queryByTestId, findByTestId } = render(
+      <MobileAssistantSmsCard activeServerId="srv_1" activeSessionName="deck_proj_brain" />,
+    );
+    await waitFor(() => expect(getByTestId('mas-rule-row-rule_1')).toBeTruthy());
+
+    // 1. Toggle enabled -> disabled.
+    const ruleRow = getByTestId('mas-rule-row-rule_1');
+    fireEvent.click(within(ruleRow).getByRole('button', { name: 'mobile_assistant_sms.disable' }));
+    await waitFor(() => expect(apiMock.updateSmsRule).toHaveBeenCalledWith('rule_1', { enabled: false }));
+
+    // 2. Edit source, target session via AgentSessionPickerModal, conditions, and prompt.
+    fireEvent.click(within(getByTestId('mas-rule-row-rule_1')).getByRole('button', { name: 'mobile_assistant_geofences.edit' }));
+    await findByTestId('mas-rule-modal');
+    fireEvent.change(getByTestId('mas-rule-source-select'), { target: { value: 'wh:wh_1' } });
+    fireEvent.input(getByTestId('mas-rule-sender-input'), { target: { value: '95599\n10086' } });
+    fireEvent.input(getByTestId('mas-rule-body-input'), { target: { value: '账单\r\n扣款' } });
+    fireEvent.input(getByTestId('mas-rule-prompt-input'), { target: { value: 'Record updated expense.' } });
+
+    fireEvent.click(getByTestId('mas-rule-session-trigger'));
+    await findByTestId('mas-rule-session-picker-modal');
+    fireEvent.click(await findByTestId('mas-rule-session-picker-show-subs-toggle'));
+    fireEvent.click(await findByTestId('mas-rule-session-picker-orphan-toggle-same'));
+    fireEvent.click(await findByTestId('mas-rule-session-picker-option-srv_1-deck_sub_worker'));
+    fireEvent.click(getByTestId('mas-rule-save-btn'));
+
+    await waitFor(() => expect(apiMock.updateSmsRule).toHaveBeenCalledWith('rule_1', expect.objectContaining({
+      deviceId: null,
+      webhookId: 'wh_1',
+      senderContains: '95599\n10086',
+      bodyContains: '账单\n扣款',
+      targetServerId: 'srv_1',
+      targetSessionName: 'deck_sub_worker',
+      prompt: 'Record updated expense.',
+    })));
+
+    // 3. Cancel inline delete keeps row; confirming removes it.
+    fireEvent.click(getByTestId('mas-rule-delete-btn-rule_1'));
+    fireEvent.click(within(getByTestId('mas-rule-row-rule_1')).getByRole('button', { name: 'common.cancel' }));
+    expect(apiMock.deleteSmsRule).not.toHaveBeenCalled();
+    expect(getByTestId('mas-rule-row-rule_1')).toBeTruthy();
+
+    fireEvent.click(getByTestId('mas-rule-delete-btn-rule_1'));
+    fireEvent.click(getByTestId('mas-rule-delete-confirm-rule_1'));
+    await waitFor(() => expect(apiMock.deleteSmsRule).toHaveBeenCalledWith('rule_1'));
+    await waitFor(() => expect(queryByTestId('mas-rule-row-rule_1')).toBeNull());
   });
 
   it('supports inbox search, refresh, single delete, and confirmed clear-all', async () => {

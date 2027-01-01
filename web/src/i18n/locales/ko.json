@@ -10045,7 +10045,10 @@
       "error_name_required": "이름을 입력하세요.",
       "error_save": "저장하지 못했습니다.",
       "error_rotate": "키 재발급에 실패했습니다.",
-      "error_delete": "삭제하지 못했습니다."
+      "error_delete": "삭제하지 못했습니다.",
+      "sample_sender": "발신자 예시",
+      "sample_body": "문자 내용 예시",
+      "test_sms_sender": "IM.codes 테스트"
     },
     "rules": {
       "title": "3. 선택형 자동 전달 규칙",

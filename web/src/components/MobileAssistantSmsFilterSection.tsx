@@ -155,20 +155,20 @@ export function MobileAssistantSmsFilterSection({
           {t(labelKey)}
         </label>
         <div class="mas-chip-input-row">
-          <input
+          <textarea
             id={`mas-${field}-input`}
-            type="text"
-            class="mas-input"
+            rows={1}
+            class="mas-input mas-token-textarea"
             data-testid={`mas-${testIdPrefix}-input`}
             placeholder={t(placeholderKey)}
             value={tokenInputs[field]}
             disabled={saving}
             onInput={(e) => {
-              const val = (e.currentTarget as HTMLInputElement).value;
+              const val = (e.currentTarget as HTMLTextAreaElement).value;
               setTokenInputs((prev) => ({ ...prev, [field]: val }));
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+              if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 commitTokens(field);
               }

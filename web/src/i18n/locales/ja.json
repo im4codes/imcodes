@@ -10045,7 +10045,10 @@
       "error_name_required": "名前は必須です。",
       "error_save": "保存に失敗しました。",
       "error_rotate": "キーの再発行に失敗しました。",
-      "error_delete": "削除に失敗しました。"
+      "error_delete": "削除に失敗しました。",
+      "sample_sender": "送信元サンプル",
+      "sample_body": "メッセージ本文",
+      "test_sms_sender": "IM.codes テスト"
     },
     "rules": {
       "title": "3. 任意の自動転送ルール",

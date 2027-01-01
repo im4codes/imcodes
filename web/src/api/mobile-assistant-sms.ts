@@ -105,14 +105,46 @@ export async function getSmsFilter(
   );
 }
 
+export function quoteSmsMatchToken(token: string): string {
+  if (!/[,，;；\s]/.test(token)) return token;
+  if (!token.includes('"')) return `"${token}"`;
+  if (!token.includes("'")) return `'${token}'`;
+  return token;
+}
+
+export function formatSmsTokensForInput(tokens: readonly string[]): string {
+  return tokens.map(quoteSmsMatchToken).join(', ');
+}
+
+/**
+ * Reversibly quote tokens containing separators/whitespace before sending to
+ * server write routes that call normalizeSmsFilterConfig without
+ * preserveArrayEntries, keeping multi-word phrases intact across save/reload.
+ */
+export function encodeSmsFilterForWire(
+  config: MobileAssistantSmsFilterConfig,
+): MobileAssistantSmsFilterConfig {
+  return {
+    filterMode: config.filterMode,
+    blockOtp: config.blockOtp,
+    allowSenders: config.allowSenders.map(quoteSmsMatchToken),
+    allowKeywords: config.allowKeywords.map(quoteSmsMatchToken),
+    denySenders: config.denySenders.map(quoteSmsMatchToken),
+    denyKeywords: config.denyKeywords.map(quoteSmsMatchToken),
+  };
+}
+
 export async function saveSmsFilter(input: {
   filterConfig?: MobileAssistantSmsFilterConfig;
   deviceId?: string | null;
   inheritDefault?: boolean;
 }): Promise<SmsFilterSettingsResponse> {
+  const payload = input.filterConfig
+    ? { ...input, filterConfig: encodeSmsFilterForWire(input.filterConfig) }
+    : input;
   return apiFetch<SmsFilterSettingsResponse>(MOBILE_ASSISTANT_SMS_API_PATH.FILTER, {
     method: 'PUT',
-    body: JSON.stringify(input),
+    body: JSON.stringify(payload),
   });
 }
 
@@ -129,11 +161,14 @@ export async function listSmsWebhooks(
 export async function createSmsWebhook(
   input: CreateSmsWebhookInput,
 ): Promise<SmsWebhookSecretResponse> {
+  const payload = input.filterConfig
+    ? { ...input, filterConfig: encodeSmsFilterForWire(input.filterConfig) }
+    : input;
   const res = await apiFetch<SmsWebhookSecretResponse>(
     MOBILE_ASSISTANT_SMS_API_PATH.WEBHOOKS,
     {
       method: 'POST',
-      body: JSON.stringify(input),
+      body: JSON.stringify(payload),
     },
   );
   return {
@@ -147,11 +182,14 @@ export async function updateSmsWebhook(
   id: string,
   input: UpdateSmsWebhookInput,
 ): Promise<MobileAssistantSmsWebhook> {
+  const payload = input.filterConfig
+    ? { ...input, filterConfig: encodeSmsFilterForWire(input.filterConfig) }
+    : input;
   const res = await apiFetch<{ webhook: MobileAssistantSmsWebhook }>(
     MOBILE_ASSISTANT_SMS_API_PATH.webhookById(id),
     {
       method: 'PATCH',
-      body: JSON.stringify(input),
+      body: JSON.stringify(payload),
     },
   );
   return res.webhook;
