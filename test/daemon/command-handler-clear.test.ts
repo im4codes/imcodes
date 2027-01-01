@@ -1227,7 +1227,7 @@ describe('process session /clear handling', () => {
     expect(sendKeysDelayedEnterMock).not.toHaveBeenCalled();
   });
 
-  it('clearTransportConversation emits refreshed session.state queue snapshot on /clear without affecting watchdog handoff preservation', async () => {
+  it('clearTransportConversation preserves live queued/handoff rows, private material, and dedup tombstones while clearing failed rows, broadcasting post-relaunch snapshot, and keeping watchdog handoff intact', async () => {
     const { getTransportQueueStore, resetTransportQueueStoreForTests } = await import('../../src/daemon/transport-queue-store.js');
     resetTransportQueueStoreForTests();
     const store = getTransportQueueStore();
@@ -1253,13 +1253,23 @@ describe('process session /clear handling', () => {
     emitMock.mockClear();
 
     const insert = (id: string, status: string) => {
-      store.enqueue({ sessionName, clientMessageId: id, text: `msg-${id}`, now });
+      store.enqueue({
+        sessionName,
+        clientMessageId: id,
+        text: `msg-${id}`,
+        now,
+        privateMaterialJson: JSON.stringify({ attachments: [{ id, name: 'a.txt', size: 1, mimeType: 'text/plain', path: '/tmp/a.txt' }] }),
+      });
       db.prepare('UPDATE queue_entries SET status = ?, updated_at = ? WHERE session_name = ? AND client_message_id = ?')
         .run(status, now, sessionName, id);
     };
     insert('q-live', 'queued');
     insert('q-handoff', 'handoff_inflight');
     insert('q-failed-recent', 'failed');
+    // Seed a delivery tombstone to prove /clear preserves dedup semantics and queue epoch.
+    const epochBefore = String((db.prepare('SELECT queue_epoch AS e FROM queue_meta WHERE session_name = ?').get(sessionName) as { e: string }).e);
+    db.prepare(`INSERT INTO queue_delivery_tombstones (session_name, queue_epoch, client_message_id, delivery_frame_id, created_at) VALUES (?, ?, ?, ?, ?)`)
+      .run(sessionName, epochBefore, 'delivered-once', 'frame-1', now);
 
     // Watchdog handoff with preservePendingMessages MUST keep recent terminal failed rows intact.
     await handoffSessionConversation(rec, serverLink as any, undefined, { preservePendingMessages: true });
@@ -1268,26 +1278,43 @@ describe('process session /clear handling', () => {
       .map((r: { id: string }) => r.id);
     expect(afterHandoff).toEqual(['q-failed-recent', 'q-handoff', 'q-live']);
 
-    // Explicit /clear clears prior-conversation rows via clearResend(user_clear) and MUST emit
-    // the refreshed queue snapshot so clients immediately drop stale failed pills.
+    // Simulate a new message enqueued DURING fresh relaunch.
+    const { launchTransportSession } = await import('../../src/agent/session-manager.js');
+    vi.mocked(launchTransportSession).mockImplementationOnce(async () => {
+      store.enqueue({ sessionName, clientMessageId: 'q-during-relaunch', text: 'msg-relaunch', now: now + 50 });
+    });
+
+    // Explicit /clear MUST drop only terminal failed rows, keep live rows + private material + tombstones,
+    // broadcast the authoritative post-relaunch snapshot as state='queued', and NOT emit a trailing idle.
     emitMock.mockClear();
     await clearTransportConversation(rec, serverLink as any);
     const afterClear = db.prepare('SELECT client_message_id AS id FROM queue_entries WHERE session_name = ? ORDER BY client_message_id')
       .all(sessionName)
       .map((r: { id: string }) => r.id);
-    expect(afterClear).toEqual([]);
-    expect(emitMock).toHaveBeenCalledWith(
-      sessionName,
-      'session.state',
-      expect.objectContaining({
-        failedMessageEntries: [],
-        pendingMessageEntries: [],
-        pendingMessageVersion: expect.any(Number),
-        queueEpoch: expect.any(String),
-        queueAuthorityId: expect.any(String),
-      }),
-      expect.objectContaining({ source: 'daemon', confidence: 'high' }),
-    );
+    expect(afterClear).toEqual(['q-during-relaunch', 'q-handoff', 'q-live']);
+
+    const privateIds = db.prepare('SELECT client_message_id AS id FROM queue_private_material WHERE session_name = ? ORDER BY client_message_id')
+      .all(sessionName)
+      .map((r: { id: string }) => r.id);
+    expect(privateIds).toEqual(['q-handoff', 'q-live']);
+
+    const tombstones = db.prepare('SELECT client_message_id AS id FROM queue_delivery_tombstones WHERE session_name = ?')
+      .all(sessionName)
+      .map((r: { id: string }) => r.id);
+    expect(tombstones).toEqual(['delivered-once']);
+
+    const stateEmits = emitMock.mock.calls.filter((c) => c[0] === sessionName && c[1] === 'session.state');
+    expect(stateEmits.at(-1)?.[2]).toMatchObject({
+      state: 'queued',
+      failedMessageEntries: [],
+      pendingMessageVersion: expect.any(Number),
+      pendingMessageEntries: expect.arrayContaining([
+        expect.objectContaining({ clientMessageId: 'q-live' }),
+        expect.objectContaining({ clientMessageId: 'q-handoff' }),
+        expect.objectContaining({ clientMessageId: 'q-during-relaunch' }),
+      ]),
+    });
+    expect(stateEmits.some((c) => c[2]?.state === 'idle')).toBe(false);
     resetTransportQueueStoreForTests();
   });
 });

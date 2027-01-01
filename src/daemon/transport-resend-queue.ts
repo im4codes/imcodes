@@ -1033,6 +1033,41 @@ export function clearResend(
   return snapshot;
 }
 
+/**
+ * Clear the in-memory offline resend buffer and terminal failed SQLite rows
+ * for explicit `/clear` while preserving active `queued` and `handoff_inflight`
+ * durable rows, their private material, and delivery/cancellation tombstones.
+ */
+export function clearResendBufferForConversationClear(
+  sessionName: string,
+  reason: QueueDropReason = 'user_cleared',
+): { clearedCount: number; snapshot: QueueSnapshot } | undefined {
+  const previousEntries = queues.get(sessionName) ?? [];
+  queues.delete(sessionName);
+  let result: { clearedCount: number; snapshot: QueueSnapshot } | undefined;
+  try {
+    result = getTransportQueueStore().clearTerminalFailedEntries(sessionName);
+  } catch (err) {
+    logger.warn({ err, sessionName, reason }, 'transport queue sqlite clearTerminalFailedEntries failed for /clear');
+  }
+  const preservedLiveIds = new Set(
+    (result?.snapshot.pendingMessageEntries ?? []).map((entry) => entry.clientMessageId),
+  );
+  if (previousEntries.length > 0 || (result?.clearedCount ?? 0) > 0) {
+    bumpTransportQueueRevision(sessionName);
+  }
+  for (const entry of previousEntries) {
+    if (entry.collabMessageId && (!entry.clientMessageId || !preservedLiveIds.has(entry.clientMessageId))) {
+      notifyCollabResendCancelled(entry.collabMessageId, sessionName, String(reason));
+    }
+  }
+  if (previousEntries.length > 0 || (result?.clearedCount ?? 0) > 0) {
+    notifyTransportQueueSpaceAvailable(sessionName);
+    notifyRootTreeBusyReleased(sessionName);
+  }
+  return result;
+}
+
 /** Drop every queued entry everywhere. Test helper. */
 export function clearAllResend(): void {
   // Durable state is cleared for EVERY session that has any, not just the ones

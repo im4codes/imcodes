@@ -40,6 +40,7 @@ import { closeDaemonRemoteDesktop, refreshDaemonRemoteDesktop, setDaemonRemoteDe
 import { handleWebCommand, handoffSessionConversation, getSessionHandoffStopGeneration, isSessionResetTokenCurrent, closeDaemonPortForwards, pushSessionModelProjection, setRouterContext, refreshCodexQuotaMetadata, refreshClaudeSdkSubQuotaMetadata, refreshAgyQuotaMetadataForSessions, refreshGrokQuotaMetadataForSessions, refreshMuseQuotaMetadataForSessions, type WatchdogHandoffOutcome } from './command-handler.js';
 import { buildAgyWatchdogHandoffNote, formatRecentToolCallsForHandoff } from './agy-watchdog-handoff-hint.js';
 import { transportQueueSnapshotToPayload } from '../../shared/transport-queue-wire.js';
+import { resolveQueueLiveSessionState } from './transport-queue-projection.js';
 import { getActiveServerLink } from './active-server-link.js';
 import { COLLAB_WS_MSG } from '../../shared/cross-server-collab.js';
 import { QUICK_COLLAB_WS_MSG } from '../../shared/quick-collab-agents.js';
@@ -3345,22 +3346,20 @@ export async function reconcileDurableTransportQueues(): Promise<void> {
     pruneTransportRestoreBackoff((name) => !!getSession(name));
     const store = getTransportQueueStore();
     const stale = store.expireStaleDelegationEntries();
-    const pruned = store.pruneExpiredTerminalEntries();
+    const pruned = store.pruneExpiredTerminalEntries(
+      Date.now(),
+      undefined,
+      MAX_PRUNE_BROADCAST_SESSIONS_PER_SWEEP,
+    );
     if (pruned.prunedCount > 0) {
       logger.info(
         { prunedCount: pruned.prunedCount, sessions: pruned.sessions },
         'transport queue expired terminal rows pruned',
       );
-      const seenSessions = new Set<string>();
       for (const sessionName of pruned.sessions) {
-        if (seenSessions.has(sessionName)) continue;
-        seenSessions.add(sessionName);
-        if (seenSessions.size > MAX_PRUNE_BROADCAST_SESSIONS_PER_SWEEP) break;
         const runtime = getTransportRuntime(sessionName);
         const snapshot = store.readSnapshotSafely(sessionName, 'prune_expired_terminal');
-        const liveState = (runtime?.pendingCount ?? 0) > 0
-          ? 'queued'
-          : (runtime?.sending ? 'running' : (getSession(sessionName)?.state === 'running' ? 'running' : 'idle'));
+        const liveState = resolveQueueLiveSessionState(sessionName, runtime, snapshot);
         timelineEmitter.emit(sessionName, 'session.state', {
           state: liveState,
           ...transportQueueSnapshotToPayload(snapshot),
@@ -3611,6 +3610,66 @@ export async function recoverCodexStalledSession(
   return true;
 }
 
+function evaluateAgyStallWindow(
+  diagnostic: ReturnType<NonNullable<ReturnType<typeof getTransportRuntime>>['getDiagnosticSnapshot']>,
+  staleMs: number,
+  nowMs: number,
+): {
+  stalled: boolean;
+  providerSilenceMs: number;
+  backgroundSilenceMs: number | null;
+  effectiveSilenceMs: number;
+  appendTimedOut: boolean;
+  unackedCount: number;
+  unackedAgeMs: number;
+  activeWorkCeilingMs: number;
+  minutes: number;
+} {
+  const providerSilenceMs = diagnostic.providerOutputSilenceMs
+    ?? diagnostic.lastProviderOutputAgeMs
+    ?? diagnostic.lastActivityAgeMs;
+  const unackedCount = diagnostic.unacknowledgedActiveAppendCount ?? 0;
+  const oldestUnackedAt = diagnostic.oldestUnacknowledgedActiveAppendAt ?? null;
+  const unackedAgeMs = unackedCount > 0 && oldestUnackedAt !== null
+    ? Math.max(0, nowMs - oldestUnackedAt)
+    : 0;
+  const appendTimedOut = unackedCount > 0 && unackedAgeMs >= staleMs;
+  const silenceTimedOut = providerSilenceMs >= staleMs;
+  const activeWorkCeilingMs = Math.max(staleMs, AGY_STALE_ACTIVE_WORK_CEILING_MS);
+  const backgroundProgressAt = diagnostic.lastBackgroundProgressAt ?? null;
+  const hasLiveBackgroundProgress = (diagnostic.backgroundWorkCount ?? 0) > 0
+    && typeof backgroundProgressAt === 'number'
+    && Number.isFinite(backgroundProgressAt);
+  const backgroundSilenceMs = hasLiveBackgroundProgress
+    ? Math.max(0, nowMs - backgroundProgressAt)
+    : null;
+  const effectiveSilenceMs = backgroundSilenceMs !== null
+    ? Math.min(providerSilenceMs, backgroundSilenceMs)
+    : providerSilenceMs;
+  const protectedByActiveWork = (diagnostic.activeToolCount > 0 || (diagnostic.backgroundWorkCount ?? 0) > 0)
+    && effectiveSilenceMs < activeWorkCeilingMs
+    && (
+      !appendTimedOut
+      || unackedAgeMs < activeWorkCeilingMs
+      || (backgroundSilenceMs !== null && backgroundSilenceMs < activeWorkCeilingMs)
+    );
+  const stalled = (appendTimedOut || silenceTimedOut) && !protectedByActiveWork;
+  const effectiveWaitMs = appendTimedOut && backgroundSilenceMs === null
+    ? unackedAgeMs
+    : effectiveSilenceMs;
+  return {
+    stalled,
+    providerSilenceMs,
+    backgroundSilenceMs,
+    effectiveSilenceMs,
+    appendTimedOut,
+    unackedCount,
+    unackedAgeMs,
+    activeWorkCeilingMs,
+    minutes: Math.max(1, Math.round(effectiveWaitMs / 60_000)),
+  };
+}
+
 export async function recoverAgyStalledSession(
   s: Pick<SessionRecord, 'name' | 'agentType' | 'providerId'>,
   nowMs = Date.now(),
@@ -3799,51 +3858,23 @@ export async function recoverAgyStalledSession(
   if (!isTransportDiagnosticActive(diagnostic)) return false;
 
   const staleMs = getAgyStaleActiveTurnAutoContinueAfterMs();
-  const providerSilenceMs = diagnostic.providerOutputSilenceMs
-    ?? diagnostic.lastProviderOutputAgeMs
-    ?? diagnostic.lastActivityAgeMs;
-  const unackedCount = diagnostic.unacknowledgedActiveAppendCount ?? 0;
-  const oldestUnackedAt = diagnostic.oldestUnacknowledgedActiveAppendAt ?? null;
-  const unackedAgeMs = unackedCount > 0 && oldestUnackedAt !== null
-    ? Math.max(0, nowMs - oldestUnackedAt)
-    : 0;
-  const appendTimedOut = unackedCount > 0 && unackedAgeMs >= staleMs;
-  const silenceTimedOut = providerSilenceMs >= staleMs;
-  if (!appendTimedOut && !silenceTimedOut) return false;
+  const initialStall = evaluateAgyStallWindow(diagnostic, staleMs, nowMs);
+  if (!initialStall.stalled) return false;
+  const {
+    providerSilenceMs,
+    backgroundSilenceMs,
+    effectiveSilenceMs,
+    appendTimedOut,
+    unackedCount,
+    unackedAgeMs,
+    activeWorkCeilingMs,
+    minutes,
+  } = initialStall;
 
   const streamTimeoutCount = diagnostic.streamTimeoutCount ?? 0;
   const streamTimeoutAt = diagnostic.lastStreamTimeoutAt ?? null;
   const retryableErrorCount = diagnostic.retryableErrorCount ?? 0;
   const retryableErrorAt = diagnostic.lastRetryableErrorAt ?? null;
-
-  // Running tools and active background work protect against both the normal 12m
-  // silence threshold and unacknowledged active appends up to the bounded 20m
-  // ceiling (preventing phantom tool / leaked background stalls from hanging forever).
-  // When an active background task reports live progress (`lastBackgroundProgressAt`),
-  // measure silence from that latest progress so long-running live commands (e.g.
-  // 25m+ test suites) keep running uninterrupted while still recovering if they hang.
-  const activeWorkCeilingMs = Math.max(staleMs, AGY_STALE_ACTIVE_WORK_CEILING_MS);
-  const backgroundProgressAt = diagnostic.lastBackgroundProgressAt ?? null;
-  const hasLiveBackgroundProgress = (diagnostic.backgroundWorkCount ?? 0) > 0
-    && typeof backgroundProgressAt === 'number'
-    && Number.isFinite(backgroundProgressAt);
-  const backgroundSilenceMs = hasLiveBackgroundProgress
-    ? Math.max(0, nowMs - backgroundProgressAt)
-    : null;
-  const effectiveSilenceMs = backgroundSilenceMs !== null
-    ? Math.min(providerSilenceMs, backgroundSilenceMs)
-    : providerSilenceMs;
-  if (
-    (diagnostic.activeToolCount > 0 || (diagnostic.backgroundWorkCount ?? 0) > 0)
-    && effectiveSilenceMs < activeWorkCeilingMs
-    && (
-      !appendTimedOut
-      || unackedAgeMs < activeWorkCeilingMs
-      || (backgroundSilenceMs !== null && backgroundSilenceMs < activeWorkCeilingMs)
-    )
-  ) {
-    return false;
-  }
 
   const generationKey = normalizeActivityGeneration(diagnostic.activityGeneration)
     ?? `${s.name}:unknown:${diagnostic.pendingVersion}`;
@@ -3862,12 +3893,7 @@ export async function recoverAgyStalledSession(
       lastAttemptAt: nowMs,
       completed: false,
     };
-    recordAgyGenerationAttempt(runtime, generationKey, attemptState);
 
-    const effectiveWaitMs = appendTimedOut && backgroundSilenceMs === null
-      ? unackedAgeMs
-      : effectiveSilenceMs;
-    const minutes = Math.max(1, Math.round(effectiveWaitMs / 60_000));
     const sessionRecord = getSession(s.name);
     const capturedOwner = {
       hasRecord: Boolean(sessionRecord),
@@ -3883,6 +3909,36 @@ export async function recoverAgyStalledSession(
         : checkAgyWatchdogHandoffBudget(s.name, nowMs);
 
     if (handoffEligibility.allowed && sessionRecord) {
+      // Collect recent tool calls BEFORE deducting budget/attempts or calling
+      // handoffSessionConversation, so any stop/reset/output-resume occurring
+      // during an async SQLite fallback cleanly aborts recovery.
+      let recentToolEvents = timelineEmitter.getRecentToolCallEvents(s.name, 5);
+      let didAwaitSqlite = false;
+      if (recentToolEvents.length === 0) {
+        didAwaitSqlite = true;
+        try {
+          const fallbackEvents = await timelineStore.readByTypesPreferred(s.name, ['tool.call'], { limit: 5 });
+          if (Array.isArray(fallbackEvents)) {
+            recentToolEvents = fallbackEvents;
+          }
+        } catch {
+          // Never block watchdog recovery when the SQLite projection is busy or unavailable.
+        }
+      }
+      if (didAwaitSqlite) {
+        if (!isOwnerAndStopCurrent()) return false;
+        const postAwaitRuntime = getTransportRuntime(s.name);
+        if (!postAwaitRuntime || postAwaitRuntime !== runtime) return false;
+        if (postAwaitRuntime.hasPendingAskQuestion?.()) return false;
+        const freshDiagnostic = postAwaitRuntime.getDiagnosticSnapshot(nowMs, { sampleBackgroundProgress: true });
+        if (!isTransportDiagnosticActive(freshDiagnostic)) return false;
+        const freshGenerationKey = normalizeActivityGeneration(freshDiagnostic.activityGeneration)
+          ?? `${s.name}:unknown:${freshDiagnostic.pendingVersion}`;
+        if (freshGenerationKey !== generationKey) return false;
+        if (!evaluateAgyStallWindow(freshDiagnostic, staleMs, nowMs).stalled) return false;
+      }
+
+      recordAgyGenerationAttempt(runtime, generationKey, attemptState);
       recordAgyWatchdogHandoffAttempt(s.name, nowMs);
       logger.warn(
         {
@@ -3902,17 +3958,6 @@ export async function recoverAgyStalledSession(
         },
         'agy watchdog handing off stalled active turn to a fresh session with forced auto-continuation',
       );
-      let recentToolEvents = timelineEmitter.getRecentToolCallEvents(s.name, 5);
-      if (recentToolEvents.length === 0) {
-        try {
-          const fallbackEvents = await timelineStore.readByTypesPreferred(s.name, ['tool.call'], { limit: 5 });
-          if (Array.isArray(fallbackEvents)) {
-            recentToolEvents = fallbackEvents;
-          }
-        } catch {
-          // Never block watchdog recovery when the SQLite projection is busy or unavailable.
-        }
-      }
       const handoffNote = buildAgyWatchdogHandoffNote({
         minutes,
         streamTimeoutCount,
@@ -4027,6 +4072,7 @@ export async function recoverAgyStalledSession(
     if (!isOwnerAndStopCurrent()) {
       return false;
     }
+    recordAgyGenerationAttempt(runtime, generationKey, attemptState);
     const fallbackRuntime = getTransportRuntime(s.name);
     if (!fallbackRuntime || fallbackRuntime !== runtime) {
       logger.warn(

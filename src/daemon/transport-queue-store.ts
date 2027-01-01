@@ -2410,32 +2410,49 @@ export class TransportQueueStore {
   /**
    * Prune terminal failed/expired/capacity_evicted/cancelled rows older than
    * `retentionMs` (plus any orphaned private material rows) and bump
-   * `pending_message_version` for each affected session.
+   * `pending_message_version` for each affected session. When `maxSessions` is
+   * positive, deletes only up to that many distinct sessions per call in the
+   * same transaction so callers can broadcast refreshes without dropping excess
+   * sessions (remaining expired rows stay eligible for the next sweep).
    */
   pruneExpiredTerminalEntries(
     now = Date.now(),
     retentionMs = FAILED_QUEUE_ENTRY_RETENTION_MS,
+    maxSessions?: number,
   ): { prunedCount: number; sessions: string[] } {
     const safeRetentionMs = Math.max(0, Number.isFinite(retentionMs) ? retentionMs : FAILED_QUEUE_ENTRY_RETENTION_MS);
+    const safeMaxSessions = typeof maxSessions === 'number' && Number.isFinite(maxSessions) && maxSessions > 0
+      ? Math.trunc(maxSessions)
+      : undefined;
     const cutoff = now - safeRetentionMs;
     const statuses = [...FAILED_QUEUE_ENTRY_STATUSES];
     const placeholders = statuses.map(() => '?').join(', ');
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const affected = this.db.prepare(`
-        SELECT DISTINCT session_name AS sessionName
-        FROM queue_entries
-        WHERE status IN (${placeholders}) AND updated_at <= ?
-      `).all(...statuses, cutoff) as unknown as Array<{ sessionName: string }>;
+      const affected = safeMaxSessions !== undefined
+        ? this.db.prepare(`
+            SELECT DISTINCT session_name AS sessionName
+            FROM queue_entries
+            WHERE status IN (${placeholders}) AND updated_at <= ?
+            ORDER BY session_name ASC
+            LIMIT ?
+          `).all(...statuses, cutoff, safeMaxSessions) as unknown as Array<{ sessionName: string }>
+        : this.db.prepare(`
+            SELECT DISTINCT session_name AS sessionName
+            FROM queue_entries
+            WHERE status IN (${placeholders}) AND updated_at <= ?
+            ORDER BY session_name ASC
+          `).all(...statuses, cutoff) as unknown as Array<{ sessionName: string }>;
       const sessions = affected.map((row) => row.sessionName);
       if (sessions.length === 0) {
         this.db.exec('COMMIT');
         return { prunedCount: 0, sessions: [] };
       }
+      const sessionPlaceholders = sessions.map(() => '?').join(', ');
       const deleted = this.db.prepare(`
         DELETE FROM queue_entries
-        WHERE status IN (${placeholders}) AND updated_at <= ?
-      `).run(...statuses, cutoff);
+        WHERE session_name IN (${sessionPlaceholders}) AND status IN (${placeholders}) AND updated_at <= ?
+      `).run(...sessions, ...statuses, cutoff);
       for (const sessionName of sessions) {
         this.db.prepare(`
           DELETE FROM queue_private_material

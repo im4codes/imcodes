@@ -1767,10 +1767,77 @@ describe('agy stale active-turn watchdog', () => {
     expect(readByTypesPreferredMock).toHaveBeenCalledWith(SESSION, ['tool.call'], { limit: 5 });
     const sqliteNote = String(handoffSessionConversationMock.mock.calls.at(-1)?.[3]?.handoffNote ?? '');
     expect(sqliteNote).toContain('run_command: CommandLine=npm test -- --run');
+
+    // 3. Async SQLite wait-window races: stop, runtime replacement, or output resume abort cleanly without deducting budget or calling handoff.
+    resetAgyWatchdogStateForTests();
+    handoffSessionConversationMock.mockClear();
+    const raceCases: Array<{
+      label: string;
+      gen: string;
+      mutateDuringAwait: (runtime: any) => void;
+    }> = [
+      {
+        label: 'stop',
+        gen: 'gen-race-stop',
+        mutateDuringAwait: () => { stopGenRef.value += 1; },
+      },
+      {
+        label: 'runtime-replaced',
+        gen: 'gen-race-rt',
+        mutateDuringAwait: () => { runtimeRef.current = makeStalled('gen-race-rt-new') as unknown as TransportSessionRuntime; },
+      },
+      {
+        label: 'output-resumed',
+        gen: 'gen-race-resume',
+        mutateDuringAwait: (rt) => { rt._silenceMs = 1_000; },
+      },
+      {
+        label: 'generation-changed',
+        gen: 'gen-race-gen',
+        mutateDuringAwait: (rt) => { rt._gen = 'gen-race-gen-2'; },
+      },
+    ];
+    for (const tc of raceCases) {
+      const rt: any = {
+        _silenceMs: 13 * 60_000,
+        _gen: tc.gen,
+        sending: true,
+        pendingCount: 0,
+        getDiagnosticSnapshot() {
+          return {
+            pendingCount: 0,
+            sending: true,
+            activityGeneration: this._gen,
+            pendingVersion: 1,
+            activeToolCount: 0,
+            backgroundWorkCount: 0,
+            lastActivityAgeMs: this._silenceMs,
+            lastProviderOutputAgeMs: this._silenceMs,
+            providerOutputSilenceMs: this._silenceMs,
+          };
+        },
+      };
+      runtimeRef.current = rt as TransportSessionRuntime;
+      getRecentToolCallEventsMock.mockReturnValueOnce([]);
+      readByTypesPreferredMock.mockImplementationOnce(async () => {
+        await Promise.resolve();
+        tc.mutateDuringAwait(rt);
+        return [];
+      });
+      expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, 3_000_000), tc.label).toBe(false);
+    }
+    expect(handoffSessionConversationMock).not.toHaveBeenCalled();
+
+    // Budget was NOT deducted by the aborted async races — a genuinely stalled call still fires immediately.
+    runtimeRef.current = makeStalled('gen-after-races') as unknown as TransportSessionRuntime;
+    getRecentToolCallEventsMock.mockReturnValueOnce([]);
+    readByTypesPreferredMock.mockResolvedValueOnce([]);
+    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, 3_001_000)).toBe(true);
+    expect(handoffSessionConversationMock).toHaveBeenCalledTimes(1);
     warnSpy.mockRestore();
   });
 
-  it('reconcileDurableTransportQueues emits refreshed session.state snapshots preserving live state and capping broadcasts at 50 sessions per sweep', async () => {
+  it('reconcileDurableTransportQueues drains 55 pruned sessions across sweeps (50 + 5 + 0) and preserves queued state for persisted pending entries without runtime', async () => {
     const { getTransportQueueStore } = await import('../../src/daemon/transport-queue-store.js');
     resetTransportQueueStoreForTests();
     timelineEmitMock.mockClear();
@@ -1778,28 +1845,51 @@ describe('agy stale active-turn watchdog', () => {
     const store = getTransportQueueStore();
     const oldTs = Date.now() - 25 * 60 * 60 * 1000;
     const db = (store as any).db;
+    const allNames: string[] = [];
     for (let i = 0; i < 55; i += 1) {
-      const name = `deck_prune_bcast_${i}_brain`;
+      const name = `deck_prune_bcast_${String(i).padStart(2, '0')}_brain`;
+      allNames.push(name);
       store.enqueue({ sessionName: name, clientMessageId: `old-${i}`, text: `old-${i}`, now: oldTs - 10 });
       db.prepare('UPDATE queue_entries SET status = ?, updated_at = ? WHERE session_name = ? AND client_message_id = ?')
         .run('failed', oldTs, name, `old-${i}`);
       sessionRecordsRef.set(name, { name, state: i === 0 ? 'running' : 'idle', runtimeType: 'transport' });
     }
+    // Session 01 has a live persisted queued message while runtime is absent.
+    store.enqueue({ sessionName: 'deck_prune_bcast_01_brain', clientMessageId: 'live-01', text: 'still queued', now: Date.now() });
     runtimeRef.current = undefined;
 
     await reconcileDurableTransportQueues();
-    const emitted = timelineEmitMock.mock.calls.filter((c) => c[1] === 'session.state');
-    expect(emitted).toHaveLength(50);
-    expect(emitted[0]?.[0]).toBe('deck_prune_bcast_0_brain');
-    expect(emitted[0]?.[2]).toMatchObject({
-      state: 'running',
+    const sweep1 = timelineEmitMock.mock.calls.filter((c) => c[1] === 'session.state');
+    expect(sweep1).toHaveLength(50);
+    const s0 = sweep1.find((c) => c[0] === 'deck_prune_bcast_00_brain');
+    expect(s0?.[2]).toMatchObject({ state: 'running', failedMessageEntries: [] });
+    expect(typeof s0?.[2]?.pendingMessageVersion).toBe('number');
+    const s1 = sweep1.find((c) => c[0] === 'deck_prune_bcast_01_brain');
+    expect(s1?.[2]).toMatchObject({
+      state: 'queued',
       failedMessageEntries: [],
+      pendingMessageEntries: [expect.objectContaining({ clientMessageId: 'live-01' })],
     });
-    expect(typeof emitted[0]?.[2]?.pendingMessageVersion).toBe('number');
-    expect(emitted[1]?.[2]).toMatchObject({
-      state: 'idle',
-      failedMessageEntries: [],
-    });
+    const s2 = sweep1.find((c) => c[0] === 'deck_prune_bcast_02_brain');
+    expect(s2?.[2]).toMatchObject({ state: 'idle', failedMessageEntries: [] });
+
+    // Sweep 2 drains the remaining 5 sessions (55 unique total).
+    timelineEmitMock.mockClear();
+    await reconcileDurableTransportQueues();
+    const sweep2 = timelineEmitMock.mock.calls.filter((c) => c[1] === 'session.state');
+    expect(sweep2).toHaveLength(5);
+    const emittedNames = new Set([...sweep1, ...sweep2].map((c) => c[0]));
+    expect(emittedNames.size).toBe(55);
+    for (const name of allNames) {
+      expect(emittedNames.has(name)).toBe(true);
+    }
+
+    // Sweep 3 is a complete no-op.
+    timelineEmitMock.mockClear();
+    await reconcileDurableTransportQueues();
+    expect(timelineEmitMock.mock.calls.filter((c) => c[1] === 'session.state')).toHaveLength(0);
+
+    for (const name of allNames) sessionRecordsRef.delete(name);
     resetTransportQueueStoreForTests();
   });
 });

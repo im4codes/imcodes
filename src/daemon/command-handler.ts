@@ -195,9 +195,9 @@ import { isUserDeletedTimelineEvent } from '../shared/timeline/merge.js';
 import { TIMELINE_HISTORY_CONTENT_TYPES, TIMELINE_HISTORY_STATE_TYPES, type MemoryContextTimelinePayload, type TimelineEvent, type TimelineEventType } from '../shared/timeline/types.js';
 import { emitSessionInlineError } from './session-error.js';
 import { attachDaemonUserNotice, createDaemonUserNoticePayload, DAEMON_USER_NOTICE_CODE, type DaemonUserNoticeCode, type DaemonUserNoticeParams } from '../../shared/daemon-user-notices.js';
-import { enqueueResend, getResendCount, getResendEntries, clearResend, recipientFromSessionRecord } from './transport-resend-queue.js';
+import { enqueueResend, getResendCount, getResendEntries, clearResend, clearResendBufferForConversationClear, recipientFromSessionRecord } from './transport-resend-queue.js';
 import { preserveTransportRuntimeQueuesToResend } from './transport-resend-preservation.js';
-import { buildTransportQueueSnapshotPayload, transportQueueSnapshotToPayload } from './transport-queue-projection.js';
+import { buildTransportQueueSnapshotPayload, resolveQueueLiveSessionState, transportQueueSnapshotToPayload } from './transport-queue-projection.js';
 import { observeTransportQueueRevision, getTransportQueueRevision } from './transport-queue-revision.js';
 import { getTransportQueueStore } from './transport-queue-store.js';
 import type { QueueRecipientIdentity } from './transport-queue-store.js';
@@ -2144,32 +2144,36 @@ export async function clearTransportConversation(
 ): Promise<void> {
   const sessionName = record.name;
   const token = admitAndAllocateSessionResetToken(sessionName, record.sessionInstanceId, resetToken);
-  let resetQueueSnapshot: ReturnType<typeof clearResend>;
+  let preClearedCount = 0;
   await runSerializedSessionReset(sessionName, record, async (currentRecord) => {
-    // Fresh conversation must not replay stale queued messages from the prior
-    // offline window — drop anything we had buffered for resend.
-    resetQueueSnapshot = clearResend(sessionName);
+    // Drop only the old in-memory offline buffer and terminal failed rows;
+    // preserve durable `queued` / `handoff_inflight` rows, private material,
+    // and dedup tombstones across the fresh relaunch.
+    const preCleared = clearResendBufferForConversationClear(sessionName);
+    preClearedCount = preCleared?.clearedCount ?? 0;
     await relaunchFreshTransportConversation(currentRecord);
   }, token);
+  let emitIdle = true;
   if (isSessionResetOwnerCurrent(sessionName, record.sessionInstanceId, token)) {
     try {
-      const cleared = getTransportQueueStore().clearTerminalFailedEntries(sessionName);
-      const snapshotToEmit = cleared.clearedCount > 0 ? cleared.snapshot : resetQueueSnapshot;
-      if (snapshotToEmit) {
-        const runtime = getTransportRuntime(sessionName);
-        const state = (runtime?.pendingCount ?? 0) > 0
-          ? 'queued'
-          : (runtime?.sending ? 'running' : 'idle');
+      const postCleared = getTransportQueueStore().clearTerminalFailedEntries(sessionName);
+      const runtime = getTransportRuntime(sessionName);
+      const hasPending = (runtime?.pendingCount ?? 0) > 0 || postCleared.snapshot.pendingMessageEntries.length > 0;
+      const liveState = resolveQueueLiveSessionState(sessionName, runtime, postCleared.snapshot, {
+        fallbackToStoredRunning: false,
+      });
+      emitIdle = !hasPending;
+      if (preClearedCount > 0 || postCleared.clearedCount > 0 || hasPending) {
         timelineEmitter.emit(sessionName, 'session.state', {
-          state,
-          ...transportQueueSnapshotToPayload(snapshotToEmit),
+          state: liveState,
+          ...transportQueueSnapshotToPayload(postCleared.snapshot),
         }, { source: 'daemon', confidence: 'high' });
       }
     } catch (err) {
       logger.warn({ err, sessionName }, 'failed to clear terminal transport queue rows on /clear');
     }
   }
-  await finalizeConversationReset(sessionName, serverLink, record.sessionInstanceId, token);
+  await finalizeConversationReset(sessionName, serverLink, record.sessionInstanceId, token, { emitIdle });
 }
 
 export type WatchdogHandoffOutcome =

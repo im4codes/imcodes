@@ -394,3 +394,26 @@ export function buildLegacyTransportPendingQueueSnapshot(
     source: 'sqlite',
   };
 }
+
+/**
+ * Derive a session's live state from both in-memory runtime counters and the
+ * authoritative durable queue snapshot so persisted pending entries are never
+ * downgraded to `idle` before runtime hydration completes.
+ */
+export function resolveQueueLiveSessionState(
+  sessionName: string,
+  runtime: { pendingCount?: number; sending?: boolean } | undefined,
+  snapshot: Pick<QueueSnapshot, 'pendingMessageEntries'>,
+  options?: { fallbackToStoredRunning?: boolean },
+): 'queued' | 'running' | 'idle' {
+  if ((runtime?.pendingCount ?? 0) > 0 || snapshot.pendingMessageEntries.length > 0) {
+    return 'queued';
+  }
+  if (runtime?.sending) {
+    return 'running';
+  }
+  if (options?.fallbackToStoredRunning !== false && getSession(sessionName)?.state === 'running') {
+    return 'running';
+  }
+  return 'idle';
+}
