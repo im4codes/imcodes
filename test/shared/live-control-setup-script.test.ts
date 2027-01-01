@@ -79,9 +79,9 @@ describe('shared/live-control-setup-script', () => {
     const winDeploy = buildMiniCpmDeployScript({ os: 'win32', mirror: 'modelscope', quant: 'Q4_K_M' });
     expect(winDeploy).toContain('Start-Process');
     expect(winDeploy).toContain('FromBase64String');
-    expect(winDeploy).toContain('EL $ld');
-    expect(winDeploy).toContain("LO $ld 'deploy'");
-    expect(winDeploy).toContain('(Q $sp)');
+    expect(winDeploy).toContain('Enter-LcLck $ld');
+    expect(winDeploy).toContain("Set-LcOwner $ld 'deploy'");
+    expect(winDeploy).toContain('(Format-LcQArg $sp)');
     const decodedWinDeploy = decodeScriptB64(winDeploy, 'param([Parameter(Mandatory=$true)][string]$InstallDir)');
     expect(decodedWinDeploy).not.toBeNull();
     expect(decodedWinDeploy!).not.toContain('%USERPROFILE%');
@@ -106,9 +106,9 @@ describe('shared/live-control-setup-script', () => {
     expect(winRestart).not.toMatch(/Start-Process[^\n]*-ArgumentList\s+@\(/);
 
     const winDetachedRestart = buildMiniCpmControlScript({ os: 'win32', action: 'restart', port: 8066, detached: true, installDir: 'C:\\Users\\Alice Smith\\Mini CPM o' });
-    expect(winDetachedRestart).toContain('EL $ld');
-    expect(winDetachedRestart).toContain("LO $ld 'control'");
-    expect(winDetachedRestart).toContain('(Q $sp)');
+    expect(winDetachedRestart).toContain('Enter-LcLck $ld');
+    expect(winDetachedRestart).toContain("Set-LcOwner $ld 'control'");
+    expect(winDetachedRestart).toContain('(Format-LcQArg $sp)');
     expect(winDetachedRestart).not.toMatch(/Start-Process[^\n]*-ArgumentList\s+@\(/);
     const decodedWinCtrl = decodeScriptB64(winDetachedRestart, 'param([Parameter(Mandatory=$true)][string]$InstallDir)');
     expect(decodedWinCtrl).not.toBeNull();
@@ -118,9 +118,9 @@ describe('shared/live-control-setup-script', () => {
     expect(decodedWinCtrl!).not.toMatch(/Start-Process[^\n]*-ArgumentList\s+@\(/);
 
     const winDeploySpace = buildMiniCpmDeployScript({ os: 'win32', mirror: 'modelscope', quant: 'Q4_K_M', installDir: 'C:\\Users\\Alice Smith\\Mini CPM o' });
-    expect(winDeploySpace).toContain('EL $ld');
-    expect(winDeploySpace).toContain("LO $ld 'deploy'");
-    expect(winDeploySpace).toContain('(Q $sp)');
+    expect(winDeploySpace).toContain('Enter-LcLck $ld');
+    expect(winDeploySpace).toContain("Set-LcOwner $ld 'deploy'");
+    expect(winDeploySpace).toContain('(Format-LcQArg $sp)');
     expect(winDeploySpace).not.toMatch(/Start-Process[^\n]*-ArgumentList\s+@\(/);
     const decodedWinDeploySpace = decodeScriptB64(winDeploySpace, 'param([Parameter(Mandatory=$true)][string]$InstallDir)');
     expect(decodedWinDeploySpace).not.toBeNull();
@@ -175,15 +175,32 @@ describe('shared/live-control-setup-script', () => {
           expect(edgeWrap(script).length).toBeLessThan(32_767);
         }
 
-        expect(deploy).toContain('.reclaim');
-        expect(ctrlDetRestart).toContain('.reclaim');
+        expect(deploy).toContain('System.Threading.Mutex');
+        expect(deploy).toContain('AbandonedMutexException');
+        expect(deploy).not.toContain('.reclaim');
+        expect(ctrlDetRestart).toContain('System.Threading.Mutex');
+        expect(ctrlDetRestart).toContain('AbandonedMutexException');
+        expect(ctrlDetRestart).not.toContain('.reclaim');
         const innerDeploy = decodeScriptB64(deploy, 'param([Parameter(Mandatory=$true)][string]$InstallDir)');
         const innerCtrl = decodeScriptB64(ctrlDetRestart, 'param([Parameter(Mandatory=$true)][string]$InstallDir)');
+        const reservedAliases = new Set([
+          'gi', 'md', 'cd', 'ls', 'cp', 'mv', 'rm', 'ri', 'ni', 'si', 'sp', 'gp', 'gc', 'sc', 'ac',
+          'sl', 'gl', 'pl', 'cl', 'fl', 'ft', 'fw', 'gv', 'nv', 'rv', 'sv', 'cv', 'iex', 'irm', 'iwr',
+          'ps', 'kill', 'cat', 'echo', 'dir', 'type', 'cls', 'sort', 'diff', 'tee', 'man', 'help',
+          'h', 'r', 'fc', 'ex', 'lo', 'el', 'xl', 'la', 'q',
+        ]);
+        for (const body of [deploy, ctrlDetRestart, innerDeploy!, innerCtrl!, ctrlSync]) {
+          for (const m of body.matchAll(/\bfunction\s+([A-Za-z0-9_-]+)/g)) {
+            expect(reservedAliases.has(m[1]!.toLowerCase())).toBe(false);
+          }
+        }
         for (const body of [innerDeploy!, innerCtrl!, ctrlSync]) {
           expect(body).toContain('Test-LcOmniInitValid');
           expect(body).toContain('Save-LcOmniInitRecord');
           expect(body).toContain('omni-init.json');
-          expect(body).toContain('.reclaim');
+          expect(body).toContain('System.Threading.Mutex');
+          expect(body).toContain('AbandonedMutexException');
+          expect(body).not.toContain('.reclaim');
         }
       }
     }

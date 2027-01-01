@@ -529,5 +529,31 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     expect(wins).toBe(1);
     expect(losses).toBe(5);
     expect(existsSync(join(dir, '.lock'))).toBe(false);
+
+    // 4. Legacy leftover .lock.reclaim directory AND SIGKILLed flock holder must NEVER permanently block recovery.
+    mkdirSync(join(dir, '.lock'), { recursive: true });
+    utimesSync(join(dir, '.lock'), oldTime, oldTime);
+    mkdirSync(join(dir, '.lock.reclaim'), { recursive: true });
+    const flockHolder = spawn(
+      'python3',
+      ['-c', 'import fcntl, os, sys, time; fd=os.open(sys.argv[1], os.O_CREAT|os.O_RDWR, 0o600); fcntl.flock(fd, fcntl.LOCK_EX); print("LOCKED", flush=True); time.sleep(30)', join(dir, '.lock.reclaim.lock')],
+      { stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    try {
+      await new Promise<void>((resolve) => {
+        flockHolder.stdout!.once('data', () => resolve());
+      });
+      // While flock holder is alive, concurrent acquire MUST fail cleanly (serialized).
+      const whileHeld = await runBash(`${preamble}\nif lc_acquire_lock control ""; then echo ACQ_OK; else echo ACQ_BUSY; fi`);
+      expect(whileHeld.stdout.trim()).toBe('ACQ_BUSY');
+      expect(existsSync(join(dir, '.lock'))).toBe(true);
+    } finally {
+      flockHolder.kill('SIGKILL');
+      await new Promise<void>((resolve) => flockHolder.once('exit', () => resolve()));
+    }
+    // Immediately after SIGKILL of the reclaimer (with legacy .lock.reclaim dir still present), next acquire succeeds!
+    const afterCrash = await runBash(`${preamble}\nif lc_acquire_lock control ""; then echo ACQ_OK; lc_release_lock_if_owned; else echo ACQ_BUSY; fi`);
+    expect(afterCrash.stdout.trim()).toBe('ACQ_OK');
+    expect(existsSync(join(dir, '.lock'))).toBe(false);
   }, 20_000);
 });
