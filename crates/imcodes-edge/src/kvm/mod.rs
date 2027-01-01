@@ -8,6 +8,7 @@ pub mod kvmd_driver;
 pub mod msd;
 pub mod nanokvm_driver;
 pub mod one_kvm_v2;
+pub mod text_input;
 pub mod usb_ui_bridge;
 pub mod v4l2_capture;
 pub mod v4l2_hid_driver;
@@ -332,6 +333,7 @@ impl KvmPlugin {
         let msd = Arc::new(KvmMsdController::new(Arc::clone(&driver)));
         let atx = Arc::new(KvmAtxController::new(Arc::clone(&driver)));
         let ui_bridge = Arc::new(usb_ui_bridge::UsbUiBridgeClient::new(driver.ui_serial_dev()));
+        hid.set_ui_bridge(Some(Arc::clone(&ui_bridge)));
         let (cap_watch_tx, _) = watch::channel(0u64);
         Self {
             driver,
@@ -1120,6 +1122,7 @@ impl KvmPlugin {
 
     #[cfg(test)]
     pub fn set_ui_bridge_for_test(&mut self, client: Arc<usb_ui_bridge::UsbUiBridgeClient>) {
+        self.hid.set_ui_bridge(Some(Arc::clone(&client)));
         self.ui_bridge = client;
     }
 
@@ -1244,128 +1247,6 @@ impl KvmPlugin {
             };
         }
 
-        let is_plain_text_tool = matches!(tool, "type" | "type_text")
-            || (tool == "set_value"
-                && !args.contains_key("elementIndex")
-                && !args.contains_key("element_index")
-                && !args.contains_key("index"));
-        if is_plain_text_tool {
-            if let Some(text) = args
-                .get("text")
-                .or_else(|| args.get("value"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty() && s.len() <= KVM_LIMIT_HID_MAX_TYPE_TEXT_BYTES)
-            {
-                if cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
-                    return ComputerUseResultPayload::failure("cancelled: action cancelled before execution", false);
-                }
-                if let Some(dev) = self.driver.ui_serial_dev() {
-                    self.ui_bridge.set_discovered_dev(Some(dev));
-                }
-                if self
-                    .ui_bridge
-                    .ensure_type_text_capability(Duration::from_millis(800))
-                    .await
-                    .unwrap_or(false)
-                {
-                    if cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
-                        return ComputerUseResultPayload::failure(
-                            "cancelled: action cancelled before execution",
-                            false,
-                        );
-                    }
-                    if expected_conn_gen.is_some_and(|g| self.conn_gen.load(Ordering::Acquire) != g) {
-                        return ComputerUseResultPayload::failure(
-                            format!("{KVM_ERROR_KVM_UNAVAILABLE}: Connection closed before OCU execution"),
-                            false,
-                        );
-                    }
-                    self.video.record_input_activity();
-                    let bridge_ctx = usb_ui_bridge::UiBridgeCancelContext {
-                        cancel_flag: cancel_flag.clone(),
-                        conn_gen: Some(Arc::clone(&self.conn_gen)),
-                        expected_conn_gen,
-                        deadline: std::time::Instant::now() + Duration::from_millis(4_500),
-                    };
-                    match self
-                        .ui_bridge
-                        .type_text_cancellable(text, bridge_ctx)
-                        .await
-                    {
-                        Ok(_) => {
-                            if cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
-                                return ComputerUseResultPayload::failure(
-                                    "cancelled: action cancelled during type_text",
-                                    false,
-                                );
-                            }
-                            if expected_conn_gen
-                                .is_some_and(|g| self.conn_gen.load(Ordering::Acquire) != g)
-                            {
-                                return ComputerUseResultPayload::failure(
-                                    format!("{KVM_ERROR_KVM_UNAVAILABLE}: Connection closed during type_text"),
-                                    false,
-                                );
-                            }
-                            let want_image =
-                                args.get("includeImage").and_then(|v| v.as_bool()) == Some(true)
-                                    || args.get("returnStateAfter").and_then(|v| v.as_str())
-                                        == Some("snapshot");
-                            let mut content = vec![
-                                json!({ "type": "text", "text": format!("{tool} completed") }),
-                            ];
-                            if want_image {
-                                if let Ok(snap) = self.video.capture_snapshot_base64(Some(0)).await {
-                                    content.push(json!({
-                                        "type": "image",
-                                        "data": snap.base64_jpeg,
-                                        "mimeType": "image/jpeg",
-                                    }));
-                                }
-                            }
-                            return ComputerUseResultPayload::success(content, false);
-                        }
-                        Err(err)
-                            if matches!(
-                                err.code,
-                                usb_ui_bridge::KVM_ERROR_UI_BRIDGE_UNAVAILABLE
-                                    | imcodes_aikvm_bridge::protocol::ERR_UNSUPPORTED_OP
-                                    | imcodes_aikvm_bridge::protocol::ERR_INPUT_BLOCKED
-                            ) =>
-                        {
-                            // Pre-dispatch unavailable/unsupported/UIPI-blocked: fall through to physical HID
-                            // only if the action is still live and connection generation has not changed.
-                            if cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
-                                return ComputerUseResultPayload::failure(
-                                    "cancelled: action cancelled before HID fallback",
-                                    false,
-                                );
-                            }
-                            if expected_conn_gen
-                                .is_some_and(|g| self.conn_gen.load(Ordering::Acquire) != g)
-                            {
-                                return ComputerUseResultPayload::failure(
-                                    format!("{KVM_ERROR_KVM_UNAVAILABLE}: Connection closed before HID fallback"),
-                                    false,
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            // Fail closed on partial delivery, timeout, cancel, or uncertain errors (NEVER replay via HID).
-                            let msg_lower = err.message.to_ascii_lowercase();
-                            let timed_out = err.code == KVM_ERROR_TIMEOUT
-                                || msg_lower.contains("timed out")
-                                || msg_lower.contains("timeout");
-                            return ComputerUseResultPayload::failure(
-                                format!("{}: {}", err.code, err.message),
-                                timed_out,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
         self.video.record_input_activity();
         let frame_dims = self.video.latest_dimensions().await;
         let hid_res = self
@@ -1386,9 +1267,13 @@ impl KvmPlugin {
             )
             .await;
         if let Err(err) = hid_res {
+            let msg_lower = err.message.to_ascii_lowercase();
+            let timed_out = err.code == KVM_ERROR_TIMEOUT
+                || msg_lower.contains("timed out")
+                || msg_lower.contains("timeout");
             return ComputerUseResultPayload::failure(
                 format!("{}: {}", err.code, err.message),
-                err.code == KVM_ERROR_TIMEOUT,
+                timed_out,
             );
         }
 

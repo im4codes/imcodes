@@ -981,7 +981,7 @@ pub enum KvmInputAction {
     Click,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KvmHidCommand {
     MouseMoveAbs { x: i32, y: i32 },
     MouseMoveRel { dx: i32, dy: i32 },

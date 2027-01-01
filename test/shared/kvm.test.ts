@@ -325,6 +325,26 @@ describe('shared/kvm protocol contract', () => {
         event: KVM_HID_EVENT.TYPE_TEXT,
         text: '你好世界 AIKVM',
       })).toMatchObject({ ok: true });
+      expect(validateKvmInboundMessage({
+        type: KVM_MSG.HID,
+        event: KVM_HID_EVENT.TYPE_TEXT,
+        text: '你好世界',
+        targetOs: 'linux',
+      })).toEqual({
+        ok: true,
+        value: {
+          type: KVM_MSG.HID,
+          event: KVM_HID_EVENT.TYPE_TEXT,
+          text: '你好世界',
+          targetOs: 'linux',
+        },
+      });
+      expect(validateKvmInboundMessage({
+        type: KVM_MSG.HID,
+        event: KVM_HID_EVENT.TYPE_TEXT,
+        text: '你好世界',
+        targetOs: 'solaris',
+      })).toEqual({ ok: false, error: 'invalid_targetOs' });
       expect(isValidKvmMsdImageUrl('https://mirror.example.com/系统.iso')).toBe(true);
       expect(validateKvmOutboundMessage({
         type: KVM_MSG.FRAME,

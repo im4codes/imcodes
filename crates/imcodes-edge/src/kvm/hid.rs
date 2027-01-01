@@ -1,5 +1,10 @@
 use super::driver::{KvmDriver, KvmHidCommand, KvmInputAction};
 use super::kvmd_driver::KVM_HID_PRINT_UNSUPPORTED;
+use super::text_input::{
+    deliver_text_input_with_bridge, encode_non_ascii_hid_steps, run_hid_text_steps,
+    split_text_segments, TextSegment,
+};
+use super::usb_ui_bridge::{normalize_target_os, UiBridgeCancelContext, UsbUiBridgeClient};
 use super::{
     is_non_empty_bounded_utf16, KvmError, KVM_ERROR_AUTH_FAILED,
     KVM_ERROR_DRIVER_NOT_IMPLEMENTED, KVM_ERROR_INVALID_REQUEST, KVM_ERROR_INVALID_URL,
@@ -103,13 +108,18 @@ enum HidSerializedOp {
     MouseWheel { delta_x: i32, delta_y: i32 },
     Key { key: String, action: KvmInputAction },
     KeyCombo { keys: Vec<String> },
-    TypeText { text: String },
+    TypeText {
+        text: String,
+        target_os: Option<String>,
+        use_ui_bridge: bool,
+    },
 }
 
 pub struct KvmHidController {
     driver: Arc<dyn KvmDriver>,
     pressed_keys: Arc<Mutex<HashSet<String>>>,
     pressed_buttons: Arc<Mutex<HashSet<String>>>,
+    ui_bridge: Arc<std::sync::RwLock<Option<Arc<UsbUiBridgeClient>>>>,
     conn_gen: Arc<AtomicU64>,
     hid_gen: Arc<AtomicU64>,
     job_tx: mpsc::UnboundedSender<HidJob>,
@@ -132,6 +142,7 @@ impl KvmHidController {
     ) -> Self {
         let pressed_keys = Arc::new(Mutex::new(HashSet::new()));
         let pressed_buttons = Arc::new(Mutex::new(HashSet::new()));
+        let ui_bridge = Arc::new(std::sync::RwLock::new(None));
         let (job_tx, mut job_rx) = mpsc::unbounded_channel::<HidJob>();
         let (urgent_release_tx, mut urgent_release_rx) =
             mpsc::unbounded_channel::<oneshot::Sender<Result<(), KvmError>>>();
@@ -140,6 +151,7 @@ impl KvmHidController {
             driver: Arc::clone(&driver),
             pressed_keys: Arc::clone(&pressed_keys),
             pressed_buttons: Arc::clone(&pressed_buttons),
+            ui_bridge: Arc::clone(&ui_bridge),
         });
         let worker_conn_gen = Arc::clone(&conn_gen);
         let worker_hid_gen = Arc::clone(&hid_gen);
@@ -211,10 +223,18 @@ impl KvmHidController {
             driver,
             pressed_keys,
             pressed_buttons,
+            ui_bridge,
             conn_gen,
             hid_gen,
             job_tx,
             urgent_release_tx,
+        }
+    }
+
+    /// Attaches or replaces the USB serial bridge used for clipboard/type_text fast paths.
+    pub fn set_ui_bridge(&self, bridge: Option<Arc<UsbUiBridgeClient>>) {
+        if let Ok(mut slot) = self.ui_bridge.write() {
+            *slot = bridge;
         }
     }
 
@@ -306,12 +326,30 @@ impl KvmHidController {
     }
 
     pub async fn send_type_text(&self, text: &str) -> Result<(), KvmError> {
+        self.send_type_text_with_os(text, None).await
+    }
+
+    pub async fn send_type_text_with_os(
+        &self,
+        text: &str,
+        target_os: Option<&str>,
+    ) -> Result<(), KvmError> {
         if text.is_empty() || text.len() > KVM_LIMIT_HID_MAX_TYPE_TEXT_BYTES {
             return Err(KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid text"));
         }
+        let normalized_os = match target_os {
+            Some(raw) => Some(
+                normalize_target_os(raw)
+                    .ok_or_else(|| KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid targetOs"))?
+                    .to_string(),
+            ),
+            None => None,
+        };
         self.run_op(
             HidSerializedOp::TypeText {
                 text: text.to_string(),
+                target_os: normalized_os,
+                use_ui_bridge: true,
             },
             &HidCancelContext::default(),
         )
@@ -599,9 +637,20 @@ impl KvmHidController {
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty() && s.len() <= KVM_LIMIT_HID_MAX_TYPE_TEXT_BYTES)
                     .ok_or_else(|| KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid text"))?;
+                let has_element_index = args.contains_key("elementIndex")
+                    || args.contains_key("element_index")
+                    || args.contains_key("index");
+                let target_os = args
+                    .get("targetOs")
+                    .or_else(|| args.get("target_os"))
+                    .and_then(|v| v.as_str())
+                    .and_then(normalize_target_os)
+                    .map(str::to_string);
                 self.run_op(
                     HidSerializedOp::TypeText {
                         text: text.to_string(),
+                        target_os,
+                        use_ui_bridge: tool != "set_value" || !has_element_index,
                     },
                     &cancel_ctx,
                 )
@@ -728,6 +777,7 @@ struct HidWorkerInner {
     driver: Arc<dyn KvmDriver>,
     pressed_keys: Arc<Mutex<HashSet<String>>>,
     pressed_buttons: Arc<Mutex<HashSet<String>>>,
+    ui_bridge: Arc<std::sync::RwLock<Option<Arc<UsbUiBridgeClient>>>>,
 }
 
 impl HidWorkerInner {
@@ -873,7 +923,19 @@ impl HidWorkerInner {
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty() && s.len() <= KVM_LIMIT_HID_MAX_TYPE_TEXT_BYTES)
                     .ok_or_else(|| KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid text"))?;
-                self.type_text_inner(text, cancel_ctx).await?;
+                let target_os = match payload.get("targetOs") {
+                    Some(v) => {
+                        let raw = v.as_str().ok_or_else(|| {
+                            KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid targetOs")
+                        })?;
+                        Some(normalize_target_os(raw).ok_or_else(|| {
+                            KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid targetOs")
+                        })?)
+                    }
+                    None => None,
+                };
+                self.type_text_inner(text, target_os, true, cancel_ctx)
+                    .await?;
             }
             KVM_HID_EVENT_RELEASE_ALL => {
                 self.release_all_inner().await?;
@@ -932,7 +994,14 @@ impl HidWorkerInner {
             HidSerializedOp::KeyCombo { keys } => {
                 self.send_key_combo_inner(&keys, cancel_ctx).await
             }
-            HidSerializedOp::TypeText { text } => self.type_text_inner(&text, cancel_ctx).await,
+            HidSerializedOp::TypeText {
+                text,
+                target_os,
+                use_ui_bridge,
+            } => {
+                self.type_text_inner(&text, target_os.as_deref(), use_ui_bridge, cancel_ctx)
+                    .await
+            }
         }
     }
 
@@ -1145,44 +1214,125 @@ impl HidWorkerInner {
         }
     }
 
-    async fn type_text_inner(
+    async fn type_ascii_chars_inner(
         &self,
         text: &str,
+        cancel_ctx: &HidCancelContext,
+    ) -> Result<(), KvmError> {
+        for ch in text.chars() {
+            if cancel_ctx.is_cancelled() {
+                return Err(hid_cancelled_error());
+            }
+            if let Some((key_name, shift)) = char_to_hid_key(ch) {
+                if shift {
+                    self.send_key_combo_inner(
+                        &["ShiftLeft".to_string(), key_name.to_string()],
+                        cancel_ctx,
+                    )
+                    .await?;
+                } else {
+                    self.send_key_inner(key_name, KvmInputAction::Click, cancel_ctx)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn type_pure_hid_for_os_inner(
+        &self,
+        text: &str,
+        target_os: &str,
         cancel_ctx: &HidCancelContext,
     ) -> Result<(), KvmError> {
         if cancel_ctx.is_cancelled() {
             return Err(hid_cancelled_error());
         }
-        match self
-            .driver
-            .send_hid(KvmHidCommand::TypeText {
-                text: text.to_string(),
-            })
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(err) if err.message == KVM_HID_PRINT_UNSUPPORTED => {
-                for ch in text.chars() {
-                    if cancel_ctx.is_cancelled() {
-                        return Err(hid_cancelled_error());
-                    }
-                    if let Some((key_name, shift)) = char_to_hid_key(ch) {
-                        if shift {
-                            self.send_key_combo_inner(
-                                &["ShiftLeft".to_string(), key_name.to_string()],
-                                cancel_ctx,
-                            )
-                            .await?;
-                        } else {
-                            self.send_key_inner(key_name, KvmInputAction::Click, cancel_ctx)
-                                .await?;
-                        }
-                    }
+        if text.is_ascii() {
+            return match self
+                .driver
+                .send_hid(KvmHidCommand::TypeText {
+                    text: text.to_string(),
+                })
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(err) if err.message == KVM_HID_PRINT_UNSUPPORTED => {
+                    self.type_ascii_chars_inner(text, cancel_ctx).await
                 }
-                Ok(())
-            }
-            Err(err) => Err(err),
+                Err(err) => Err(err),
+            };
         }
+        let uncancel = HidCancelContext::default();
+        for segment in split_text_segments(text) {
+            if cancel_ctx.is_cancelled() {
+                return Err(hid_cancelled_error());
+            }
+            match segment {
+                TextSegment::AsciiRun(run) => {
+                    self.type_ascii_chars_inner(run, cancel_ctx).await?;
+                }
+                TextSegment::NonAscii(ch) => {
+                    let steps = encode_non_ascii_hid_steps(ch, target_os);
+                    run_hid_text_steps(
+                        &steps,
+                        || cancel_ctx.is_cancelled(),
+                        |key, action, ignore_cancel| {
+                            let eff = if ignore_cancel { &uncancel } else { cancel_ctx };
+                            async move { self.send_key_inner(key, action, eff).await }
+                        },
+                        |keys| {
+                            let combo: Vec<String> =
+                                keys.iter().map(|k| (*k).to_string()).collect();
+                            async move { self.send_key_combo_inner(&combo, cancel_ctx).await }
+                        },
+                    )
+                    .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn type_text_inner(
+        &self,
+        text: &str,
+        target_os_hint: Option<&str>,
+        use_ui_bridge: bool,
+        cancel_ctx: &HidCancelContext,
+    ) -> Result<(), KvmError> {
+        if cancel_ctx.is_cancelled() {
+            return Err(hid_cancelled_error());
+        }
+        let bridge = self.ui_bridge.read().ok().and_then(|g| g.clone());
+        let (conn_gen, expected_conn_gen) = match &cancel_ctx.conn_gen {
+            Some((arc, expected)) => (Some(Arc::clone(arc)), Some(*expected)),
+            None => (None, None),
+        };
+        let bridge_ctx = UiBridgeCancelContext {
+            cancel_flag: cancel_ctx.cancel_flag.clone(),
+            conn_gen,
+            expected_conn_gen,
+            deadline: std::time::Instant::now() + Duration::from_millis(4_500),
+        };
+        deliver_text_input_with_bridge(
+            bridge.as_ref(),
+            self.driver.ui_serial_dev(),
+            text,
+            target_os_hint,
+            use_ui_bridge,
+            bridge_ctx,
+            || cancel_ctx.is_cancelled(),
+            |keys| {
+                let combo: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
+                async move { self.send_key_combo_inner(&combo, cancel_ctx).await }
+            },
+            |effective_os| async move {
+                self.type_pure_hid_for_os_inner(text, effective_os, cancel_ctx)
+                    .await
+            },
+        )
+        .await
     }
 
     async fn release_all_inner(&self) -> Result<(), KvmError> {

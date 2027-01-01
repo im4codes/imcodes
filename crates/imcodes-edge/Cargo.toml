@@ -40,6 +40,7 @@ rand = "0.8"
 zune-jpeg = "0.4"
 bytes = "1"
 webrtc = "0.17"
+encoding_rs = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

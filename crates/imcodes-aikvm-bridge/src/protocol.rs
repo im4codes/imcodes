@@ -13,9 +13,11 @@ pub const DEFAULT_USB_PID: u16 = 0x0104;
 pub const OP_PING: &str = "ping";
 pub const OP_GET_UI_TREE: &str = "get_ui_tree";
 pub const OP_TYPE_TEXT: &str = "type_text";
+pub const OP_SET_CLIPBOARD: &str = "set_clipboard";
 
 pub const CAP_UI_TREE: &str = "ui_tree";
 pub const CAP_TYPE_TEXT: &str = "type_text";
+pub const CAP_SET_CLIPBOARD: &str = "set_clipboard";
 
 pub const MAX_TYPE_TEXT_BYTES: usize = 4_096;
 pub const VK_TAB: u16 = 0x09;
@@ -51,6 +53,7 @@ pub const ERR_UNSUPPORTED_OP: &str = "unsupported_op";
 pub const ERR_UIA_UNAVAILABLE: &str = "uia_unavailable";
 pub const ERR_UIA_FAILED: &str = "uia_failed";
 pub const ERR_INPUT_BLOCKED: &str = "input_blocked";
+pub const ERR_CLIPBOARD_BUSY: &str = "clipboard_busy";
 pub const ERR_PARTIAL_DELIVERY: &str = "direct_input_partial_delivery";
 pub const ERR_FRAME_TOO_LARGE: &str = "frame_too_large";
 pub const ERR_TIMEOUT: &str = "timeout";
@@ -83,6 +86,46 @@ pub enum TypeTextSendError {
     Blocked(String),
     /// Failed after at least one event was already posted (MUST NOT replay via HID).
     PartialDelivery(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetClipboardError {
+    /// Backend does not support `OP_SET_CLIPBOARD` (safe to fall back).
+    Unsupported(String),
+    /// Clipboard is temporarily held by another process (safe to fall back before any paste).
+    Busy(String),
+    /// Clipboard write failed after opening/emptying (fail closed, do not replay).
+    Failed(String),
+}
+
+/// Encodes UTF-8 text as Windows `CF_UNICODETEXT` UTF-16LE with CRLF line endings and a trailing NUL.
+/// Preserves UTF-16 surrogate pairs (e.g., emoji) intact.
+pub fn encode_clipboard_utf16_nul(text: &str) -> Vec<u16> {
+    let mut out = Vec::with_capacity(text.len() + 1);
+    let mut chars = text.chars().peekable();
+    let mut utf16_buf = [0u16; 2];
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(b'\r' as u16);
+                out.push(b'\n' as u16);
+            }
+            '\n' => {
+                out.push(b'\r' as u16);
+                out.push(b'\n' as u16);
+            }
+            other => {
+                for unit in other.encode_utf16(&mut utf16_buf) {
+                    out.push(*unit);
+                }
+            }
+        }
+    }
+    out.push(0);
+    out
 }
 
 /// Encodes UTF-8 text into Windows `SendInput` units:
@@ -382,6 +425,19 @@ impl BridgeRequest {
             text: Some(text.into()),
         }
     }
+
+    pub fn set_clipboard(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            id: truncate_chars(&id.into(), MAX_REQUEST_ID_CHARS),
+            op: OP_SET_CLIPBOARD.to_string(),
+            max_depth: None,
+            max_nodes: None,
+            max_bytes: None,
+            scope: None,
+            text: Some(text.into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,6 +517,29 @@ impl BridgeResponse {
             id,
             ok: true,
             op: OP_TYPE_TEXT.to_string(),
+            version: Some(BRIDGE_VERSION.to_string()),
+            os: None,
+            ui_access: Some(ui_access),
+            elevated: None,
+            capabilities: Vec::new(),
+            app: None,
+            window_title: None,
+            pid: None,
+            node_count: None,
+            truncated: false,
+            partial: false,
+            tree: None,
+            error: None,
+            message: None,
+        }
+    }
+
+    pub fn ok_set_clipboard(id: String, ui_access: bool) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            id,
+            ok: true,
+            op: OP_SET_CLIPBOARD.to_string(),
             version: Some(BRIDGE_VERSION.to_string()),
             os: None,
             ui_access: Some(ui_access),
@@ -1016,5 +1095,40 @@ mod tests {
         assert!(matches!(odd_err, TypeTextSendError::PartialDelivery(_)));
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[1], vec![(emoji[0], true)]);
+    }
+
+    #[test]
+    fn set_clipboard_roundtrip_and_utf16_crlf_surrogate_encoding() {
+        let req = BridgeRequest::set_clipboard("clip-1", "你好🎉\nline2\rline3\r\nline4");
+        let wire = encode_frame(&req).unwrap();
+        let decoded: BridgeRequest = decode_frame(wire.strip_suffix(b"\n").unwrap()).unwrap();
+        assert_eq!(decoded, req);
+        assert_eq!(decoded.op, OP_SET_CLIPBOARD);
+
+        let resp = BridgeResponse::ok_set_clipboard("clip-1".into(), true);
+        assert!(resp.ok);
+        assert_eq!(resp.op, OP_SET_CLIPBOARD);
+        assert_eq!(resp.ui_access, Some(true));
+
+        let utf16 = encode_clipboard_utf16_nul("A中🎉\nB\rC\r\nD");
+        assert_eq!(
+            utf16,
+            vec![
+                b'A' as u16,
+                0x4E2D, // 中
+                0xD83C, // 🎉 high surrogate
+                0xDF89, // 🎉 low surrogate
+                b'\r' as u16,
+                b'\n' as u16,
+                b'B' as u16,
+                b'\r' as u16,
+                b'\n' as u16,
+                b'C' as u16,
+                b'\r' as u16,
+                b'\n' as u16,
+                b'D' as u16,
+                0,
+            ]
+        );
     }
 }

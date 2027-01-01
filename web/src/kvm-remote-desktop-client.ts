@@ -573,7 +573,7 @@ export class KvmRemoteDesktopClient {
     return ok;
   }
 
-  sendTypeText(text: string): boolean {
+  sendTypeText(text: string, targetOs?: KvmTargetOs | null): boolean {
     if (!text) return false;
     const chunks = splitUtf8Chunks(text, KVM_LIMITS.HID_MAX_TYPE_TEXT_BYTES);
     let ok = true;
@@ -582,6 +582,7 @@ export class KvmRemoteDesktopClient {
         type: KVM_MSG.HID,
         event: KVM_HID_EVENT.TYPE_TEXT,
         text: chunk,
+        ...(targetOs ? { targetOs } : {}),
       })) {
         ok = false;
       }

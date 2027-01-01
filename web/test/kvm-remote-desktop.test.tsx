@@ -262,6 +262,23 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
     const startPayload = sock!.sent.map((raw) => JSON.parse(raw)).find((m) => m.type === KVM_MSG.START);
     expect(startPayload?.codec).toBe(KVM_VIDEO_CODEC.MJPEG);
     expect(client.current().codecFallbackReason).toBe('webcodecs_unsupported');
+
+    expect(client.sendTypeText('你好', KVM_TARGET_OS.LINUX)).toBe(true);
+    expect(client.sendTypeText('hello')).toBe(true);
+    const textMsgs = sock!.sent
+      .map((raw) => JSON.parse(raw))
+      .filter((m) => m.type === KVM_MSG.HID && m.event === KVM_HID_EVENT.TYPE_TEXT);
+    expect(textMsgs).toContainEqual({
+      type: KVM_MSG.HID,
+      event: KVM_HID_EVENT.TYPE_TEXT,
+      text: '你好',
+      targetOs: KVM_TARGET_OS.LINUX,
+    });
+    expect(textMsgs).toContainEqual({
+      type: KVM_MSG.HID,
+      event: KVM_HID_EVENT.TYPE_TEXT,
+      text: 'hello',
+    });
     client.dispose();
   });
 
@@ -3293,13 +3310,17 @@ describe('AIKVM target OS detection and system-aligned keyboard mapping', () => 
       expect(sendKey).not.toHaveBeenCalledWith('KeyV', KVM_INPUT_STATE.PRESSED);
       expect(sendKey).not.toHaveBeenCalledWith('KeyV', KVM_INPUT_STATE.RELEASED);
       expect(sendKey).toHaveBeenCalledWith('ControlLeft', KVM_INPUT_STATE.RELEASED);
-      expect(sendTypeText).toHaveBeenCalledWith('hello kvm');
+      expect(sendTypeText).toHaveBeenCalledWith('hello kvm', KVM_TARGET_OS.WINDOWS);
 
       // Manual override to macOS keeps MetaLeft as MetaLeft and skips Windows ArrowLeft translation.
       const selectorButtons = getByTestId('kvm-target-os-selector').querySelectorAll('button');
       fireEvent.click(selectorButtons[2]!); // macOS button
       expect(stage.getAttribute('data-target-platform')).toBe(KVM_TARGET_OS.MACOS);
       expect(localStorage.getItem('imcodes:kvm-target-os:srv-kvm-keys')).toBe(KVM_TARGET_OS.MACOS);
+
+      sendTypeText.mockClear();
+      fireEvent.paste(stage, { clipboardData: { getData: () => '你好 macOS' } });
+      expect(sendTypeText).toHaveBeenCalledWith('你好 macOS', KVM_TARGET_OS.MACOS);
 
       sendKey.mockClear();
       tapChords.mockClear();

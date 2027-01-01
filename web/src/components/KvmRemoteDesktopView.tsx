@@ -253,9 +253,10 @@ export function KvmRemoteDesktopView({
     }
   }, [machine.serverId]);
 
-  const effectiveTargetPlatform: Exclude<RemoteDesktopTargetPlatform, null> = targetOsPref !== 'auto'
+  const resolvedTargetOs: KvmTargetOs | undefined = targetOsPref !== 'auto'
     ? targetOsPref
-    : (snapshot.targetOs ?? KVM_TARGET_OS.WINDOWS);
+    : (snapshot.targetOs ?? undefined);
+  const effectiveTargetPlatform: Exclude<RemoteDesktopTargetPlatform, null> = resolvedTargetOs ?? KVM_TARGET_OS.WINDOWS;
 
   const fullscreen = useFullscreen(panelRef);
   const liveCaps = useMemo(
@@ -596,10 +597,10 @@ export function KvmRemoteDesktopView({
     } catch {
       text = '';
     }
-    if (text && clientRef.current?.sendTypeText(text)) {
+    if (text && clientRef.current?.sendTypeText(text, resolvedTargetOs)) {
       setToastText(t('remote_desktop.clipboard_pasted'));
     }
-  }, [inputEnabled, t]);
+  }, [inputEnabled, resolvedTargetOs, t]);
 
   const sendComputerKeyboardKey = useCallback((keySpec: RemoteDesktopChordKey, modifiers: { control: boolean; alt: boolean }) => {
     if (!inputEnabled || !clientRef.current) return;
@@ -1332,11 +1333,11 @@ export function KvmRemoteDesktopView({
                   open={quickInputOpen}
                   onClose={() => setQuickInputOpen(false)}
                   onSelect={(txt) => {
-                    if (txt) clientRef.current?.sendTypeText(txt);
+                    if (txt) clientRef.current?.sendTypeText(txt, resolvedTargetOs);
                     setQuickInputOpen(false);
                   }}
                   onSend={(txt) => {
-                    if (txt) clientRef.current?.sendTypeText(txt);
+                    if (txt) clientRef.current?.sendTypeText(txt, resolvedTargetOs);
                     setQuickInputOpen(false);
                   }}
                   agentType="claude-code"
@@ -1486,7 +1487,7 @@ export function KvmRemoteDesktopView({
           const text = (e as ClipboardEvent).clipboardData?.getData('text/plain') ?? '';
           if (text) {
             e.preventDefault();
-            clientRef.current?.sendTypeText(text);
+            clientRef.current?.sendTypeText(text, resolvedTargetOs);
             setToastText(t('remote_desktop.clipboard_pasted'));
           }
         }}
@@ -1679,7 +1680,7 @@ export function KvmRemoteDesktopView({
           onCapitalsChange={setComputerKeyboardCapitals}
           tab={mobileKeyboardTab}
           onTabChange={setMobileKeyboardTab}
-          onImeText={(text) => { clientRef.current?.sendTypeText(text); }}
+          onImeText={(text) => { clientRef.current?.sendTypeText(text, resolvedTargetOs); }}
           onImeEditingKey={(editingKey) => sendComputerKeyboardKey(editingKey, modifierFlagsForKeys(heldModifiers))}
           onKeyPress={(spec, held) => sendComputerKeyboardKey(spec, modifierFlagsForKeys(held))}
           onModifierKey={(code, _keyName, down) => {

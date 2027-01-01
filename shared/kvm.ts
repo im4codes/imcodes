@@ -526,6 +526,7 @@ export type KvmHidPayload =
   | {
     event: typeof KVM_HID_EVENT.TYPE_TEXT;
     text: string;
+    targetOs?: KvmTargetOs;
   }
   | {
     event: typeof KVM_HID_EVENT.RELEASE_ALL;
@@ -849,6 +850,12 @@ export function validateKvmHidPayload(raw: unknown): KvmValidationResult<KvmHidP
         || utf8Bytes(raw.text) > KVM_LIMITS.HID_MAX_TYPE_TEXT_BYTES
       ) {
         return { ok: false, error: 'invalid_text' };
+      }
+      if (raw.targetOs !== undefined) {
+        if (!isKvmTargetOs(raw.targetOs)) {
+          return { ok: false, error: 'invalid_targetOs' };
+        }
+        return { ok: true, value: { event, text: raw.text, targetOs: raw.targetOs } };
       }
       return { ok: true, value: { event, text: raw.text } };
     }

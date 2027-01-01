@@ -10,9 +10,10 @@
 #![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 
 use imcodes_aikvm_bridge::protocol::{
-    encode_type_text_events, send_type_text_events, truncate_chars, uia_control_type_role,
-    LineFrameDecoder, TreeLimits, TypeTextEvent, TypeTextSendError, UiBounds, UiNode,
-    CAP_TYPE_TEXT, CAP_UI_TREE, MAX_FRAME_BYTES, MAX_NODE_STRING_CHARS,
+    encode_clipboard_utf16_nul, encode_type_text_events, send_type_text_events, truncate_chars,
+    uia_control_type_role, LineFrameDecoder, SetClipboardError, TreeLimits, TypeTextEvent,
+    TypeTextSendError, UiBounds, UiNode, CAP_SET_CLIPBOARD, CAP_TYPE_TEXT, CAP_UI_TREE,
+    MAX_FRAME_BYTES, MAX_NODE_STRING_CHARS,
 };
 use imcodes_aikvm_bridge::reconnect::{
     extract_com_port_from_friendly_name, hardware_id_matches_vid_pid, process_raw_frame,
@@ -76,6 +77,11 @@ const INPUT_KEYBOARD: DWORD = 1;
 const KEYEVENTF_KEYUP: DWORD = 0x0002;
 const KEYEVENTF_UNICODE: DWORD = 0x0004;
 const MAX_SEND_INPUT_BATCH: usize = 64;
+
+const CF_UNICODETEXT: DWORD = 13;
+const GMEM_MOVEABLE: DWORD = 0x0002;
+const CLIPBOARD_OPEN_MAX_ATTEMPTS: usize = 5;
+const CLIPBOARD_OPEN_RETRY_DELAY: Duration = Duration::from_millis(15);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -254,6 +260,10 @@ extern "system" {
         exe_name: *mut u16,
         size: *mut DWORD,
     ) -> BOOL;
+    fn GlobalAlloc(flags: DWORD, bytes: usize) -> HANDLE;
+    fn GlobalLock(mem: HANDLE) -> *mut c_void;
+    fn GlobalUnlock(mem: HANDLE) -> BOOL;
+    fn GlobalFree(mem: HANDLE) -> HANDLE;
 }
 
 #[link(name = "advapi32")]
@@ -274,6 +284,10 @@ extern "system" {
     fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut DWORD) -> DWORD;
     fn GetWindowTextW(hwnd: HWND, buf: *mut u16, max_count: i32) -> i32;
     fn SendInput(c_inputs: u32, p_inputs: *const INPUT, cb_size: i32) -> u32;
+    fn OpenClipboard(hwnd_new_owner: HWND) -> BOOL;
+    fn EmptyClipboard() -> BOOL;
+    fn SetClipboardData(format: DWORD, mem: HANDLE) -> HANDLE;
+    fn CloseClipboard() -> BOOL;
 }
 
 #[link(name = "ole32")]
@@ -599,6 +613,7 @@ fn write_all_serial(handle: HANDLE, bytes: &[u8]) -> Result<(), DWORD> {
     Ok(())
 }
 
+
 pub struct WindowsUiaProvider {
     com_initialized: bool,
 }
@@ -797,17 +812,185 @@ fn send_type_text_via_win32(text: &str) -> Result<(), TypeTextSendError> {
     })
 }
 
+struct ClipboardGuard;
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+fn set_clipboard_text_via_win32(text: &str) -> Result<(), SetClipboardError> {
+    let utf16 = encode_clipboard_utf16_nul(text);
+    let byte_len = utf16
+        .len()
+        .checked_mul(std::mem::size_of::<u16>())
+        .ok_or_else(|| SetClipboardError::Failed("clipboard payload size overflow".to_string()))?;
+
+    let mut opened = false;
+    let mut last_err: DWORD = 0;
+    for attempt in 0..CLIPBOARD_OPEN_MAX_ATTEMPTS {
+        if unsafe { OpenClipboard(ptr::null_mut()) } != FALSE {
+            opened = true;
+            break;
+        }
+        last_err = unsafe { GetLastError() };
+        if attempt + 1 < CLIPBOARD_OPEN_MAX_ATTEMPTS {
+            std::thread::sleep(CLIPBOARD_OPEN_RETRY_DELAY);
+        }
+    }
+    if !opened {
+        return Err(SetClipboardError::Busy(format!(
+            "OpenClipboard failed after {CLIPBOARD_OPEN_MAX_ATTEMPTS} attempts (win32 error {last_err})"
+        )));
+    }
+    // Always close the clipboard on every exit path after OpenClipboard succeeds.
+    let _guard = ClipboardGuard;
+
+    if unsafe { EmptyClipboard() } == FALSE {
+        let err = unsafe { GetLastError() };
+        return Err(SetClipboardError::Failed(format!(
+            "EmptyClipboard failed (win32 error {err})"
+        )));
+    }
+
+    let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) };
+    if hmem.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(SetClipboardError::Failed(format!(
+            "GlobalAlloc failed (win32 error {err})"
+        )));
+    }
+
+    let locked = unsafe { GlobalLock(hmem) };
+    if locked.is_null() {
+        let err = unsafe { GetLastError() };
+        unsafe {
+            let _ = GlobalFree(hmem);
+        }
+        return Err(SetClipboardError::Failed(format!(
+            "GlobalLock failed (win32 error {err})"
+        )));
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(utf16.as_ptr() as *const u8, locked as *mut u8, byte_len);
+        let _ = GlobalUnlock(hmem);
+    }
+
+    let set_res = unsafe { SetClipboardData(CF_UNICODETEXT, hmem) };
+    if set_res.is_null() {
+        let err = unsafe { GetLastError() };
+        // Only free HGLOBAL when SetClipboardData fails; on success Windows owns it.
+        unsafe {
+            let _ = GlobalFree(hmem);
+        }
+        return Err(SetClipboardError::Failed(format!(
+            "SetClipboardData failed (win32 error {err})"
+        )));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetClipboardData(format: DWORD) -> HANDLE;
+        fn IsClipboardFormatAvailable(format: DWORD) -> BOOL;
+    }
+
+    fn read_clipboard_utf16_text() -> Result<Option<String>, String> {
+        let mut opened = false;
+        let mut last_err: DWORD = 0;
+        for attempt in 0..CLIPBOARD_OPEN_MAX_ATTEMPTS {
+            if unsafe { OpenClipboard(ptr::null_mut()) } != FALSE {
+                opened = true;
+                break;
+            }
+            last_err = unsafe { GetLastError() };
+            if attempt + 1 < CLIPBOARD_OPEN_MAX_ATTEMPTS {
+                std::thread::sleep(CLIPBOARD_OPEN_RETRY_DELAY);
+            }
+        }
+        if !opened {
+            return Err(format!("OpenClipboard failed: win32 error {last_err}"));
+        }
+        let _guard = ClipboardGuard;
+        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == FALSE {
+            return Ok(None);
+        }
+        let hmem = unsafe { GetClipboardData(CF_UNICODETEXT) };
+        if hmem.is_null() {
+            return Err(format!(
+                "GetClipboardData(CF_UNICODETEXT) failed: win32 error {}",
+                unsafe { GetLastError() }
+            ));
+        }
+        let locked = unsafe { GlobalLock(hmem) } as *const u16;
+        if locked.is_null() {
+            return Err(format!("GlobalLock failed: win32 error {}", unsafe {
+                GetLastError()
+            }));
+        }
+        let mut len = 0usize;
+        unsafe {
+            while *locked.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(locked, len);
+            let s = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(hmem);
+            Ok(Some(s))
+        }
+    }
+
+    struct ClipboardRestoreGuard(Option<String>);
+    impl Drop for ClipboardRestoreGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                let _ = set_clipboard_text_via_win32(&prev);
+            } else if unsafe { OpenClipboard(ptr::null_mut()) } != FALSE {
+                let _guard = ClipboardGuard;
+                unsafe {
+                    let _ = EmptyClipboard();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn win32_set_clipboard_roundtrips_chinese_crlf_and_emoji_and_restores() {
+        let original = read_clipboard_utf16_text().expect("read original clipboard");
+        let _restore = ClipboardRestoreGuard(original);
+
+        let sample = "Hi中文测试！123\n第二行🎉";
+        set_clipboard_text_via_win32(sample).expect("set clipboard via win32");
+        let readback = read_clipboard_utf16_text()
+            .expect("readback clipboard")
+            .expect("expected CF_UNICODETEXT");
+        assert_eq!(readback, "Hi中文测试！123\r\n第二行🎉");
+    }
+}
+
 impl UiTreeProvider for WindowsUiaProvider {
     fn runtime_info(&self) -> BridgeRuntimeInfo {
         runtime_info()
     }
 
     fn capabilities(&self) -> &'static [&'static str] {
-        &[CAP_UI_TREE, CAP_TYPE_TEXT]
+        &[CAP_UI_TREE, CAP_TYPE_TEXT, CAP_SET_CLIPBOARD]
     }
 
     fn type_text(&self, text: &str) -> Result<(), TypeTextSendError> {
         send_type_text_via_win32(text)
+    }
+
+    fn set_clipboard(&self, text: &str) -> Result<(), SetClipboardError> {
+        set_clipboard_text_via_win32(text)
     }
 
     fn capture_ui_tree(
@@ -1034,3 +1217,4 @@ pub fn run_serial_loop(explicit_port: Option<&str>, vid: u16, pid: u16) -> Resul
     }
     Ok(())
 }
+

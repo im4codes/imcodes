@@ -1785,7 +1785,11 @@ async fn handle_data_channel_message(
                 }
                 "text" => {
                     if let Some(t) = obj.get("text").and_then(|v| v.as_str()) {
-                        let _ = kvm.hid_controller().send_type_text(t).await;
+                        let target_os = obj.get("targetOs").and_then(|v| v.as_str());
+                        let _ = kvm
+                            .hid_controller()
+                            .send_type_text_with_os(t, target_os)
+                            .await;
                         if let Some(s) = seq {
                             send_input_ack(sess, s).await;
                         }

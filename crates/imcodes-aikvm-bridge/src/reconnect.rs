@@ -1,8 +1,9 @@
 use crate::protocol::{
     clamp_tree_limits, decode_frame, encode_frame, normalize_scope, validate_type_text,
-    BridgeRequest, BridgeResponse, TreeLimits, TypeTextSendError, UiNode, CAP_UI_TREE,
-    ERR_INPUT_BLOCKED, ERR_INVALID_REQUEST, ERR_PARTIAL_DELIVERY, ERR_UIA_FAILED,
-    ERR_UNSUPPORTED_OP, OP_GET_UI_TREE, OP_PING, OP_TYPE_TEXT, PROTOCOL_VERSION,
+    BridgeRequest, BridgeResponse, SetClipboardError, TreeLimits, TypeTextSendError, UiNode,
+    CAP_UI_TREE, ERR_CLIPBOARD_BUSY, ERR_INPUT_BLOCKED, ERR_INVALID_REQUEST, ERR_PARTIAL_DELIVERY,
+    ERR_UIA_FAILED, ERR_UNSUPPORTED_OP, OP_GET_UI_TREE, OP_PING, OP_SET_CLIPBOARD, OP_TYPE_TEXT,
+    PROTOCOL_VERSION,
 };
 use std::time::Duration;
 
@@ -36,6 +37,11 @@ pub trait UiTreeProvider {
     fn type_text(&self, _text: &str) -> Result<(), TypeTextSendError> {
         Err(TypeTextSendError::Unsupported(
             "type_text is not supported on this backend".to_string(),
+        ))
+    }
+    fn set_clipboard(&self, _text: &str) -> Result<(), SetClipboardError> {
+        Err(SetClipboardError::Unsupported(
+            "set_clipboard is not supported on this backend".to_string(),
         ))
     }
 }
@@ -97,6 +103,34 @@ pub fn handle_bridge_request(req: &BridgeRequest, provider: &dyn UiTreeProvider)
                     BridgeResponse::err(req.id.clone(), req.op.clone(), ERR_INPUT_BLOCKED, msg)
                 }
                 Err(TypeTextSendError::PartialDelivery(msg)) => BridgeResponse::err_partial(
+                    req.id.clone(),
+                    req.op.clone(),
+                    ERR_PARTIAL_DELIVERY,
+                    msg,
+                ),
+            }
+        }
+        OP_SET_CLIPBOARD => {
+            let text = match req.text.as_deref().ok_or("Missing text field").and_then(validate_type_text) {
+                Ok(t) => t,
+                Err(msg) => {
+                    return BridgeResponse::err(
+                        req.id.clone(),
+                        req.op.clone(),
+                        ERR_INVALID_REQUEST,
+                        msg,
+                    );
+                }
+            };
+            match provider.set_clipboard(text) {
+                Ok(()) => BridgeResponse::ok_set_clipboard(req.id.clone(), info.ui_access),
+                Err(SetClipboardError::Unsupported(msg)) => {
+                    BridgeResponse::err(req.id.clone(), req.op.clone(), ERR_UNSUPPORTED_OP, msg)
+                }
+                Err(SetClipboardError::Busy(msg)) => {
+                    BridgeResponse::err(req.id.clone(), req.op.clone(), ERR_CLIPBOARD_BUSY, msg)
+                }
+                Err(SetClipboardError::Failed(msg)) => BridgeResponse::err_partial(
                     req.id.clone(),
                     req.op.clone(),
                     ERR_PARTIAL_DELIVERY,
@@ -343,6 +377,63 @@ mod tests {
         assert!(!partial.ok);
         assert_eq!(partial.error.as_deref(), Some(ERR_PARTIAL_DELIVERY));
         assert!(partial.partial);
+    }
+
+    #[test]
+    fn dispatcher_handles_set_clipboard_ok_unsupported_busy_failed_and_invalid() {
+        use crate::protocol::{CAP_SET_CLIPBOARD, CAP_TYPE_TEXT};
+
+        let default_provider = FakeProvider { fail: false };
+        let default_res = handle_bridge_request(
+            &BridgeRequest::set_clipboard("c0", "中文"),
+            &default_provider,
+        );
+        assert!(!default_res.ok);
+        assert_eq!(default_res.error.as_deref(), Some(ERR_UNSUPPORTED_OP));
+
+        struct ClipProvider(Result<(), SetClipboardError>);
+        impl UiTreeProvider for ClipProvider {
+            fn runtime_info(&self) -> BridgeRuntimeInfo {
+                BridgeRuntimeInfo { os: "windows", ui_access: true, elevated: false }
+            }
+            fn capabilities(&self) -> &'static [&'static str] {
+                &[CAP_UI_TREE, CAP_TYPE_TEXT, CAP_SET_CLIPBOARD]
+            }
+            fn capture_ui_tree(&self, _: TreeLimits, _: &str, _: Duration) -> Result<UiTreeSnapshot, String> {
+                Err("unused".into())
+            }
+            fn set_clipboard(&self, _text: &str) -> Result<(), SetClipboardError> {
+                self.0.clone()
+            }
+        }
+
+        let ok_p = ClipProvider(Ok(()));
+        let ping = handle_bridge_request(&BridgeRequest::ping("p"), &ok_p);
+        assert!(ping.has_capability(CAP_SET_CLIPBOARD));
+
+        let ok = handle_bridge_request(&BridgeRequest::set_clipboard("c1", "中文🎉"), &ok_p);
+        assert!(ok.ok);
+        assert_eq!(ok.op, OP_SET_CLIPBOARD);
+
+        let empty = handle_bridge_request(&BridgeRequest::set_clipboard("c2", ""), &ok_p);
+        assert!(!empty.ok);
+        assert_eq!(empty.error.as_deref(), Some(ERR_INVALID_REQUEST));
+
+        let busy = handle_bridge_request(
+            &BridgeRequest::set_clipboard("c3", "中文"),
+            &ClipProvider(Err(SetClipboardError::Busy("locked".into()))),
+        );
+        assert!(!busy.ok);
+        assert_eq!(busy.error.as_deref(), Some(ERR_CLIPBOARD_BUSY));
+        assert!(!busy.partial);
+
+        let failed = handle_bridge_request(
+            &BridgeRequest::set_clipboard("c4", "中文"),
+            &ClipProvider(Err(SetClipboardError::Failed("empty failed".into()))),
+        );
+        assert!(!failed.ok);
+        assert_eq!(failed.error.as_deref(), Some(ERR_PARTIAL_DELIVERY));
+        assert!(failed.partial);
     }
 
     #[test]
