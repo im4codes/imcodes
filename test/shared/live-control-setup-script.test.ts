@@ -59,7 +59,7 @@ describe('shared/live-control-setup-script', () => {
     const linuxDeploy = buildMiniCpmDeployScript({ os: 'linux', mirror: 'huggingface', quant: 'Q8_0', port: 8080 });
     expect(linuxDeploy).toContain('-DGGML_CUDA=ON');
     expect(linuxDeploy).toContain('huggingface_hub');
-    expect(linuxDeploy).toContain('nohup bash "$LC_SCRIPT"');
+    expect(linuxDeploy).toContain('lc_spawn_detached "$LC_LOG" bash "$LC_SCRIPT"');
     expect(linuxDeploy).toContain('setup-state.json');
     expect(linuxDeploy).toContain('token2wav-gguf/prompt_cache.gguf');
     expect(linuxDeploy).not.toContain('python3 -m pip install');
@@ -136,11 +136,15 @@ describe('shared/live-control-setup-script', () => {
     expect(macStop).not.toContain('pkill');
 
     // POSIX PID/command inspections must pass -ww so narrow terminals (e.g. COLUMNS=40) never truncate long paths.
-    for (const posixScript of [linuxDeploy, macDeploy, macStop]) {
+    // POSIX detached spawns must use lc_spawn_detached (never nohup, which exits 127 under macOS LaunchDaemons).
+    const macDetachedStart = buildMiniCpmControlScript({ os: 'darwin', action: 'start', port: 8066, detached: true });
+    for (const posixScript of [linuxDeploy, macDeploy, macStop, macDetachedStart]) {
       expect(posixScript).toContain('ps -ww -p "$pid" -o args=');
       expect(posixScript).toContain('["ps", "-ww", "-p", str(pid), "-o", "args="]');
       expect(posixScript).not.toContain('ps -p "$pid" -o args=');
       expect(posixScript).not.toContain('["ps", "-p", str(pid), "-o", "args="]');
+      expect(posixScript).toContain('lc_spawn_detached()');
+      expect(posixScript).not.toMatch(/\bnohup\b/);
     }
 
     const cmd = buildMiniCpmOneLineCommand({ os: 'darwin', mirror: 'modelscope', quant: 'Q4_K_M', port: 8066 });

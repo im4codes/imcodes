@@ -628,4 +628,132 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
       await new Promise<void>((resolve) => holder.once('exit', () => resolve()));
     }
   }, 20_000);
+
+  it('spawns, restarts, and stops cleanly even when nohup fails with exit 127 (macOS LaunchDaemon simulation), handles spaces/env, and cleans up locks on spawn failure', async () => {
+    const baseDir = mkTemp();
+    const dir = join(baseDir, 'minicpm-o-nohup-test');
+    mkdirSync(dir, { recursive: true });
+    const spacedDir = join(baseDir, 'MiniCPM o dir');
+    mkdirSync(spacedDir, { recursive: true });
+    const shimDir = join(baseDir, 'broken-nohup-bin');
+    mkdirSync(shimDir, { recursive: true });
+    const fakeNohup = join(shimDir, 'nohup');
+    writeFileSync(fakeNohup, '#!/usr/bin/env bash\necho "nohup: can\'t detach from console: No such process" >&2\nexit 127\n');
+    chmodSync(fakeNohup, 0o755);
+    const brokenEnv = { PATH: `${shimDir}:${process.env.PATH ?? '/usr/bin:/bin'}` };
+
+    const port = await getUnusedPort();
+    writeManagedFixture(dir, 'Q4_K_M', port, JSON.stringify({ status: 'healthy', workers: 1, available_workers: 1 }));
+
+    // 1. Foreground start succeeds despite broken nohup shim.
+    const startRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, waitSeconds: 20 }), brokenEnv);
+    expect(startRes.code, startRes.stderr).toBe(0);
+    expect(parseMiniCpmControlOutput(startRes.stdout)).toMatchObject({ ok: true, action: 'start' });
+
+    // Confirm spawned processes live in a detached session and inherited exported env vars via lc_spawn_detached.
+    const helpers = buildPosixHelpers({
+      os: 'linux',
+      port,
+      installDir: dir,
+      mirror: 'modelscope',
+      quant: 'Q4_K_M',
+      dirExpr: `'${dir}'`,
+      probeMarker: 'P',
+      deployMarker: 'D',
+      controlMarker: 'C',
+      managedBy: LIVE_CONTROL_SETUP_MANAGED_BY,
+      managedMarker: LIVE_CONTROL_SETUP_MANAGED_MARKER,
+      configFile: LIVE_CONTROL_SETUP_CONFIG_FILE,
+      internalGatewayPort: 18067,
+      workerPort: LIVE_CONTROL_SETUP_WORKER_PORT,
+      backendPort: LIVE_CONTROL_SETUP_BACKEND_PORT,
+      quantFiles: { Q4_K_M: 'a.gguf', Q8_0: 'b.gguf' },
+      requiredAssets: [],
+      requiredFiles: [],
+      repoId: 'r',
+      llamaRepoUrl: 'u1',
+      demoRepoUrl: 'u2',
+    }).join('\n');
+    const envCheck = await runBash(
+      [
+        'set -eu',
+        `LC_DIR='${dir}'`,
+        `LC_PORT=${port}`,
+        'LC_QUANT=Q4_K_M',
+        'LC_MIRROR=modelscope',
+        'export OMNI_HOST=127.0.0.1 LLAMA_MOE_CACHE=1',
+        helpers,
+        `PID=$(lc_spawn_detached '${spacedDir}/env probe.log' python3 -c "import os,sys,time; print(os.getsid(0), os.environ.get('OMNI_HOST'), os.environ.get('LLAMA_MOE_CACHE'), sys.argv[1], flush=True); time.sleep(0.3)" 'arg with space & $sym')`,
+        'echo "PARENT_SID=$(python3 -c \'import os; print(os.getsid(0))\') CHILD_PID=$PID"',
+      ].join('\n'),
+      brokenEnv,
+    );
+    expect(envCheck.code, envCheck.stderr).toBe(0);
+    await new Promise((r) => setTimeout(r, 450));
+    const envOut = readFileSync(join(spacedDir, 'env probe.log'), 'utf8').trim();
+    const parts = envOut.split(' ');
+    const [childSid, omniHost, moeCache] = parts;
+    const argRest = parts.slice(3).join(' ');
+    const parentSidMatch = /PARENT_SID=(\d+)/.exec(envCheck.stdout);
+    const childPidMatch = /CHILD_PID=(\d+)/.exec(envCheck.stdout);
+    expect(childSid).toBe(childPidMatch?.[1]);
+    expect(childSid).not.toBe(parentSidMatch?.[1]);
+    expect(omniHost).toBe('127.0.0.1');
+    expect(moeCache).toBe('1');
+    expect(argRest).toBe('arg with space & $sym');
+
+    // 2. Spawn failure returns non-zero without leaving an empty PID file or leaking .lock.
+    const badSpawn = await runBash(
+      [
+        'set -eu',
+        `LC_DIR='${dir}'`,
+        `LC_PORT=${port}`,
+        'LC_QUANT=Q4_K_M',
+        'LC_MIRROR=modelscope',
+        helpers,
+        'if lc_spawn_detached "$LC_DIR/bad.log" "/nonexistent/imcodes-missing-bin-xyz"; then echo UNEXPECTED_OK; else echo FAIL_CLOSED; fi',
+      ].join('\n'),
+      brokenEnv,
+    );
+    expect(badSpawn.code).toBe(0);
+    expect(badSpawn.stdout.trim()).toBe('FAIL_CLOSED');
+    expect(existsSync(join(dir, '.lock'))).toBe(false);
+
+    // 3. Restart & stop succeed cleanly under broken nohup shim.
+    const restartRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'restart', installDir: dir, port, waitSeconds: 20 }), brokenEnv);
+    expect(restartRes.code, restartRes.stderr).toBe(0);
+    expect(parseMiniCpmControlOutput(restartRes.stdout)).toMatchObject({ ok: true, action: 'restart' });
+
+    const stopRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, port }), brokenEnv);
+    expect(stopRes.code, stopRes.stderr).toBe(0);
+    expect(parseMiniCpmControlOutput(stopRes.stdout)).toMatchObject({ ok: true, action: 'stop' });
+
+    // 4. Detached start succeeds cleanly, hands off lock, and reaches ready under broken nohup shim.
+    const detachedRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, detached: true, waitSeconds: 20 }), brokenEnv);
+    expect(detachedRes.code, detachedRes.stderr).toBe(0);
+    const detachedParsed = parseMiniCpmControlOutput(detachedRes.stdout);
+    expect(detachedParsed).toMatchObject({ ok: true, action: 'start', started: true });
+    expect(detachedParsed?.pid).toBeGreaterThan(0);
+
+    let ready = false;
+    for (let i = 0; i < 40; i += 1) {
+      await new Promise((r) => setTimeout(r, 250));
+      const statePath = join(dir, 'setup-state.json');
+      if (existsSync(statePath)) {
+        const st = JSON.parse(readFileSync(statePath, 'utf8')) as { phase?: string; error?: string | null };
+        if (st.phase === 'ready') {
+          ready = true;
+          break;
+        }
+        if (st.phase === 'failed') {
+          throw new Error(`Detached start failed: ${st.error ?? 'unknown'}`);
+        }
+      }
+    }
+    expect(ready).toBe(true);
+    expect(existsSync(join(dir, '.lock'))).toBe(false);
+
+    const finalStop = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, port }), brokenEnv);
+    expect(finalStop.code, finalStop.stderr).toBe(0);
+  }, 45_000);
 });
