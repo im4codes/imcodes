@@ -9,9 +9,11 @@ import {
   MOBILE_ASSISTANT_ACTION_API_PATH,
   MOBILE_ASSISTANT_ACTION_DELIVERY,
   MOBILE_ASSISTANT_ACTION_LIMITS,
+  MOBILE_ASSISTANT_ACTION_PUSH_TYPE,
   MOBILE_ASSISTANT_ACTION_STATUS,
   MOBILE_ASSISTANT_ACTION_TYPE,
   buildShortcutDispatchPayload,
+  type MobileAssistantAction,
 } from '../../shared/mobile-assistant-actions.js';
 import { MOBILE_ASSISTANT_SMS_LIMITS } from '../../shared/mobile-assistant-sms.js';
 import type { Database } from '../src/db/client.js';
@@ -20,6 +22,7 @@ import { mobileAssistantRoutes } from '../src/routes/mobile-assistant.js';
 import * as pushModule from '../src/routes/push.js';
 import { signJwt } from '../src/security/crypto.js';
 import { globalTaskHub, GlobalTaskHub } from '../src/services/global-task-hub.js';
+import { dispatchMobileAssistantActionPush } from '../src/services/mobile-assistant-action-push.js';
 import { PushStreamHub, pushStreamHub } from '../src/services/push-stream-hub.js';
 import { ingestSmsItems } from '../src/services/mobile-assistant-sms.js';
 import { createSmsRule, updateSmsRule } from '../src/services/mobile-assistant-sms-rules.js';
@@ -27,6 +30,7 @@ import { registerMobileAssistantSmsBlobStorage } from '../src/services/mobile-as
 import type { BlobRef, BlobStorageService } from '../src/storage/blob-storage.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import { PostgresClusterPubSubBus } from '../src/ws/pg-cluster-pubsub-bus.js';
+import { exportPKCS8, generateKeyPair } from 'jose';
 
 const JWT_SECRET = 'test-actions-jwt-secret-0123456789abcdef';
 
@@ -538,6 +542,7 @@ describe('Super-Assistant reverse actions & shortcuts API', () => {
 
     const sseSpy = vi.spyOn(globalTaskHub, 'notifyPushStream').mockResolvedValue(undefined);
     const apnsSpy = vi.spyOn(pushModule, 'sendApnsAlertPayload').mockResolvedValue(undefined);
+    const fcmDataSpy = vi.spyOn(pushModule, 'sendFcmDataOnly').mockResolvedValue(undefined);
     const fcmSpy = vi.spyOn(pushModule, 'sendFcm').mockResolvedValue(undefined);
     const jpushSpy = vi.spyOn(pushModule, 'sendJpush').mockResolvedValue(undefined);
 
@@ -608,7 +613,8 @@ describe('Super-Assistant reverse actions & shortcuts API', () => {
     expect(created.push).toMatchObject({ sseSent: true, apnsSent: 1, fcmSent: 1, jpushSent: 1 });
     expect(sseSpy).toHaveBeenCalledTimes(1);
     expect(apnsSpy).toHaveBeenCalledTimes(1);
-    expect(fcmSpy).toHaveBeenCalledTimes(1);
+    expect(fcmDataSpy).toHaveBeenCalledTimes(1);
+    expect(fcmSpy).not.toHaveBeenCalled();
     expect(jpushSpy).toHaveBeenCalledTimes(1);
 
     // Cross-user isolation: u2 cannot read, cancel, or ack u1's action.
@@ -1547,5 +1553,172 @@ describe('Super-Assistant reverse actions & shortcuts API', () => {
     const enBriefBody = await enBriefRes.json() as { pendingApprovalsCount: number; summary: string };
     expect(enBriefBody.pendingApprovalsCount).toBe(1);
     expect(enBriefBody.summary).toContain('1 pending approval');
+  });
+
+  it('dispatches Android reverse actions as high-priority data-only FCM with bounded TTL and unregistered cleanup', async () => {
+    pushModule.resetFcmAuthCacheForTesting();
+    const pair = await generateKeyPair('RS256', { extractable: true });
+    const privateKeyPem = await exportPKCS8(pair.privateKey);
+    const fcmServiceAccount = JSON.stringify({
+      project_id: 'actions-fcm-proj',
+      client_email: 'fcm@actions-fcm-proj.iam.gserviceaccount.com',
+      private_key: privateKeyPem,
+    });
+
+    const fcmRequests: Array<{ message: Record<string, unknown> }> = [];
+    let nextFcmStatus = 200;
+    let nextFcmBody: Record<string, unknown> = { name: 'projects/actions-fcm-proj/messages/1' };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'tok-actions-1', expires_in: 3600 }), { status: 200 });
+      }
+      fcmRequests.push(JSON.parse(String(init?.body ?? '{}')) as { message: Record<string, unknown> });
+      return new Response(JSON.stringify(nextFcmBody), { status: nextFcmStatus });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.spyOn(globalTaskHub, 'notifyPushStream').mockResolvedValue(undefined);
+    vi.spyOn(globalTaskHub, 'hasPushStreamTargetForDevice').mockReturnValue(false);
+
+    const db = createMockDb();
+    const deletedTokens: string[] = [];
+    const origExecute = db.execute.bind(db);
+    db.execute = async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('DELETE FROM push_tokens')) {
+        const tok = String(params[0]);
+        deletedTokens.push(tok);
+        const idx = db.pushTokens.findIndex((row) => row.token === tok);
+        if (idx >= 0) db.pushTokens.splice(idx, 1);
+        return;
+      }
+      return origExecute(sql, params);
+    };
+
+    const env = {
+      DB: db as unknown as Database,
+      JWT_SIGNING_KEY: JWT_SECRET,
+      SERVER_URL: 'https://im.example.test',
+      FCM_SERVICE_ACCOUNT_JSON: fcmServiceAccount,
+    } as unknown as Env;
+
+    const baseAction: MobileAssistantAction = {
+      id: 'mact_fcm_data_1',
+      deviceId: 'android-1',
+      delivery: MOBILE_ASSISTANT_ACTION_DELIVERY.PUSH_TAP,
+      status: MOBILE_ASSISTANT_ACTION_STATUS.PENDING,
+      actionType: MOBILE_ASSISTANT_ACTION_TYPE.ANDROID_BROADCAST,
+      title: 'Run Broadcast',
+      body: 'Trigger automation',
+      payload: { broadcastAction: 'com.example.RUN' },
+      tag: 'ops-alert',
+      originServerId: 'srv-1',
+      originSessionName: 'deck_app_brain',
+      result: null,
+      errorMessage: null,
+      createdAt: 1_700_000_000_000,
+      expiresAt: Date.now() + 7 * 24 * 3600 * 1000,
+      claimedAt: null,
+      completedAt: null,
+    };
+
+    db.devices.set('u1:android-1', {
+      user_id: 'u1',
+      device_id: 'android-1',
+      platform: 'android',
+      push_token: 'fcm-tok-wire-1',
+      push_bundle_id: null,
+    });
+    db.pushTokens.push(
+      { user_id: 'u1', token: 'fcm-tok-wire-1', platform: 'android' },
+      { user_id: 'u1', token: 'fcm-tok-other', platform: 'android' },
+    );
+
+    try {
+      // 1. 7-day action sends strictly data-only FCM to ONLY the targeted token.
+      const summary = await dispatchMobileAssistantActionPush({
+        db: db as unknown as Database,
+        env,
+        userId: 'u1',
+        action: baseAction,
+      });
+      expect(summary).toMatchObject({ sseSent: false, apnsSent: 0, fcmSent: 1, jpushSent: 0, errors: 0 });
+      expect(fcmRequests).toHaveLength(1);
+      const msg = fcmRequests[0]!.message;
+      const android = msg.android as Record<string, unknown>;
+      expect(msg.token).toBe('fcm-tok-wire-1');
+      expect(msg.notification).toBeUndefined();
+      expect('notification' in msg).toBe(false);
+      expect(android.notification).toBeUndefined();
+      expect('notification' in android).toBe(false);
+      expect(android.priority).toBe('HIGH');
+      const ttlMatch = /^(\d+)s$/.exec(String(android.ttl));
+      expect(ttlMatch).not.toBeNull();
+      const ttlSec = Number(ttlMatch![1]);
+      expect(ttlSec).toBeGreaterThanOrEqual(604_700);
+      expect(ttlSec).toBeLessThanOrEqual(2_419_200);
+      expect(msg.data).toMatchObject({
+        type: MOBILE_ASSISTANT_ACTION_PUSH_TYPE,
+        actionId: 'mact_fcm_data_1',
+        actionType: MOBILE_ASSISTANT_ACTION_TYPE.ANDROID_BROADCAST,
+        title: 'Run Broadcast',
+        body: 'Trigger automation',
+        expiresAt: String(Math.trunc(baseAction.expiresAt)),
+        deviceId: 'android-1',
+        tag: 'ops-alert',
+        serverOrigin: 'https://im.example.test',
+      });
+
+      // 2. Expired and sub-second expiresAt clamp cleanly to >= 10s; huge TTL clamps to 2,419,200s.
+      for (const expiresAt of [Date.now() - 60_000, Date.now() + 200, Number.NaN]) {
+        fcmRequests.length = 0;
+        await dispatchMobileAssistantActionPush({
+          db: db as unknown as Database,
+          env,
+          userId: 'u1',
+          action: { ...baseAction, expiresAt },
+        });
+        expect((fcmRequests[0]!.message.android as Record<string, unknown>).ttl).toBe('10s');
+      }
+
+      fcmRequests.length = 0;
+      await pushModule.sendFcmDataOnly('fcm-tok-cap', { type: 'test' }, 9_999_999, fcmServiceAccount);
+      expect((fcmRequests[0]!.message.android as Record<string, unknown>).ttl).toBe('2419200s');
+
+      // 3. Unregistered FCM token (404 UNREGISTERED and 410) is deleted from push_tokens cleanly.
+      nextFcmStatus = 404;
+      nextFcmBody = { error: { status: 'NOT_FOUND', details: [{ errorCode: 'UNREGISTERED' }] } };
+      const err404Summary = await dispatchMobileAssistantActionPush({
+        db: db as unknown as Database,
+        env,
+        userId: 'u1',
+        action: baseAction,
+      });
+      expect(err404Summary).toMatchObject({ fcmSent: 0, errors: 1 });
+      expect(deletedTokens).toEqual(['fcm-tok-wire-1']);
+      expect(db.pushTokens.map((t) => t.token)).toEqual(['fcm-tok-other']);
+
+      db.pushTokens.push({ user_id: 'u1', token: 'fcm-tok-wire-410', platform: 'android' });
+      db.devices.set('u1:android-1', {
+        user_id: 'u1',
+        device_id: 'android-1',
+        platform: 'android',
+        push_token: 'fcm-tok-wire-410',
+        push_bundle_id: null,
+      });
+      nextFcmStatus = 410;
+      nextFcmBody = { error: { status: 'GONE' } };
+      const err410Summary = await dispatchMobileAssistantActionPush({
+        db: db as unknown as Database,
+        env,
+        userId: 'u1',
+        action: baseAction,
+      });
+      expect(err410Summary).toMatchObject({ fcmSent: 0, errors: 1 });
+      expect(deletedTokens).toEqual(['fcm-tok-wire-1', 'fcm-tok-wire-410']);
+      expect(db.pushTokens.map((t) => t.token)).toEqual(['fcm-tok-other']);
+    } finally {
+      pushModule.resetFcmAuthCacheForTesting();
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -3350,39 +3350,23 @@ function fcmErrorIsUnregistered(status: number, text: string): boolean {
   return status === 410 || hasUnregisteredDetail;
 }
 
-export async function sendFcm(
-  deviceToken: string,
-  payload: PushPayload,
-  serviceAccountRaw: string,
-  projectIdOverride?: string,
-): Promise<void> {
+const FCM_DATA_ONLY_MIN_TTL_SECONDS = 10;
+const FCM_DATA_ONLY_MAX_TTL_SECONDS = 2_419_200;
+
+async function postFcmMessage(message: Record<string, unknown>, serviceAccountRaw: string, projectIdOverride?: string): Promise<void> {
   const account = parseFcmServiceAccount(serviceAccountRaw);
   const projectId = projectIdOverride?.trim() || account.project_id;
   if (!projectId) throw new Error('FCM project_id is required');
   const cacheKey = `${projectId}:${account.client_email}`;
-  const data = fcmData(payload);
-  const message: Record<string, unknown> = {
-    token: deviceToken,
-    notification: { title: payload.title, body: payload.body },
-    android: {
-      priority: 'HIGH',
-      notification: { sound: 'default' },
-    },
-  };
-  if (Object.keys(data).length > 0) message.data = data;
-
   let retriedAuth = false;
   while (true) {
     const accessToken = await getFcmAccessToken({ ...account, project_id: projectId });
-    const response = await fetch(
-      `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`,
-      {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message }),
-        signal: AbortSignal.timeout(DEFAULT_FCM_HTTP_TIMEOUT_MS),
-      },
-    );
+    const response = await fetch(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message }),
+      signal: AbortSignal.timeout(DEFAULT_FCM_HTTP_TIMEOUT_MS),
+    });
     const text = await response.text().catch(() => '');
     if (response.ok) return;
     if (response.status === 401 && !retriedAuth) {
@@ -3394,51 +3378,28 @@ export async function sendFcm(
   }
 }
 
-/**
- * Send a silent, high-priority data-only FCM message to wake an Android device
- * for a pending mobile assistant command (no visible notification block).
- */
-export async function sendFcmMobileAssistantWakePush(
-  deviceToken: string,
-  payload: MobileAssistantWakeApnsPayload,
-  serviceAccountRaw: string,
-  projectIdOverride?: string,
-): Promise<void> {
-  const account = parseFcmServiceAccount(serviceAccountRaw);
-  const projectId = projectIdOverride?.trim() || account.project_id;
-  if (!projectId) throw new Error('FCM project_id is required');
-  const cacheKey = `${projectId}:${account.client_email}`;
-  const remainingSec = Math.max(10, Math.min(300, Math.ceil((payload.expiresAt - Date.now()) / 1000)));
+export async function sendFcm(deviceToken: string, payload: PushPayload, serviceAccountRaw: string, projectIdOverride?: string): Promise<void> {
+  const data = fcmData(payload);
   const message: Record<string, unknown> = {
     token: deviceToken,
-    data: buildMobileAssistantWakeData(payload),
-    android: {
-      priority: 'HIGH',
-      ttl: `${remainingSec}s`,
-    },
+    notification: { title: payload.title, body: payload.body },
+    android: { priority: 'HIGH', notification: { sound: 'default' } },
   };
+  if (Object.keys(data).length > 0) message.data = data;
+  await postFcmMessage(message, serviceAccountRaw, projectIdOverride);
+}
 
-  let retriedAuth = false;
-  while (true) {
-    const accessToken = await getFcmAccessToken({ ...account, project_id: projectId });
-    const response = await fetch(
-      `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`,
-      {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message }),
-        signal: AbortSignal.timeout(DEFAULT_FCM_HTTP_TIMEOUT_MS),
-      },
-    );
-    const text = await response.text().catch(() => '');
-    if (response.ok) return;
-    if (response.status === 401 && !retriedAuth) {
-      fcmTokenCache.delete(cacheKey);
-      retriedAuth = true;
-      continue;
-    }
-    throw new PushError(`FCM ${response.status}: ${text}`, fcmErrorIsUnregistered(response.status, text));
-  }
+/** High-priority data-only FCM v1 message (no notification block). */
+export async function sendFcmDataOnly(deviceToken: string, data: Record<string, string>, ttlSeconds: number, serviceAccountRaw: string, projectIdOverride?: string): Promise<void> {
+  const finiteTtl = Number.isFinite(ttlSeconds) ? Math.ceil(ttlSeconds) : FCM_DATA_ONLY_MIN_TTL_SECONDS;
+  const clampedTtl = Math.max(FCM_DATA_ONLY_MIN_TTL_SECONDS, Math.min(FCM_DATA_ONLY_MAX_TTL_SECONDS, finiteTtl));
+  await postFcmMessage({ token: deviceToken, data, android: { priority: 'HIGH', ttl: `${clampedTtl}s` } }, serviceAccountRaw, projectIdOverride);
+}
+
+/** Silent high-priority data-only FCM wake for a pending mobile assistant command. */
+export async function sendFcmMobileAssistantWakePush(deviceToken: string, payload: MobileAssistantWakeApnsPayload, serviceAccountRaw: string, projectIdOverride?: string): Promise<void> {
+  const remainingSec = Math.max(10, Math.min(300, Math.ceil((payload.expiresAt - Date.now()) / 1000)));
+  await sendFcmDataOnly(deviceToken, buildMobileAssistantWakeData(payload), remainingSec, serviceAccountRaw, projectIdOverride);
 }
 
 // ── JPush (极光推送, China Android) ───────────────────────────────────────────

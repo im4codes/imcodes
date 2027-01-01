@@ -25,7 +25,7 @@ import {
   isValidApnsDeviceToken,
   normalizeOriginUrl,
   sendApnsAlertPayload,
-  sendFcm,
+  sendFcmDataOnly,
   sendJpush,
   type PushPayload,
 } from '../routes/push.js';
@@ -238,9 +238,10 @@ export async function dispatchMobileAssistantActionPush(
   }
 
   if (hasFcm && fcmTokens.size > 0) {
+    const remainingSec = Math.ceil((action.expiresAt - Date.now()) / 1000);
     for (const token of fcmTokens) {
       try {
-        await sendFcm(token, pushPayload, env.FCM_SERVICE_ACCOUNT_JSON!, env.FCM_PROJECT_ID);
+        await sendFcmDataOnly(token, data, remainingSec, env.FCM_SERVICE_ACCOUNT_JSON!, env.FCM_PROJECT_ID);
         summary.fcmSent += 1;
       } catch (err) {
         summary.errors += 1;
