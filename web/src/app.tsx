@@ -30618,66 +30618,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               </FloatingPanel>
             )}
 
-            {/* Desktop & mobile floating local web preview */}
-            <DeferredCloseHost
-              open={Boolean(showDesktopLocalWebPreview && (selectedServerId || localWebPreviewServerId))}
-              testId="local-web-preview-retire-host"
-            >
-              {(selectedServerId || localWebPreviewServerId) && (() => {
-                const effectivePreviewServerId = localWebPreviewServerId || selectedServerId || '';
-                const previewWindowId = DESKTOP_WINDOW_IDS.localWebPreview(effectivePreviewServerId);
-                return (
-                  <FloatingPanel
-                    id={previewWindowId}
-                    className="local-preview-floating-panel"
-                    isMobile={isMobile}
-                    hideTitleBar={isMobile}
-                    title={trans('localWebPreview.title')}
-                    onClose={() => setShowDesktopLocalWebPreview(false)}
-                    onPin={
-                      localWebPreviewPort.trim() && /^\d+$/.test(localWebPreviewPort.trim())
-                        ? () => pinPanel(
-                            LOCAL_WEB_PREVIEW_PANEL_TYPE,
-                            {
-                              serverId: selectedServerId || effectivePreviewServerId,
-                              targetServerId: effectivePreviewServerId,
-                              port: localWebPreviewPort.trim(),
-                              path: normalizeLocalWebPreviewPath(localWebPreviewPath),
-                            },
-                            () => setShowDesktopLocalWebPreview(false),
-                          )
-                        : undefined
-                    }
-                    pinTooltip={trans('sidebar.pin_to_sidebar')}
-                    defaultW={860}
-                    defaultH={640}
-                    zIndex={getDesktopWindowZIndex(previewWindowId, 5030)}
-                    onFocus={() => bringDesktopWindowToFront(previewWindowId)}
-                  >
-                    <LocalWebPreviewPanel
-                      serverId={selectedServerId || effectivePreviewServerId}
-                      launchServerId={localWebPreviewServerId}
-                      servers={orderedServers.map((s) => ({
-                        id: s.id,
-                        name: s.name,
-                        online: s.status === 'online',
-                      }))}
-                      port={localWebPreviewPort}
-                      path={localWebPreviewPath}
-                      launchToken={localWebPreviewLaunchToken}
-                      isMobile={isMobile}
-                      onClosePanel={() => setShowDesktopLocalWebPreview(false)}
-                      onDraftChange={({ serverId: nextSrv, port, path }) => {
-                        if (nextSrv) setLocalWebPreviewServerId(nextSrv);
-                        setLocalWebPreviewPort(port);
-                        setLocalWebPreviewPath(path);
-                      }}
-                    />
-                  </FloatingPanel>
-                );
-              })()}
-            </DeferredCloseHost>
-
             {/* Sub-session bar — hidden on desktop when sidebar is expanded (SessionTree shows sub-sessions there) */}
             {selectedServerId && (
               <SubSessionBar
@@ -31707,6 +31647,65 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           />
           </Suspense>
         </FloatingPanel>
+      </DeferredCloseHost>
+      {/* Desktop & mobile floating local web preview (mounted outside desktop-workspace-bounds so fixed positioning covers full viewport on mobile) */}
+      <DeferredCloseHost
+        open={Boolean(showDesktopLocalWebPreview && (selectedServerId || localWebPreviewServerId))}
+        testId="local-web-preview-retire-host"
+      >
+        {(selectedServerId || localWebPreviewServerId) && (() => {
+          const effectivePreviewServerId = localWebPreviewServerId || selectedServerId || '';
+          const previewWindowId = DESKTOP_WINDOW_IDS.localWebPreview(effectivePreviewServerId);
+          return (
+            <FloatingPanel
+              id={previewWindowId}
+              className="local-preview-floating-panel"
+              isMobile={isMobile}
+              hideTitleBar={isMobile}
+              title={trans('localWebPreview.title')}
+              onClose={() => setShowDesktopLocalWebPreview(false)}
+              onPin={
+                localWebPreviewPort.trim() && /^\d+$/.test(localWebPreviewPort.trim())
+                  ? () => pinPanel(
+                      LOCAL_WEB_PREVIEW_PANEL_TYPE,
+                      {
+                        serverId: selectedServerId || effectivePreviewServerId,
+                        targetServerId: effectivePreviewServerId,
+                        port: localWebPreviewPort.trim(),
+                        path: normalizeLocalWebPreviewPath(localWebPreviewPath),
+                      },
+                      () => setShowDesktopLocalWebPreview(false),
+                    )
+                  : undefined
+              }
+              pinTooltip={trans('sidebar.pin_to_sidebar')}
+              defaultW={860}
+              defaultH={640}
+              zIndex={getDesktopWindowZIndex(previewWindowId, 5030)}
+              onFocus={() => bringDesktopWindowToFront(previewWindowId)}
+            >
+              <LocalWebPreviewPanel
+                serverId={selectedServerId || effectivePreviewServerId}
+                launchServerId={localWebPreviewServerId}
+                servers={orderedServers.map((s) => ({
+                  id: s.id,
+                  name: s.name,
+                  online: s.status === 'online',
+                }))}
+                port={localWebPreviewPort}
+                path={localWebPreviewPath}
+                launchToken={localWebPreviewLaunchToken}
+                isMobile={isMobile}
+                onClosePanel={() => setShowDesktopLocalWebPreview(false)}
+                onDraftChange={({ serverId: nextSrv, port, path }) => {
+                  if (nextSrv) setLocalWebPreviewServerId(nextSrv);
+                  setLocalWebPreviewPort(port);
+                  setLocalWebPreviewPath(path);
+                }}
+              />
+            </FloatingPanel>
+          );
+        })()}
       </DeferredCloseHost>
       <MinimizedDocDock items={minimizedDocDockItems} zIndex={remoteMinimizedDockZIndex} />
 

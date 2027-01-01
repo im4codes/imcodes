@@ -303,6 +303,7 @@ export interface LocalPreviewBookmarksViewProps {
   filter: BookmarkFilterScope;
   onFilterChange?: (filter: BookmarkFilterScope) => void;
   showFilterBar?: boolean;
+  onAdd?: () => void;
   loading: boolean;
   saving: boolean;
   error: LocalPreviewBookmarkErrorCode | null;
@@ -320,6 +321,7 @@ export function LocalPreviewBookmarksView({
   filter,
   onFilterChange,
   showFilterBar = false,
+  onAdd,
   loading,
   saving,
   error,
@@ -369,6 +371,18 @@ export function LocalPreviewBookmarksView({
           >
             {t('localWebPreview.bookmarks.filterCurrent')}
           </button>
+          {onAdd && (
+            <button
+              type="button"
+              class="lpb-bar-btn lpb-filter-add-btn"
+              data-testid="lpb-add-bookmark-btn"
+              aria-label={t('localWebPreview.bookmarks.addTitle')}
+              title={t('localWebPreview.bookmarks.addTitle')}
+              onClick={onAdd}
+            >
+              ＋
+            </button>
+          )}
         </div>
       )}
 

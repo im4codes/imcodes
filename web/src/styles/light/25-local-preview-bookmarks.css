@@ -1,10 +1,14 @@
 /* Local Web Preview Bookmarks & Mobile Bars — Light Theme Overrides */
 
 html[data-theme="light"] .floating-panel.local-preview-floating-panel,
-html[data-theme="light"] .layout .floating-panel.local-preview-floating-panel,
-html[data-theme="light"] .local-preview-floating-panel .floating-panel-safe-area {
+html[data-theme="light"] .layout .floating-panel.local-preview-floating-panel {
   background: #f8fafc !important;
   color: #0f172a;
+}
+
+html[data-theme="light"] .local-preview-floating-panel .floating-panel-safe-area,
+html[data-theme="light"] .layout .floating-panel.is-mobile.local-preview-floating-panel .floating-panel-safe-area {
+  background: #f1f5f9 !important;
 }
 
 html[data-theme="light"] .lpb-panel {

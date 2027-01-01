@@ -735,6 +735,20 @@ export function LocalWebPreviewPanel({
     });
   }, [bookmarksHook, activeBookmark, preview, activeServerId, portText, pathText]);
 
+  const openCreateBookmarkModal = useCallback(() => {
+    bookmarksHook.clearError();
+    setEditorState({
+      open: true,
+      initial: {
+        title: '',
+        serverId: activeServerId,
+        port: portText.trim(),
+        path: normalizeLocalPreviewBookmarkPath(pathText),
+        pinned: false,
+      },
+    });
+  }, [bookmarksHook, activeServerId, portText, pathText]);
+
   const openEditBookmarkModal = useCallback((bm: LocalPreviewBookmark) => {
     bookmarksHook.clearError();
     setEditorState({
@@ -782,6 +796,16 @@ export function LocalWebPreviewPanel({
                 {t('localWebPreview.bookmarks.filterCurrent')}
               </button>
             </div>
+            <button
+              type="button"
+              class="lpb-bar-btn"
+              data-testid="lpb-add-bookmark-btn"
+              aria-label={t('localWebPreview.bookmarks.addTitle')}
+              title={t('localWebPreview.bookmarks.addTitle')}
+              onClick={openCreateBookmarkModal}
+            >
+              ＋
+            </button>
             {onClosePanel && (
               <button
                 type="button"
@@ -824,6 +848,7 @@ export function LocalWebPreviewPanel({
           filter={bookmarkFilter}
           onFilterChange={setBookmarkFilter}
           showFilterBar={!compactMobile}
+          onAdd={openCreateBookmarkModal}
           loading={bookmarksHook.loading}
           saving={bookmarksHook.saving}
           error={bookmarksHook.error}
@@ -902,13 +927,40 @@ export function LocalWebPreviewPanel({
               {t('localWebPreview.bookmarks.filterCurrent')}
             </button>
           </div>
+          {bookmarksHook.bookmarks.length > 0 && (
+            <button
+              type="button"
+              class={`lpb-bar-btn${manualConnectOpen ? ' is-active' : ''}`}
+              data-testid="lpb-toggle-manual-connect"
+              aria-label={t('localWebPreview.bookmarks.manualConnect')}
+              title={t('localWebPreview.bookmarks.manualConnect')}
+              onClick={() => setManualConnectOpen((v) => !v)}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 22v-5" />
+                <path d="M9 8V2" />
+                <path d="M15 8V2" />
+                <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
+              </svg>
+            </button>
+          )}
           <button
             type="button"
-            class={`lpb-bar-btn${manualConnectOpen ? ' is-active' : ''}`}
-            data-testid="lpb-toggle-manual-connect"
-            aria-label={t('localWebPreview.bookmarks.manualConnect')}
-            title={t('localWebPreview.bookmarks.manualConnect')}
-            onClick={() => setManualConnectOpen((v) => !v)}
+            class="lpb-bar-btn"
+            data-testid="lpb-add-bookmark-btn"
+            aria-label={t('localWebPreview.bookmarks.addTitle')}
+            title={t('localWebPreview.bookmarks.addTitle')}
+            onClick={openCreateBookmarkModal}
           >
             ＋
           </button>
@@ -1197,6 +1249,7 @@ export function LocalWebPreviewPanel({
           filter={bookmarkFilter}
           onFilterChange={setBookmarkFilter}
           showFilterBar={!compactMobile}
+          onAdd={openCreateBookmarkModal}
           loading={bookmarksHook.loading}
           saving={bookmarksHook.saving}
           error={bookmarksHook.error}

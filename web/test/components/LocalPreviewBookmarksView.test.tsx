@@ -12,6 +12,7 @@ import {
 
 const prefListeners = new Set<(key: string, value: unknown) => void>();
 let activeUserId = 'user-a';
+let tunnelSupportedMock = true;
 
 const apiMocks = vi.hoisted(() => ({
   apiFetch: vi.fn(),
@@ -27,7 +28,7 @@ vi.mock('react-i18next', () => ({
 vi.mock('../../src/native.js', () => ({ isNative: () => false }));
 
 vi.mock('../../src/local-tcp-tunnel.js', () => ({
-  isLocalTcpTunnelSupported: () => true,
+  isLocalTcpTunnelSupported: () => tunnelSupportedMock,
   openLocalTcpTunnel: (...args: unknown[]) => apiMocks.openLocalTcpTunnel(...args),
   closeLocalTcpTunnel: (...args: unknown[]) => apiMocks.closeLocalTcpTunnel(...args),
   navigateLocalTcpTunnel: async () => false,
@@ -91,6 +92,7 @@ describe('LocalPreviewBookmarks & Mobile zero-blank preview panel', () => {
     localStorage.clear();
     prefListeners.clear();
     activeUserId = 'user-a';
+    tunnelSupportedMock = true;
     vi.clearAllMocks();
     apiMocks.apiFetch.mockImplementation(async (reqPath: string, init?: RequestInit) => {
       if (init?.method === 'PATCH') {
@@ -459,6 +461,242 @@ describe('LocalPreviewBookmarks & Mobile zero-blank preview panel', () => {
         localWebPreview?: { bookmarks?: Record<string, string> };
       };
       expect(Object.keys(json.localWebPreview?.bookmarks ?? {}).sort()).toEqual(expectedKeys);
+    }
+  });
+
+  it('mounts local-web-preview-retire-host outside <main> / desktop-workspace-bounds in app.tsx and aligns safe-area & modal CSS', () => {
+    const appSource = fs.readFileSync(path.resolve(__dirname, '../../src/app.tsx'), 'utf8');
+    const boundsIdx = appSource.indexOf('data-testid="desktop-workspace-bounds"');
+    const mainCloseIdx = appSource.indexOf('</main>', boundsIdx);
+    const previewHostIdx = appSource.indexOf('testId="local-web-preview-retire-host"');
+    const cloudDocsHostIdx = appSource.indexOf('testId="cloud-docs-retire-host"');
+    expect(boundsIdx).toBeGreaterThan(-1);
+    expect(mainCloseIdx).toBeGreaterThan(boundsIdx);
+    expect(previewHostIdx).toBeGreaterThan(mainCloseIdx);
+    expect(cloudDocsHostIdx).toBeGreaterThan(mainCloseIdx);
+
+    const darkCss = fs.readFileSync(path.resolve(__dirname, '../../src/styles/34-local-preview-bookmarks.css'), 'utf8');
+    const darkCssNoComments = darkCss.replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(darkCssNoComments).toContain('.layout .floating-panel.is-mobile.local-preview-floating-panel .floating-panel-safe-area');
+    expect(darkCssNoComments).toContain('var(--chrome-panel-2, #181c22) !important');
+    expect(darkCssNoComments).toContain('z-index: 10050;');
+    expect(darkCssNoComments).toContain('max(16px, var(--sat, 0px))');
+    expect(darkCssNoComments).not.toMatch(/backdrop-filter\s*:\s*blur/i);
+
+    const lightCss = fs.readFileSync(path.resolve(__dirname, '../../src/styles/light/25-local-preview-bookmarks.css'), 'utf8');
+    expect(lightCss).toContain('.layout .floating-panel.is-mobile.local-preview-floating-panel .floating-panel-safe-area');
+    expect(lightCss).toContain('#f1f5f9 !important');
+  });
+
+  it('handles empty->non-empty->empty transitions on mobile Home: ＋ creates bookmark, zero dead manual-connect toggle when empty', async () => {
+    let store: LocalPreviewBookmark[] = [];
+    let rev = 1;
+    apiMocks.apiFetch.mockImplementation(async (reqPath: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        const created: LocalPreviewBookmark = {
+          id: 'bm-first',
+          title: String(body.title ?? `:${body.port}`),
+          serverId: String(body.serverId),
+          serverNameSnapshot: 'Dev Mac',
+          port: Number(body.port),
+          path: String(body.path ?? '/'),
+          pinned: Boolean(body.pinned),
+          createdAt: 10,
+          updatedAt: 10,
+        };
+        store = [created];
+        rev += 1;
+        return { ok: true, bookmark: created, bookmarks: store, revision: rev };
+      }
+      if (init?.method === 'DELETE') {
+        store = [];
+        rev += 1;
+        return { ok: true, deleted: true, bookmarks: store, revision: rev };
+      }
+      if (String(reqPath).includes('/api/local-preview-bookmarks')) {
+        return { ok: true, bookmarks: store, revision: rev };
+      }
+      return { ok: true };
+    });
+
+    const { findByTestId, getByTestId, queryByTestId } = render(
+      <LocalWebPreviewPanel
+        serverId="srv-local"
+        servers={[{ id: 'srv-local', name: 'Dev Mac', online: true }]}
+        port=""
+        path="/"
+        isMobile
+      />,
+    );
+
+    // Empty state: manual-connect strip is auto-shown, dead toggle is hidden.
+    await findByTestId('lpb-empty');
+    const connectBar = getByTestId('lpb-mobile-connect-bar');
+    expect(connectBar).toBeTruthy();
+    expect(queryByTestId('lpb-toggle-manual-connect')).toBeNull();
+
+    // Draft port/path entered on Home pre-fill the create modal opened by ＋.
+    const draftInputs = connectBar.querySelectorAll('input');
+    fireEvent.input(draftInputs[0]!, { target: { value: '5173' }, currentTarget: { value: '5173' } });
+    fireEvent.input(draftInputs[1]!, { target: { value: '/app' }, currentTarget: { value: '/app' } });
+
+    // Tapping ＋ opens create modal pre-filled with current draft server/port/path.
+    fireEvent.click(getByTestId('lpb-add-bookmark-btn'));
+    await findByTestId('lpb-editor-modal');
+    expect((getByTestId('lpb-server-select') as HTMLSelectElement).value).toBe('srv-local');
+    expect((getByTestId('lpb-port-input') as HTMLInputElement).value).toBe('5173');
+    expect((getByTestId('lpb-path-input') as HTMLInputElement).value).toBe('/app');
+
+    fireEvent.input(getByTestId('lpb-title-input'), {
+      target: { value: 'Vite App' },
+      currentTarget: { value: 'Vite App' },
+    });
+    fireEvent.click(getByTestId('lpb-save-btn'));
+
+    // Saved -> POST called, card visible, auto-shown strip collapses, toggle button appears.
+    await waitFor(() => {
+      expect(apiMocks.apiFetch).toHaveBeenCalledWith(
+        '/api/local-preview-bookmarks',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({
+            title: 'Vite App',
+            serverId: 'srv-local',
+            port: 5173,
+            path: '/app',
+            pinned: false,
+          }),
+        }),
+      );
+    });
+    await findByTestId('lpb-card-bm-first');
+    expect(queryByTestId('lpb-editor-modal')).toBeNull();
+    expect(queryByTestId('lpb-mobile-connect-bar')).toBeNull();
+    expect(getByTestId('lpb-toggle-manual-connect')).toBeTruthy();
+
+    // Deleting the last bookmark returns cleanly to auto-shown connect strip without toggle button.
+    fireEvent.click(getByTestId('lpb-del-bm-first'));
+    fireEvent.click(await findByTestId('lpb-confirm-del-bm-first'));
+    await findByTestId('lpb-empty');
+    expect(getByTestId('lpb-mobile-connect-bar')).toBeTruthy();
+    expect(queryByTestId('lpb-toggle-manual-connect')).toBeNull();
+  });
+
+  it('opens create modal via ＋ and toggles manual-connect strip independently on non-empty mobile Home', async () => {
+    const { findByTestId, getByTestId, queryByTestId } = render(
+      <LocalWebPreviewPanel
+        serverId="srv-local"
+        servers={[
+          { id: 'srv-local', name: 'Dev Mac', online: true },
+          { id: 'srv-remote', name: 'Prod Mini', online: true },
+        ]}
+        port=""
+        path="/"
+        isMobile
+      />,
+    );
+
+    await findByTestId('lpb-card-bm-remote');
+    expect(queryByTestId('lpb-mobile-connect-bar')).toBeNull();
+
+    // Toggle button opens and closes manual-connect strip.
+    fireEvent.click(getByTestId('lpb-toggle-manual-connect'));
+    expect(getByTestId('lpb-mobile-connect-bar')).toBeTruthy();
+    fireEvent.click(getByTestId('lpb-toggle-manual-connect'));
+    expect(queryByTestId('lpb-mobile-connect-bar')).toBeNull();
+
+    // ＋ button opens create modal (no id) even when bookmarks already exist.
+    fireEvent.click(getByTestId('lpb-add-bookmark-btn'));
+    await findByTestId('lpb-editor-modal');
+    expect(queryByTestId('lpb-modal-delete-btn')).toBeNull();
+    expect((getByTestId('lpb-title-input') as HTMLInputElement).value).toBe('');
+  });
+
+  it('supports creating bookmarks via ＋ in desktop native mode and plain browser mode (mobile & desktop) with zero tunnel calls', async () => {
+    // 1. Desktop native mode (lands on Bookmarks Home when port is empty)
+    const desktop = render(
+      <LocalWebPreviewPanel
+        serverId="srv-local"
+        servers={[{ id: 'srv-local', name: 'Dev Mac', online: true }]}
+        port=""
+        path="/"
+        isMobile={false}
+      />,
+    );
+    await desktop.findByTestId('lpb-card-bm-remote');
+    fireEvent.click(desktop.getByTestId('lpb-add-bookmark-btn'));
+    await desktop.findByTestId('lpb-editor-modal');
+    fireEvent.input(desktop.getByTestId('lpb-title-input'), {
+      target: { value: 'Admin UI' },
+      currentTarget: { value: 'Admin UI' },
+    });
+    fireEvent.input(desktop.getByTestId('lpb-port-input'), {
+      target: { value: '8080' },
+      currentTarget: { value: '8080' },
+    });
+    fireEvent.input(desktop.getByTestId('lpb-path-input'), {
+      target: { value: '/admin' },
+      currentTarget: { value: '/admin' },
+    });
+    fireEvent.click(desktop.getByTestId('lpb-save-btn'));
+    await waitFor(() => {
+      expect(apiMocks.apiFetch).toHaveBeenCalledWith(
+        '/api/local-preview-bookmarks',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({
+            title: 'Admin UI',
+            serverId: 'srv-local',
+            port: 8080,
+            path: '/admin',
+            pinned: false,
+          }),
+        }),
+      );
+    });
+    expect(apiMocks.requestLocalTcpTunnelTicket).not.toHaveBeenCalled();
+    desktop.unmount();
+
+    // 2. Plain Web browser mode (!tunnelSupported) — mobile & desktop
+    tunnelSupportedMock = false;
+    for (const isMobile of [true, false]) {
+      apiMocks.apiFetch.mockClear();
+      apiMocks.requestLocalTcpTunnelTicket.mockClear();
+      const view = render(
+        <LocalWebPreviewPanel
+          serverId="srv-local"
+          servers={[{ id: 'srv-local', name: 'Dev Mac', online: true }]}
+          port="3000"
+          path="/"
+          isMobile={isMobile}
+        />,
+      );
+      await view.findByTestId('local-web-preview-app-required');
+      fireEvent.click(view.getByTestId('lpb-add-bookmark-btn'));
+      await view.findByTestId('lpb-editor-modal');
+      fireEvent.input(view.getByTestId('lpb-title-input'), {
+        target: { value: isMobile ? 'Browser Mobile' : 'Browser Desktop' },
+        currentTarget: { value: isMobile ? 'Browser Mobile' : 'Browser Desktop' },
+      });
+      fireEvent.click(view.getByTestId('lpb-save-btn'));
+      await waitFor(() => {
+        expect(apiMocks.apiFetch).toHaveBeenCalledWith(
+          '/api/local-preview-bookmarks',
+          expect.objectContaining({
+            method: 'POST',
+            body: JSON.stringify({
+              title: isMobile ? 'Browser Mobile' : 'Browser Desktop',
+              serverId: 'srv-local',
+              port: 3000,
+              path: '/',
+              pinned: false,
+            }),
+          }),
+        );
+      });
+      expect(apiMocks.requestLocalTcpTunnelTicket).not.toHaveBeenCalled();
+      view.unmount();
     }
   });
 });
