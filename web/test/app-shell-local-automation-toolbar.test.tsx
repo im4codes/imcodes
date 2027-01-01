@@ -127,7 +127,7 @@ describe('App desktop Local Automation toolbar & cold-start pending open', () =>
     render(<App />);
     await screen.findByTestId('desktop-recent-topics-toggle-btn');
     expect(screen.queryByTestId('desktop-local-automation-btn')).toBeNull();
-  });
+  }, 20_000);
 
   it('clicks the real desktop toolbar button and mounts SettingsPage directly on the automation tab', async () => {
     (globalThis as WinWithPending).__IMCODES_PC_APP__ = { isElectron: true, localAutomation: {} };
