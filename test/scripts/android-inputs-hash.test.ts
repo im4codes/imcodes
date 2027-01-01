@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, posix, resolve } from 'node:path';
+import { join, posix, resolve } from 'node:path';
 import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { compileSharedFileTextMatcher } from './shared-boundary-matcher.js';
 // @ts-expect-error ESM script module
 import {
   ANDROID_EXCLUDED_SHARED_FILES,
@@ -320,6 +321,10 @@ describe('android-inputs-hash', () => {
     ];
 
     const reachableShared = new Set<string>();
+    const textMatchers = allSharedFiles.map((candidate) => ({
+      candidate,
+      matches: compileSharedFileTextMatcher(candidate),
+    }));
     for (const rootFile of coveredRoots) {
       if (jsLikeRe.test(rootFile)) {
         for (const spec of collectAstSpecs(rootFile)) {
@@ -330,10 +335,8 @@ describe('android-inputs-hash', () => {
         }
       } else if (textLikeRe.test(rootFile)) {
         const text = readFileSync(join(REPO_ROOT, rootFile), 'utf8');
-        for (const candidate of allSharedFiles) {
-          const stem = basename(candidate, '.ts');
-          const base = basename(candidate);
-          if (text.includes(candidate) || text.includes(base) || (candidate.endsWith('.ts') && text.includes(`shared/${stem}`))) {
+        for (const { candidate, matches } of textMatchers) {
+          if (matches(text)) {
             reachableShared.add(candidate);
             expect(excludedSet.has(candidate), `${rootFile} text-references excluded ${candidate}`).toBe(false);
           }

@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, posix, resolve } from 'node:path';
+import { join, posix, resolve } from 'node:path';
 import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { compileSharedFileTextMatcher } from './shared-boundary-matcher.js';
 // @ts-expect-error ESM script module
 import {
   collectControlledNodeInputFiles,
@@ -355,6 +356,10 @@ describe('controlled-node-inputs-hash', () => {
 
       const violations: string[] = [];
       const reachable = new Set<string>(retainedSharedFiles);
+      const textMatchers = allSharedFiles.map((candidate) => ({
+        candidate,
+        matches: compileSharedFileTextMatcher(candidate),
+      }));
       for (const rootFile of coveredRootFiles) {
         if (jsLikeRe.test(rootFile)) {
           for (const spec of collectAstSpecs(repoRoot, rootFile)) {
@@ -365,10 +370,8 @@ describe('controlled-node-inputs-hash', () => {
           }
         } else if (textLikeRe.test(rootFile)) {
           const text = readFileSync(join(repoRoot, rootFile), 'utf8');
-          for (const candidate of allSharedFiles) {
-            const stem = basename(candidate, '.ts');
-            const base = basename(candidate);
-            if (text.includes(candidate) || text.includes(base) || (candidate.endsWith('.ts') && text.includes(`shared/${stem}`))) {
+          for (const { candidate, matches } of textMatchers) {
+            if (matches(text)) {
               if (excludedSet.has(candidate)) violations.push(`${rootFile} -> ${candidate}`);
               reachable.add(candidate);
             }
@@ -442,6 +445,53 @@ describe('controlled-node-inputs-hash', () => {
       new Set(['shared/excluded-target.ts']),
     );
     expect(fakeViolations).toContain('shared/controlled-node-abi.ts -> shared/excluded-target.ts');
+
+    // Counterexample: text files referencing a prefix-sharing sibling must not false-match an excluded module,
+    // while an actual text reference to the excluded module (with or without extension) must still fail.
+    writeFileSync(join(tempRoot, 'shared/excluded-target-p2p-protocol.json'), '{"ok":true}\n', 'utf8');
+    writeFileSync(
+      join(tempRoot, 'crates/imcodes-edge/build.rs'),
+      '// Auto-generated from shared/excluded-target-p2p-protocol.json by build.rs.\nfn main() {}\n',
+      'utf8',
+    );
+    const siblingOnlyViolations = findBoundaryViolations(
+      tempRoot,
+      ['crates/imcodes-edge/build.rs'],
+      ['shared/excluded-target-p2p-protocol.json'],
+      ['shared/excluded-target.ts', 'shared/excluded-target-p2p-protocol.json'],
+      new Set(['shared/excluded-target.ts']),
+    );
+    expect(siblingOnlyViolations).toEqual([]);
+
+    writeFileSync(
+      join(tempRoot, 'crates/imcodes-edge/build.rs'),
+      '// Reads shared/excluded-target.js directly.\nfn main() {}\n',
+      'utf8',
+    );
+    const directTextViolations = findBoundaryViolations(
+      tempRoot,
+      ['crates/imcodes-edge/build.rs'],
+      ['shared/excluded-target-p2p-protocol.json'],
+      ['shared/excluded-target.ts', 'shared/excluded-target-p2p-protocol.json'],
+      new Set(['shared/excluded-target.ts']),
+    );
+    expect(directTextViolations).toContain('crates/imcodes-edge/build.rs -> shared/excluded-target.ts');
+
+    // Counterexample: extensionless specifier, Windows path separator, nested shared subdir, and non-matching `.tsx`/suffixes
+    const tsMatcher = compileSharedFileTextMatcher('shared/live-control.ts');
+    expect(tsMatcher('// Auto-generated from shared/live-control-p2p-protocol.json by build.rs.')).toBe(false);
+    expect(tsMatcher('import "shared/live-control-p2p.js"')).toBe(false);
+    expect(tsMatcher('import "shared/live-control.tsx"')).toBe(false);
+    expect(tsMatcher('import "shared/live-control.json"')).toBe(false);
+    expect(tsMatcher('import "shared/live-control"')).toBe(true);
+    expect(tsMatcher('import "../shared/live-control.js"')).toBe(true);
+    expect(tsMatcher('Get-Content shared\\live-control.ts')).toBe(true);
+    expect(tsMatcher('See shared/live-control.ts.')).toBe(true);
+
+    const nestedMatcher = compileSharedFileTextMatcher('shared/logging/redact.ts');
+    expect(nestedMatcher('use shared/logging/redact-extra.ts')).toBe(false);
+    expect(nestedMatcher('use shared/logging/redact.js')).toBe(true);
+    expect(nestedMatcher('use shared\\logging\\redact')).toBe(true);
   });
 
   it('keeps hash unchanged when excluded shared modules change while hashing native headers and used shared files', () => {
