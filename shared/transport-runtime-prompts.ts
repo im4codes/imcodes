@@ -69,6 +69,13 @@ export const REAL_DEVICE_AUTHORIZATION_GUIDANCE = [
 ].join(' ');
 
 /**
+ * Visual verification standard for any user-visible UI, layout, preview, media,
+ * or rendering change verified on a real device or browser.
+ */
+export const VISUAL_REAL_USER_INSPECTION_GUIDANCE =
+  'VISUAL REAL-USER INSPECTION (UI/RENDERING): for any user-visible UI, layout, preview, media, or rendering verification on a real device or browser, you MUST open and visually inspect rendered screenshots at affected target viewports (including narrow mobile widths and touched themes when applicable) as a real user. HTTP 200, zero console errors, DOM/canvas existence, or unit tests are NEVER sufficient for PASS. Visible horizontal/vertical overflow, clipped or truncated primary text/content, occluded or overlapping controls/overlays, broken framing, or unreadable scale/contrast MUST be treated as blocking P0 defects and fixed — NEVER waved through as non-blocking visual observations. Pure non-UI backend/CLI/protocol changes are exempt; subjective micro-polish stays P4/non-blocking.';
+
+/**
  * Prefer evidence from an authorized real machine over a purely textual audit.
  * This is provider-neutral and session-stable, so it belongs in the shared
  * system prompt rather than in one SDK adapter or a supervision-only preamble.
@@ -76,6 +83,7 @@ export const REAL_DEVICE_AUTHORIZATION_GUIDANCE = [
 export const REAL_DEVICE_TESTING_SYSTEM_GUIDANCE = [
   'REAL-DEVICE TESTING PRIORITY: when suitable real-device testing is available, perform it before audit because it can expose actual code defects quickly.',
   REAL_DEVICE_AUTHORIZATION_GUIDANCE,
+  VISUAL_REAL_USER_INSPECTION_GUIDANCE,
 ].join(' ');
 
 /**

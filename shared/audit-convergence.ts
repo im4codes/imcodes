@@ -59,7 +59,7 @@ export function normalizeAuditBlockingSeverities(value: unknown): AuditSeverity[
 }
 
 export const AUDIT_SEVERITY_DEFINITIONS: Readonly<Record<AuditSeverity, string>> = {
-  P0: 'release-blocking development failure: unmet explicit, traceable requirement or acceptance criterion; regression introduced by this change; reachable in-scope correctness defect in normal, edge, concurrency, error, retry, restart, or recovery behavior; changed behavior lacks a key causal test; data loss or corruption, security hole, production down or unrecoverable, hang or permanent block, or partial write',
+  P0: 'release-blocking development failure: unmet explicit, traceable requirement or acceptance criterion; regression introduced by this change; reachable in-scope correctness defect in normal, edge, concurrency, error, retry, restart, or recovery behavior; changed behavior lacks a key causal test; data loss or corruption, security hole, production down or unrecoverable, hang or permanent block, or partial write; visible in-scope UI, layout, or rendering usability defect on target viewports (clipped or truncated primary content, horizontal overflow or unintended scrollbar, occluded or overlapping controls/overlays, unreadable scale or contrast, or broken framing)',
   P1: 'material product-quality or operability degradation while required behavior remains correct and a safe workaround exists',
   P2: 'minor bounded quality issue outside required behavior with a correct safe fallback',
   P3: 'maintainability issue with no correctness impact',
@@ -143,6 +143,7 @@ export function buildAuditConvergenceContract(): string {
       dbMigration: 'production-shaped data: existing ids, soft-deleted rows, retry after partial DDL, concurrent writers',
       deployOrRollback: 'fault injection',
       postDeployGate: 'preflight required secrets and base URLs before running',
+      uiAndVisual: 'for any user-visible UI, layout, preview, media, or rendering change, visually inspect rendered screenshots at affected target viewports (including narrow mobile widths and touched themes when applicable) as a real user; HTTP 200, zero console errors, DOM/canvas presence, or passing unit tests never suffice as visual PASS; visible horizontal overflow, clipped/truncated primary content, occluded controls/overlays, broken framing, or unreadable scale/contrast are blocking P0 defects and must never be downgraded to non-blocking visual observations; pure non-UI backend/CLI/protocol changes are exempt, and subjective pixel-polish nitpicks remain P4/non-blocking per antiNitpick',
       loadSafety: LOAD_VALIDATION_SAFETY_COMPACT,
     },
     // Task pairs (IMCODES_TASK markers) have no supervision registry: the
