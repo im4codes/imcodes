@@ -1119,4 +1119,40 @@ describe('rebuildSubSessions — never restarts a stopped sub-session watcher', 
       transportConfigVersion: 1003,
     }));
   });
+
+  it('preserves quotaPruned alongside quotaMeta across process sub-session rebuilds', async () => {
+    const active7d = Math.floor(Date.now() / 1000) + 5 * 86_400;
+    const prunedMeta = {
+      secondary: { usedPercent: 28, windowDurationMins: 10_080, resetsAt: active7d },
+    };
+    upsertSessionMock.mockClear();
+    getSessionMock.mockReturnValue({
+      name: 'deck_sub_procquota',
+      projectName: 'demo',
+      role: 'w1',
+      agentType: 'codex',
+      projectDir: '/proj',
+      state: 'idle',
+      runtimeType: 'process',
+      quotaLabel: '7d 28% 5d00h',
+      quotaMeta: prunedMeta,
+      quotaPruned: true,
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+
+    await rebuildSubSessions([{
+      id: 'procquota',
+      type: 'codex',
+      cwd: '/proj',
+    }]);
+
+    expect(upsertSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+      name: 'deck_sub_procquota',
+      quotaMeta: prunedMeta,
+      quotaPruned: true,
+    }));
+  });
 });

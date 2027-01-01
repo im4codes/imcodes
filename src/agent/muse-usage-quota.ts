@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ProviderQuotaMeta, ProviderQuotaWindow } from '../../shared/provider-quota.js';
-import { formatProviderQuotaLabel, providerQuotaMetaEquals } from '../../shared/provider-quota.js';
+import { formatProviderQuotaLabel, providerQuotaMetaEquals, pruneExpiredProviderQuotaMeta } from '../../shared/provider-quota.js';
 import logger from '../util/logger.js';
 import { imcodesStateDir } from '../util/imcodes-state-dir.js';
 
@@ -304,16 +304,19 @@ export async function refreshMuseQuotaMetadata(
 
   const { listSessions, upsertSession } = await import('../store/session-store.js');
   const { persistSessionRecord } = await import('./session-manager.js');
+  const nextQuotaPruned = pruneExpiredProviderQuotaMeta(quota.quotaMeta).hadExpiredWindows ? true : undefined;
   for (const session of listSessions()) {
     if (session.agentType !== 'muse-code-sdk') continue;
     if (
       session.quotaLabel !== quota.quotaLabel
       || !providerQuotaMetaEquals(session.quotaMeta, quota.quotaMeta)
+      || Boolean(session.quotaPruned) !== Boolean(nextQuotaPruned)
     ) {
       const next = {
         ...session,
         quotaLabel: quota.quotaLabel,
         quotaMeta: quota.quotaMeta,
+        quotaPruned: nextQuotaPruned,
         updatedAt: Date.now(),
       };
       upsertSession(next);

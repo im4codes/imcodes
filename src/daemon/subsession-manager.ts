@@ -1065,6 +1065,7 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
         quotaLabel: stored?.quotaLabel,
         quotaUsageLabel: stored?.quotaUsageLabel,
         quotaMeta: stored?.quotaMeta,
+        quotaPruned: stored?.quotaPruned,
         codexCreditsBalance: stored?.codexCreditsBalance,
         codexCreditsHasCredits: stored?.codexCreditsHasCredits,
         codexCreditsUnlimited: stored?.codexCreditsUnlimited,

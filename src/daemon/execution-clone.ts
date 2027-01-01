@@ -102,6 +102,7 @@ export const EXECUTION_CLONE_IDENTITY_DENYLIST: string[] = [
   'quotaLabel',
   'quotaUsageLabel',
   'quotaMeta',
+  'quotaPruned',
 ];
 
 // ── Errors ──────────────────────────────────────────────────────────────────

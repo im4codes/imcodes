@@ -239,17 +239,20 @@ export async function refreshGrokQuotaMetadata(
   if (!quota) return null;
   const { listSessions, upsertSession } = await import('../store/session-store.js');
   const { persistSessionRecord } = await import('./session-manager.js');
-  const { providerQuotaMetaEquals } = await import('../../shared/provider-quota.js');
+  const { providerQuotaMetaEquals, pruneExpiredProviderQuotaMeta } = await import('../../shared/provider-quota.js');
+  const nextQuotaPruned = pruneExpiredProviderQuotaMeta(quota.quotaMeta).hadExpiredWindows ? true : undefined;
   for (const session of listSessions()) {
     if (session.agentType !== 'grok-sdk') continue;
     if (
       session.quotaLabel !== quota.quotaLabel
       || !providerQuotaMetaEquals(session.quotaMeta, quota.quotaMeta)
+      || Boolean(session.quotaPruned) !== Boolean(nextQuotaPruned)
     ) {
       const next = {
         ...session,
         quotaLabel: quota.quotaLabel,
         quotaMeta: quota.quotaMeta,
+        quotaPruned: nextQuotaPruned,
         updatedAt: Date.now(),
       };
       upsertSession(next);

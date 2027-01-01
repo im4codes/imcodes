@@ -137,7 +137,7 @@ import {
   type CodexResponsesProxyUpstream,
 } from '../daemon/codex-responses-proxy.js';
 import { detectLocalAuthContext, hasLocalAuthCandidate, isExplicitlyUnsupportedLocalAuthProvider, localAuthContextEnv, type LocalAuthContext } from './local-auth-context.js';
-import { providerQuotaMetaEquals } from '../../shared/provider-quota.js';
+import { providerQuotaMetaEquals, pruneExpiredProviderQuotaMeta } from '../../shared/provider-quota.js';
 import { DEFAULT_CODEX_SESSION_MODEL } from '../shared/models/options.js';
 import {
   resolveTransportContextBootstrap,
@@ -3600,7 +3600,7 @@ async function finalizeConfirmedHermesModelSwitch(
   }
 }
 
-function wireTransportSessionInfo(
+export function wireTransportSessionInfo(
   runtime: TransportSessionRuntime,
   sessionName: string,
   agentType: string,
@@ -3737,9 +3737,13 @@ function wireTransportSessionInfo(
       changed = true;
     }
 
-    if (effQuotaMeta !== undefined && !providerQuotaMetaEquals(next.quotaMeta, effQuotaMeta)) {
-      next.quotaMeta = effQuotaMeta;
-      changed = true;
+    if (effQuotaMeta !== undefined) {
+      const nextQuotaPruned = pruneExpiredProviderQuotaMeta(effQuotaMeta).hadExpiredWindows ? true : undefined;
+      if (!providerQuotaMetaEquals(next.quotaMeta, effQuotaMeta) || Boolean(next.quotaPruned) !== Boolean(nextQuotaPruned)) {
+        next.quotaMeta = effQuotaMeta;
+        next.quotaPruned = nextQuotaPruned;
+        changed = true;
+      }
     }
 
     // THE CANONICAL LIMIT VERDICT, MERGED INTO THE SAME RECORD WE PERSIST.
@@ -5553,7 +5557,7 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
   let qwenAuthType: SessionRecord['qwenAuthType'] | undefined;
   let qwenAuthLimit: SessionRecord['qwenAuthLimit'] | undefined;
   let availableQwenModels: string[] | undefined;
-  let sdkDisplay: Pick<SessionRecord, 'planLabel' | 'quotaLabel' | 'quotaUsageLabel' | 'quotaMeta'> | undefined;
+  let sdkDisplay: Pick<SessionRecord, 'planLabel' | 'quotaLabel' | 'quotaUsageLabel' | 'quotaMeta' | 'quotaPruned'> | undefined;
   let transportSystemPrompt: string | undefined;
   let transportSettings: string | Record<string, unknown> | undefined;
   let dshLlmConfig: DshLlmConfig | undefined;
@@ -5904,7 +5908,10 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
       sdkDisplay = {
         ...grokConfig,
         ...(grokQuota?.quotaLabel ? { quotaLabel: grokQuota.quotaLabel } : {}),
-        ...(grokQuota?.quotaMeta ? { quotaMeta: grokQuota.quotaMeta } : {}),
+        ...(grokQuota?.quotaMeta ? {
+          quotaMeta: grokQuota.quotaMeta,
+          quotaPruned: pruneExpiredProviderQuotaMeta(grokQuota.quotaMeta).hadExpiredWindows ? true : undefined,
+        } : {}),
       };
     }
   }
