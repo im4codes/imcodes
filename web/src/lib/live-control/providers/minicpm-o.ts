@@ -52,6 +52,9 @@ const DEFAULT_SYSTEM_PROMPT = [
   'Stop immediately when interrupted or when a human takes over a machine.',
 ].join(' ');
 
+const INTERRUPT_SILENCE_DIRECTIVE =
+  'The user interrupted/stopped the previous response. Remain silent and wait for the user\'s next instruction without resuming prior speech or actions.';
+
 const UNIT_AUDIO_SAMPLES = 16_000; // 1.0s unit @ 16kHz float32le
 const MAX_BUFFERED_AUDIO_SAMPLES = UNIT_AUDIO_SAMPLES * 2; // Bounded 2s cap — drop oldest
 const UNIT_TICK_MS = 1_000;
@@ -175,6 +178,9 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   private manuallyDisconnected = false;
   private assistantSpeaking = false;
   private rollingInFlight = false;
+  private rollingReason: 'threshold' | 'context_full' | 'retry' | 'interrupt' | null = null;
+  private rollingSeq = 0;
+  private pendingInterruptDirective = false;
   private rollingRetryCount = 0;
   private rollingReconnectCount = 0;
   private rollingRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -203,6 +209,8 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   private unitTimer: ReturnType<typeof setInterval> | null = null;
   private initResolver: (() => void) | null = null;
   private initRejecter: ((err: Error) => void) | null = null;
+  private pendingConnectResolver: (() => void) | null = null;
+  private pendingConnectRejecter: ((err: Error) => void) | null = null;
   private initSent = false;
 
   constructor(options: MiniCpmOProviderOptions = {}) {
@@ -270,10 +278,19 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.scheduleRollingReconnect('threshold');
   }
 
-  private scheduleRollingReconnect(reason: 'threshold' | 'context_full' | 'retry'): void {
+  private scheduleRollingReconnect(reason: 'threshold' | 'context_full' | 'retry' | 'interrupt'): void {
     if (this.manuallyDisconnected || !this.connectOpts) return;
-    if (this.rollingRetryCount >= this.maxRollingRetries) {
+
+    const isInterrupt = reason === 'interrupt';
+    if (isInterrupt) {
+      // Do not charge a fresh user-initiated interrupt against rollingRetryCount;
+      // subsequent reconnect failures still increment and exhaust maxRollingRetries.
+      this.rollingRetryCount = 0;
+    } else if (this.rollingRetryCount >= this.maxRollingRetries) {
       this.rollingInFlight = false;
+      this.rollingReason = null;
+      this.rollingSeq += 1;
+      this.pendingInterruptDirective = false;
       this.clearRollingTimer();
       this.clearHandshakeTimer();
       this.stopUnitClock();
@@ -283,6 +300,18 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       const oldWs = this.ws;
       this.ws = null;
       this.wsGeneration += 1;
+      if (this.initRejecter) {
+        const rej = this.initRejecter;
+        this.initResolver = null;
+        this.initRejecter = null;
+        rej(new Error('rolling_reconnect_exhausted'));
+      }
+      if (this.pendingConnectRejecter) {
+        const rej = this.pendingConnectRejecter;
+        this.pendingConnectResolver = null;
+        this.pendingConnectRejecter = null;
+        rej(new Error('rolling_reconnect_exhausted'));
+      }
       if (oldWs) {
         try {
           oldWs.close();
@@ -294,7 +323,26 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       return;
     }
 
+    // Preserve an initial connect() promise across an interrupt roll so callers never hang;
+    // settle superseded rolling-attempt promises so rollingSeq drops their .catch().
+    if (this.initRejecter) {
+      if (!this.rollingInFlight && isInterrupt && this.initResolver) {
+        this.pendingConnectResolver = this.initResolver;
+        this.pendingConnectRejecter = this.initRejecter;
+        this.initResolver = null;
+        this.initRejecter = null;
+      } else {
+        const rej = this.initRejecter;
+        this.initResolver = null;
+        this.initRejecter = null;
+        rej(new Error('live_control_roll_superseded'));
+      }
+    }
+
     this.rollingInFlight = true;
+    this.rollingReason = reason;
+    this.rollingSeq += 1;
+    const myRollSeq = this.rollingSeq;
     this.sessionReady = false;
     this.connected = false;
     this.stopUnitClock();
@@ -303,8 +351,11 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.activeTools.clear();
     // Forced or threshold rollover abandons any stale in-flight replies from older generations.
     this.pendingToolResults.clear();
-    const attemptIdx = this.rollingRetryCount;
-    this.rollingRetryCount += 1;
+    let attemptIdx = 0;
+    if (!isInterrupt) {
+      attemptIdx = this.rollingRetryCount;
+      this.rollingRetryCount += 1;
+    }
 
     // Bump generation before closing old WS so its close/error/message callbacks are ignored.
     this.wsGeneration += 1;
@@ -318,23 +369,28 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       }
     }
 
-    const delayMs = reason === 'retry' || attemptIdx > 0
+    const delayMs = !isInterrupt && (reason === 'retry' || attemptIdx > 0)
       ? Math.min(MAX_ROLLING_BACKOFF_MS, this.rollingBackoffMs * (2 ** Math.max(0, attemptIdx - (reason === 'retry' ? 0 : 1))))
       : 0;
     const run = () => {
-      if (this.manuallyDisconnected || !this.connectOpts) return;
+      if (this.manuallyDisconnected || !this.connectOpts || myRollSeq !== this.rollingSeq) return;
       void this.openSocket(this.connectOpts, true)
         .then(() => {
-          if (this.manuallyDisconnected) return;
+          if (this.manuallyDisconnected || myRollSeq !== this.rollingSeq) return;
           this.rollingInFlight = false;
+          this.rollingReason = null;
           // Do NOT reset rollingRetryCount here: require real unit progress (markLegProgress)
           // so rapid session.created -> context_full loops still exhaust maxRollingRetries.
           this.rollingReconnectCount += 1;
           this.emitMetricsSnapshot();
           this.events?.onStateChange?.('connected', 'rolling_reconnected');
+          const connectResolve = this.pendingConnectResolver;
+          this.pendingConnectResolver = null;
+          this.pendingConnectRejecter = null;
+          connectResolve?.();
         })
         .catch(() => {
-          if (this.manuallyDisconnected) return;
+          if (this.manuallyDisconnected || myRollSeq !== this.rollingSeq) return;
           this.scheduleRollingReconnect('retry');
         });
     };
@@ -484,6 +540,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     if (type === 'session.created') {
       this.clearHandshakeTimer();
       this.sessionReady = true;
+      this.pendingInterruptDirective = false;
       this.startUnitClock();
       this.events?.onStateChange?.('connected');
       const resolve = this.initResolver;
@@ -786,6 +843,9 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         if (contextSummary) {
           segments.push({ kind: 'text', text: contextSummary });
         }
+        if (this.pendingInterruptDirective) {
+          segments.push({ kind: 'text', text: INTERRUPT_SILENCE_DIRECTIVE });
+        }
         const payload: Record<string, unknown> = {
           mode: 'full_duplex',
           input_mode: this.inputMode,
@@ -864,6 +924,11 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.executor = opts.executor;
     this.manuallyDisconnected = false;
     this.rollingInFlight = false;
+    this.rollingReason = null;
+    this.rollingSeq += 1;
+    this.pendingInterruptDirective = false;
+    this.pendingConnectResolver = null;
+    this.pendingConnectRejecter = null;
     this.rollingRetryCount = 0;
     this.rollingReconnectCount = 0;
     this.clearRollingTimer();
@@ -932,12 +997,53 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   async interrupt(): Promise<void> {
     this.assistantSpeaking = false;
     this.transcriptSanitizer.reset();
-    this.sendJson({ type: 'response.interrupt' });
+    this.stopUnitClock();
+    this.bufferedAudio = [];
+    this.bufferedAudioLen = 0;
+    this.activeTools.clear();
+    this.pendingToolResults.clear();
+
+    if (this.manuallyDisconnected || !this.connectOpts || (!this.ws && !this.rollingInFlight)) {
+      this.pendingInterruptDirective = false;
+      this.rollingReason = null;
+      return;
+    }
+
+    // Coalesce rapid repeated interrupts while an interrupt roll is already connecting.
+    if (this.rollingInFlight && this.rollingReason === 'interrupt' && !this.sessionReady) {
+      return;
+    }
+
+    // If a socket has not sent session.init yet, attach the silence directive without
+    // opening a redundant concurrent socket.
+    if (!this.sessionReady && !this.initSent && this.ws) {
+      this.pendingInterruptDirective = true;
+      if (this.rollingInFlight) {
+        this.rollingReason = 'interrupt';
+        this.rollingRetryCount = 0;
+      }
+      return;
+    }
+
+    const oldWs = this.ws;
+    if (oldWs && oldWs.readyState === WebSocket.OPEN) {
+      try {
+        oldWs.send(JSON.stringify({ type: 'session.close', reason: 'user_interrupted' }));
+      } catch {
+        // Ignore send errors on closing sockets.
+      }
+    }
+
+    this.pendingInterruptDirective = true;
+    this.scheduleRollingReconnect('interrupt');
   }
 
   async disconnect(): Promise<void> {
     this.manuallyDisconnected = true;
     this.rollingInFlight = false;
+    this.rollingReason = null;
+    this.rollingSeq += 1;
+    this.pendingInterruptDirective = false;
     this.clearRollingTimer();
     this.clearHandshakeTimer();
     this.wsGeneration += 1;
@@ -955,6 +1061,12 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       const rej = this.initRejecter;
       this.initResolver = null;
       this.initRejecter = null;
+      rej(new Error('live_control_disconnected'));
+    }
+    if (this.pendingConnectRejecter) {
+      const rej = this.pendingConnectRejecter;
+      this.pendingConnectResolver = null;
+      this.pendingConnectRejecter = null;
       rej(new Error('live_control_disconnected'));
     }
     const ws = this.ws;

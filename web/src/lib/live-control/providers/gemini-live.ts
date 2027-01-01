@@ -144,6 +144,7 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
   private executor: LiveControlExecutor | null = null;
   private connected = false;
   private setupReady = false;
+  private suppressCurrentTurn = false;
   private pendingCallNames = new Map<string, string>();
   private messageQueue: Promise<void> = Promise.resolve();
   private setupResolver: (() => void) | null = null;
@@ -188,36 +189,47 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
       ? (msg.serverContent as Record<string, unknown>)
       : null;
     if (serverContent) {
-      const modelTurn = serverContent.modelTurn && typeof serverContent.modelTurn === 'object'
-        ? (serverContent.modelTurn as Record<string, unknown>)
-        : null;
-      const parts = Array.isArray(modelTurn?.parts) ? modelTurn.parts : [];
-      for (const rawPart of parts) {
-        if (!rawPart || typeof rawPart !== 'object') continue;
-        const part = rawPart as Record<string, unknown>;
-        if (typeof part.text === 'string' && part.text.length > 0) {
-          this.events?.onTranscript?.('assistant', part.text, false);
-        }
-        const inlineData = part.inlineData && typeof part.inlineData === 'object'
-          ? (part.inlineData as Record<string, unknown>)
+      if (!this.suppressCurrentTurn) {
+        const modelTurn = serverContent.modelTurn && typeof serverContent.modelTurn === 'object'
+          ? (serverContent.modelTurn as Record<string, unknown>)
           : null;
-        if (
-          inlineData
-          && typeof inlineData.data === 'string'
-          && typeof inlineData.mimeType === 'string'
-          && inlineData.mimeType.startsWith('audio/')
-        ) {
-          const rateMatch = inlineData.mimeType.match(/rate=(\d+)/);
-          const rate = rateMatch ? Number(rateMatch[1]) : 24_000;
-          this.events?.onAudioChunk?.(inlineData.data, rate > 0 ? rate : 24_000);
+        const parts = Array.isArray(modelTurn?.parts) ? modelTurn.parts : [];
+        for (const rawPart of parts) {
+          if (!rawPart || typeof rawPart !== 'object') continue;
+          const part = rawPart as Record<string, unknown>;
+          if (typeof part.text === 'string' && part.text.length > 0) {
+            this.events?.onTranscript?.('assistant', part.text, false);
+          }
+          const inlineData = part.inlineData && typeof part.inlineData === 'object'
+            ? (part.inlineData as Record<string, unknown>)
+            : null;
+          if (
+            inlineData
+            && typeof inlineData.data === 'string'
+            && typeof inlineData.mimeType === 'string'
+            && inlineData.mimeType.startsWith('audio/')
+          ) {
+            const rateMatch = inlineData.mimeType.match(/rate=(\d+)/);
+            const rate = rateMatch ? Number(rateMatch[1]) : 24_000;
+            this.events?.onAudioChunk?.(inlineData.data, rate > 0 ? rate : 24_000);
+          }
         }
       }
       if (serverContent.interrupted === true) {
+        this.suppressCurrentTurn = false;
         this.events?.onStateChange?.('connected', 'interrupted');
       }
       if (serverContent.turnComplete === true) {
-        this.events?.onTranscript?.('assistant', '', true);
+        const wasSuppressed = this.suppressCurrentTurn;
+        this.suppressCurrentTurn = false;
+        if (!wasSuppressed) {
+          this.events?.onTranscript?.('assistant', '', true);
+        }
       }
+    }
+
+    if (this.suppressCurrentTurn) {
+      return;
     }
 
     const toolCall = msg.toolCall && typeof msg.toolCall === 'object'
@@ -267,6 +279,7 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
     this.events = opts.events;
     this.executor = opts.executor;
     this.setupReady = false;
+    this.suppressCurrentTurn = false;
     this.pendingCallNames.clear();
     this.messageQueue = Promise.resolve();
     this.events?.onStateChange?.('connecting');
@@ -374,6 +387,7 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
 
   async sendToolResult(callId: string, result: unknown): Promise<void> {
     if (!this.setupReady) return;
+    this.suppressCurrentTurn = false;
     const name = this.pendingCallNames.get(callId);
     this.pendingCallNames.delete(callId);
     const { sanitized, extractedFrames } = prepareToolResultPayload(result);
@@ -393,6 +407,7 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
 
   async sendText(text: string): Promise<void> {
     if (!this.setupReady) return;
+    this.suppressCurrentTurn = false;
     this.sendJson({
       clientContent: {
         turns: [{ role: 'user', parts: [{ text }] }],
@@ -403,6 +418,8 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
 
   async interrupt(): Promise<void> {
     if (!this.setupReady) return;
+    this.pendingCallNames.clear();
+    this.suppressCurrentTurn = true;
     this.sendJson({
       clientContent: {
         turns: [],
@@ -414,6 +431,7 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
   async disconnect(): Promise<void> {
     this.connected = false;
     this.setupReady = false;
+    this.suppressCurrentTurn = false;
     this.pendingCallNames.clear();
     if (this.setupRejecter) {
       const rej = this.setupRejecter;

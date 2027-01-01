@@ -70,6 +70,7 @@ export class LiveControlSessionHub {
   private configLoaded = false;
   private lastTopologyFingerprint = '';
   private sessionEpoch = 0;
+  private stopEpoch = 0;
   private cleaningUp = false;
 
   constructor() {
@@ -212,6 +213,7 @@ export class LiveControlSessionHub {
   ): Promise<void> {
     if (this.cleaningUp) return;
     this.cleaningUp = true;
+    this.stopEpoch += 1;
     const releaseLocal = options?.releaseLocalStream !== false;
     const clearTransient = options?.clearTransient === true;
     try {
@@ -261,6 +263,7 @@ export class LiveControlSessionHub {
       && liveControlFleetRegistry.getState().viewMode === 'local'
       && this.visionRouter.hasActiveLocalStream();
     this.sessionEpoch += 1;
+    this.stopEpoch += 1;
     await this.cleanupSession('idle', null, null, {
       releaseLocalStream: !preservePreConnectShare,
       clearTransient: false,
@@ -391,18 +394,24 @@ export class LiveControlSessionHub {
           },
           onToolCall: (call) => {
             if (!isCurrentEpoch()) return;
-            const sendReply = (result: unknown) => (
-              call.reply
-                ? call.reply(result)
-                : ((isCurrentEpoch() && this.provider === provider)
-                    ? provider.sendToolResult(call.id, result)
-                    : Promise.resolve())
+            const callStopEpoch = this.stopEpoch;
+            const canReply = () => (
+              isCurrentEpoch()
+              && callStopEpoch === this.stopEpoch
             );
+            const sendReply = (result: unknown) => {
+              if (!canReply()) return Promise.resolve();
+              return call.reply
+                ? call.reply(result)
+                : (this.provider === provider
+                    ? provider.sendToolResult(call.id, result)
+                    : Promise.resolve());
+            };
             void this.executor.executeTool(call.name as LiveControlToolName, call.args)
               .then((result) => {
+                if (!canReply()) return;
                 if (
-                  isCurrentEpoch()
-                  && result
+                  result
                   && typeof result === 'object'
                   && (result as { ok?: unknown }).ok === true
                   && liveControlFleetRegistry.getState().lastError !== null
@@ -411,10 +420,13 @@ export class LiveControlSessionHub {
                 }
                 return sendReply(result);
               })
-              .catch((err) => sendReply({
-                ok: false,
-                error: err instanceof Error ? err.message : 'tool_execution_failed',
-              }));
+              .catch((err) => {
+                if (!canReply()) return;
+                return sendReply({
+                  ok: false,
+                  error: err instanceof Error ? err.message : 'tool_execution_failed',
+                });
+              });
           },
           onError: (err) => {
             if (!isCurrentEpoch()) return;
@@ -525,6 +537,7 @@ export class LiveControlSessionHub {
   }
 
   async emergencyStop(): Promise<void> {
+    this.stopEpoch += 1;
     this.interruptSpeech();
     await this.executor.stopActions();
   }
@@ -539,6 +552,7 @@ export class LiveControlSessionHub {
 
   async disconnect(): Promise<void> {
     this.sessionEpoch += 1;
+    this.stopEpoch += 1;
     await this.cleanupSession('idle', null, null, {
       releaseLocalStream: true,
       clearTransient: true,

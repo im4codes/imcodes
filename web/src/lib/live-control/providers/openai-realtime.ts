@@ -64,6 +64,18 @@ function parseJsonSafe(raw: unknown): Record<string, unknown> | null {
   }
 }
 
+function extractResponseId(msg: Record<string, unknown>): string | null {
+  if (typeof msg.response_id === 'string' && msg.response_id) return msg.response_id;
+  const resp = msg.response;
+  if (resp && typeof resp === 'object' && !Array.isArray(resp)) {
+    const id = (resp as Record<string, unknown>).id;
+    if (typeof id === 'string' && id) return id;
+  }
+  return null;
+}
+
+const MAX_SUPPRESSED_RESPONSE_IDS = 32;
+
 export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
   readonly id = 'openai-realtime';
   readonly providerType = 'openai-realtime' as const;
@@ -74,6 +86,9 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
   private executor: LiveControlExecutor | null = null;
   private connected = false;
   private sessionReady = false;
+  private suppressUntilNewResponse = false;
+  private currentResponseId: string | null = null;
+  private suppressedResponseIds = new Set<string>();
   private readyResolver: (() => void) | null = null;
   private readyRejecter: ((err: Error) => void) | null = null;
 
@@ -111,17 +126,50 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
     const msg = parseJsonSafe(data);
     if (!msg) return;
     const type = typeof msg.type === 'string' ? msg.type : '';
+    const responseId = extractResponseId(msg);
 
     if (type === 'session.updated') {
       this.resolveReady();
       return;
     }
 
+    if (type === 'response.created') {
+      if (responseId && this.suppressedResponseIds.has(responseId)) {
+        return;
+      }
+      this.suppressUntilNewResponse = false;
+      this.currentResponseId = responseId;
+      return;
+    }
+
+    if (type === 'response.done' || type === 'response.cancelled') {
+      if (responseId && this.suppressedResponseIds.has(responseId)) {
+        this.suppressedResponseIds.delete(responseId);
+      }
+      if (this.currentResponseId === responseId) {
+        this.currentResponseId = null;
+      }
+      this.suppressUntilNewResponse = false;
+      return;
+    }
+
+    if (type === 'input_audio_buffer.speech_started') {
+      this.suppressUntilNewResponse = false;
+      this.currentResponseId = null;
+      this.events?.onStateChange?.('connected', 'interrupted');
+      return;
+    }
+
+    const isSuppressed = this.suppressUntilNewResponse
+      || (responseId !== null && this.suppressedResponseIds.has(responseId));
+
     if (
       (type === 'response.audio.delta' || type === 'response.output_audio.delta')
       && typeof msg.delta === 'string'
       && msg.delta.length > 0
     ) {
+      if (isSuppressed) return;
+      if (responseId) this.currentResponseId = responseId;
       this.events?.onAudioChunk?.(msg.delta, 24_000);
       return;
     }
@@ -130,6 +178,8 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
       (type === 'response.audio_transcript.delta' || type === 'response.output_audio_transcript.delta')
       && typeof msg.delta === 'string'
     ) {
+      if (isSuppressed) return;
+      if (responseId) this.currentResponseId = responseId;
       this.events?.onTranscript?.('assistant', msg.delta, false);
       return;
     }
@@ -138,12 +188,9 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
       (type === 'response.audio_transcript.done' || type === 'response.output_audio_transcript.done')
       && typeof msg.transcript === 'string'
     ) {
+      if (isSuppressed) return;
+      if (responseId) this.currentResponseId = responseId;
       this.events?.onTranscript?.('assistant', msg.transcript, true);
-      return;
-    }
-
-    if (type === 'input_audio_buffer.speech_started') {
-      this.events?.onStateChange?.('connected', 'interrupted');
       return;
     }
 
@@ -153,6 +200,7 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
     }
 
     if (type === 'response.function_call_arguments.done') {
+      if (isSuppressed) return;
       const callId = typeof msg.call_id === 'string' ? msg.call_id : `fc_${Date.now()}`;
       const name = typeof msg.name === 'string' ? msg.name : '';
       const args = typeof msg.arguments === 'string'
@@ -191,6 +239,9 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
     this.events = opts.events;
     this.executor = opts.executor;
     this.sessionReady = false;
+    this.suppressUntilNewResponse = false;
+    this.currentResponseId = null;
+    this.suppressedResponseIds.clear();
     this.events?.onStateChange?.('connecting');
 
     const { url, hostname } = normalizeEndpoint(opts.config.endpointUrl, opts.config.model);
@@ -294,6 +345,8 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
 
   async sendToolResult(callId: string, result: unknown): Promise<void> {
     if (!this.sessionReady) return;
+    this.suppressUntilNewResponse = false;
+    this.currentResponseId = null;
     const { serialized, extractedFrames } = prepareToolResultPayload(result);
     for (const frame of extractedFrames) {
       await this.sendVisionFrame(frame);
@@ -311,6 +364,8 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
 
   async sendText(text: string): Promise<void> {
     if (!this.sessionReady) return;
+    this.suppressUntilNewResponse = false;
+    this.currentResponseId = null;
     this.sendJson({
       type: 'conversation.item.create',
       item: {
@@ -323,12 +378,24 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
 
   async interrupt(): Promise<void> {
     if (!this.sessionReady) return;
+    this.suppressUntilNewResponse = true;
+    if (this.currentResponseId) {
+      if (this.suppressedResponseIds.size >= MAX_SUPPRESSED_RESPONSE_IDS) {
+        const oldest = this.suppressedResponseIds.values().next().value;
+        if (oldest !== undefined) this.suppressedResponseIds.delete(oldest);
+      }
+      this.suppressedResponseIds.add(this.currentResponseId);
+      this.currentResponseId = null;
+    }
     this.sendJson({ type: 'response.cancel' });
   }
 
   async disconnect(): Promise<void> {
     this.connected = false;
     this.sessionReady = false;
+    this.suppressUntilNewResponse = false;
+    this.currentResponseId = null;
+    this.suppressedResponseIds.clear();
     if (this.readyRejecter) {
       const rej = this.readyRejecter;
       this.readyResolver = null;

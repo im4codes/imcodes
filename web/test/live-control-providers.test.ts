@@ -1246,10 +1246,18 @@ describe('Live Control provider registry & drivers', () => {
       ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: '已打断' }) });
       expect(onTranscript).toHaveBeenCalledWith('assistant', '已打断', false);
 
-      // Explicit interrupt() also resets unclosed tag suppression.
+      // Explicit interrupt() closes oldWs, ignores stale frames on oldWs, and resets unclosed tag suppression on the rolled ws.
       onTranscript.mockClear();
+      const oldWs = ws;
       ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: '<param name="stuck">x' }) });
       await provider.interrupt();
+      expect(oldWs.closed).toBe(true);
+      expect(ws).not.toBe(oldWs);
+      oldWs.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: '不应出现' }) });
+      expect(onTranscript).not.toHaveBeenCalled();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
       ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: '恢复正常' }) });
       expect(onTranscript).toHaveBeenCalledWith('assistant', '恢复正常', false);
 
