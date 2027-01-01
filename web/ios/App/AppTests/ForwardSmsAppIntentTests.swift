@@ -295,6 +295,215 @@ struct ForwardSmsAppIntentTests {
         expect(resolvedIds.count == 32, "all 32 concurrent calls completed")
         expect(Set(resolvedIds).count == 1 && resolvedIds.first == persistedId && persistedId.hasPrefix("ios_"), "concurrent first-time deviceId initialization returns single persisted ID")
 
+        // 12. Header sanitization (CRLF / quote / path traversal / MIME injection).
+        let dirtyName = "a/b/..\\invoice\"\r\nX-Injected: 1; evil.pdf"
+        let cleanName = ImcodesSmsForwarder.sanitizeAttachmentFilename(dirtyName)
+        expect(
+            !cleanName.contains("\r")
+                && !cleanName.contains("\n")
+                && !cleanName.contains("\"")
+                && !cleanName.contains(";")
+                && !cleanName.contains("/")
+                && !cleanName.contains("\\")
+                && cleanName.hasSuffix(".pdf"),
+            "filename strips path segments, quotes, semicolons, and CRLF"
+        )
+        expect(ImcodesSmsForwarder.sanitizeAttachmentFilename("   ..  ") == "attachment", "dot-only filename falls back cleanly")
+        let longName = String(repeating: "x", count: 220) + ".pdf"
+        let clampedName = ImcodesSmsForwarder.sanitizeAttachmentFilename(longName)
+        expect(clampedName.count == 180 && clampedName.hasSuffix(".pdf"), "filename clamped preserving extension")
+        expect(ImcodesSmsForwarder.sanitizeMimeType("text/plain; charset=utf-8") == "text/plain", "mime strips charset param")
+        expect(ImcodesSmsForwarder.sanitizeMimeType("image/png\r\nX-Bad: 1") == "application/octet-stream", "injected mime falls back to octet-stream")
+        expect(ImcodesSmsForwarder.sanitizeMimeType("not a mime") == "application/octet-stream", "invalid mime falls back to octet-stream")
+
+        // 13. Text + 1 attachment builds valid RFC 7578 multipart/form-data with 45s timeout.
+        let pdfBytes = Data("%PDF-1.4 receipt".utf8)
+        let mpCaptured = LockedBox<URLRequest?>(nil)
+        let mpOneRes = await ImcodesSmsForwarder.forward(
+            sender: "Bank",
+            body: "Receipt attached",
+            attachments: [
+                ImcodesSmsAttachmentPayload(filename: "dir/foo\"\r\nX-Bad: 1.pdf", mimeType: "application/pdf\r\nX-Evil: 2", data: pdfBytes),
+            ],
+            deviceName: "iPhone 17",
+            loadCredentials: { creds },
+            transport: { req in
+                mpCaptured.set(req)
+                let json = #"{"ok":true,"accepted":1,"attachmentsAccepted":1,"duplicates":0,"filteredOtp":0,"filteredByFilter":0}"#
+                return (Data(json.utf8), 200)
+            },
+            defaults: defaults,
+            nowMs: { 1700000000456 }
+        )
+        let mpReq = mpCaptured.get()
+        expect(mpOneRes.ok && mpOneRes.outcome == .forwarded && mpOneRes.attachmentsAccepted == 1, "text + 1 attachment succeeds")
+        expect(mpOneRes.dialog.contains("1 attachment"), "single attachment dialog mentions 1 attachment")
+        expect((mpReq?.timeoutInterval ?? 0) == 45, "multipart timeout must be 45s")
+        let mpCT = mpReq?.value(forHTTPHeaderField: "Content-Type") ?? ""
+        expect(mpCT.hasPrefix("multipart/form-data; boundary=Boundary-"), "multipart content-type includes Boundary-")
+        if let mpBody = mpReq?.httpBody, let mpText = String(data: mpBody, encoding: .utf8) {
+            let boundary = String(mpCT.dropFirst("multipart/form-data; boundary=".count))
+            expect(mpText.contains("--\(boundary)\r\n"), "multipart uses opening boundary with CRLF")
+            expect(mpText.contains("--\(boundary)--\r\n"), "multipart uses closing boundary with CRLF")
+            expect(mpText.contains("Content-Disposition: form-data; name=\"payload\"\r\n"), "payload part present")
+            expect(mpText.contains("Content-Type: application/json; charset=utf-8\r\n\r\n"), "payload part JSON content-type present")
+            expect(mpText.contains("\"body\":\"Receipt attached\""), "payload JSON body matches")
+            expect(mpText.contains("\"source\":\"ios_shortcut\""), "payload JSON source matches")
+            expect(mpText.contains("Content-Disposition: form-data; name=\"attachments\"; filename=\""), "attachments part present")
+            expect(!mpText.contains("\r\nX-Bad:"), "header injection blocked in filename")
+            expect(!mpText.contains("\r\nX-Evil:"), "header injection blocked in mimeType")
+            expect(mpText.contains("%PDF-1.4 receipt"), "attachment bytes present verbatim")
+        } else {
+            expect(false, "multipart body must be readable")
+        }
+
+        // 14. Standalone files (empty/nil body + 2 binary attachments) succeed with body="".
+        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF])
+        let xlsxBytes = Data([0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x01, 0x02])
+        let mpTwoCaptured = LockedBox<URLRequest?>(nil)
+        let mpTwoRes = await ImcodesSmsForwarder.forward(
+            sender: nil,
+            body: nil,
+            attachments: [
+                ImcodesSmsAttachmentPayload(filename: "shot.png", mimeType: "image/png", data: pngBytes),
+                ImcodesSmsAttachmentPayload(filename: "report.xlsx", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", data: xlsxBytes),
+            ],
+            deviceName: nil,
+            loadCredentials: { creds },
+            transport: { req in
+                mpTwoCaptured.set(req)
+                let json = #"{"ok":true,"accepted":1,"attachmentsAccepted":2,"duplicates":0,"filteredOtp":0,"filteredByFilter":0}"#
+                return (Data(json.utf8), 200)
+            },
+            defaults: defaults,
+            nowMs: { 1700000000789 }
+        )
+        expect(mpTwoRes.ok && mpTwoRes.outcome == .forwarded && mpTwoRes.attachmentsAccepted == 2, "standalone 2 attachments with nil body succeed")
+        expect(mpTwoRes.dialog.contains("2 attachments"), "multi-attachment dialog reports count")
+        if let mpTwoBody = mpTwoCaptured.get()?.httpBody {
+            expect(mpTwoBody.range(of: pngBytes) != nil && mpTwoBody.range(of: xlsxBytes) != nil, "binary PNG and XLSX bytes preserved intact")
+            let asciiView = String(decoding: mpTwoBody, as: UTF8.self)
+            expect(asciiView.contains("\"body\":\"\""), "nil body encodes as empty string when attachments present")
+            expect(asciiView.contains("\"sender\":\"Unknown\""), "nil sender defaults to Unknown")
+        } else {
+            expect(false, "standalone multipart body missing")
+        }
+
+        // 15. Empty body (nil & whitespace) + empty attachments rejected without HTTP call.
+        let zeroHttpCalled = LockedBox(false)
+        let nilBothRes = await ImcodesSmsForwarder.forward(
+            sender: "10086",
+            body: nil,
+            attachments: [],
+            deviceName: nil,
+            loadCredentials: { creds },
+            transport: { _ in
+                zeroHttpCalled.set(true)
+                return (Data(), 200)
+            },
+            defaults: defaults
+        )
+        expect(!nilBothRes.ok && nilBothRes.outcome == .emptyBody && !zeroHttpCalled.get(), "nil body + empty attachments rejected with 0 HTTP calls")
+
+        // 16. Exactly 5 attachments succeeds; >5, 0-byte, >15 MiB, >25 MiB total, and 25 MiB raw + framing overhead fail locally.
+        let small = ImcodesSmsAttachmentPayload(filename: "a.bin", mimeType: "application/octet-stream", data: Data([1, 2, 3]))
+        let fiveFiles = Array(repeating: small, count: 5)
+        let fiveRes = await ImcodesSmsForwarder.forward(
+            sender: "10086",
+            body: "",
+            attachments: fiveFiles,
+            deviceName: nil,
+            loadCredentials: { creds },
+            transport: { _ in
+                let json = #"{"ok":true,"accepted":1,"attachmentsAccepted":5,"duplicates":0,"filteredOtp":0,"filteredByFilter":0}"#
+                return (Data(json.utf8), 200)
+            },
+            defaults: defaults
+        )
+        expect(fiveRes.ok && fiveRes.outcome == .forwarded && fiveRes.attachmentsAccepted == 5, "exactly 5 attachments allowed")
+
+        let sixFiles = Array(repeating: small, count: 6)
+        let sixRes = await ImcodesSmsForwarder.forward(
+            sender: "10086",
+            body: "hi",
+            attachments: sixFiles,
+            deviceName: nil,
+            loadCredentials: { creds },
+            transport: { _ in zeroHttpCalled.set(true); return (Data(), 200) },
+            defaults: defaults
+        )
+        expect(!sixRes.ok && sixRes.outcome == .tooManyAttachments && !zeroHttpCalled.get(), "6 attachments rejected locally")
+
+        let zeroByteRes = await ImcodesSmsForwarder.forward(
+            sender: "10086",
+            body: "hi",
+            attachments: [ImcodesSmsAttachmentPayload(filename: "empty.pdf", mimeType: "application/pdf", data: Data())],
+            deviceName: nil,
+            loadCredentials: { creds },
+            transport: { _ in zeroHttpCalled.set(true); return (Data(), 200) },
+            defaults: defaults
+        )
+        expect(!zeroByteRes.ok && zeroByteRes.outcome == .attachmentEmpty && !zeroHttpCalled.get(), "0-byte attachment rejected locally")
+
+        let over15MiB = Data(count: ImcodesSmsForwarder.maxAttachmentBytes + 1)
+        let bigOneRes = await ImcodesSmsForwarder.forward(
+            sender: "10086",
+            body: "hi",
+            attachments: [ImcodesSmsAttachmentPayload(filename: "big.bin", mimeType: "application/octet-stream", data: over15MiB)],
+            deviceName: nil,
+            loadCredentials: { creds },
+            transport: { _ in zeroHttpCalled.set(true); return (Data(), 200) },
+            defaults: defaults
+        )
+        expect(!bigOneRes.ok && bigOneRes.outcome == .attachmentTooLarge && !zeroHttpCalled.get(), "15 MiB + 1 attachment rejected locally")
+
+        let thirteenMiB = Data(count: 13 * 1024 * 1024)
+        let overTotalRes = await ImcodesSmsForwarder.forward(
+            sender: "10086",
+            body: "hi",
+            attachments: [
+                ImcodesSmsAttachmentPayload(filename: "p1.bin", mimeType: "application/octet-stream", data: thirteenMiB),
+                ImcodesSmsAttachmentPayload(filename: "p2.bin", mimeType: "application/octet-stream", data: thirteenMiB),
+            ],
+            deviceName: nil,
+            loadCredentials: { creds },
+            transport: { _ in zeroHttpCalled.set(true); return (Data(), 200) },
+            defaults: defaults
+        )
+        expect(!overTotalRes.ok && overTotalRes.outcome == .attachmentTooLarge && !zeroHttpCalled.get(), "2 files totaling >25 MiB rejected locally")
+
+        let exact10 = Data(count: 10 * 1024 * 1024)
+        let exact15 = Data(count: 15 * 1024 * 1024)
+        let exactFramingOverRes = await ImcodesSmsForwarder.forward(
+            sender: "10086",
+            body: "hi",
+            attachments: [
+                ImcodesSmsAttachmentPayload(filename: "p1.bin", mimeType: "application/octet-stream", data: exact10),
+                ImcodesSmsAttachmentPayload(filename: "p2.bin", mimeType: "application/octet-stream", data: exact15),
+            ],
+            deviceName: nil,
+            loadCredentials: { creds },
+            transport: { _ in zeroHttpCalled.set(true); return (Data(), 200) },
+            defaults: defaults
+        )
+        expect(!exactFramingOverRes.ok && exactFramingOverRes.outcome == .attachmentTooLarge && !zeroHttpCalled.get(), "raw 25 MiB + framing exceeding server 25 MiB limit rejected locally")
+
+        // 17. Attachment error redacts secret API key.
+        let attErrRes = ImcodesSmsForwarder.interpretResponse(
+            statusCode: 413,
+            data: Data(#"{"ok":false,"error":"payload too large Bearer \#(secretToken)"}"#.utf8),
+            secretApiKey: secretToken
+        )
+        expect(!attErrRes.ok && attErrRes.outcome == .failed && !attErrRes.dialog.contains(secretToken) && attErrRes.dialog.contains("[redacted]"), "413 error redacts secret token")
+
+        // 18. Filtered and duplicate responses preserve attachmentsAccepted metadata without claiming forwarded.
+        let dupAttRes = ImcodesSmsForwarder.interpretResponse(
+            statusCode: 200,
+            data: Data(#"{"ok":true,"accepted":0,"attachmentsAccepted":0,"duplicates":1,"filteredOtp":0,"filteredByFilter":0}"#.utf8),
+            secretApiKey: secretToken
+        )
+        expect(dupAttRes.ok && dupAttRes.outcome == .duplicate && dupAttRes.attachmentsAccepted == 0, "duplicate response with attachmentsAccepted=0")
+
         let passedCount = passed.get()
         let failureCount = failures.get()
         print("ForwardSmsAppIntentTests: \(passedCount) passed, \(failureCount) failed")

@@ -2,6 +2,9 @@ import Foundation
 #if canImport(UIKit)
 import UIKit
 #endif
+#if canImport(UniformTypeIdentifiers)
+import UniformTypeIdentifiers
+#endif
 #if canImport(AppIntents) && !STANDALONE_SMS_FORWARDER_TESTS
 import AppIntents
 #endif
@@ -11,6 +14,12 @@ struct ImcodesSmsCredentials: Sendable, Equatable {
     let serverUrl: String
     let apiKey: String
     let userId: String
+}
+
+struct ImcodesSmsAttachmentPayload: Sendable, Equatable {
+    let filename: String
+    let mimeType: String
+    let data: Data
 }
 
 struct ImcodesSmsIngestMessage: Encodable, Equatable, Sendable {
@@ -29,6 +38,7 @@ struct ImcodesSmsIngestRequest: Encodable, Equatable, Sendable {
 struct ImcodesSmsIngestResponse: Decodable, Equatable, Sendable {
     let ok: Bool?
     let accepted: Int?
+    let attachmentsAccepted: Int?
     let duplicates: Int?
     let filteredOtp: Int?
     let filteredByFilter: Int?
@@ -42,6 +52,9 @@ enum ImcodesSmsForwardOutcome: String, Sendable, Equatable {
     case filtered
     case notSignedIn
     case emptyBody
+    case tooManyAttachments
+    case attachmentEmpty
+    case attachmentTooLarge
     case invalidServerUrl
     case unauthorized
     case failed
@@ -52,8 +65,27 @@ struct ImcodesSmsForwardResult: Sendable, Equatable {
     let outcome: ImcodesSmsForwardOutcome
     let dialog: String
     let accepted: Int
+    let attachmentsAccepted: Int
     let duplicates: Int
     let filteredCount: Int
+
+    init(
+        ok: Bool,
+        outcome: ImcodesSmsForwardOutcome,
+        dialog: String,
+        accepted: Int,
+        attachmentsAccepted: Int = 0,
+        duplicates: Int,
+        filteredCount: Int
+    ) {
+        self.ok = ok
+        self.outcome = outcome
+        self.dialog = dialog
+        self.accepted = accepted
+        self.attachmentsAccepted = attachmentsAccepted
+        self.duplicates = duplicates
+        self.filteredCount = filteredCount
+    }
 }
 
 enum ImcodesSmsBuildRequestResult {
@@ -67,11 +99,20 @@ enum ImcodesSmsForwarder {
     static let maxSenderChars = 128
     static let maxDeviceNameChars = 80
     static let maxErrorChars = 160
+    static let maxAttachments = 5
+    static let maxAttachmentBytes = 15 * 1024 * 1024
+    static let maxTotalAttachmentBytes = 25 * 1024 * 1024
+    static let maxAttachmentFilenameChars = 180
+    static let maxAttachmentMimeChars = 128
     static let requestTimeoutSeconds: TimeInterval = 12
+    static let multipartRequestTimeoutSeconds: TimeInterval = 45
     static let deviceIdDefaultsKey = "imcodes_sms_shortcut_device_id"
     static let ingestPath = "/api/mobile-assistant/sms/ingest"
     static let sourceName = "ios_shortcut"
     private static let deviceIdLock = NSLock()
+    private static let safeMimeRegex = try! NSRegularExpression(
+        pattern: #"^[a-z0-9!#$&^_.+\-]+/[a-z0-9!#$&^_.+\-]+$"#
+    )
 
     typealias CredentialsLoader = @Sendable () -> ImcodesSmsCredentials?
     typealias Transport = @Sendable (URLRequest) async throws -> (Data, Int)
@@ -88,8 +129,12 @@ enum ImcodesSmsForwarder {
         return clamp(trimmed, maxChars: maxSenderChars)
     }
 
-    static func normalizeBody(_ raw: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    static func normalizeBody(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let normalizedLineEndings = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let trimmed = normalizedLineEndings.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         return clamp(trimmed, maxChars: maxBodyChars)
     }
@@ -99,6 +144,150 @@ enum ImcodesSmsForwarder {
         let candidate = trimmed.isEmpty ? fallback.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
         let resolved = candidate.isEmpty ? "iPhone" : candidate
         return clamp(resolved, maxChars: maxDeviceNameChars)
+    }
+
+    /// Strip path segments, control characters, quotes, and semicolons so multipart
+    /// `Content-Disposition` filenames cannot inject headers or exceed server limits.
+    static func sanitizeAttachmentFilename(_ raw: String?) -> String {
+        let replaced = (raw ?? "")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\0", with: "")
+        let segments = replaced.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+        let leaf = segments.last.map(String.init) ?? replaced
+        let filteredScalars = leaf.unicodeScalars.filter { scalar in
+            if scalar.value < 0x20 || scalar.value == 0x7F { return false }
+            if scalar == "\"" || scalar == ";" || scalar == "/" || scalar == "\\" { return false }
+            return true
+        }
+        var cleaned = String(String.UnicodeScalarView(filteredScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            return "attachment"
+        }
+        if cleaned.count <= maxAttachmentFilenameChars {
+            return cleaned
+        }
+        if let dotIdx = cleaned.lastIndex(of: "."), dotIdx > cleaned.startIndex {
+            let ext = String(cleaned[dotIdx...])
+            if ext.count <= 32 && ext.count < maxAttachmentFilenameChars - 1 {
+                let stemLimit = max(1, maxAttachmentFilenameChars - ext.count)
+                return String(cleaned[..<dotIdx].prefix(stemLimit)) + ext
+            }
+        }
+        cleaned = clamp(cleaned, maxChars: maxAttachmentFilenameChars)
+        return cleaned.isEmpty ? "attachment" : cleaned
+    }
+
+    /// Sanitize multipart `Content-Type` header values against CRLF/parameter injection.
+    static func sanitizeMimeType(_ raw: String?) -> String {
+        let stripped = (raw ?? "")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\0", with: "")
+        let bare = (stripped.split(separator: ";", maxSplits: 1).first.map(String.init) ?? stripped)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !bare.isEmpty else { return "application/octet-stream" }
+        let clamped = clamp(bare, maxChars: maxAttachmentMimeChars)
+        let range = NSRange(clamped.startIndex..<clamped.endIndex, in: clamped)
+        guard safeMimeRegex.firstMatch(in: clamped, range: range) != nil else {
+            return "application/octet-stream"
+        }
+        return clamped
+    }
+
+    static func validateAttachments(_ attachments: [ImcodesSmsAttachmentPayload]) -> ImcodesSmsForwardResult? {
+        if attachments.count > maxAttachments {
+            return ImcodesSmsForwardResult(
+                ok: false,
+                outcome: .tooManyAttachments,
+                dialog: String(
+                    format: localized(
+                        "sms.intent.too_many_attachments",
+                        fallback: "Too many attachments (maximum %d files)."
+                    ),
+                    maxAttachments
+                ),
+                accepted: 0,
+                duplicates: 0,
+                filteredCount: 0
+            )
+        }
+        var totalBytes = 0
+        for attachment in attachments {
+            if attachment.data.isEmpty {
+                return ImcodesSmsForwardResult(
+                    ok: false,
+                    outcome: .attachmentEmpty,
+                    dialog: localized(
+                        "sms.intent.attachment_empty",
+                        fallback: "Empty attachment files cannot be forwarded."
+                    ),
+                    accepted: 0,
+                    duplicates: 0,
+                    filteredCount: 0
+                )
+            }
+            if attachment.data.count > maxAttachmentBytes {
+                return ImcodesSmsForwardResult(
+                    ok: false,
+                    outcome: .attachmentTooLarge,
+                    dialog: localized(
+                        "sms.intent.attachment_too_large",
+                        fallback: "Attachments exceed size limits (max 15 MB per file, 25 MB total)."
+                    ),
+                    accepted: 0,
+                    duplicates: 0,
+                    filteredCount: 0
+                )
+            }
+            let (nextTotal, overflow) = totalBytes.addingReportingOverflow(attachment.data.count)
+            if overflow || nextTotal > maxTotalAttachmentBytes {
+                return ImcodesSmsForwardResult(
+                    ok: false,
+                    outcome: .attachmentTooLarge,
+                    dialog: localized(
+                        "sms.intent.attachment_too_large",
+                        fallback: "Attachments exceed size limits (max 15 MB per file, 25 MB total)."
+                    ),
+                    accepted: 0,
+                    duplicates: 0,
+                    filteredCount: 0
+                )
+            }
+            totalBytes = nextTotal
+        }
+        return nil
+    }
+
+    static func buildMultipartBody(
+        boundary: String,
+        payloadJSON: Data,
+        attachments: [ImcodesSmsAttachmentPayload]
+    ) -> Data {
+        var body = Data()
+        let lineBreak = Data("\r\n".utf8)
+        let prefix = Data("--\(boundary)\r\n".utf8)
+
+        body.append(prefix)
+        body.append(Data("Content-Disposition: form-data; name=\"payload\"\r\n".utf8))
+        body.append(Data("Content-Type: application/json; charset=utf-8\r\n\r\n".utf8))
+        body.append(payloadJSON)
+        body.append(lineBreak)
+
+        for attachment in attachments {
+            let safeName = sanitizeAttachmentFilename(attachment.filename)
+            let safeMime = sanitizeMimeType(attachment.mimeType)
+            body.append(prefix)
+            body.append(Data("Content-Disposition: form-data; name=\"attachments\"; filename=\"\(safeName)\"\r\n".utf8))
+            body.append(Data("Content-Type: \(safeMime)\r\n\r\n".utf8))
+            body.append(attachment.data)
+            body.append(lineBreak)
+        }
+
+        body.append(Data("--\(boundary)--\r\n".utf8))
+        return body
     }
 
     static func resolveIngestURL(serverUrl raw: String) -> URL? {
@@ -160,11 +349,13 @@ enum ImcodesSmsForwarder {
     static func buildRequest(
         credentials: ImcodesSmsCredentials,
         sender: String?,
-        body: String,
+        body: String?,
+        attachments: [ImcodesSmsAttachmentPayload] = [],
         deviceId: String,
         deviceName: String?,
         fallbackDeviceName: String = "iPhone",
-        receivedAtMs: Int64
+        receivedAtMs: Int64,
+        boundary: String? = nil
     ) -> ImcodesSmsBuildRequestResult {
         let trimmedKey = credentials.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
@@ -177,11 +368,15 @@ enum ImcodesSmsForwarder {
                 filteredCount: 0
             ))
         }
-        guard let normalizedBody = normalizeBody(body) else {
+        if let attachmentError = validateAttachments(attachments) {
+            return .failure(attachmentError)
+        }
+        let normalizedBody = normalizeBody(body)
+        if normalizedBody == nil && attachments.isEmpty {
             return .failure(ImcodesSmsForwardResult(
                 ok: false,
                 outcome: .emptyBody,
-                dialog: localized("sms.intent.empty_body", fallback: "SMS message body cannot be empty."),
+                dialog: localized("sms.intent.empty_body", fallback: "Message and attachments cannot both be empty."),
                 accepted: 0,
                 duplicates: 0,
                 filteredCount: 0
@@ -205,7 +400,7 @@ enum ImcodesSmsForwarder {
             messages: [
                 ImcodesSmsIngestMessage(
                     sender: normalizeSender(sender),
-                    body: normalizedBody,
+                    body: normalizedBody ?? "",
                     receivedAtMs: receivedAtMs
                 ),
             ]
@@ -222,11 +417,41 @@ enum ImcodesSmsForwarder {
             ))
         }
 
-        var request = URLRequest(url: url, timeoutInterval: requestTimeoutSeconds)
+        if attachments.isEmpty {
+            var request = URLRequest(url: url, timeoutInterval: requestTimeoutSeconds)
+            request.httpMethod = "POST"
+            request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = encoded
+            return .success(request)
+        }
+
+        let resolvedBoundary = boundary ?? "Boundary-\(UUID().uuidString)"
+        let multipartBody = buildMultipartBody(
+            boundary: resolvedBoundary,
+            payloadJSON: encoded,
+            attachments: attachments
+        )
+        // Server enforces MAX_MULTIPART_INGEST_BYTES (25 MiB) across the full framed body.
+        if multipartBody.count > maxTotalAttachmentBytes {
+            return .failure(ImcodesSmsForwardResult(
+                ok: false,
+                outcome: .attachmentTooLarge,
+                dialog: localized(
+                    "sms.intent.attachment_too_large",
+                    fallback: "Attachments exceed size limits (max 15 MB per file, 25 MB total)."
+                ),
+                accepted: 0,
+                duplicates: 0,
+                filteredCount: 0
+            ))
+        }
+
+        var request = URLRequest(url: url, timeoutInterval: multipartRequestTimeoutSeconds)
         request.httpMethod = "POST"
         request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = encoded
+        request.setValue("multipart/form-data; boundary=\(resolvedBoundary)", forHTTPHeaderField: "Content-Type")
+        request.httpBody = multipartBody
         return .success(request)
     }
 
@@ -299,17 +524,36 @@ enum ImcodesSmsForwarder {
         }
 
         let accepted = max(0, decoded.accepted ?? 0)
+        let attachmentsAccepted = max(0, decoded.attachmentsAccepted ?? 0)
         let duplicates = max(0, decoded.duplicates ?? 0)
         let filteredOtp = max(0, decoded.filteredOtp ?? 0)
         let filteredByFilter = max(0, decoded.filteredByFilter ?? 0)
         let filteredTotal = filteredOtp + filteredByFilter
 
-        if accepted > 0 {
+        if accepted > 0 || (attachmentsAccepted > 0 && filteredTotal == 0 && duplicates == 0) {
+            let dialog: String
+            if attachmentsAccepted == 1 {
+                dialog = localized(
+                    "sms.intent.forwarded_with_one_attachment",
+                    fallback: "Forwarded to IM.codes (1 attachment)."
+                )
+            } else if attachmentsAccepted > 1 {
+                dialog = String(
+                    format: localized(
+                        "sms.intent.forwarded_with_attachments",
+                        fallback: "Forwarded to IM.codes (%d attachments)."
+                    ),
+                    attachmentsAccepted
+                )
+            } else {
+                dialog = localized("sms.intent.forwarded", fallback: "Forwarded to IM.codes.")
+            }
             return ImcodesSmsForwardResult(
                 ok: true,
                 outcome: .forwarded,
-                dialog: localized("sms.intent.forwarded", fallback: "Forwarded to IM.codes."),
+                dialog: dialog,
                 accepted: accepted,
+                attachmentsAccepted: attachmentsAccepted,
                 duplicates: duplicates,
                 filteredCount: filteredTotal
             )
@@ -320,6 +564,7 @@ enum ImcodesSmsForwarder {
                 outcome: .filtered,
                 dialog: localized("sms.intent.filtered", fallback: "Filtered by SMS rules."),
                 accepted: 0,
+                attachmentsAccepted: attachmentsAccepted,
                 duplicates: duplicates,
                 filteredCount: filteredTotal
             )
@@ -330,6 +575,7 @@ enum ImcodesSmsForwarder {
                 outcome: .duplicate,
                 dialog: localized("sms.intent.duplicate", fallback: "Already recorded by IM.codes."),
                 accepted: 0,
+                attachmentsAccepted: attachmentsAccepted,
                 duplicates: duplicates,
                 filteredCount: 0
             )
@@ -345,9 +591,10 @@ enum ImcodesSmsForwarder {
     }
 
     static let defaultTransport: Transport = { request in
+        let timeout = max(requestTimeoutSeconds, request.timeoutInterval)
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = requestTimeoutSeconds
-        config.timeoutIntervalForResource = requestTimeoutSeconds
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = timeout
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
         let (data, response) = try await session.data(for: request)
@@ -357,7 +604,8 @@ enum ImcodesSmsForwarder {
 
     static func forward(
         sender: String?,
-        body: String,
+        body: String?,
+        attachments: [ImcodesSmsAttachmentPayload] = [],
         deviceName: String?,
         fallbackDeviceName: String = "iPhone",
         loadCredentials: CredentialsLoader,
@@ -381,6 +629,7 @@ enum ImcodesSmsForwarder {
             credentials: credentials,
             sender: sender,
             body: body,
+            attachments: attachments,
             deviceId: deviceId,
             deviceName: deviceName,
             fallbackDeviceName: fallbackDeviceName,
@@ -425,36 +674,154 @@ struct ImcodesSmsIntentError: Error, CustomLocalizedStringResourceConvertible {
 }
 
 @available(iOS 16.0, *)
+private func loadIntentAttachmentPayloads(
+    from files: [IntentFile]?
+) throws -> [ImcodesSmsAttachmentPayload] {
+    guard let files, !files.isEmpty else { return [] }
+    if files.count > ImcodesSmsForwarder.maxAttachments {
+        throw ImcodesSmsIntentError(
+            message: String(
+                format: ImcodesSmsForwarder.localized(
+                    "sms.intent.too_many_attachments",
+                    fallback: "Too many attachments (maximum %d files)."
+                ),
+                ImcodesSmsForwarder.maxAttachments
+            )
+        )
+    }
+
+    var payloads: [ImcodesSmsAttachmentPayload] = []
+    payloads.reserveCapacity(files.count)
+    var totalBytes = 0
+
+    for file in files {
+        let filename = ImcodesSmsForwarder.sanitizeAttachmentFilename(file.filename)
+        let mimeType = ImcodesSmsForwarder.sanitizeMimeType(file.type?.preferredMIMEType)
+        let data: Data
+
+        if let url = file.fileURL {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessed { url.stopAccessingSecurityScopedResource() }
+            }
+            if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+               let fileSize = values.fileSize {
+                if fileSize <= 0 {
+                    throw ImcodesSmsIntentError(
+                        message: ImcodesSmsForwarder.localized(
+                            "sms.intent.attachment_empty",
+                            fallback: "Empty attachment files cannot be forwarded."
+                        )
+                    )
+                }
+                if fileSize > ImcodesSmsForwarder.maxAttachmentBytes {
+                    throw ImcodesSmsIntentError(
+                        message: ImcodesSmsForwarder.localized(
+                            "sms.intent.attachment_too_large",
+                            fallback: "Attachments exceed size limits (max 15 MB per file, 25 MB total)."
+                        )
+                    )
+                }
+                let (nextTotal, overflow) = totalBytes.addingReportingOverflow(fileSize)
+                if overflow || nextTotal > ImcodesSmsForwarder.maxTotalAttachmentBytes {
+                    throw ImcodesSmsIntentError(
+                        message: ImcodesSmsForwarder.localized(
+                            "sms.intent.attachment_too_large",
+                            fallback: "Attachments exceed size limits (max 15 MB per file, 25 MB total)."
+                        )
+                    )
+                }
+            }
+            do {
+                data = try Data(contentsOf: url, options: .mappedIfSafe)
+            } catch {
+                throw ImcodesSmsIntentError(
+                    message: ImcodesSmsForwarder.localized(
+                        "sms.intent.attachment_read_failed",
+                        fallback: "Failed to read attachment file."
+                    )
+                )
+            }
+        } else {
+            data = file.data
+        }
+
+        if data.isEmpty {
+            throw ImcodesSmsIntentError(
+                message: ImcodesSmsForwarder.localized(
+                    "sms.intent.attachment_empty",
+                    fallback: "Empty attachment files cannot be forwarded."
+                )
+            )
+        }
+        if data.count > ImcodesSmsForwarder.maxAttachmentBytes {
+            throw ImcodesSmsIntentError(
+                message: ImcodesSmsForwarder.localized(
+                    "sms.intent.attachment_too_large",
+                    fallback: "Attachments exceed size limits (max 15 MB per file, 25 MB total)."
+                )
+            )
+        }
+        let (nextTotal, overflow) = totalBytes.addingReportingOverflow(data.count)
+        if overflow || nextTotal > ImcodesSmsForwarder.maxTotalAttachmentBytes {
+            throw ImcodesSmsIntentError(
+                message: ImcodesSmsForwarder.localized(
+                    "sms.intent.attachment_too_large",
+                    fallback: "Attachments exceed size limits (max 15 MB per file, 25 MB total)."
+                )
+            )
+        }
+        totalBytes = nextTotal
+        payloads.append(ImcodesSmsAttachmentPayload(filename: filename, mimeType: mimeType, data: data))
+    }
+
+    return payloads
+}
+
+@available(iOS 16.0, *)
 struct ForwardSmsToImcodesIntent: AppIntent {
     static var title: LocalizedStringResource = "Forward SMS to IM.codes"
-    static var description = IntentDescription("Forward a received SMS message to your IM.codes assistant in the background.")
+    static var description = IntentDescription("Forward a received SMS message or files to your IM.codes assistant in the background.")
     static var openAppWhenRun: Bool = false
+    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
 
     @Parameter(title: "Sender", description: "Sender phone number or name")
     var sender: String?
 
-    @Parameter(title: "Message", description: "SMS message text")
-    var body: String
+    @Parameter(title: "Message", description: "SMS text or optional note")
+    var body: String?
+
+    // Use compile-time literal `supportedTypeIdentifiers` because `supportedContentTypes`
+    // on `IntentParameter` requires iOS 18.0+ while the app targets iOS 17.0.
+    @Parameter(
+        title: "Attachments",
+        description: "Optional photos, PDFs, or files to forward",
+        supportedTypeIdentifiers: ["public.item"]
+    )
+    var attachments: [IntentFile]?
 
     @Parameter(title: "Device Name", description: "Optional phone label")
     var deviceName: String?
 
     static var parameterSummary: some ParameterSummary {
         Summary("Forward SMS \(\.$body) from \(\.$sender)") {
+            \.$attachments
             \.$deviceName
         }
     }
 
-    func perform() async throws -> some IntentResult & ProvidesDialog {
+    func perform() async throws -> some IntentResult & ReturnsValue<String> {
         #if canImport(UIKit)
         let fallbackDeviceName = await MainActor.run { UIDevice.current.name }
         #else
         let fallbackDeviceName = "iPhone"
         #endif
 
+        let attachmentPayloads = try loadIntentAttachmentPayloads(from: attachments)
         let result = await ImcodesSmsForwarder.forward(
             sender: sender,
             body: body,
+            attachments: attachmentPayloads,
             deviceName: deviceName,
             fallbackDeviceName: fallbackDeviceName,
             loadCredentials: {
@@ -470,7 +837,7 @@ struct ForwardSmsToImcodesIntent: AppIntent {
         guard result.ok else {
             throw ImcodesSmsIntentError(message: result.dialog)
         }
-        return .result(dialog: IntentDialog(stringLiteral: result.dialog))
+        return .result(value: result.dialog)
     }
 }
 
