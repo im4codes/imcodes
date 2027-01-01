@@ -22,6 +22,7 @@ vi.mock('../../src/util/logger.js', () => ({
 }));
 
 import { refreshCodexQuotaMetadataForSessions } from '../../src/daemon/codex-quota-refresh.js';
+import { mergeCodexDisplayMetadata } from '../../src/agent/codex-display.js';
 import { getCodexRuntimeConfig } from '../../src/agent/codex-runtime-config.js';
 import { persistSessionRecord } from '../../src/agent/session-manager.js';
 import { listSessions, upsertSession } from '../../src/store/session-store.js';
@@ -88,5 +89,68 @@ describe('refreshCodexQuotaMetadataForSessions', () => {
 
     expect(upsertSession).not.toHaveBeenCalled();
     expect(persistSessionRecord).not.toHaveBeenCalled();
+  });
+});
+
+describe('mergeCodexDisplayMetadata expiry hygiene', () => {
+  it('omits expired persisted quotaMeta and quotaLabel when runtime quota is absent', () => {
+    const nowSec = 1_798_808_809;
+    const nowMs = nowSec * 1000;
+    const merged = mergeCodexDisplayMetadata(
+      { planLabel: 'Pro' },
+      {
+        quotaLabel: '7d 100% 1d22h 11/20 21:54',
+        quotaUsageLabel: '2/5',
+        quotaMeta: {
+          primary: { usedPercent: 100, windowDurationMins: 10_080, resetsAt: nowSec - 86_400 * 42 },
+        },
+      },
+      nowMs,
+    );
+    expect(merged.quotaLabel).toBeUndefined();
+    expect(merged.quotaMeta).toBeUndefined();
+    expect(merged.quotaUsageLabel).toBe('2/5');
+    expect(merged.planLabel).toBe('Pro');
+  });
+
+  it('prunes only expired 5h window and regenerates label for active 7d window', () => {
+    const nowSec = 1_800_000_000;
+    const nowMs = nowSec * 1000;
+    const merged = mergeCodexDisplayMetadata(
+      null,
+      {
+        quotaLabel: '5h 80% 0m · 7d 33% 5d00h',
+        quotaMeta: {
+          primary: { usedPercent: 80, windowDurationMins: 300, resetsAt: nowSec - 60 },
+          secondary: { usedPercent: 33, windowDurationMins: 10_080, resetsAt: nowSec + 5 * 86_400 },
+        },
+      },
+      nowMs,
+    );
+    expect(merged.quotaMeta?.primary).toBeUndefined();
+    expect(merged.quotaMeta?.secondary?.usedPercent).toBe(33);
+    expect(merged.quotaLabel).not.toContain('5h');
+    expect(merged.quotaLabel).toContain('7d 33%');
+  });
+
+  it('does not leak stale existing quotaLabel onto fresh runtime quotaMeta', () => {
+    const nowSec = 1_800_000_000;
+    const merged = mergeCodexDisplayMetadata(
+      {
+        quotaMeta: {
+          primary: { usedPercent: 12, windowDurationMins: 10_080, resetsAt: nowSec + 86_400 },
+        },
+      },
+      {
+        quotaLabel: '7d 100% 11/20 21:54',
+        quotaMeta: {
+          primary: { usedPercent: 100, windowDurationMins: 10_080, resetsAt: nowSec - 86_400 },
+        },
+      },
+      nowSec * 1000,
+    );
+    expect(merged.quotaMeta?.primary?.usedPercent).toBe(12);
+    expect(merged.quotaLabel).toContain('7d 12%');
+    expect(merged.quotaLabel).not.toContain('100%');
   });
 });

@@ -885,6 +885,7 @@ describe('WsBridge share-scoped sockets', () => {
     });
     participant.sent.length = 0;
 
+    const futureReset = Math.floor(Date.now() / 1000) + 5 * 86_400;
     daemon.emit('message', JSON.stringify({
       type: 'subsession.sync',
       id: 'child',
@@ -894,7 +895,7 @@ describe('WsBridge share-scoped sockets', () => {
       effort: 'xhigh',
       quotaLabel: '7d 55% 5d05h 9/26 18:39',
       quotaMeta: {
-        primary: { usedPercent: 55, windowDurationMins: 10_080, resetsAt: 1_790_419_157 },
+        primary: { usedPercent: 55, windowDurationMins: 10_080, resetsAt: futureReset },
       },
       transportConfig: { supervision: { mode: 'supervised_audit' } },
       supervisionHeartbeat: { state: 'armed', kind: 'audit', nextHeartbeatAt: 12_000, updatedAt: 2_000 },

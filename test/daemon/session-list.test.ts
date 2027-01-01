@@ -112,6 +112,54 @@ describe('buildSessionList', () => {
     });
   });
 
+  it('prunes expired persisted quotaMeta and quotaLabel across providers on session_list fallback', async () => {
+    getCodexRuntimeConfigMock.mockResolvedValue({
+      planLabel: 'Pro',
+      availableModels: ['gpt-5.5'],
+    });
+    const expiredReset = Math.floor(Date.now() / 1000) - 86_400 * 42;
+    const store = await import('../../src/store/session-store.js');
+    store.upsertSession({
+      name: 'deck_codex_stale',
+      projectName: 'demo',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      runtimeType: 'transport',
+      state: 'idle',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      projectDir: '/tmp/demo',
+      quotaLabel: '7d 100% 11/20 21:54',
+      quotaMeta: { primary: { usedPercent: 100, windowDurationMins: 10_080, resetsAt: expiredReset } },
+    });
+    store.upsertSession({
+      name: 'deck_claude_stale',
+      projectName: 'demo',
+      role: 'w1',
+      agentType: 'claude-code-sdk',
+      runtimeType: 'transport',
+      state: 'idle',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      projectDir: '/tmp/demo',
+      quotaLabel: '7d 99% 10/1 00:00',
+      quotaMeta: { secondary: { usedPercent: 99, windowDurationMins: 10_080, resetsAt: expiredReset } },
+    });
+
+    const { buildSessionList } = await import('../../src/daemon/session-list.js');
+    const sessions = await buildSessionList();
+    const codexItem = sessions.find((s) => s.name === 'deck_codex_stale');
+    const claudeItem = sessions.find((s) => s.name === 'deck_claude_stale');
+    expect(codexItem?.quotaLabel).toBeUndefined();
+    expect(codexItem?.quotaMeta).toBeUndefined();
+    expect(claudeItem?.quotaLabel).toBeUndefined();
+    expect(claudeItem?.quotaMeta).toBeUndefined();
+  });
+
   it('projects persisted error reasons in session_list items', async () => {
     const store = await import('../../src/store/session-store.js');
     store.upsertSession({

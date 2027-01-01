@@ -1,4 +1,8 @@
-import type { ProviderQuotaMeta } from '../../shared/provider-quota.js';
+import {
+  formatProviderQuotaLabel,
+  pruneExpiredSessionQuotaFields,
+  type ProviderQuotaMeta,
+} from '../../shared/provider-quota.js';
 import type { SessionRecord } from '../store/session-store.js';
 import type { CodexRuntimeConfig } from './codex-runtime-config.js';
 
@@ -14,12 +18,8 @@ function nonEmpty(value: unknown): string | undefined {
   return trimmed || undefined;
 }
 
-function quotaMetaOrExisting(
-  incoming: ProviderQuotaMeta | undefined,
-  existing: ProviderQuotaMeta | undefined,
-): ProviderQuotaMeta | undefined {
-  if (incoming && (incoming.primary || incoming.secondary || (incoming.groups && incoming.groups.length > 0))) return incoming;
-  return existing;
+function hasQuotaWindows(meta: ProviderQuotaMeta | null | undefined): boolean {
+  return Boolean(meta && (meta.primary || meta.secondary || (meta.groups && meta.groups.length > 0)));
 }
 
 interface CreditsTriple {
@@ -53,6 +53,7 @@ function creditsOrExisting(runtime: CodexRuntimeConfig | null | undefined, exist
 export function mergeCodexDisplayMetadata(
   runtime: CodexRuntimeConfig | null | undefined,
   existing?: Partial<CodexDisplayFields & { ccPreset?: string | null }> | null,
+  nowMs = Date.now(),
 ): Partial<CodexDisplayFields> {
   const availableModels = existing?.ccPreset && existing?.codexAvailableModels?.length
     ? existing.codexAvailableModels
@@ -60,9 +61,28 @@ export function mergeCodexDisplayMetadata(
       ? runtime.availableModels
       : existing?.codexAvailableModels);
   const planLabel = nonEmpty(runtime?.planLabel) ?? nonEmpty(existing?.planLabel);
-  const quotaLabel = nonEmpty(runtime?.quotaLabel) ?? nonEmpty(existing?.quotaLabel);
-  const quotaUsageLabel = nonEmpty(runtime?.quotaUsageLabel) ?? nonEmpty(existing?.quotaUsageLabel);
-  const quotaMeta = quotaMetaOrExisting(runtime?.quotaMeta, existing?.quotaMeta);
+  const runtimeHasMeta = hasQuotaWindows(runtime?.quotaMeta);
+  const runtimeQuotaLabel = nonEmpty(runtime?.quotaLabel);
+  const runtimeQuotaUsageLabel = nonEmpty(runtime?.quotaUsageLabel);
+
+  let quotaLabel: string | undefined;
+  let quotaMeta: ProviderQuotaMeta | undefined;
+  let quotaUsageLabel: string | undefined;
+  if (runtimeHasMeta) {
+    quotaMeta = runtime!.quotaMeta;
+    quotaLabel = runtimeQuotaLabel ?? formatProviderQuotaLabel(runtime!.quotaMeta, nowMs);
+    quotaUsageLabel = runtimeQuotaUsageLabel ?? nonEmpty(existing?.quotaUsageLabel);
+  } else {
+    const prunedExisting = pruneExpiredSessionQuotaFields({
+      quotaLabel: existing?.quotaLabel ?? null,
+      quotaUsageLabel: existing?.quotaUsageLabel ?? null,
+      quotaMeta: existing?.quotaMeta ?? null,
+    }, nowMs);
+    quotaMeta = prunedExisting.quotaMeta ?? undefined;
+    quotaLabel = runtimeQuotaLabel ?? (prunedExisting.quotaLabel ?? undefined);
+    quotaUsageLabel = runtimeQuotaUsageLabel ?? (prunedExisting.quotaUsageLabel ?? undefined);
+  }
+
   const credits = creditsOrExisting(runtime, existing);
   return {
     ...(availableModels?.length ? { codexAvailableModels: availableModels } : {}),

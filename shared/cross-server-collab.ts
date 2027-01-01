@@ -19,9 +19,12 @@ import {
   type SessionTextMessage,
 } from './session-history.js';
 import {
+  PROVIDER_QUOTA_CYCLE_SEPARATION_SECS,
   PROVIDER_QUOTA_WINDOW_MINS,
   PROVIDER_QUOTA_WINDOW_TOLERANCE_MINS,
   coerceProviderQuotaMeta,
+  formatProviderQuotaLabel,
+  pruneExpiredProviderQuotaMeta,
   sanitizeProviderQuotaText,
   type ProviderQuotaMeta,
   type ProviderQuotaWindow,
@@ -469,11 +472,21 @@ function scoreCollabQuotaEntryRichness(entry: CollabProviderQuotaEntry): number 
 /**
  * Aggregate per-(agentType, groupId) 5h / 7d usage summaries across a server's
  * main and sub sessions, deduplicating to the latest valid observation per bucket.
+ *
+ * Expired windows (`resetsAt * 1000 <= nowMs`) are pruned before aggregation so
+ * dormant sessions never masquerade as live quota or overwrite newer cycles.
  */
 export function buildCollabServerQuotaSummary(
   observations: readonly CollabQuotaObservationInput[],
+  nowMs = Date.now(),
 ): CollabServerQuotaSummary {
   const bestByKey = new Map<string, { entry: CollabProviderQuotaEntry; rankTs: number }>();
+
+  const hasActiveStructuredWindow = (entry: CollabProviderQuotaEntry): boolean =>
+    typeof entry.sevenDayUsedPercent === 'number'
+    || typeof entry.fiveHourUsedPercent === 'number'
+    || typeof entry.sevenDayResetsAt === 'number'
+    || typeof entry.fiveHourResetsAt === 'number';
 
   const consider = (entry: CollabProviderQuotaEntry, rankTs: number): void => {
     const key = `${entry.agentType}\0${entry.groupId ?? ''}`;
@@ -482,6 +495,39 @@ export function buildCollabServerQuotaSummary(
       bestByKey.set(key, { entry, rankTs });
       return;
     }
+
+    const entryStructured = hasActiveStructuredWindow(entry);
+    const existingStructured = hasActiveStructuredWindow(existing.entry);
+    if (entryStructured !== existingStructured) {
+      if (entryStructured) bestByKey.set(key, { entry, rankTs });
+      return;
+    }
+
+    // Prefer a strictly newer quota cycle (> 900s apart) regardless of rankTs,
+    // while ignoring minor API reset-time jitter within the same cycle.
+    const entry7dReset = typeof entry.sevenDayResetsAt === 'number' ? entry.sevenDayResetsAt : null;
+    const existing7dReset = typeof existing.entry.sevenDayResetsAt === 'number' ? existing.entry.sevenDayResetsAt : null;
+    if (
+      entry7dReset !== null
+      && existing7dReset !== null
+      && Math.abs(entry7dReset - existing7dReset) > PROVIDER_QUOTA_CYCLE_SEPARATION_SECS
+    ) {
+      if (entry7dReset > existing7dReset) bestByKey.set(key, { entry, rankTs });
+      return;
+    }
+    if (entry7dReset === null && existing7dReset === null) {
+      const entry5hReset = typeof entry.fiveHourResetsAt === 'number' ? entry.fiveHourResetsAt : null;
+      const existing5hReset = typeof existing.entry.fiveHourResetsAt === 'number' ? existing.entry.fiveHourResetsAt : null;
+      if (
+        entry5hReset !== null
+        && existing5hReset !== null
+        && Math.abs(entry5hReset - existing5hReset) > PROVIDER_QUOTA_CYCLE_SEPARATION_SECS
+      ) {
+        if (entry5hReset > existing5hReset) bestByKey.set(key, { entry, rankTs });
+        return;
+      }
+    }
+
     if (rankTs > existing.rankTs) {
       bestByKey.set(key, { entry, rankTs });
       return;
@@ -497,10 +543,33 @@ export function buildCollabServerQuotaSummary(
     const agentType = obs.agentType.trim();
     if (!agentType) continue;
 
-    const quotaLabel = sanitizeProviderQuotaText(obs.quotaLabel) ?? null;
+    const rawQuotaLabel = sanitizeProviderQuotaText(obs.quotaLabel) ?? null;
     const quotaUsageLabel = sanitizeProviderQuotaText(obs.quotaUsageLabel) ?? null;
-    const meta = coerceProviderQuotaMeta(obs.quotaMeta);
-    if (!meta && !quotaLabel && !quotaUsageLabel) continue;
+    const rawMeta = coerceProviderQuotaMeta(obs.quotaMeta);
+    if (!rawMeta && !rawQuotaLabel && !quotaUsageLabel) continue;
+
+    const pruned = pruneExpiredProviderQuotaMeta(rawMeta, nowMs);
+    if (pruned.hadWindows && !pruned.meta) {
+      // Every structured window has expired: never fall back to the stale quotaLabel.
+      if (!quotaUsageLabel) continue;
+      const updatedAt = parseFinitePositiveEpoch(obs.quotaUpdatedAt);
+      const rankTs = updatedAt ?? (parseFinitePositiveEpoch(obs.sessionUpdatedAt) ?? 0);
+      consider({
+        agentType,
+        quotaLabel: null,
+        quotaUsageLabel,
+        fiveHourUsedPercent: null,
+        sevenDayUsedPercent: null,
+        sevenDayResetsAt: null,
+        updatedAt,
+      }, rankTs);
+      continue;
+    }
+
+    const meta = pruned.meta;
+    const quotaLabel = pruned.hadExpiredWindows && meta
+      ? (formatProviderQuotaLabel(meta, nowMs) ?? null)
+      : rawQuotaLabel;
 
     const updatedAt = parseFinitePositiveEpoch(obs.quotaUpdatedAt);
     const rankTs = updatedAt ?? (parseFinitePositiveEpoch(obs.sessionUpdatedAt) ?? 0);

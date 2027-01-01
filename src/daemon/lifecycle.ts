@@ -17,6 +17,7 @@ import { setTransportToolExecutionEvaluator } from './transport-relay.js';
 import { taskPairAutomation } from './task-pairs/scheduler.js';
 import { getTaskPairStore } from './task-pairs/store.js';
 import { isAutoCreatedSubSessionName, isTerminalTaskPairStatus } from '../../shared/task-pair.js';
+import { pruneExpiredSessionQuotaFields } from '../../shared/provider-quota.js';
 import { TIMELINE_SUPPRESS_PUSH_FIELD } from '../../shared/push-notifications.js';
 import { isSessionWorking } from './session-working.js';
 import { createSupervisionSessionPresentationResolver } from './supervision-session-presentation.js';
@@ -1640,9 +1641,18 @@ export async function startup(): Promise<DaemonContext> {
               activeModel: session.activeModel ?? session.modelDisplay ?? null,
               modelDisplay: session.modelDisplay ?? null,
               planLabel: session.planLabel ?? null,
-              quotaLabel: session.quotaLabel ?? null,
-              quotaUsageLabel: session.quotaUsageLabel ?? null,
-              quotaMeta: session.quotaMeta ?? null,
+              ...(() => {
+                const pq = pruneExpiredSessionQuotaFields({
+                  quotaLabel: session.quotaLabel ?? null,
+                  quotaUsageLabel: session.quotaUsageLabel ?? null,
+                  quotaMeta: session.quotaMeta ?? null,
+                });
+                return {
+                  quotaLabel: pq.quotaLabel,
+                  quotaUsageLabel: pq.quotaUsageLabel,
+                  quotaMeta: pq.quotaMeta,
+                };
+              })(),
               codexCreditsBalance: session.codexCreditsBalance ?? null,
               codexCreditsHasCredits: session.codexCreditsHasCredits ?? null,
               codexCreditsUnlimited: session.codexCreditsUnlimited ?? null,

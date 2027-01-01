@@ -2606,19 +2606,20 @@ function createCollabSupportHelpers(
         });
       }
     }
+    const localSummaryNowMs = Date.now();
     let selfServer: CollabSelfServerSummary | null | undefined = res.selfServer;
     if (selfServer && localObservations.length > 0) {
       const existingSummary = selfServer.quotaSummary;
       if (!existingSummary || existingSummary.providers.length === 0) {
         selfServer = {
           ...selfServer,
-          quotaSummary: buildCollabServerQuotaSummary(localObservations),
+          quotaSummary: buildCollabServerQuotaSummary(localObservations, localSummaryNowMs),
         };
       } else {
         const existingKeys = new Set(
           existingSummary.providers.map((entry) => `${entry.agentType}\0${entry.groupId ?? ''}`),
         );
-        const localSummary = buildCollabServerQuotaSummary(localObservations);
+        const localSummary = buildCollabServerQuotaSummary(localObservations, localSummaryNowMs);
         const missingLocal = localSummary.providers.filter(
           (entry) => !existingKeys.has(`${entry.agentType}\0${entry.groupId ?? ''}`),
         );
@@ -2640,7 +2641,7 @@ function createCollabSupportHelpers(
       selfServer = {
         serverId: creds?.serverId ?? 'local',
         serverName: 'self',
-        quotaSummary: buildCollabServerQuotaSummary(localObservations),
+        quotaSummary: buildCollabServerQuotaSummary(localObservations, localSummaryNowMs),
       };
     }
     return {

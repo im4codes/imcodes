@@ -2625,6 +2625,11 @@ describe('cross-server collaboration routes and guards', () => {
     const k1Conn = await attachMockDaemonBridge(ctx, 'srv-k1', tokSrc);
     const miniConn = await attachMockDaemonBridge(ctx, 'srv-mini', tokMini);
 
+    const nowSec = Math.floor(now / 1000);
+    const resetGemini7d = nowSec + 5 * 86_400;
+    const resetClaude7d = nowSec + 6 * 86_400;
+    const resetCodex7d = nowSec + 4 * 86_400;
+    const resetMini7d = nowSec + 3 * 86_400;
     const k1SessionList = {
       type: 'session_list',
       sessions: [
@@ -2641,13 +2646,13 @@ describe('cross-server collaboration routes and guards', () => {
                 id: 'gemini',
                 label: 'Gemini',
                 primary: { usedPercent: 1, windowDurationMins: 300 },
-                secondary: { usedPercent: 6.13, windowDurationMins: 10080, resetsAt: 1790001000 },
+                secondary: { usedPercent: 6.13, windowDurationMins: 10080, resetsAt: resetGemini7d },
               },
               {
                 id: 'claude-gpt',
                 label: 'Claude/GPT',
                 primary: { usedPercent: 22, windowDurationMins: 300 },
-                secondary: { usedPercent: 31, windowDurationMins: 10080, resetsAt: 1790002000 },
+                secondary: { usedPercent: 31, windowDurationMins: 10080, resetsAt: resetClaude7d },
               },
             ],
             internalSecret: 'should-be-stripped',
@@ -2684,7 +2689,7 @@ describe('cross-server collaboration routes and guards', () => {
       cwd: '/home/k1/codedeck',
       quotaLabel: '7d 21%',
       quotaUsageLabel: '3/5',
-      quotaMeta: { primary: { usedPercent: 21, windowDurationMins: 10080, resetsAt: 1790100000 } },
+      quotaMeta: { primary: { usedPercent: 21, windowDurationMins: 10080, resetsAt: resetCodex7d } },
     });
     await vi.waitFor(() => {
       expect(ctx.quotaDbWrites.filter((w) => w.table === 'sub_sessions' && w.serverId === 'srv-k1')).toHaveLength(1);
@@ -2698,7 +2703,7 @@ describe('cross-server collaboration routes and guards', () => {
       cwd: '/home/k1/codedeck',
       quotaLabel: '7d 21%',
       quotaUsageLabel: '3/5',
-      quotaMeta: { primary: { usedPercent: 21, windowDurationMins: 10080, resetsAt: 1790100000 } },
+      quotaMeta: { primary: { usedPercent: 21, windowDurationMins: 10080, resetsAt: resetCodex7d } },
     });
     await new Promise((r) => setTimeout(r, 30));
     expect(ctx.quotaDbWrites.filter((w) => w.table === 'sub_sessions' && w.serverId === 'srv-k1')).toHaveLength(1);
@@ -2714,7 +2719,7 @@ describe('cross-server collaboration routes and guards', () => {
           cwd: '/home/k1/codedeck',
           quotaLabel: '7d 23%',
           quotaUsageLabel: '3/5',
-          quotaMeta: { primary: { usedPercent: 23, windowDurationMins: 10080, resetsAt: 1790100000 } },
+          quotaMeta: { primary: { usedPercent: 23, windowDurationMins: 10080, resetsAt: resetCodex7d } },
         },
       ],
     });
@@ -2736,7 +2741,7 @@ describe('cross-server collaboration routes and guards', () => {
           quotaLabel: '5h 8% · 7d 4.5%',
           quotaMeta: {
             primary: { usedPercent: 8, windowDurationMins: 300 },
-            secondary: { usedPercent: 4.5, windowDurationMins: 10080, resetsAt: 1790200000 },
+            secondary: { usedPercent: 4.5, windowDurationMins: 10080, resetsAt: resetMini7d },
           },
         },
       ],
@@ -2829,9 +2834,98 @@ describe('cross-server collaboration routes and guards', () => {
       quotaLabel: '5h 8% · 7d 4.5%',
       quotaMeta: {
         primary: { usedPercent: 8, windowDurationMins: 300 },
-        secondary: { usedPercent: 4.5, windowDurationMins: 10080, resetsAt: 1790200000 },
+        secondary: { usedPercent: 4.5, windowDurationMins: 10080, resetsAt: resetMini7d },
       },
     });
+  });
+
+  it('ignores expired quotaMeta from older reconnecting daemons so quota_updated_at is not stamped NOW and fresher DB rows survive', async () => {
+    const ctx = makeCollabTestEnv();
+    const now = Date.now();
+    const nowSec = Math.floor(now / 1000);
+    const activeReset = nowSec + 5 * 86_400;
+    const expiredReset = nowSec - 42 * 86_400;
+    const tok = registerServer(ctx, { id: 'srv-stale', name: 'stale-srv', status: 'online', heartbeatAt: now });
+    ctx.sessions.push(
+      {
+        server_id: 'srv-stale',
+        name: 'deck_stale_active',
+        project_name: 'imcodes',
+        project_dir: '/home/k/codedeck',
+        label: 'Active',
+        role: 'brain',
+        agent_type: 'codex-sdk',
+        state: 'idle',
+        created_at: now - 10_000,
+        quota_label: '7d 33%',
+        quota_usage_label: null,
+        quota_meta: { primary: { usedPercent: 33, windowDurationMins: 10_080, resetsAt: activeReset } },
+        quota_updated_at: now - 5_000,
+      },
+      {
+        server_id: 'srv-stale',
+        name: 'deck_stale_expired_db',
+        project_name: 'imcodes',
+        project_dir: '/home/k/codedeck',
+        label: 'Expired',
+        role: 'w1',
+        agent_type: 'claude-code-sdk',
+        state: 'idle',
+        created_at: now - 10_000,
+        quota_label: '7d 99% 10/1 00:00',
+        quota_usage_label: null,
+        quota_meta: { secondary: { usedPercent: 99, windowDurationMins: 10_080, resetsAt: expiredReset } },
+        quota_updated_at: now - 1_000,
+      },
+    );
+
+    const conn = await attachMockDaemonBridge(ctx, 'srv-stale', tok);
+    conn.emitRaw({
+      type: 'session_list',
+      sessions: [
+        {
+          name: 'deck_stale_active',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'codex-sdk',
+          quotaLabel: '7d 100% 11/20 21:54',
+          quotaMeta: { primary: { usedPercent: 100, windowDurationMins: 10_080, resetsAt: expiredReset } },
+        },
+        {
+          name: 'deck_stale_expired_db',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'claude-code-sdk',
+          quotaLabel: '7d 99% 10/1 00:00',
+          quotaMeta: { secondary: { usedPercent: 99, windowDurationMins: 10_080, resetsAt: expiredReset } },
+        },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Must NOT persist or stamp quota_updated_at = NOW for expired incoming frames.
+    expect(ctx.quotaDbWrites).toHaveLength(0);
+    const activeRow = ctx.sessions.find((s) => s.name === 'deck_stale_active');
+    expect(activeRow?.quota_label).toBe('7d 33%');
+    expect(activeRow?.quota_updated_at).toBe(now - 5_000);
+
+    // Even if DB still holds an expired row, GET /api/collab/targets drops it from quotaSummary.
+    WsBridge.disposeAll();
+    const app = buildApp(ctx.env);
+    const res = await app.request('/api/collab/targets?callerProject=imcodes', {
+      headers: daemonHeaders('srv-stale', tok),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json() as {
+      selfServer: { quotaSummary: { providers: Array<Record<string, unknown>> } };
+    };
+    expect(body.selfServer.quotaSummary.providers).toEqual([
+      expect.objectContaining({
+        agentType: 'codex-sdk',
+        sevenDayUsedPercent: 33,
+        sevenDayResetsAt: activeReset,
+      }),
+    ]);
   });
 
   it('prevents A->B->A fast queue drop, preserves omitted quota fields, executes cold explicit clear once, clears on provider switch, and isolates subsession quota failures', async () => {

@@ -97,6 +97,7 @@ describe('subsession-sync transport queue projection', () => {
   });
 
   it('hydrates quotaLabel and quotaMeta for grok-sdk sub-sessions', async () => {
+    const futureReset = Math.floor(Date.now() / 1000) + 18 * 86_400;
     upsertSession({
       name: 'deck_sub_groktest',
       projectName: 'demo',
@@ -113,7 +114,7 @@ describe('subsession-sync transport queue projection', () => {
       updatedAt: Date.now(),
       quotaLabel: '31d 0% 18d16h',
       quotaMeta: {
-        primary: { windowDurationMins: 44640, usedPercent: 0, resetsAt: 1730000000 },
+        primary: { windowDurationMins: 44640, usedPercent: 0, resetsAt: futureReset },
       },
     });
 
@@ -121,8 +122,37 @@ describe('subsession-sync transport queue projection', () => {
     expect(payload?.sessionType).toBe('grok-sdk');
     expect(payload?.quotaLabel).toBe('31d 0% 18d16h');
     expect(payload?.quotaMeta).toEqual({
-      primary: { windowDurationMins: 44640, usedPercent: 0, resetsAt: 1730000000 },
+      primary: { windowDurationMins: 44640, usedPercent: 0, resetsAt: futureReset },
     });
+  });
+
+  it('prunes expired persisted quotaMeta and quotaLabel during subsession.sync while preserving quotaUsageLabel', async () => {
+    const expiredReset = Math.floor(Date.now() / 1000) - 86_400 * 30;
+    upsertSession({
+      name: 'deck_sub_expiredquota',
+      projectName: 'demo',
+      role: 'w1',
+      agentType: 'codex-sdk',
+      runtimeType: 'transport',
+      providerId: 'codex-sdk',
+      providerSessionId: 'provider-sub-expired',
+      parentSession: 'deck_demo_brain',
+      state: 'idle',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      quotaLabel: '7d 100% 1d22h 11/20 21:54',
+      quotaUsageLabel: '4/5',
+      quotaMeta: {
+        primary: { windowDurationMins: 10_080, usedPercent: 100, resetsAt: expiredReset },
+      },
+    });
+
+    const payload = await buildSubSessionSyncPayload('expiredquota');
+    expect(payload?.quotaLabel).toBeNull();
+    expect(payload?.quotaMeta).toBeNull();
+    expect(payload?.quotaUsageLabel).toBe('4/5');
   });
 
   it('batches handleWebCommand subsession.rebuild_all when supportsSyncBatch is true and falls back cleanly when omitted', async () => {

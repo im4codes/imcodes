@@ -14,7 +14,10 @@ import { getCursorRuntimeConfig } from '../agent/cursor-runtime-config.js';
 import { fetchAgyUsageQuota, peekAgyUsageQuotaCached } from '../agent/agy-usage-quota.js';
 import { getGrokUsageQuota, peekGrokUsageQuotaCached } from '../agent/grok-usage-quota.js';
 import { getMuseUsageQuota, peekMuseUsageQuotaCached } from '../agent/muse-usage-quota.js';
-import { providerQuotaMetaEquals } from '../../shared/provider-quota.js';
+import {
+  providerQuotaMetaEquals,
+  pruneExpiredSessionQuotaFields,
+} from '../../shared/provider-quota.js';
 import { QWEN_AUTH_TYPES } from '../../shared/qwen-auth.js';
 import { getTransportRuntime } from '../agent/session-manager.js';
 import type { QueueSnapshot } from '../../shared/transport-queue-types.js';
@@ -165,7 +168,12 @@ export function resolveAuthoritativeSessionListState(record: SessionRecord, proj
     : runtimeState;
 }
 
-function baseItem(s: SessionRecord): SessionListItem {
+function baseItem(s: SessionRecord, nowMs = Date.now()): SessionListItem {
+  const prunedQuota = pruneExpiredSessionQuotaFields({
+    quotaLabel: s.quotaLabel ?? null,
+    quotaUsageLabel: s.quotaUsageLabel ?? null,
+    quotaMeta: s.quotaMeta ?? null,
+  }, nowMs);
   // Expire resend entries before taking the single queue snapshot; otherwise
   // state resolution can invalidate a snapshot that still reports old work.
   if (s.runtimeType === 'transport') expireResendEntries(s.name);
@@ -212,9 +220,9 @@ function baseItem(s: SessionRecord): SessionListItem {
     modelDisplay: s.modelDisplay ?? s.activeModel,
     planLabel: s.planLabel,
     permissionLabel: s.permissionLabel,
-    quotaLabel: s.quotaLabel,
-    quotaUsageLabel: s.quotaUsageLabel,
-    quotaMeta: s.quotaMeta,
+    quotaLabel: prunedQuota.quotaLabel ?? undefined,
+    quotaUsageLabel: prunedQuota.quotaUsageLabel ?? undefined,
+    quotaMeta: prunedQuota.quotaMeta ?? undefined,
     codexCreditsBalance: s.codexCreditsBalance,
     codexCreditsHasCredits: s.codexCreditsHasCredits,
     codexCreditsUnlimited: s.codexCreditsUnlimited,
@@ -346,11 +354,12 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
     }
   }
 
+  const nowMs = Date.now();
   return sessions.map((s) => {
     if (s.agentType === CLAUDE_CODE_CLI_SDK_AGENT_TYPE) {
       const hydrated: Partial<SessionRecord> = { permissionLabel: getPermissionLabel(s.agentType) };
       if (hydrated.permissionLabel !== s.permissionLabel) upsertSession({ ...s, ...hydrated, updatedAt: Date.now() });
-      return { ...baseItem(s), ...hydrated };
+      return { ...baseItem(s, nowMs), ...hydrated };
     }
     if (s.agentType === 'claude-code-sdk') {
       const hydrated: Partial<SessionRecord> = {
@@ -385,12 +394,12 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
       ) {
         upsertSession({ ...s, ...hydrated, updatedAt: Date.now() });
       }
-      return { ...baseItem(s), ...hydrated };
+      return { ...baseItem(s, nowMs), ...hydrated };
     }
     if (s.agentType === 'codex' || s.agentType === 'codex-sdk') {
       const presetInfo = presetModelBySession.get(s.name);
       const hydrated: Partial<SessionRecord> = {
-        ...mergeCodexDisplayMetadata(codexRuntime, s),
+        ...mergeCodexDisplayMetadata(codexRuntime, s, nowMs),
         permissionLabel: getPermissionLabel(s.agentType),
         ...(presetInfo?.availableModels?.length ? { codexAvailableModels: presetInfo.availableModels } : {}),
       };
@@ -404,7 +413,7 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
       ) {
         upsertSession({ ...s, ...hydrated, updatedAt: Date.now() });
       }
-      return { ...baseItem(s), ...hydrated };
+      return { ...baseItem(s, nowMs), ...hydrated };
     }
     if (s.agentType === 'copilot-sdk') {
       const available = copilotRuntime?.availableModels?.length
@@ -416,7 +425,7 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
       if (!arraysEqual(hydrated.copilotAvailableModels, s.copilotAvailableModels)) {
         upsertSession({ ...s, ...hydrated, updatedAt: Date.now() });
       }
-      return { ...baseItem(s), ...hydrated };
+      return { ...baseItem(s, nowMs), ...hydrated };
     }
     if (s.agentType === 'cursor-headless') {
       const available = cursorRuntime?.availableModels?.length
@@ -428,7 +437,7 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
       if (!arraysEqual(hydrated.cursorAvailableModels, s.cursorAvailableModels)) {
         upsertSession({ ...s, ...hydrated, updatedAt: Date.now() });
       }
-      return { ...baseItem(s), ...hydrated };
+      return { ...baseItem(s, nowMs), ...hydrated };
     }
     if (s.agentType === 'grok-sdk') {
       const quotaOverride = grokUsageQuota
@@ -445,7 +454,7 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
       ) {
         upsertSession({ ...s, ...hydrated, updatedAt: Date.now() });
       }
-      return { ...baseItem(s), ...hydrated };
+      return { ...baseItem(s, nowMs), ...hydrated };
     }
     if (s.agentType === 'muse-code-sdk') {
       const quotaOverride = museUsageQuota
@@ -460,7 +469,7 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
       ) {
         upsertSession({ ...s, ...hydrated, updatedAt: Date.now() });
       }
-      return { ...baseItem(s), ...hydrated };
+      return { ...baseItem(s, nowMs), ...hydrated };
     }
     if (s.agentType !== 'qwen') return baseItem(s);
 
@@ -518,7 +527,7 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
     maybePersistHydratedQwenSession(s, hydrated);
 
     return {
-      ...baseItem(s),
+      ...baseItem(s, nowMs),
       ...hydrated,
     };
   });

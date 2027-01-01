@@ -24,6 +24,7 @@ import {
 import { isIncognitoSession } from '../../shared/session-incognito-types.js';
 import { isIncognitoSessionName } from '../../shared/session-incognito-context.js';
 import { peekSessionLabelVersion } from './session-rename.js';
+import { pruneExpiredSessionQuotaFields } from '../../shared/provider-quota.js';
 
 /**
  * Runtime-identity fields that MUST NOT replicate to Postgres for an execution
@@ -279,6 +280,14 @@ export async function buildSubSessionSyncPayload(
     }
   }
 
+  const nowMs = Date.now();
+  const fallbackQuota = pruneExpiredSessionQuotaFields({
+    quotaLabel: freshDisplay.quotaLabel ?? r.quotaLabel ?? null,
+    quotaUsageLabel: freshDisplay.quotaUsageLabel ?? r.quotaUsageLabel ?? null,
+    quotaMeta: freshDisplay.quotaMeta ?? r.quotaMeta ?? null,
+  }, nowMs);
+  const liveQuota = usageQuota ?? agyUsageQuota ?? grokUsageQuota ?? museUsageQuota ?? null;
+
   return {
     type: 'subsession.sync',
     id,
@@ -327,9 +336,9 @@ export async function buildSubSessionSyncPayload(
     codexAvailableModels: freshDisplay.codexAvailableModels ?? r.codexAvailableModels ?? null,
     modelDisplay: freshDisplay.modelDisplay ?? r.modelDisplay ?? null,
     planLabel: freshDisplay.planLabel ?? r.planLabel ?? null,
-    quotaLabel: usageQuota?.quotaLabel ?? agyUsageQuota?.quotaLabel ?? grokUsageQuota?.quotaLabel ?? museUsageQuota?.quotaLabel ?? freshDisplay.quotaLabel ?? r.quotaLabel ?? null,
-    quotaUsageLabel: freshDisplay.quotaUsageLabel ?? r.quotaUsageLabel ?? null,
-    quotaMeta: usageQuota?.quotaMeta ?? agyUsageQuota?.quotaMeta ?? grokUsageQuota?.quotaMeta ?? museUsageQuota?.quotaMeta ?? freshDisplay.quotaMeta ?? r.quotaMeta ?? null,
+    quotaLabel: liveQuota?.quotaLabel ?? fallbackQuota.quotaLabel,
+    quotaUsageLabel: fallbackQuota.quotaUsageLabel,
+    quotaMeta: liveQuota?.quotaMeta ?? fallbackQuota.quotaMeta,
     codexCreditsBalance: freshDisplay.codexCreditsBalance ?? r.codexCreditsBalance ?? null,
     codexCreditsHasCredits: freshDisplay.codexCreditsHasCredits ?? r.codexCreditsHasCredits ?? null,
     codexCreditsUnlimited: freshDisplay.codexCreditsUnlimited ?? r.codexCreditsUnlimited ?? null,

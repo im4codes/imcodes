@@ -897,6 +897,7 @@ import {
 import { isVisibleSessionStatePayload } from '../../../shared/session-activity-types.js';
 import {
   coerceProviderQuotaMeta,
+  pruneExpiredSessionQuotaFields,
   sanitizeProviderQuotaText,
   type ProviderQuotaMeta,
 } from '../../../shared/provider-quota.js';
@@ -1936,9 +1937,19 @@ function observeSessionQuotaInputs(
       continue;
     }
 
-    const quotaLabel = input.hasExplicitQuotaFields ? (sanitizeProviderQuotaText(input.rawQuotaLabel) ?? null) : null;
-    const quotaUsageLabel = input.hasExplicitQuotaFields ? (sanitizeProviderQuotaText(input.rawQuotaUsageLabel) ?? null) : null;
-    const quotaMeta = input.hasExplicitQuotaFields ? (coerceProviderQuotaMeta(input.rawQuotaMeta) ?? null) : null;
+    const rawQuotaLabel = input.hasExplicitQuotaFields ? (sanitizeProviderQuotaText(input.rawQuotaLabel) ?? null) : null;
+    const rawQuotaUsageLabel = input.hasExplicitQuotaFields ? (sanitizeProviderQuotaText(input.rawQuotaUsageLabel) ?? null) : null;
+    const rawQuotaMeta = input.hasExplicitQuotaFields ? (coerceProviderQuotaMeta(input.rawQuotaMeta) ?? null) : null;
+    const pruned = input.hasExplicitQuotaFields
+      ? pruneExpiredSessionQuotaFields({ quotaLabel: rawQuotaLabel, quotaUsageLabel: rawQuotaUsageLabel, quotaMeta: rawQuotaMeta }, nowMs)
+      : null;
+    if (pruned?.allExpired && !pruned.quotaUsageLabel && !agentTypeChanged) {
+      // Never stamp NOW onto an expired snapshot or overwrite a fresher active DB row.
+      continue;
+    }
+    const quotaLabel = pruned ? pruned.quotaLabel : null;
+    const quotaUsageLabel = pruned ? pruned.quotaUsageLabel : null;
+    const quotaMeta = pruned ? pruned.quotaMeta : null;
     const signature = `${quotaLabel ?? ''}|${quotaUsageLabel ?? ''}|${quotaMeta ? JSON.stringify(quotaMeta) : ''}`;
     const staleAgentTypeToClear = !trackOldProviderClear
       ? null
@@ -18667,6 +18678,11 @@ export class WsBridge {
     if ('ccPresetId' in msg && msg.ccPresetId == null) explicitClearFields.cc_preset_id = null;
     if ('requestedModel' in msg && msg.requestedModel == null) explicitClearFields.requested_model = null;
     if ('activeModel' in msg && activeModel == null) explicitClearFields.active_model = null;
+    const createdQuota = pruneExpiredSessionQuotaFields({
+      quotaLabel: (msg.quotaLabel as string | null | undefined) ?? null,
+      quotaUsageLabel: (msg.quotaUsageLabel as string | null | undefined) ?? null,
+      quotaMeta: coerceProviderQuotaMeta(msg.quotaMeta) ?? null,
+    });
     return {
       explicitClearFields,
       row: {
@@ -18717,9 +18733,9 @@ export class WsBridge {
         qwenAvailableModels: msg.qwenAvailableModels || null,
         modelDisplay: msg.modelDisplay || null,
         planLabel: msg.planLabel || null,
-        quotaLabel: msg.quotaLabel || null,
-        quotaUsageLabel: msg.quotaUsageLabel || null,
-        quotaMeta: msg.quotaMeta || null,
+        quotaLabel: createdQuota.quotaLabel,
+        quotaUsageLabel: createdQuota.quotaUsageLabel,
+        quotaMeta: createdQuota.quotaMeta,
         state: (msg.state as string) || 'idle',
       },
     };

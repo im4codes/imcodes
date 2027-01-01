@@ -6,7 +6,10 @@ import {
   formatProviderQuotaLabel,
   formatProviderQuotaTitle,
   formatResetDateTime,
+  isProviderQuotaWindowExpired,
   providerQuotaMetaEquals,
+  pruneExpiredProviderQuotaMeta,
+  pruneExpiredSessionQuotaFields,
   sanitizeProviderQuotaGroup,
   sanitizeProviderQuotaMeta,
   sanitizeProviderQuotaText,
@@ -403,6 +406,60 @@ describe('provider-quota groups and formatting contract', () => {
       expect(sanitizedGroup?.id).toBe('g'.repeat(63));
       expect(sanitizedGroup?.label.includes('\u0000')).toBe(false);
       expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:[^\uD800-\uDBFF]|^)[\uDC00-\uDFFF]/.test(sanitizedGroup!.label)).toBe(false);
+    });
+  });
+
+  describe('expiry and pruning helpers', () => {
+    it('treats resetsAt * 1000 <= nowMs as expired and missing/future resetsAt as active', () => {
+      const nowMs = 1_800_000_000_000;
+      const nowSec = nowMs / 1000;
+      expect(isProviderQuotaWindowExpired(undefined, nowMs)).toBe(false);
+      expect(isProviderQuotaWindowExpired({ usedPercent: 10 }, nowMs)).toBe(false);
+      expect(isProviderQuotaWindowExpired({ usedPercent: 10, resetsAt: 0 }, nowMs)).toBe(false);
+      expect(isProviderQuotaWindowExpired({ usedPercent: 10, resetsAt: nowSec - 1 }, nowMs)).toBe(true);
+      expect(isProviderQuotaWindowExpired({ usedPercent: 10, resetsAt: nowSec }, nowMs)).toBe(true);
+      expect(isProviderQuotaWindowExpired({ usedPercent: 10, resetsAt: nowSec + 1 }, nowMs)).toBe(false);
+    });
+
+    it('prunes expired windows and groups while preserving percentPrecision on active windows', () => {
+      const nowSec = 1_800_000_000;
+      const nowMs = nowSec * 1000;
+      const res = pruneExpiredProviderQuotaMeta({
+        groups: [
+          {
+            id: PROVIDER_QUOTA_GROUP_ID.GEMINI,
+            label: PROVIDER_QUOTA_GROUP_LABEL.GEMINI,
+            primary: { usedPercent: 1.25, windowDurationMins: 300, resetsAt: nowSec - 5, percentPrecision: 2 },
+            secondary: { usedPercent: 6.13, windowDurationMins: 10_080, resetsAt: nowSec + 86_400, percentPrecision: 2 },
+          },
+          {
+            id: PROVIDER_QUOTA_GROUP_ID.CLAUDE_GPT,
+            label: PROVIDER_QUOTA_GROUP_LABEL.CLAUDE_GPT,
+            primary: { usedPercent: 90, windowDurationMins: 300, resetsAt: nowSec - 5 },
+          },
+        ],
+      }, nowMs);
+      expect(res.hadWindows).toBe(true);
+      expect(res.hadExpiredWindows).toBe(true);
+      expect(res.meta?.groups).toHaveLength(1);
+      expect(res.meta?.groups?.[0]).toEqual({
+        id: PROVIDER_QUOTA_GROUP_ID.GEMINI,
+        label: PROVIDER_QUOTA_GROUP_LABEL.GEMINI,
+        secondary: { usedPercent: 6.13, windowDurationMins: 10_080, resetsAt: nowSec + 86_400, percentPrecision: 2 },
+      });
+
+      const cleared = pruneExpiredSessionQuotaFields({
+        quotaLabel: '7d 100% 11/20 21:54',
+        quotaUsageLabel: '3/5',
+        quotaMeta: { primary: { usedPercent: 100, windowDurationMins: 10_080, resetsAt: nowSec - 10 } },
+      }, nowMs);
+      expect(cleared).toEqual({
+        quotaLabel: null,
+        quotaUsageLabel: '3/5',
+        quotaMeta: null,
+        allExpired: true,
+        hadExpiredWindows: true,
+      });
     });
   });
 });

@@ -212,10 +212,147 @@ export const PROVIDER_QUOTA_WINDOW_MINS = Object.freeze({
 } as const);
 
 export const PROVIDER_QUOTA_WINDOW_TOLERANCE_MINS = 15;
+export const PROVIDER_QUOTA_CYCLE_SEPARATION_SECS = PROVIDER_QUOTA_WINDOW_TOLERANCE_MINS * 60;
 export const PROVIDER_QUOTA_MAX_GROUPS = 8;
 export const PROVIDER_QUOTA_GROUP_LABEL_MAX_CHARS = 64;
 export const PROVIDER_QUOTA_GROUP_ID_MAX_CHARS = 64;
 export const PROVIDER_QUOTA_TEXT_MAX_CHARS = 1_024;
+
+export interface PrunedProviderQuotaResult {
+  meta: ProviderQuotaMeta | undefined;
+  hadWindows: boolean;
+  hadExpiredWindows: boolean;
+}
+
+export interface PrunedSessionQuotaFields {
+  quotaLabel: string | null;
+  quotaUsageLabel: string | null;
+  quotaMeta: ProviderQuotaMeta | null;
+  allExpired: boolean;
+  hadExpiredWindows: boolean;
+}
+
+/**
+ * Return true iff a quota window carries a finite positive reset timestamp
+ * that has already passed (`resetsAt * 1000 <= nowMs`). Windows without
+ * `resetsAt` are never treated as expired.
+ */
+export function isProviderQuotaWindowExpired(
+  window: ProviderQuotaWindow | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (!window) return false;
+  if (typeof window.resetsAt !== 'number' || !Number.isFinite(window.resetsAt) || window.resetsAt <= 0) {
+    return false;
+  }
+  return window.resetsAt * 1000 <= nowMs;
+}
+
+/**
+ * Drop expired windows from `primary`, `secondary`, and `groups` while keeping
+ * active windows verbatim (preserving fields like `percentPrecision`).
+ * A group is dropped only when both its `primary` and `secondary` become empty.
+ */
+export function pruneExpiredProviderQuotaMeta(
+  meta: ProviderQuotaMeta | null | undefined,
+  nowMs = Date.now(),
+): PrunedProviderQuotaResult {
+  if (!meta) {
+    return { meta: undefined, hadWindows: false, hadExpiredWindows: false };
+  }
+  let hadWindows = false;
+  let hadExpiredWindows = false;
+
+  const filterWindow = (w: ProviderQuotaWindow | null | undefined): ProviderQuotaWindow | undefined => {
+    if (!w) return undefined;
+    hadWindows = true;
+    if (isProviderQuotaWindowExpired(w, nowMs)) {
+      hadExpiredWindows = true;
+      return undefined;
+    }
+    return w;
+  };
+
+  const primary = filterWindow(meta.primary);
+  const secondary = filterWindow(meta.secondary);
+  let groups: ProviderQuotaGroup[] | undefined;
+  if (Array.isArray(meta.groups) && meta.groups.length > 0) {
+    const kept: ProviderQuotaGroup[] = [];
+    for (const group of meta.groups) {
+      if (!group) continue;
+      const gp = filterWindow(group.primary);
+      const gs = filterWindow(group.secondary);
+      if (!gp && !gs) continue;
+      kept.push({
+        id: group.id,
+        label: group.label,
+        ...(gp ? { primary: gp } : {}),
+        ...(gs ? { secondary: gs } : {}),
+      });
+    }
+    if (kept.length > 0) groups = kept;
+  }
+
+  if (!primary && !secondary && !groups) {
+    return { meta: undefined, hadWindows, hadExpiredWindows };
+  }
+  if (!hadExpiredWindows) {
+    return { meta, hadWindows, hadExpiredWindows: false };
+  }
+  return {
+    meta: {
+      ...(primary ? { primary } : {}),
+      ...(secondary ? { secondary } : {}),
+      ...(groups ? { groups } : {}),
+    },
+    hadWindows,
+    hadExpiredWindows: true,
+  };
+}
+
+/**
+ * Prune expired windows from a session's quota tuple (`quotaLabel`,
+ * `quotaUsageLabel`, `quotaMeta`). When all structured windows expired, clears
+ * both `quotaMeta` and `quotaLabel` so callers never republish dead reset
+ * snapshots. Non-window `quotaUsageLabel` values are always preserved.
+ */
+export function pruneExpiredSessionQuotaFields(
+  input: {
+    quotaLabel?: string | null;
+    quotaUsageLabel?: string | null;
+    quotaMeta?: ProviderQuotaMeta | null;
+  },
+  nowMs = Date.now(),
+): PrunedSessionQuotaFields {
+  const rawLabel = sanitizeProviderQuotaText(input.quotaLabel) ?? null;
+  const quotaUsageLabel = sanitizeProviderQuotaText(input.quotaUsageLabel) ?? null;
+  const pruned = pruneExpiredProviderQuotaMeta(input.quotaMeta, nowMs);
+  if (pruned.hadWindows && !pruned.meta) {
+    return {
+      quotaLabel: null,
+      quotaUsageLabel,
+      quotaMeta: null,
+      allExpired: true,
+      hadExpiredWindows: true,
+    };
+  }
+  if (pruned.hadExpiredWindows && pruned.meta) {
+    return {
+      quotaLabel: formatProviderQuotaLabel(pruned.meta, nowMs) ?? null,
+      quotaUsageLabel,
+      quotaMeta: pruned.meta,
+      allExpired: false,
+      hadExpiredWindows: true,
+    };
+  }
+  return {
+    quotaLabel: rawLabel,
+    quotaUsageLabel,
+    quotaMeta: pruned.meta ?? null,
+    allExpired: false,
+    hadExpiredWindows: false,
+  };
+}
 
 /** Strip NUL bytes and unpaired UTF-16 surrogates, trim, and truncate on Unicode code-point boundaries. */
 export function sanitizePgSafeQuotaText(value: unknown, maxChars: number): string | undefined {

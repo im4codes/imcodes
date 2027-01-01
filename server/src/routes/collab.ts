@@ -1814,7 +1814,7 @@ collabRoutes.get('/targets', async (c) => {
   const selfServer: CollabSelfServerSummary = {
     serverId: sourceServer.id,
     serverName: sourceServer.name,
-    quotaSummary: buildCollabServerQuotaSummary(selfObservations),
+    quotaSummary: buildCollabServerQuotaSummary(selfObservations, now),
   };
 
   if (filterByProject && effectiveMatchKeys.length === 0) {
@@ -1890,7 +1890,7 @@ collabRoutes.get('/targets', async (c) => {
       online,
       lastHeartbeatAt: server.last_heartbeat_at ?? null,
       matchesProject: sessions.some((s) => s.matchesProject),
-      quotaSummary: buildCollabServerQuotaSummary(serverObservations),
+      quotaSummary: buildCollabServerQuotaSummary(serverObservations, now),
       sessions,
     });
   }
