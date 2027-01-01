@@ -42,7 +42,7 @@ import type { RemoteVoiceProviderInfo } from '@shared/remote-voice.js';
 import { getLocalPcAppRemoteDeviceId } from '../remote-voice-provider.js';
 import { formatRemoteEngineOptionLabel, resolveRemoteVoiceEngineOptions } from '../voice-engine-options.js';
 import { normalizeVoiceWaveformLevel } from '../voice-waveform.js';
-import { summarizeCollapsedQueuePill } from '../lib/queued-pill-label.js';
+import { CollapsedQueuedPill } from './CollapsedQueuedPill.js';
 import {
   formatActiveVoiceServiceLabel,
   formatRemoteVoiceFallbackReason,
@@ -21702,26 +21702,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               })}
             </div>
           </div>
-        ) : (() => {
-          // Collapsed — render a single compact pill instead of the full hint.
-          // Distinguish live queued sends from terminal failed entries so stale
-          // failures are never misrepresented as stuck in the queue.
-          const pill = summarizeCollapsedQueuePill(queuedTransportEntries);
-          const pillClass = pill.variant === 'queued'
-            ? 'controls-queued-pill'
-            : `controls-queued-pill controls-queued-pill--${pill.variant}`;
-          return (
-            <button
-              type="button"
-              class={pillClass}
-              onClick={toggleQueuedHintExpanded}
-              aria-live="polite"
-              title={queuedTransportLatestMessage}
-            >
-              {t(pill.labelKey, pill.labelParams)}
-            </button>
-          );
-        })()
+        ) : (
+          <CollapsedQueuedPill
+            entries={queuedTransportEntries}
+            title={queuedTransportLatestMessage}
+            onExpand={toggleQueuedHintExpanded}
+          />
+        )
       )}
       {editingQueuedEntry && (
         <div class="controls-queued-editing">

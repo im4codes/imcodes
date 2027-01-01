@@ -42,7 +42,7 @@ import {
 } from '@shared/cron-types.js';
 import type { DaemonUserNoticeCode } from '@shared/daemon-user-notices.js';
 import { localizeDaemonUserNoticeEvent, readAuthenticatedDaemonNoticeCode } from '../daemon-user-notice-i18n.js';
-import { isDaemonNoticeAssistantEvent, isSessionLifecycleBoundaryStateEvent } from '../lib/chat-timeline-boundaries.js';
+import { isSessionLifecycleBoundaryStateEvent, resolveAssistantNoticeTransition, shouldFlushBeforeTaskPairNotification, shouldFlushToolsBeforeEvent } from '../lib/chat-timeline-boundaries.js';
 import { recordPerfRender } from '../perf-render-debug.js';
 import { localizeChatDownloadError } from '../chat-download-error.js';
 import { copyToClipboard } from '../util/clipboard.js';
@@ -2187,42 +2187,18 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
         : projection.executionState;
       if (!text && !executionState && !rawNotification) continue;
       const assistantAutomation = event.payload.automation === true;
-      // A single assistant turn may be delivered as several timeline events,
-      // so retain the existing merge while one notice's text grows.  A
-      // different task (or a lifecycle transition for the same task) starts a
-      // new card; flush before replacing the singular pending payload so
-      // adjacent notices cannot silently overwrite one another.
-      if (rawNotification && pendingEventIds.length > 0 && pendingTaskPairNotification) {
-        const taskChanged = pendingTaskPairNotification.taskId !== rawNotification.payload.taskId;
-        const lifecycleChanged = pendingTaskPairNotification.verb !== rawNotification.payload.verb
-          || pendingTaskPairNotification.toStatus !== rawNotification.payload.toStatus;
-        if (taskChanged || lifecycleChanged) flushPending();
-      }
-      if (pendingEventIds.length > 0 && pendingAssistantAutomation !== assistantAutomation) {
-        flushPending();
-      }
-      const eventNoticeCode = event.payload.streaming === true || event.payload.pending === true
-        ? null
-        : readAuthenticatedDaemonNoticeCode(event);
-      if (isDaemonNoticeAssistantEvent(event, eventNoticeCode)) {
-        // Flush prior non-matching assistant prose and prior tools (even in
-        // Simple View) so authenticated daemon notices remain standalone and
-        // strictly ordered after earlier turns and lifecycle events.
-        if (pendingEventIds.length > 0 && pendingDaemonNoticeCode !== eventNoticeCode) {
-          flushPending();
-        }
-        flushTools();
-      } else if (pendingEventIds.length > 0 && pendingDaemonNoticeCode != null) {
-        flushPending();
-      }
+      if (pendingEventIds.length > 0 && shouldFlushBeforeTaskPairNotification(pendingTaskPairNotification, rawNotification?.payload)) flushPending();
+      if (pendingEventIds.length > 0 && pendingAssistantAutomation !== assistantAutomation) flushPending();
+      const eventNoticeCode = event.payload.streaming === true || event.payload.pending === true ? null : readAuthenticatedDaemonNoticeCode(event);
+      const noticeTx = resolveAssistantNoticeTransition({ event, eventNoticeCode, pendingEventCount: pendingEventIds.length, pendingDaemonNoticeCode });
+      if (noticeTx.flushPending) flushPending();
+      if (noticeTx.flushTools) flushTools();
       if (pendingEventIds.length === 0) {
         pendingKey = event.eventId;
         pendingFirstTs = event.ts;
         pendingAssistantAutomation = assistantAutomation;
-        pendingDaemonNoticeCode = eventNoticeCode;
-      } else if (pendingDaemonNoticeCode !== eventNoticeCode) {
-        pendingDaemonNoticeCode = null;
       }
+      pendingDaemonNoticeCode = noticeTx.nextNoticeCode;
       // The newest event is authoritative: a terminal assistant.text must
       // clear streaming even when earlier deltas in this merged block were
       // marked streaming/pending. This lets the markdown renderer finalize
@@ -2298,12 +2274,7 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
     } else {
       flushPending();
       const isAskQuestionEvent = event.type === 'ask.question' || isAskQuestionToolCallEvent(event);
-      if (
-        showToolCalls
-        || event.type === 'user.message'
-        || isAskQuestionEvent
-        || isSessionLifecycleBoundaryStateEvent(event)
-      ) flushTools();
+      if (shouldFlushToolsBeforeEvent(event, showToolCalls, isAskQuestionEvent)) flushTools();
       // Flushing above is the grouping contract and still runs; only the
       // unrenderable item itself is withheld.
       if (isNeverRenderedTimelineEventType(event.type)) continue;
