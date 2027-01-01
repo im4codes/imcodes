@@ -1233,7 +1233,10 @@ describe('multi-machine 7d quota, identity guidance contracts, and collab topolo
     expect(contract).not.toMatch(/Prefer `project` or `user` scope/);
     expect(contract).toMatch(/BOTH the main Brain AND EVERY child executor\/auditor sub-session/);
     expect(contract).toMatch(/THIS single window ONLY — NOT inherited by child sub-sessions/);
-    expect(contract).toMatch(/smart-scope identity saving \(`user`\/`project`\/`session`\/`pair` via direct deduplicated, conflict-pruned compact overwrite with no append/);
+    expect(contract).toMatch(/smart-scope identity saving \(`user`\/`project`\/`session`\/`pair` via direct deduplicated, conflict-resolved overwrite preserving core semantics with no append/);
+    expect(contract).toMatch(/without over-compressing/);
+    expect(contract).toMatch(/preserve core semantics, exact constraints, commands\/paths\/IDs, and exceptions without over-compressing/);
+    expect(contract).not.toMatch(/compact concisely|compact overwrite|compact and overwrite/i);
     expect(contract).toMatch(/brief one-line post-save notice/);
     expect(contract).toMatch(/authorizes ONLY that machine by default/);
     expect(contract).toMatch(/request user confirmation once first/);

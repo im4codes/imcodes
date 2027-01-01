@@ -861,7 +861,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]: {
     name: MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET,
-    description: 'Overwrite identity (user/project: Brain; pair: exec/aud/Brain). No append: dedup, drop conflicts & compact; get once if hidden/localOverride. content/filePath.',
+    description: 'Overwrite identity (user/project: Brain; pair: exec/aud/Brain). No append: dedup & drop conflicts without over-compressing or losing core meaning; get once if hidden/localOverride. content/filePath.',
     inputSchema: objectSchema({
       identityScope: { type: 'string', enum: [...SESSION_IDENTITY_SCOPE_LIST], description: SESSION_IDENTITY_SCOPE_PARAM_DESCRIPTION },
       target: stringSchema('Exact session name or taskId; omit for current.'),

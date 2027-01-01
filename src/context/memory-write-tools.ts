@@ -449,7 +449,7 @@ export async function saveObservation(input: unknown, caller: MemoryToolCaller, 
  * `@pref:` forward directly to `appendPreferenceToProjectIdentity` in
  * `src/daemon/preference-identity-bridge.ts` (current project identity only;
  * global cross-project rules use `session_identity_set(identityScope="user", content=...)`
- * via direct deduplicated, conflict-pruned compact overwrite with no append).
+ * via direct deduplicated, conflict-resolved overwrite preserving core semantics with no append (do not over-compress)).
  */
 export async function savePreference(input: unknown, caller: MemoryToolCaller, deps: MemoryWriteToolDeps = {}): Promise<SavePreferenceResult> {
   if (!isMemoryDaemonEnabled()) return buildMcpErrorResult(MCP_ERROR_REASONS.FEATURE_DISABLED, 'daemon memory is disabled');

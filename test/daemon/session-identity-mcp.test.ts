@@ -697,7 +697,7 @@ describe('pair identity in MCP tools', () => {
         reason: 'validation_failed',
       });
       expect(String((res as { message?: string }).message), label).toMatch(/append is disabled/i);
-      expect(String((res as { message?: string }).message), label).toMatch(/deduplicate/i);
+      expect(String((res as { message?: string }).message), label).toMatch(/deduplicat/i);
       expect(String((res as { message?: string }).message), label).toMatch(/overwrite/i);
     }
     expect(setIdentityProfile).not.toHaveBeenCalled();
@@ -721,11 +721,12 @@ describe('pair identity in MCP tools', () => {
   });
 
   it('excludes append from the published MCP schema and rejects append: true/false with VALIDATION_FAILED and rewrite guidance on direct tools/call and discovery fallbackCall', async () => {
-    const [{ Client }, { InMemoryTransport }, { createMemoryMcpServer }, { SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE }] = await Promise.all([
+    const [{ Client }, { InMemoryTransport }, { createMemoryMcpServer }, { SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE }, { MEMORY_MCP_TOOL_CONTRACTS }] = await Promise.all([
       import('@modelcontextprotocol/sdk/client/index.js'),
       import('@modelcontextprotocol/sdk/inMemory.js'),
       import('../../src/daemon/memory-mcp-server.js'),
       import('../../shared/session-identity.js'),
+      import('../../shared/memory-mcp-contracts.js'),
     ]);
     const setIdentityProfile = vi.fn(async (input: { scope: string; scopeKey: string; content: string }) => ({
       status: 'ok' as const,
@@ -766,6 +767,10 @@ describe('pair identity in MCP tools', () => {
         });
       }
       expect(setIdentityProfile).not.toHaveBeenCalled();
+      expect(SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE).toMatch(/deduplicat/i);
+      expect(SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE).toMatch(/do not over-compress/i);
+      expect(SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE).toMatch(/core semantics/i);
+      expect(MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET].description).toMatch(/dedup & drop conflicts without over-compressing or losing core meaning/i);
 
       const ok = await directClient.callTool({
         name: MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET,

@@ -84,7 +84,7 @@ export const SESSION_IDENTITY_MCP_TOOLS = {
 } as const;
 
 export const SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE =
-  'append is disabled on session_identity_set: when the exact target storage profile is clearly visible in context, merge directly (skip redundant session_identity_get); if a localOverride may mask the synced project profile or the target is hidden, call session_identity_get once first. Deduplicate, drop superseded/conflicting old rules, preserve unrelated user rules and marked blocks, compact concisely, and overwrite cleanly via content or filePath.' as const;
+  'append is disabled on session_identity_set: when the exact target storage profile is clearly visible in context, merge directly (skip redundant session_identity_get); if a localOverride may mask the synced project profile or the target is hidden, call session_identity_get once first. Focus on deduplicating and removing superseded/conflicting old rules while preserving unrelated user rules, marked blocks, and core semantics/key details (do not over-compress), then overwrite cleanly via content or filePath.' as const;
 
 export function hasDisallowedSessionIdentityAppendArg(input: unknown): boolean {
   if (!input || typeof input !== 'object' || Array.isArray(input) || !('append' in input)) {
