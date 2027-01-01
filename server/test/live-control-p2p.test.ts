@@ -463,12 +463,33 @@ describe('live-control P2P signaling routes and router', () => {
     expect(sentToHost).toHaveLength(0);
   });
 
-  it('overwrites stale FULL daemon P2P capability in DB on downgraded reconnect hello', async () => {
+  it('overwrites stale FULL daemon P2P capability in DB on downgraded reconnect hello and retries after failure', async () => {
     const dbState = new Map<string, string>();
+    const persistedWrites: string[] = [];
+    let releaseFirstWrite: (() => void) | null = null;
+    let markFirstWriteStarted: (() => void) | null = null;
+    const firstWriteStarted = new Promise<void>((resolve) => {
+      markFirstWriteStarted = resolve;
+    });
+    let blockNextWrite = false;
+    let failNextWrite = false;
     const mockDb = {
       execute: vi.fn(async (sql: string, params: unknown[] = []) => {
         if (sql.includes('UPDATE servers SET controlled_capabilities')) {
-          dbState.set(String(params[0]), String(params[1]));
+          const val = String(params[1]);
+          if (blockNextWrite) {
+            blockNextWrite = false;
+            await new Promise<void>((resolve) => {
+              releaseFirstWrite = resolve;
+              markFirstWriteStarted?.();
+            });
+          }
+          if (failNextWrite) {
+            failNextWrite = false;
+            throw new Error('transient db write failure');
+          }
+          dbState.set(String(params[0]), val);
+          persistedWrites.push(val);
         }
         return { rowCount: 1 };
       }),
@@ -509,7 +530,55 @@ describe('live-control P2P signaling routes and router', () => {
 
     const invokeHello = (bridge.handleDaemonP2pWorkflowHello as (msg: Record<string, unknown>) => void).bind(bridge);
 
-    // Generation 1 advertises P2P capability -> persisted to DB.
+    // Generation 1 starts a slow write advertising P2P capability.
+    blockNextWrite = true;
+    invokeHello({
+      daemonId: 'd-1',
+      helloEpoch: 1,
+      sentAt: Date.now(),
+      capabilities: [LIVE_CONTROL_P2P_CAPABILITY],
+    });
+    // Wait until generation 1's write is actually in flight on the deferred promise.
+    await firstWriteStarted;
+    expect(releaseFirstWrite).not.toBeNull();
+
+    // Reconnect (generation 2, capabilities cleared) before generation 1 finishes writing.
+    // Send two overlapping hellos with identical filtered snapshot ([]) and increasing helloEpoch,
+    // matching the normal SESSION_INCOGNITO_SERVER_READY follow-up hello.
+    bridge.daemonGeneration = 2;
+    bridge.daemonP2pWorkflowCapabilities = null;
+    invokeHello({
+      daemonId: 'd-1',
+      helloEpoch: 1,
+      sentAt: Date.now(),
+      capabilities: ['controlled_node.install_here.v1'],
+    });
+    invokeHello({
+      daemonId: 'd-1',
+      helloEpoch: 2,
+      sentAt: Date.now(),
+      capabilities: ['controlled_node.install_here.v1', 'session-incognito-v1'],
+    });
+
+    // Release generation 1's stale write and drain the queue.
+    releaseFirstWrite?.();
+    await (bridge.fullCapsPersistQueue as Promise<void>);
+
+    expect(dbState.get('srv-full-downgrade')).toBe('[]');
+    // Generation 1 wrote [P2P]; generation 2 wrote [] exactly once (second identical hello deduplicated after success).
+    expect(persistedWrites).toEqual([JSON.stringify([LIVE_CONTROL_P2P_CAPABILITY]), '[]']);
+
+    // Cross-pod GET /shared-hosts reads DB and accurately reports p2pSupported: false.
+    mockResolveAuth.mockResolvedValueOnce({ userId: 'user-a' });
+    const res = await app.request('/api/live-control/shared-hosts', {}, { DB: mockDb } as unknown as Env);
+    expect(res.status).toBe(200);
+    const body = await res.json() as { hosts: Array<{ serverId: string; p2pSupported: boolean }> };
+    expect(body.hosts[0]).toMatchObject({ serverId: 'srv-full-downgrade', p2pSupported: false });
+
+    // Transient DB failure on generation 3 downgrade must NOT poison persisted state:
+    // a subsequent identical hello retries and clears the stale capability.
+    bridge.daemonGeneration = 3;
+    bridge.daemonP2pWorkflowCapabilities = null;
     invokeHello({
       daemonId: 'd-1',
       helloEpoch: 1,
@@ -519,23 +588,23 @@ describe('live-control P2P signaling routes and router', () => {
     await (bridge.fullCapsPersistQueue as Promise<void>);
     expect(dbState.get('srv-full-downgrade')).toBe(JSON.stringify([LIVE_CONTROL_P2P_CAPABILITY]));
 
-    // Simulate reconnect (generation 2, capabilities cleared) with older daemon advertising only install_here.
-    bridge.daemonGeneration = 2;
-    bridge.daemonP2pWorkflowCapabilities = null;
+    failNextWrite = true;
     invokeHello({
       daemonId: 'd-1',
-      helloEpoch: 1,
+      helloEpoch: 2,
+      sentAt: Date.now(),
+      capabilities: ['controlled_node.install_here.v1'],
+    });
+    await (bridge.fullCapsPersistQueue as Promise<void>);
+    expect(dbState.get('srv-full-downgrade')).toBe(JSON.stringify([LIVE_CONTROL_P2P_CAPABILITY]));
+
+    invokeHello({
+      daemonId: 'd-1',
+      helloEpoch: 3,
       sentAt: Date.now(),
       capabilities: ['controlled_node.install_here.v1'],
     });
     await (bridge.fullCapsPersistQueue as Promise<void>);
     expect(dbState.get('srv-full-downgrade')).toBe('[]');
-
-    // Cross-pod GET /shared-hosts reads DB and now accurately reports p2pSupported: false.
-    mockResolveAuth.mockResolvedValueOnce({ userId: 'user-a' });
-    const res = await app.request('/api/live-control/shared-hosts', {}, { DB: mockDb } as unknown as Env);
-    expect(res.status).toBe(200);
-    const body = await res.json() as { hosts: Array<{ serverId: string; p2pSupported: boolean }> };
-    expect(body.hosts[0]).toMatchObject({ serverId: 'srv-full-downgrade', p2pSupported: false });
   });
 });

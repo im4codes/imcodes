@@ -16496,45 +16496,54 @@ export class WsBridge {
     // FULL nodes on every connection's first valid hello (including empty [])
     // and whenever the filtered snapshot changes, serialized in order so a
     // downgraded/no-P2P reconnect never leaves stale capabilities in DB.
+    // Deduplicate only against the last *successfully persisted* (generation,
+    // snapshot) at execution time and always read the latest in-memory hello
+    // inside the serialized queue so overlapping writes, same-snapshot higher
+    // helloEpoch bumps, and transient DB failures never strand stale DB state.
     if (this.db && this.daemonNodeRole === NODE_ROLE.FULL) {
-      const rdCaps = sortedCapabilities.filter(
+      const writeGen = this.daemonGeneration;
+      const db = this.db;
+      const filterPersistedCaps = (caps: string[]): string[] => caps.filter(
         (cap) => cap === REMOTE_DESKTOP_CAPABILITY
           || cap === REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY
           || cap === LIVE_CONTROL_P2P_CAPABILITY
           || cap.startsWith('remote.desktop.')
           || cap.startsWith('remote_desktop.'),
       );
-      const capsJson = JSON.stringify(rdCaps);
-      const writeGen = this.daemonGeneration;
-      const writeEpoch = helloEpoch;
-      const needsSync = this.lastPersistedFullCapsGeneration !== writeGen
-        || this.lastPersistedFullCapsJson !== capsJson;
-      if (needsSync) {
-        this.lastPersistedFullCapsGeneration = writeGen;
-        this.lastPersistedFullCapsJson = capsJson;
-        const db = this.db;
-        this.fullCapsPersistQueue = this.fullCapsPersistQueue
-          .then(async () => {
-            if (
-              this.daemonNodeRole !== NODE_ROLE.FULL
-              || this.daemonGeneration !== writeGen
-              || (this.daemonP2pWorkflowCapabilities?.helloEpoch ?? -1) > writeEpoch
-            ) {
-              return;
-            }
-            await db.execute(
-              'UPDATE servers SET controlled_capabilities = $2 WHERE id = $1',
-              [this.serverId, capsJson],
-            );
-            if (resolveRemoteDesktopSessionProfile(rdCaps) === null) return;
-            await provisionCanonicalHostIdentityForServer({
-              db,
-              serverId: this.serverId,
-              now: Date.now(),
-            });
-          })
-          .catch(() => {});
-      }
+      this.fullCapsPersistQueue = this.fullCapsPersistQueue
+        .then(async () => {
+          if (
+            this.daemonNodeRole !== NODE_ROLE.FULL
+            || this.daemonGeneration !== writeGen
+          ) {
+            return;
+          }
+          const currentCaps = this.daemonP2pWorkflowCapabilities;
+          if (!currentCaps) return;
+          const rdCaps = filterPersistedCaps(currentCaps.capabilities);
+          const capsJson = JSON.stringify(rdCaps);
+          if (
+            this.lastPersistedFullCapsGeneration === writeGen
+            && this.lastPersistedFullCapsJson === capsJson
+          ) {
+            return;
+          }
+          await db.execute(
+            'UPDATE servers SET controlled_capabilities = $2 WHERE id = $1',
+            [this.serverId, capsJson],
+          );
+          this.lastPersistedFullCapsGeneration = writeGen;
+          this.lastPersistedFullCapsJson = capsJson;
+          if (resolveRemoteDesktopSessionProfile(rdCaps) === null) return;
+          await provisionCanonicalHostIdentityForServer({
+            db,
+            serverId: this.serverId,
+            now: Date.now(),
+          });
+        })
+        .catch((err) => {
+          logger.warn({ err, serverId: this.serverId, writeGen }, 'Failed to persist FULL daemon capabilities');
+        });
     }
     if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) {
       return;
