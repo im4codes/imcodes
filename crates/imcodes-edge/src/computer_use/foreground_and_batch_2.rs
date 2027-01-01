@@ -312,8 +312,43 @@ pub(super) async fn run_ocu_action_batch_with_user(
                         let macos_batch_slot: MacosAideskCuSlot<'_> = None;
                         let step_has_elem_idx =
                             matches!(batch_effective_step_args.get("element_index"), Some(v) if !v.is_null());
+                        let invalid_screen_err = if !step_has_elem_idx
+                            && matches!(
+                                step_tool,
+                                "click"
+                                    | "right_click"
+                                    | "double_click"
+                                    | "triple_click"
+                                    | "middle_click"
+                                    | "move"
+                                    | "mouse_down"
+                                    | "mouse_up"
+                                    | "scroll"
+                                    | "drag"
+                            )
+                        {
+                            if batch_coords_are_screen {
+                                None
+                            } else {
+                                match parse_screen_coords_flag(&batch_effective_step_args) {
+                                    Some(flag) => {
+                                        batch_coords_are_screen = flag;
+                                        None
+                                    }
+                                    None => Some(DirectInputOutcome::Fatal {
+                                        error: "invalid_screen_flag".to_string(),
+                                        timed_out: false,
+                                        cancelled: false,
+                                    }),
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         let direct_outcome: Option<DirectInputOutcome> =
-                            if matches!(step_tool, "type_text" | "type") {
+                            if let Some(err_outcome) = invalid_screen_err {
+                                Some(err_outcome)
+                            } else if matches!(step_tool, "type_text" | "type") {
                                 Some(
                                     try_direct_keyboard_type_text(
                                         step_tool,

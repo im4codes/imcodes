@@ -103,21 +103,17 @@ pub(super) async fn run_direct_windows_type_text(
     WindowsFastInputClient::request_with_slot(slot, payload, deadline, cancel_rx).await
 }
 
-#[cfg(all(windows, not(test)))]
-pub(super) async fn run_direct_windows_click(
-    args: &CoordinateClickArgs,
-    win_fast: Option<WinFastInputSlot<'_>>,
-    deadline: Instant,
-    cancel_rx: &mut watch::Receiver<u64>,
-) -> DirectInputOutcome {
-    let Some(slot) = win_fast else {
-        return DirectInputOutcome::Fallback("windows_fast_input_slot_missing".to_string());
-    };
+#[cfg(any(windows, test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn build_windows_click_payload(args: &CoordinateClickArgs) -> Map<String, Value> {
     let mut payload = Map::new();
     payload.insert("action".to_string(), json!("click"));
-    payload.insert("app".to_string(), json!(args.app));
+    if let Some(app) = args.app.as_deref() {
+        payload.insert("app".to_string(), json!(app));
+    }
     payload.insert("x".to_string(), json!(args.x));
     payload.insert("y".to_string(), json!(args.y));
+    payload.insert("screenCoords".to_string(), json!(args.coords_are_screen));
     payload.insert(
         "button".to_string(),
         json!(match args.button {
@@ -128,6 +124,20 @@ pub(super) async fn run_direct_windows_click(
     );
     payload.insert("clickCount".to_string(), json!(args.clicks));
     payload.insert("smooth".to_string(), json!(args.smooth));
+    payload
+}
+
+#[cfg(all(windows, not(test)))]
+pub(super) async fn run_direct_windows_click(
+    args: &CoordinateClickArgs,
+    win_fast: Option<WinFastInputSlot<'_>>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DirectInputOutcome {
+    let Some(slot) = win_fast else {
+        return DirectInputOutcome::Fallback("windows_fast_input_slot_missing".to_string());
+    };
+    let payload = build_windows_click_payload(args);
     WindowsFastInputClient::request_with_slot(slot, payload, deadline, cancel_rx).await
 }
 

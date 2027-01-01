@@ -16,6 +16,7 @@ mod snapshots_and_aidesk_2;
 mod fast_input_parity;
 mod macos_ax_and_blocklist_1;
 mod macos_ax_and_blocklist_2;
+mod screen_coords_without_app;
 
 #[allow(unused_imports)]
 use self::ui_tree_and_basics::*;
@@ -45,6 +46,8 @@ use self::fast_input_parity::*;
 use self::macos_ax_and_blocklist_1::*;
 #[allow(unused_imports)]
 use self::macos_ax_and_blocklist_2::*;
+#[allow(unused_imports)]
+use self::screen_coords_without_app::*;
 
 
 pub(crate) static TEST_OCU_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

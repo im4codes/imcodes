@@ -983,42 +983,17 @@ public static class ImcodesWinFastInput {
     bool dispatchedAny = false;
     FastResult b0 = CheckBudget(sw, timeoutMs, dispatchedAny);
     if (b0 != null) return b0;
-    if (!IsWindowVisible(targetHwnd) || IsIconic(targetHwnd)) {
-      return MakeErr("windows_not_dispatched:window_not_visible", false, false);
-    }
-    RECT r;
-    if (!GetWindowRect(targetHwnd, out r)) {
-      return MakeErr("windows_not_dispatched:get_window_rect_failed", false, false);
-    }
-    int width = r.Right - r.Left;
-    int height = r.Bottom - r.Top;
     int screenX;
     int screenY;
-    if (isScreenCoords) {
+    if (targetHwnd == IntPtr.Zero) {
+      if (!isScreenCoords) {
+        return MakeErr("windows_not_dispatched:window_not_found", false, false);
+      }
       screenX = (int)Math.Round(coordX);
       screenY = (int)Math.Round(coordY);
-      if (width <= 0 || height <= 0 || screenX < r.Left || screenY < r.Top || screenX > r.Right || screenY > r.Bottom) {
-        return MakeErr("windows_not_dispatched:coords_out_of_window", false, false);
-      }
     } else {
-      if (width <= 0 || height <= 0 || coordX < 0 || coordY < 0 || coordX > width || coordY > height) {
-        return MakeErr("windows_not_dispatched:coords_out_of_window", false, false);
-      }
-      screenX = r.Left + (int)Math.Round(coordX);
-      screenY = r.Top + (int)Math.Round(coordY);
-    }
-    if (!SetForegroundWindow(targetHwnd)) {
-      IntPtr fg = GetForegroundWindow();
-      IntPtr fgRoot = fg != IntPtr.Zero ? GetAncestor(fg, GA_ROOT) : IntPtr.Zero;
-      if (fg != targetHwnd && fgRoot != targetHwnd) {
-        return MakeErr("windows_not_dispatched:set_foreground_failed", false, false);
-      }
-    }
-    Thread.Sleep(15);
-    FastResult b1 = CheckBudget(sw, timeoutMs, dispatchedAny);
-    if (b1 != null) return b1;
-    if (!VerifyHitTarget(targetHwnd, screenX, screenY)) {
-      return MakeErr("windows_not_dispatched:window_occluded", false, false);
+      FastResult fv = FocusAndVerifyWindowPoint(targetHwnd, coordX, coordY, isScreenCoords, true, sw, timeoutMs, out screenX, out screenY);
+      if (fv != null) return fv;
     }
     if (smooth) {
       POINT cur;
@@ -1051,7 +1026,7 @@ public static class ImcodesWinFastInput {
     if (!clickMoveOk) {
       return MakeErr(dispatchedAny ? "direct_input_partial_delivery" : "windows_not_dispatched:set_cursor_pos_failed", dispatchedAny, false);
     }
-    if (!VerifyHitTarget(targetHwnd, screenX, screenY)) {
+    if (targetHwnd != IntPtr.Zero && !VerifyHitTarget(targetHwnd, screenX, screenY)) {
       return MakeErr("direct_input_partial_delivery", true, false);
     }
     uint downFlag = MOUSEEVENTF_LEFTDOWN;
@@ -1720,14 +1695,20 @@ while (($line = [ImcodesWinFastInput]::NextNonForegroundCommandLine()) -ne $null
       [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut; releasePending = [bool]$res.releasePending } | ConvertTo-Json -Compress))
       continue
     }
-    $app = [string]$payload.app
-    $hwndTarget = & $resolveTargetHwnd $app
-    if ($hwndTarget -eq [IntPtr]::Zero) {
+    $isScreen = [bool]($payload.screenCoords -eq $true)
+    $hwndTarget = [IntPtr]::Zero
+    if ($null -ne $payload.app -and -not [string]::IsNullOrWhiteSpace([string]$payload.app)) {
+      $hwndTarget = & $resolveTargetHwnd ([string]$payload.app)
+      if ($hwndTarget -eq [IntPtr]::Zero) {
+        [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_not_dispatched:window_not_found'; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
+        continue
+      }
+    } elseif (-not $isScreen) {
       [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = $false; code = 'windows_not_dispatched:window_not_found'; partial = $false; timedOut = $false } | ConvertTo-Json -Compress))
       continue
     }
     $smooth = [bool]($payload.smooth -eq $true)
-    $res = [ImcodesWinFastInput]::ClickCoordinate($hwndTarget, [double]$payload.x, [double]$payload.y, [string]$payload.button, [int]$payload.clickCount, $smooth, $reqTimeoutMs)
+    $res = [ImcodesWinFastInput]::ClickWindowCoordinate($hwndTarget, [double]$payload.x, [double]$payload.y, $isScreen, [string]$payload.button, [int]$payload.clickCount, $smooth, $reqTimeoutMs)
     [ImcodesWinFastInput]::WriteLineLocked(([pscustomobject]@{ id = $id; ok = [bool]$res.ok; code = [string]$res.code; partial = [bool]$res.partial; timedOut = [bool]$res.timedOut; releasePending = [bool]$res.releasePending } | ConvertTo-Json -Compress))
   } catch {
     $ex = $_.Exception

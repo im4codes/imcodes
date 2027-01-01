@@ -768,12 +768,21 @@ pub(super) enum CoordinateClickButton {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct CoordinateClickArgs {
-    pub(super) app: String,
+    pub(super) app: Option<String>,
+    pub(super) coords_are_screen: bool,
     pub(super) x: f64,
     pub(super) y: f64,
     pub(super) button: CoordinateClickButton,
     pub(super) clicks: u32,
     pub(super) smooth: bool,
+}
+
+pub(super) fn parse_screen_coords_flag(args: &Map<String, Value>) -> Option<bool> {
+    match args.get("screen") {
+        None | Some(Value::Null) => Some(false),
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => None,
+    }
 }
 
 pub(super) fn direct_tool_completed_label(tool: &str) -> &'static str {
@@ -814,7 +823,11 @@ pub(super) fn parse_fast_coordinate_click_args(tool: &str, args: &Map<String, Va
     if matches!(args.get("element_index"), Some(v) if !v.is_null()) {
         return None;
     }
-    let app = optional_nonempty_str(args, "app")?.to_string();
+    let coords_are_screen = parse_screen_coords_flag(args)?;
+    let app = optional_nonempty_str(args, "app").map(str::to_string);
+    if app.is_none() && !coords_are_screen {
+        return None;
+    }
     let x = args.get("x").and_then(|v| v.as_f64()).filter(|n| n.is_finite())?;
     let y = args.get("y").and_then(|v| v.as_f64()).filter(|n| n.is_finite())?;
     let button = if allow_override {
@@ -845,6 +858,7 @@ pub(super) fn parse_fast_coordinate_click_args(tool: &str, args: &Map<String, Va
     };
     Some(CoordinateClickArgs {
         app,
+        coords_are_screen,
         x,
         y,
         button,
@@ -890,14 +904,15 @@ pub(super) fn app_name_matches_owner(owner_name: &str, app: &str) -> bool {
     false
 }
 
-pub(super) fn resolve_target_window_screen_point(
+pub(super) fn resolve_target_window_screen_point_with_coords(
     windows: &[WindowBoundsEntry],
     app: &str,
-    rel_x: f64,
-    rel_y: f64,
+    coord_x: f64,
+    coord_y: f64,
+    coords_are_screen: bool,
     bundle_pid: Option<i64>,
 ) -> Result<(f64, f64), &'static str> {
-    if !rel_x.is_finite() || !rel_y.is_finite() {
+    if !coord_x.is_finite() || !coord_y.is_finite() {
         return Err("invalid_click_coordinates");
     }
     let matched_idx = windows
@@ -912,11 +927,21 @@ pub(super) fn resolve_target_window_screen_point(
         })
         .ok_or("window_not_found")?;
     let matched = &windows[matched_idx];
-    if rel_x < 0.0 || rel_y < 0.0 || rel_x > matched.width || rel_y > matched.height {
-        return Err("coords_out_of_window");
-    }
-    let screen_x = matched.x + rel_x;
-    let screen_y = matched.y + rel_y;
+    let (screen_x, screen_y) = if coords_are_screen {
+        if coord_x < matched.x
+            || coord_y < matched.y
+            || coord_x > matched.x + matched.width
+            || coord_y > matched.y + matched.height
+        {
+            return Err("coords_out_of_window");
+        }
+        (coord_x, coord_y)
+    } else {
+        if coord_x < 0.0 || coord_y < 0.0 || coord_x > matched.width || coord_y > matched.height {
+            return Err("coords_out_of_window");
+        }
+        (matched.x + coord_x, matched.y + coord_y)
+    };
     for front in &windows[..matched_idx] {
         if front.layer < 0 || front.alpha <= 0.01 || front.width <= 0.0 || front.height <= 0.0 {
             continue;
@@ -930,6 +955,16 @@ pub(super) fn resolve_target_window_screen_point(
         }
     }
     Ok((screen_x, screen_y))
+}
+
+pub(super) fn resolve_target_window_screen_point(
+    windows: &[WindowBoundsEntry],
+    app: &str,
+    rel_x: f64,
+    rel_y: f64,
+    bundle_pid: Option<i64>,
+) -> Result<(f64, f64), &'static str> {
+    resolve_target_window_screen_point_with_coords(windows, app, rel_x, rel_y, false, bundle_pid)
 }
 
 #[cfg(target_os = "macos")]

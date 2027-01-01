@@ -555,21 +555,44 @@ pub(super) fn macos_cgevent_click_cancellable(
             cancelled: false,
         };
     }
-    let windows = match query_macos_on_screen_windows() {
-        Ok(w) => w,
-        Err(e) => return DirectInputOutcome::Fallback(e),
-    };
-    let direct_match = resolve_target_window_screen_point(&windows, &args.app, args.x, args.y, None);
-    let (screen_x, screen_y) = match direct_match {
-        Ok(pt) => pt,
-        Err("window_not_found") => {
-            let pid = resolve_macos_bundle_pid(&args.app);
-            match resolve_target_window_screen_point(&windows, &args.app, args.x, args.y, pid) {
-                Ok(pt) => pt,
-                Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+    if !args.x.is_finite() || !args.y.is_finite() {
+        return DirectInputOutcome::Fallback("invalid_click_coordinates".to_string());
+    }
+    let (screen_x, screen_y) = if let Some(app_name) = args.app.as_deref() {
+        let windows = match query_macos_on_screen_windows() {
+            Ok(w) => w,
+            Err(e) => return DirectInputOutcome::Fallback(e),
+        };
+        let direct_match = resolve_target_window_screen_point_with_coords(
+            &windows,
+            app_name,
+            args.x,
+            args.y,
+            args.coords_are_screen,
+            None,
+        );
+        match direct_match {
+            Ok(pt) => pt,
+            Err("window_not_found") => {
+                let pid = resolve_macos_bundle_pid(app_name);
+                match resolve_target_window_screen_point_with_coords(
+                    &windows,
+                    app_name,
+                    args.x,
+                    args.y,
+                    args.coords_are_screen,
+                    pid,
+                ) {
+                    Ok(pt) => pt,
+                    Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+                }
             }
+            Err(other) => return DirectInputOutcome::Fallback(other.to_string()),
         }
-        Err(other) => return DirectInputOutcome::Fallback(other.to_string()),
+    } else if args.coords_are_screen {
+        (args.x, args.y)
+    } else {
+        return DirectInputOutcome::Fallback("window_not_found".to_string());
     };
 
     let (down_type, up_type, cg_button) = match args.button {

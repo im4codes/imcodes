@@ -1833,17 +1833,15 @@ bool ResolveWindowPointWithProviders(
                       ? [(NSString*)req[@"app"] stringByTrimmingCharactersInSet:
                                                      [NSCharacterSet whitespaceAndNewlineCharacterSet]]
                       : @"";
-  if (screenCoords || app.length == 0) {
-    if (x < 0.0 || y < 0.0) {
-      if (!screenCoords) {
-        if (outErrCode) *outErrCode = @"invalid_coordinates";
-        return false;
-      }
+  if (app.length == 0) {
+    if (!screenCoords && (x < 0.0 || y < 0.0)) {
+      if (outErrCode) *outErrCode = @"invalid_coordinates";
+      return false;
     }
     *outPt = CGPointMake(x, y);
     return true;
   }
-  if (x < 0.0 || y < 0.0) {
+  if (!screenCoords && (x < 0.0 || y < 0.0)) {
     if (outErrCode) *outErrCode = @"coords_out_of_window";
     return false;
   }
@@ -1909,12 +1907,27 @@ bool ResolveWindowPointWithProviders(
   }
   NSUInteger matchedIdx = candidates[selectedIdx].index;
   CGRect bounds = candidates[selectedIdx].bounds;
-  if (x > bounds.size.width || y > bounds.size.height) {
-    if (outErrCode) *outErrCode = @"coords_out_of_window";
-    return false;
+  double sx = 0.0;
+  double sy = 0.0;
+  if (screenCoords) {
+    if (bounds.size.width <= 0 || bounds.size.height <= 0 ||
+        x < bounds.origin.x || y < bounds.origin.y ||
+        x > bounds.origin.x + bounds.size.width ||
+        y > bounds.origin.y + bounds.size.height) {
+      if (outErrCode) *outErrCode = @"coords_out_of_window";
+      return false;
+    }
+    sx = x;
+    sy = y;
+  } else {
+    if (bounds.size.width <= 0 || bounds.size.height <= 0 ||
+        x > bounds.size.width || y > bounds.size.height) {
+      if (outErrCode) *outErrCode = @"coords_out_of_window";
+      return false;
+    }
+    sx = bounds.origin.x + x;
+    sy = bounds.origin.y + y;
   }
-  double sx = bounds.origin.x + x;
-  double sy = bounds.origin.y + y;
   if (checkOcclusion) {
     for (NSUInteger i = 0; i < matchedIdx; ++i) {
       NSDictionary* front = arr[i];

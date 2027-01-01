@@ -8,7 +8,10 @@ pub(super) fn build_macos_aidesk_click_payload(
     if !args.x.is_finite() || !args.y.is_finite() {
         return Err("invalid_coordinates");
     }
-    if args.x < 0.0 || args.y < 0.0 {
+    if args.app.is_none() && !args.coords_are_screen {
+        return Err("invalid_coordinates");
+    }
+    if !args.coords_are_screen && (args.x < 0.0 || args.y < 0.0) {
         return Err("coords_out_of_window");
     }
     let btn_str = match args.button {
@@ -18,9 +21,14 @@ pub(super) fn build_macos_aidesk_click_payload(
     };
     let mut req = Map::new();
     req.insert("op".to_string(), json!("click"));
-    // Send raw app + window-relative coordinates so the Aqua helper performs
-    // CGWindowListCopyWindowInfo resolution and occlusion checks inside the GUI session.
-    req.insert("app".to_string(), json!(args.app));
+    // When app is present, the Aqua helper performs CGWindowListCopyWindowInfo resolution,
+    // bounds verification, and occlusion checks in window-relative or screen coordinates.
+    if let Some(app) = args.app.as_deref() {
+        req.insert("app".to_string(), json!(app));
+    }
+    if args.coords_are_screen {
+        req.insert("screenCoords".to_string(), json!(true));
+    }
     req.insert("x".to_string(), json!(args.x));
     req.insert("y".to_string(), json!(args.y));
     req.insert("button".to_string(), json!(btn_str));
@@ -791,19 +799,25 @@ pub(super) async fn run_direct_macos_click(
         };
     }
     let rem_ms = remaining_until(deadline).as_millis().max(1) as u64;
-    let Ok(payload) = serde_json::to_vec(&json!({
-        "app": args.app,
-        "x": args.x,
-        "y": args.y,
-        "button": match args.button {
+    let mut payload_obj = Map::new();
+    if let Some(app) = args.app.as_deref() {
+        payload_obj.insert("app".to_string(), json!(app));
+    }
+    payload_obj.insert("screen".to_string(), json!(args.coords_are_screen));
+    payload_obj.insert("x".to_string(), json!(args.x));
+    payload_obj.insert("y".to_string(), json!(args.y));
+    payload_obj.insert(
+        "button".to_string(),
+        json!(match args.button {
             CoordinateClickButton::Left => "left",
             CoordinateClickButton::Right => "right",
             CoordinateClickButton::Middle => "middle",
-        },
-        "clicks": args.clicks,
-        "smooth": args.smooth,
-        "timeoutMs": rem_ms,
-    })) else {
+        }),
+    );
+    payload_obj.insert("clicks".to_string(), json!(args.clicks));
+    payload_obj.insert("smooth".to_string(), json!(args.smooth));
+    payload_obj.insert("timeoutMs".to_string(), json!(rem_ms));
+    let Ok(payload) = serde_json::to_vec(&payload_obj) else {
         return DirectInputOutcome::Fallback("macos_cgevent_click_serialize_failed".to_string());
     };
     run_macos_cgevent_internal_via_aqua(INTERNAL_MACOS_CLICK_FLAG, &payload, deadline, cancel_rx)

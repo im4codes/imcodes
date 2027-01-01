@@ -684,7 +684,8 @@ pub(super) fn fast_coordinate_click_helpers_and_linux_utf8_locale_work_safely() 
     click_args.insert("button".to_string(), json!("right"));
     click_args.insert("clicks".to_string(), json!(2));
     let parsed = parse_fast_coordinate_click_args("click", &click_args).unwrap();
-    assert_eq!(parsed.app, "LibreOffice");
+    assert_eq!(parsed.app.as_deref(), Some("LibreOffice"));
+    assert!(!parsed.coords_are_screen);
     assert_eq!(parsed.button, CoordinateClickButton::Right);
     assert_eq!(parsed.clicks, 2);
     assert!(!parsed.smooth);

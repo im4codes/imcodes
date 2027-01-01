@@ -335,21 +335,30 @@ pub(super) async fn run_direct_linux_click(
     let Some(xdotool) = find_in_path_env(path_var, "xdotool") else {
         return DirectInputOutcome::Fallback("linux_xdotool_unavailable".to_string());
     };
-    let (_win_id, _bounds, abs_x, abs_y) = match resolve_and_verify_linux_x11_point(
-        &ctx,
-        &xdotool,
-        &args.app,
-        args.x,
-        args.y,
-        false,
-        true,
-        deadline,
-        cancel_rx,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(outcome) => return outcome,
+    let (abs_x, abs_y) = if let Some(app_name) = args.app.as_deref() {
+        match resolve_and_verify_linux_x11_point(
+            &ctx,
+            &xdotool,
+            app_name,
+            args.x,
+            args.y,
+            args.coords_are_screen,
+            true,
+            deadline,
+            cancel_rx,
+        )
+        .await
+        {
+            Ok((_win_id, _bounds, ax, ay)) => (ax, ay),
+            Err(outcome) => return outcome,
+        }
+    } else if args.coords_are_screen {
+        if !args.x.is_finite() || !args.y.is_finite() {
+            return classify_linux_x11_precheck_error("invalid_coordinates");
+        }
+        (args.x, args.y)
+    } else {
+        return DirectInputOutcome::Fallback("window_not_found".to_string());
     };
 
     let mut dispatched_any = false;

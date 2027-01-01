@@ -5,7 +5,8 @@ pub(super) fn aidesk_cu_raw_app_coords_and_uncertain_write_never_bypass_aqua_or_
     // P0 #1: root LaunchDaemon sends raw app + window-relative coords (NO screenCoords)
     // so Aqua aidesk helper resolves CGWindowListCopyWindowInfo inside the GUI session.
     let parsed = CoordinateClickArgs {
-        app: "LibreOffice".to_string(),
+        app: Some("LibreOffice".to_string()),
+        coords_are_screen: false,
         x: 66.0,
         y: 202.0,
         button: CoordinateClickButton::Left,

@@ -107,6 +107,9 @@ impl ComputerUseManager {
                 "click" | "right_click" | "double_click" | "triple_click" | "middle_click"
             )
         {
+            if parse_screen_coords_flag(args).is_none() {
+                return ComputerUseResultPayload::failure("invalid_screen_flag", false);
+            }
             match try_direct_coordinate_click(
                 tool,
                 args,
@@ -148,10 +151,23 @@ impl ComputerUseManager {
                     | "drag"
             )
         {
+            let coords_are_screen = if matches!(
+                tool,
+                "move" | "mouse_down" | "mouse_up" | "scroll" | "drag"
+            ) {
+                match parse_screen_coords_flag(args) {
+                    Some(v) => v,
+                    None => {
+                        return ComputerUseResultPayload::failure("invalid_screen_flag", false);
+                    }
+                }
+            } else {
+                false
+            };
             match try_direct_extra_input(
                 tool,
                 args,
-                false,
+                coords_are_screen,
                 bound_user.as_deref(),
                 win_fast_slot,
                 macos_aidesk_slot,
