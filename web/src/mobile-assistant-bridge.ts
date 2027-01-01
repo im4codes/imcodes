@@ -27,6 +27,7 @@ import {
   type MobileAssistantPendingCommand,
   type MobileAssistantPlatform,
 } from '@shared/mobile-assistant.js';
+import type { MobileAssistantSmsFilterConfig } from '@shared/mobile-assistant-sms.js';
 import { apiFetch } from './api.js';
 import { isNative } from './native.js';
 import { IMCODES_PRO_PLUGIN_NAME } from './pro-extension.js';
@@ -51,6 +52,16 @@ export interface NativePersonalAssistantStatus {
   pushToken?: string | null;
   pushBundleId?: string | null;
   cachedLocation?: MobileAssistantCachedLocation | null;
+  smsFilter?: MobileAssistantSmsFilterConfig;
+}
+
+export interface NativePersonalAssistantSmsSyncResult {
+  ok: boolean;
+  accepted?: number;
+  synced?: number;
+  skipped?: number;
+  errorCode?: string;
+  errorMessage?: string;
 }
 
 export interface NativePersonalAssistantCommandResult {
@@ -139,6 +150,20 @@ interface NativePersonalAssistantPluginContract {
   clearAuth?: () => Promise<{ ok?: boolean }>;
   openSystemSettings?: (args?: { section?: string }) => Promise<{ ok?: boolean }>;
   runPermissionSelfCheck?: () => Promise<NativePersonalAssistantStatus>;
+  setPersonalAssistantSmsOptions?: (args: {
+    filterConfig: MobileAssistantSmsFilterConfig;
+  }) => Promise<{
+    ok?: boolean;
+    smsFilter?: MobileAssistantSmsFilterConfig;
+  }>;
+  syncPersonalAssistantSmsNow?: () => Promise<{
+    ok?: boolean;
+    accepted?: number;
+    synced?: number;
+    skipped?: number;
+    errorCode?: string;
+    errorMessage?: string;
+  }>;
 }
 
 const MAX_RECENT_COMPLETED_COMMANDS = 128;
@@ -552,6 +577,54 @@ type FetchLike = <T = unknown>(path: string, init?: BridgeRequestInit) => Promis
 export function hasNativePersonalAssistantDeviceName(): boolean {
   const plugin = getOptionalAssistantPlugin();
   return Boolean(plugin && typeof plugin.setPersonalAssistantDeviceName === 'function');
+}
+
+export function hasNativePersonalAssistantSmsOptions(): boolean {
+  const plugin = getOptionalAssistantPlugin();
+  return Boolean(plugin && typeof plugin.setPersonalAssistantSmsOptions === 'function');
+}
+
+export function hasNativePersonalAssistantSmsSync(): boolean {
+  const plugin = getOptionalAssistantPlugin();
+  return Boolean(plugin && typeof plugin.syncPersonalAssistantSmsNow === 'function');
+}
+
+export async function setNativePersonalAssistantSmsOptions(
+  filterConfig: MobileAssistantSmsFilterConfig,
+): Promise<{ ok: boolean; smsFilter?: MobileAssistantSmsFilterConfig } | null> {
+  const plugin = getOptionalAssistantPlugin();
+  if (!plugin || typeof plugin.setPersonalAssistantSmsOptions !== 'function') return null;
+  try {
+    const res = await plugin.setPersonalAssistantSmsOptions({ filterConfig });
+    return {
+      ok: res?.ok !== false,
+      ...(res?.smsFilter ? { smsFilter: res.smsFilter } : {}),
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function syncNativePersonalAssistantSmsNow(): Promise<NativePersonalAssistantSmsSyncResult | null> {
+  const plugin = getOptionalAssistantPlugin();
+  if (!plugin || typeof plugin.syncPersonalAssistantSmsNow !== 'function') return null;
+  try {
+    const res = await plugin.syncPersonalAssistantSmsNow();
+    return {
+      ok: res?.ok !== false,
+      ...(typeof res?.accepted === 'number' ? { accepted: res.accepted } : {}),
+      ...(typeof res?.synced === 'number' ? { synced: res.synced } : {}),
+      ...(typeof res?.skipped === 'number' ? { skipped: res.skipped } : {}),
+      ...(typeof res?.errorCode === 'string' && res.errorCode.trim() ? { errorCode: res.errorCode.trim() } : {}),
+      ...(typeof res?.errorMessage === 'string' && res.errorMessage.trim() ? { errorMessage: res.errorMessage.trim() } : {}),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      errorCode: MOBILE_ASSISTANT_ERROR.EXECUTION_FAILED,
+      errorMessage: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 export async function setNativePersonalAssistantDeviceName(

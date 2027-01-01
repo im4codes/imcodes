@@ -15,13 +15,17 @@ import {
   getNativePersonalAssistantCurrentLocation,
   getNativePersonalAssistantStatus,
   handleMobileAssistantPendingWsMessage,
+  hasNativePersonalAssistantSmsOptions,
+  hasNativePersonalAssistantSmsSync,
   isAndroidNativePersonalAssistantAvailable,
   openNativePersonalAssistantSettings,
   resetMobileAssistantBridgeForTests,
   runNativePersonalAssistantSelfCheck,
   setNativePersonalAssistantCapability,
   setNativePersonalAssistantDeviceName,
+  setNativePersonalAssistantSmsOptions,
   syncNativePersonalAssistantDevice,
+  syncNativePersonalAssistantSmsNow,
 } from '../src/mobile-assistant-bridge.js';
 
 describe('web/src/mobile-assistant-bridge', () => {
@@ -1118,6 +1122,50 @@ describe('web/src/mobile-assistant-bridge', () => {
         locality: 'Hangzhou',
         address: '浙江省杭州市西湖区文一西路969号',
       },
+    });
+  });
+
+  it('safely degrades SMS native helpers when absent and forwards filter/sync calls when present', async () => {
+    expect(hasNativePersonalAssistantSmsOptions()).toBe(false);
+    expect(hasNativePersonalAssistantSmsSync()).toBe(false);
+    const sampleFilter = {
+      filterMode: 'blacklist' as const,
+      blockOtp: true,
+      allowSenders: [],
+      allowKeywords: [],
+      denySenders: ['10690001'],
+      denyKeywords: ['退订'],
+    };
+    expect(await setNativePersonalAssistantSmsOptions(sampleFilter)).toBeNull();
+    expect(await syncNativePersonalAssistantSmsNow()).toBeNull();
+
+    const setSmsOptionsMock = vi.fn(async ({ filterConfig }) => ({ ok: true, smsFilter: filterConfig }));
+    const syncSmsMock = vi.fn(async () => ({ ok: true, accepted: 4, skipped: 1 }));
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {
+        MobileAssistant: {
+          setPersonalAssistantSmsOptions: setSmsOptionsMock,
+          syncPersonalAssistantSmsNow: syncSmsMock,
+        },
+      },
+    };
+
+    expect(hasNativePersonalAssistantSmsOptions()).toBe(true);
+    expect(hasNativePersonalAssistantSmsSync()).toBe(true);
+    expect(await setNativePersonalAssistantSmsOptions(sampleFilter)).toEqual({ ok: true, smsFilter: sampleFilter });
+    expect(setSmsOptionsMock).toHaveBeenCalledWith({ filterConfig: sampleFilter });
+    expect(await syncNativePersonalAssistantSmsNow()).toEqual({ ok: true, accepted: 4, skipped: 1 });
+    expect(syncSmsMock).toHaveBeenCalledTimes(1);
+
+    setSmsOptionsMock.mockRejectedValueOnce(new Error('native fail'));
+    expect(await setNativePersonalAssistantSmsOptions(sampleFilter)).toEqual({ ok: false });
+    syncSmsMock.mockRejectedValueOnce(new Error('sync boom'));
+    expect(await syncNativePersonalAssistantSmsNow()).toEqual({
+      ok: false,
+      errorCode: MOBILE_ASSISTANT_ERROR.EXECUTION_FAILED,
+      errorMessage: 'sync boom',
     });
   });
 });

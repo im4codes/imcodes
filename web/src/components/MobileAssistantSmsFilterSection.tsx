@@ -1,0 +1,403 @@
+import { useMemo, useState } from 'preact/hooks';
+import { useTranslation } from 'react-i18next';
+import {
+  MOBILE_ASSISTANT_SMS_FILTER_MODE,
+  MOBILE_ASSISTANT_SMS_FILTER_REASON,
+  MOBILE_ASSISTANT_SMS_LIMITS,
+  evaluateSmsFilter,
+  parseSmsMatchTokens,
+  type MobileAssistantSmsFilterConfig,
+  type MobileAssistantSmsFilterMode,
+} from '@shared/mobile-assistant-sms.js';
+
+type ListFieldKey = 'allowSenders' | 'allowKeywords' | 'denySenders' | 'denyKeywords';
+
+export interface MobileAssistantSmsFilterSectionProps {
+  config: MobileAssistantSmsFilterConfig;
+  saving: boolean;
+  notice: { kind: 'ok' | 'err'; text: string } | null;
+  androidSynced: boolean;
+  onSave: (next: MobileAssistantSmsFilterConfig) => Promise<void>;
+}
+
+function mergeTokens(existing: readonly string[], incoming: readonly string[]): string[] {
+  const seen = new Set(existing.map((item) => item.toLowerCase()));
+  const out = [...existing];
+  for (const token of incoming) {
+    const trimmed = token.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    if (out.length >= MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_ENTRIES) break;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function filterDraftWithPending(
+  base: MobileAssistantSmsFilterConfig,
+  drafts: Record<ListFieldKey, string>,
+): MobileAssistantSmsFilterConfig {
+  return {
+    ...base,
+    allowSenders: mergeTokens(base.allowSenders, parseSmsMatchTokens(drafts.allowSenders)),
+    allowKeywords: mergeTokens(base.allowKeywords, parseSmsMatchTokens(drafts.allowKeywords)),
+    denySenders: mergeTokens(base.denySenders, parseSmsMatchTokens(drafts.denySenders)),
+    denyKeywords: mergeTokens(base.denyKeywords, parseSmsMatchTokens(drafts.denyKeywords)),
+  };
+}
+
+function reasonLabelKey(reason: string): string {
+  if (reason === MOBILE_ASSISTANT_SMS_FILTER_REASON.OTP) return 'mobile_assistant_sms.filter.reason_otp';
+  if (reason === MOBILE_ASSISTANT_SMS_FILTER_REASON.DENY_SENDER) return 'mobile_assistant_sms.filter.reason_deny_sender';
+  if (reason === MOBILE_ASSISTANT_SMS_FILTER_REASON.DENY_KEYWORD) return 'mobile_assistant_sms.filter.reason_deny_keyword';
+  if (reason === MOBILE_ASSISTANT_SMS_FILTER_REASON.WHITELIST_MISS) return 'mobile_assistant_sms.filter.reason_whitelist_miss';
+  return 'mobile_assistant_sms.filter.reason_ok';
+}
+
+export function MobileAssistantSmsFilterSection({
+  config,
+  saving,
+  notice,
+  androidSynced,
+  onSave,
+}: MobileAssistantSmsFilterSectionProps) {
+  const { t } = useTranslation();
+  const [draft, setDraft] = useState<MobileAssistantSmsFilterConfig>(config);
+  const [tokenInputs, setTokenInputs] = useState<Record<ListFieldKey, string>>({
+    allowSenders: '',
+    allowKeywords: '',
+    denySenders: '',
+    denyKeywords: '',
+  });
+  const [testSender, setTestSender] = useState('');
+  const [testBody, setTestBody] = useState('');
+
+  // Keep draft aligned when server finishes initial/subsequent load.
+  const [syncedSignature, setSyncedSignature] = useState(() => JSON.stringify(config));
+  const incomingSignature = JSON.stringify(config);
+  if (incomingSignature !== syncedSignature) {
+    setSyncedSignature(incomingSignature);
+    setDraft(config);
+  }
+
+  const effectiveDraft = useMemo(
+    () => filterDraftWithPending(draft, tokenInputs),
+    [draft, tokenInputs],
+  );
+
+  const isWhitelistEmpty = effectiveDraft.filterMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST
+    && effectiveDraft.allowSenders.length === 0
+    && effectiveDraft.allowKeywords.length === 0;
+
+  const hasTestInput = Boolean(testSender.trim() || testBody.trim());
+  const testResult = useMemo(
+    () => (hasTestInput ? evaluateSmsFilter(effectiveDraft, testSender, testBody) : null),
+    [effectiveDraft, hasTestInput, testSender, testBody],
+  );
+
+  const commitTokens = (field: ListFieldKey) => {
+    const raw = tokenInputs[field];
+    const parsed = parseSmsMatchTokens(raw);
+    if (parsed.length === 0) {
+      setTokenInputs((prev) => ({ ...prev, [field]: '' }));
+      return;
+    }
+    setDraft((prev) => ({
+      ...prev,
+      [field]: mergeTokens(prev[field], parsed),
+    }));
+    setTokenInputs((prev) => ({ ...prev, [field]: '' }));
+  };
+
+  const removeToken = (field: ListFieldKey, value: string) => {
+    setDraft((prev) => ({
+      ...prev,
+      [field]: prev[field].filter((item) => item !== value),
+    }));
+  };
+
+  const setMode = (mode: MobileAssistantSmsFilterMode) => {
+    setDraft((prev) => ({ ...prev, filterMode: mode }));
+  };
+
+  const applyPreset = (target: 'allowKeywords' | 'denyKeywords', rawTokens: string) => {
+    const parsed = parseSmsMatchTokens(rawTokens);
+    setDraft((prev) => ({
+      ...prev,
+      [target]: mergeTokens(prev[target], parsed),
+    }));
+  };
+
+  const handleSave = async () => {
+    const next = filterDraftWithPending(draft, tokenInputs);
+    setDraft(next);
+    setTokenInputs({
+      allowSenders: '',
+      allowKeywords: '',
+      denySenders: '',
+      denyKeywords: '',
+    });
+    await onSave(next);
+  };
+
+  const renderTokenEditor = (
+    field: ListFieldKey,
+    labelKey: string,
+    placeholderKey: string,
+    testIdPrefix: string,
+  ) => {
+    const values = draft[field];
+    return (
+      <div class="mas-field" key={field}>
+        <label class="mas-label" for={`mas-${field}-input`}>
+          {t(labelKey)}
+        </label>
+        <div class="mas-chip-input-row">
+          <input
+            id={`mas-${field}-input`}
+            type="text"
+            class="mas-input"
+            data-testid={`mas-${testIdPrefix}-input`}
+            placeholder={t(placeholderKey)}
+            value={tokenInputs[field]}
+            disabled={saving}
+            onInput={(e) => {
+              const val = (e.currentTarget as HTMLInputElement).value;
+              setTokenInputs((prev) => ({ ...prev, [field]: val }));
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                commitTokens(field);
+              }
+            }}
+          />
+          <button
+            type="button"
+            class="settings-btn-secondary mas-btn-compact"
+            data-testid={`mas-${testIdPrefix}-add-btn`}
+            disabled={saving || !tokenInputs[field].trim()}
+            onClick={() => commitTokens(field)}
+          >
+            {t('mobile_assistant_sms.filter.add_btn')}
+          </button>
+        </div>
+        {values.length > 0 && (
+          <div class="mas-chip-list" data-testid={`mas-${testIdPrefix}-chips`}>
+            {values.map((token) => (
+              <span key={token} class="mas-chip">
+                <span class="mas-chip-text">{token}</span>
+                <button
+                  type="button"
+                  class="mas-chip-remove"
+                  aria-label={t('mobile_assistant_sms.filter.remove_chip', { value: token })}
+                  data-testid={`mas-${testIdPrefix}-remove-${token}`}
+                  disabled={saving}
+                  onClick={() => removeToken(field, token)}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <section class="mas-section" data-testid="mas-filter-section">
+      <div class="mas-section-head">
+        <div>
+          <h3 class="mas-section-title">{t('mobile_assistant_sms.filter.title')}</h3>
+          <p class="mas-section-desc">{t('mobile_assistant_sms.filter.desc')}</p>
+        </div>
+        {androidSynced && (
+          <span class="mas-badge is-ok" data-testid="mas-android-synced-badge">
+            {t('mobile_assistant_sms.filter.android_synced')}
+          </span>
+        )}
+      </div>
+
+      <div class="mas-mode-switch" role="group" aria-label={t('mobile_assistant_sms.filter.mode_label')}>
+        <button
+          type="button"
+          class={`mas-mode-btn ${draft.filterMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST ? 'is-active' : ''}`}
+          data-testid="mas-mode-blacklist"
+          aria-pressed={draft.filterMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST}
+          disabled={saving}
+          onClick={() => setMode(MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST)}
+        >
+          <strong>{t('mobile_assistant_sms.filter.mode_blacklist')}</strong>
+          <span>{t('mobile_assistant_sms.filter.mode_blacklist_desc')}</span>
+        </button>
+        <button
+          type="button"
+          class={`mas-mode-btn ${draft.filterMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST ? 'is-active' : ''}`}
+          data-testid="mas-mode-whitelist"
+          aria-pressed={draft.filterMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST}
+          disabled={saving}
+          onClick={() => setMode(MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST)}
+        >
+          <strong>{t('mobile_assistant_sms.filter.mode_whitelist')}</strong>
+          <span>{t('mobile_assistant_sms.filter.mode_whitelist_desc')}</span>
+        </button>
+      </div>
+
+      {isWhitelistEmpty && (
+        <div class="mas-banner is-warn" role="alert" data-testid="mas-whitelist-empty-warning">
+          {t('mobile_assistant_sms.filter.whitelist_empty_warning')}
+        </div>
+      )}
+
+      <div class="mas-toggle-row">
+        <div class="mas-toggle-info">
+          <span class="mas-toggle-title">{t('mobile_assistant_sms.filter.block_otp')}</span>
+          <span class="mas-help">{t('mobile_assistant_sms.filter.block_otp_hint')}</span>
+        </div>
+        <label class="la-switch-label">
+          <input
+            type="checkbox"
+            data-testid="mas-block-otp-toggle"
+            disabled={saving}
+            checked={draft.blockOtp}
+            onChange={(e) => setDraft((prev) => ({
+              ...prev,
+              blockOtp: (e.currentTarget as HTMLInputElement).checked,
+            }))}
+          />
+          <span>{draft.blockOtp ? t('mobile_assistant.on') : t('mobile_assistant.off')}</span>
+        </label>
+      </div>
+
+      <p class="mas-help">{t('mobile_assistant_sms.filter.separator_hint')}</p>
+
+      <div class="mas-preset-row" data-testid="mas-preset-chips">
+        <span class="mas-preset-label">{t('mobile_assistant_sms.filter.presets_label')}</span>
+        <button
+          type="button"
+          class="mas-preset-btn"
+          data-testid="mas-preset-bank"
+          disabled={saving}
+          onClick={() => applyPreset('allowKeywords', t('mobile_assistant_sms.filter.preset_bank_tokens'))}
+        >
+          + {t('mobile_assistant_sms.filter.preset_bank')}
+        </button>
+        <button
+          type="button"
+          class="mas-preset-btn"
+          data-testid="mas-preset-parcel"
+          disabled={saving}
+          onClick={() => applyPreset('allowKeywords', t('mobile_assistant_sms.filter.preset_parcel_tokens'))}
+        >
+          + {t('mobile_assistant_sms.filter.preset_parcel')}
+        </button>
+        <button
+          type="button"
+          class="mas-preset-btn"
+          data-testid="mas-preset-travel"
+          disabled={saving}
+          onClick={() => applyPreset('allowKeywords', t('mobile_assistant_sms.filter.preset_travel_tokens'))}
+        >
+          + {t('mobile_assistant_sms.filter.preset_travel')}
+        </button>
+        <button
+          type="button"
+          class="mas-preset-btn is-deny"
+          data-testid="mas-preset-ads"
+          disabled={saving}
+          onClick={() => applyPreset('denyKeywords', t('mobile_assistant_sms.filter.preset_ads_tokens'))}
+        >
+          + {t('mobile_assistant_sms.filter.preset_ads')}
+        </button>
+      </div>
+
+      <div class="mas-grid-2">
+        {renderTokenEditor(
+          'allowSenders',
+          'mobile_assistant_sms.filter.allow_senders',
+          'mobile_assistant_sms.filter.allow_senders_placeholder',
+          'allow-senders',
+        )}
+        {renderTokenEditor(
+          'allowKeywords',
+          'mobile_assistant_sms.filter.allow_keywords',
+          'mobile_assistant_sms.filter.allow_keywords_placeholder',
+          'allow-keywords',
+        )}
+        {renderTokenEditor(
+          'denySenders',
+          'mobile_assistant_sms.filter.deny_senders',
+          'mobile_assistant_sms.filter.deny_senders_placeholder',
+          'deny-senders',
+        )}
+        {renderTokenEditor(
+          'denyKeywords',
+          'mobile_assistant_sms.filter.deny_keywords',
+          'mobile_assistant_sms.filter.deny_keywords_placeholder',
+          'deny-keywords',
+        )}
+      </div>
+
+      <div class="mas-save-bar">
+        <button
+          type="button"
+          class="settings-btn-primary"
+          data-testid="mas-filter-save-btn"
+          disabled={saving}
+          onClick={() => void handleSave()}
+        >
+          {saving ? t('common.loading') : t('mobile_assistant_sms.filter.save_btn')}
+        </button>
+        {notice && (
+          <span
+            class={`mas-inline-notice ${notice.kind === 'err' ? 'is-err' : 'is-ok'}`}
+            data-testid="mas-filter-notice"
+          >
+            {notice.text}
+          </span>
+        )}
+      </div>
+
+      <div class="mas-tester" data-testid="mas-filter-tester">
+        <div class="mas-tester-head">
+          <span class="mas-label">{t('mobile_assistant_sms.filter.tester_title')}</span>
+          <span class="mas-help">{t('mobile_assistant_sms.filter.tester_desc')}</span>
+        </div>
+        <div class="mas-grid-2">
+          <input
+            type="text"
+            class="mas-input"
+            data-testid="mas-test-sender-input"
+            placeholder={t('mobile_assistant_sms.filter.tester_sender_placeholder')}
+            value={testSender}
+            onInput={(e) => setTestSender((e.currentTarget as HTMLInputElement).value)}
+          />
+          <input
+            type="text"
+            class="mas-input"
+            data-testid="mas-test-body-input"
+            placeholder={t('mobile_assistant_sms.filter.tester_body_placeholder')}
+            value={testBody}
+            onInput={(e) => setTestBody((e.currentTarget as HTMLInputElement).value)}
+          />
+        </div>
+        {testResult && (
+          <div
+            class={`mas-tester-result ${testResult.allow ? 'is-allow' : 'is-block'}`}
+            data-testid="mas-test-result"
+          >
+            <strong>
+              {testResult.allow
+                ? t('mobile_assistant_sms.filter.tester_allowed')
+                : t('mobile_assistant_sms.filter.tester_blocked')}
+            </strong>
+            <span>{t(reasonLabelKey(testResult.reason))}</span>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

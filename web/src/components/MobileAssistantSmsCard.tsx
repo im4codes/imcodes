@@ -1,0 +1,287 @@
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useTranslation } from 'react-i18next';
+import { MOBILE_ASSISTANT_ERROR, type MobileAssistantDeviceSummary } from '@shared/mobile-assistant.js';
+import {
+  defaultMobileAssistantSmsFilterConfig,
+  type MobileAssistantSmsFilterConfig,
+  type MobileAssistantSmsMessage,
+  type MobileAssistantSmsRule,
+  type MobileAssistantSmsWebhook,
+} from '@shared/mobile-assistant-sms.js';
+import { ApiError } from '../api.js';
+import { fetchChannelSessionOptions } from '../api/channels.js';
+import { listMobileAssistantDevices } from '../api/mobile-assistant.js';
+import {
+  clearSmsMessages,
+  createSmsRule,
+  createSmsWebhook,
+  deleteSmsMessage,
+  deleteSmsRule,
+  deleteSmsWebhook,
+  getSmsFilter,
+  listSmsMessages,
+  listSmsRules,
+  listSmsWebhooks,
+  rotateSmsWebhook,
+  saveSmsFilter,
+  updateSmsRule,
+  updateSmsWebhook,
+  type CreateSmsRuleInput,
+  type CreateSmsWebhookInput,
+  type UpdateSmsRuleInput,
+  type UpdateSmsWebhookInput,
+} from '../api/mobile-assistant-sms.js';
+import type { WorkPlanSessionOption } from '../api/work-plans.js';
+import {
+  hasNativePersonalAssistantSmsOptions,
+  setNativePersonalAssistantSmsOptions,
+} from '../mobile-assistant-bridge.js';
+import { extractApiErrorMessage } from '../util/channel-plugins-ui.js';
+import { MobileAssistantSmsFilterSection } from './MobileAssistantSmsFilterSection.js';
+import { MobileAssistantSmsInboxSection } from './MobileAssistantSmsInboxSection.js';
+import { MobileAssistantSmsIphoneSection } from './MobileAssistantSmsIphoneSection.js';
+import { MobileAssistantSmsRulesSection } from './MobileAssistantSmsRulesSection.js';
+
+export interface MobileAssistantSmsCardProps {
+  activeServerId?: string | null;
+  activeSessionName?: string | null;
+  serverNamesById?: Record<string, string> | null;
+}
+
+function isSmsNotFoundError(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    return err.status === 404
+      || err.code === MOBILE_ASSISTANT_ERROR.NOT_FOUND
+      || err.errorCode === MOBILE_ASSISTANT_ERROR.NOT_FOUND;
+  }
+  return false;
+}
+
+export function MobileAssistantSmsCard({
+  activeServerId = null,
+  activeSessionName = null,
+  serverNamesById = null,
+}: MobileAssistantSmsCardProps) {
+  const { t } = useTranslation();
+  const [filterConfig, setFilterConfig] = useState<MobileAssistantSmsFilterConfig>(() => defaultMobileAssistantSmsFilterConfig());
+  const [webhooks, setWebhooks] = useState<MobileAssistantSmsWebhook[]>([]);
+  const [rules, setRules] = useState<MobileAssistantSmsRule[]>([]);
+  const [messages, setMessages] = useState<MobileAssistantSmsMessage[]>([]);
+  const [devices, setDevices] = useState<MobileAssistantDeviceSummary[]>([]);
+  const [availableSessions, setAvailableSessions] = useState<WorkPlanSessionOption[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [inboxLoading, setInboxLoading] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [savingFilter, setSavingFilter] = useState(false);
+  const [filterNotice, setFilterNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [androidSynced, setAndroidSynced] = useState(false);
+
+  const serverNamesRef = useRef(serverNamesById);
+  serverNamesRef.current = serverNamesById;
+  const searchSeqRef = useRef(0);
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  const refreshMessages = useCallback(async (query: string, signal?: AbortSignal) => {
+    const seq = ++searchSeqRef.current;
+    setInboxLoading(true);
+    try {
+      const res = await listSmsMessages(
+        {
+          limit: 30,
+          ...(query.trim() ? { query: query.trim() } : {}),
+        },
+        signal,
+      );
+      if (signal?.aborted || seq !== searchSeqRef.current) return;
+      setMessages(res.messages);
+    } catch {
+      // Keep last good list on transient refresh failure.
+    } finally {
+      if (!signal?.aborted && seq === searchSeqRef.current) setInboxLoading(false);
+    }
+  }, []);
+
+  const loadAll = useCallback(async (signal?: AbortSignal) => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const [filterRes, webhooksRes, rulesRes, devicesRes, sessionsRes, msgsRes] = await Promise.allSettled([
+        getSmsFilter(null, signal),
+        listSmsWebhooks(signal),
+        listSmsRules(signal),
+        listMobileAssistantDevices(signal),
+        fetchChannelSessionOptions(signal, serverNamesRef.current, { includeSubSessions: true }),
+        listSmsMessages({ limit: 30 }, signal),
+      ]);
+      if (signal?.aborted) return;
+
+      if (filterRes.status === 'fulfilled') {
+        setFilterConfig(filterRes.value.defaultConfig);
+      } else if (isSmsNotFoundError(filterRes.reason)) {
+        setLoadError(tRef.current('mobile_assistant_sms.error_server_upgrade_required'));
+      } else {
+        setLoadError(extractApiErrorMessage(filterRes.reason, tRef.current('mobile_assistant_sms.error_load')));
+      }
+      if (webhooksRes.status === 'fulfilled') setWebhooks(webhooksRes.value);
+      if (rulesRes.status === 'fulfilled') setRules(rulesRes.value);
+      if (devicesRes.status === 'fulfilled') setDevices(devicesRes.value);
+      if (sessionsRes.status === 'fulfilled') setAvailableSessions(sessionsRes.value.sessions);
+      if (msgsRes.status === 'fulfilled') setMessages(msgsRes.value.messages);
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadAll(controller.signal);
+    return () => controller.abort();
+  }, [loadAll]);
+
+  const handleSaveFilter = async (next: MobileAssistantSmsFilterConfig) => {
+    setSavingFilter(true);
+    setFilterNotice(null);
+    setAndroidSynced(false);
+    try {
+      const saved = await saveSmsFilter({ filterConfig: next });
+      setFilterConfig(saved.defaultConfig);
+      let syncedToAndroid = false;
+      if (hasNativePersonalAssistantSmsOptions()) {
+        const nativeRes = await setNativePersonalAssistantSmsOptions(saved.defaultConfig);
+        syncedToAndroid = Boolean(nativeRes?.ok);
+      }
+      setAndroidSynced(syncedToAndroid);
+      setFilterNotice({
+        kind: 'ok',
+        text: t('mobile_assistant_sms.filter.saved'),
+      });
+    } catch (err) {
+      setFilterNotice({
+        kind: 'err',
+        text: extractApiErrorMessage(err, t('mobile_assistant_sms.filter.save_failed')),
+      });
+    } finally {
+      setSavingFilter(false);
+    }
+  };
+
+  const handleCreateWebhook = async (input: CreateSmsWebhookInput) => {
+    const created = await createSmsWebhook(input);
+    setWebhooks((prev) => [created.webhook, ...prev]);
+    return created;
+  };
+
+  const handleUpdateWebhook = async (id: string, input: UpdateSmsWebhookInput) => {
+    const updated = await updateSmsWebhook(id, input);
+    setWebhooks((prev) => prev.map((wh) => (wh.id === id ? updated : wh)));
+    return updated;
+  };
+
+  const handleRotateWebhook = async (id: string) => {
+    const rotated = await rotateSmsWebhook(id);
+    setWebhooks((prev) => prev.map((wh) => (wh.id === id ? rotated.webhook : wh)));
+    return rotated;
+  };
+
+  const handleDeleteWebhook = async (id: string) => {
+    await deleteSmsWebhook(id);
+    setWebhooks((prev) => prev.filter((wh) => wh.id !== id));
+  };
+
+  const handleCreateRule = async (input: CreateSmsRuleInput) => {
+    const created = await createSmsRule(input);
+    setRules((prev) => [created, ...prev]);
+    return created;
+  };
+
+  const handleUpdateRule = async (id: string, input: UpdateSmsRuleInput) => {
+    const updated = await updateSmsRule(id, input);
+    setRules((prev) => prev.map((r) => (r.id === id ? updated : r)));
+    return updated;
+  };
+
+  const handleDeleteRule = async (id: string) => {
+    await deleteSmsRule(id);
+    setRules((prev) => prev.filter((r) => r.id !== id));
+  };
+
+  const handleSearchChange = (q: string) => {
+    setSearchQuery(q);
+    void refreshMessages(q);
+  };
+
+  const handleDeleteMessage = async (id: string) => {
+    await deleteSmsMessage(id);
+    setMessages((prev) => prev.filter((m) => m.id !== id));
+  };
+
+  const handleClearMessages = async () => {
+    await clearSmsMessages();
+    setMessages([]);
+  };
+
+  return (
+    <div class="settings-card mas-card" data-testid="mobile-assistant-sms-card">
+      <div class="la-card-head">
+        <div>
+          <h2 class="settings-card-heading">{t('mobile_assistant_sms.title')}</h2>
+          <p class="la-desc">{t('mobile_assistant_sms.desc')}</p>
+        </div>
+      </div>
+
+      {loadError && (
+        <div class="mas-banner is-err" role="alert" data-testid="mas-load-error">
+          {loadError}
+        </div>
+      )}
+
+      {loading ? (
+        <p class="mas-muted">{t('common.loading')}</p>
+      ) : (
+        <div class="mas-sections">
+          <MobileAssistantSmsFilterSection
+            config={filterConfig}
+            saving={savingFilter}
+            notice={filterNotice}
+            androidSynced={androidSynced}
+            onSave={handleSaveFilter}
+          />
+
+          <MobileAssistantSmsIphoneSection
+            webhooks={webhooks}
+            onCreate={handleCreateWebhook}
+            onUpdate={handleUpdateWebhook}
+            onRotate={handleRotateWebhook}
+            onDelete={handleDeleteWebhook}
+            onMessageReceived={() => void refreshMessages(searchQuery)}
+          />
+
+          <MobileAssistantSmsRulesSection
+            rules={rules}
+            devices={devices}
+            webhooks={webhooks}
+            availableSessions={availableSessions}
+            serverNamesById={serverNamesById}
+            activeServerId={activeServerId}
+            activeSessionName={activeSessionName}
+            onCreate={handleCreateRule}
+            onUpdate={handleUpdateRule}
+            onDelete={handleDeleteRule}
+          />
+
+          <MobileAssistantSmsInboxSection
+            messages={messages}
+            loading={inboxLoading}
+            searchQuery={searchQuery}
+            onSearchChange={handleSearchChange}
+            onRefresh={() => void refreshMessages(searchQuery)}
+            onDelete={handleDeleteMessage}
+            onClearAll={handleClearMessages}
+          />
+        </div>
+      )}
+    </div>
+  );
+}

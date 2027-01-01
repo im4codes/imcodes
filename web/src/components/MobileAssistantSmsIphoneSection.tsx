@@ -1,0 +1,596 @@
+import { useState } from 'preact/hooks';
+import { useTranslation } from 'react-i18next';
+import {
+  MOBILE_ASSISTANT_SMS_FILTER_MODE,
+  MOBILE_ASSISTANT_SMS_LIMITS,
+  defaultMobileAssistantSmsFilterConfig,
+  parseSmsMatchTokens,
+  type MobileAssistantSmsFilterConfig,
+  type MobileAssistantSmsWebhook,
+} from '@shared/mobile-assistant-sms.js';
+import {
+  sendSmsWebhookTest,
+  type CreateSmsWebhookInput,
+  type SmsWebhookSecretResponse,
+  type SmsWebhookTestResult,
+  type UpdateSmsWebhookInput,
+} from '../api/mobile-assistant-sms.js';
+import { extractApiErrorMessage } from '../util/channel-plugins-ui.js';
+
+export interface MobileAssistantSmsIphoneSectionProps {
+  webhooks: MobileAssistantSmsWebhook[];
+  onCreate: (input: CreateSmsWebhookInput) => Promise<SmsWebhookSecretResponse>;
+  onUpdate: (id: string, input: UpdateSmsWebhookInput) => Promise<MobileAssistantSmsWebhook>;
+  onRotate: (id: string) => Promise<SmsWebhookSecretResponse>;
+  onDelete: (id: string) => Promise<void>;
+  onMessageReceived: () => void;
+}
+
+const SAMPLE_JSON_TEMPLATE = JSON.stringify(
+  {
+    sender: 'Shortcut Sender',
+    body: 'Shortcut Content',
+  },
+  null,
+  2,
+);
+
+function formatTime(ms: number | null): string {
+  if (!ms) return '';
+  try {
+    return new Date(ms).toLocaleString();
+  } catch {
+    return '';
+  }
+}
+
+function formatSmsTokensForInput(tokens: readonly string[]): string {
+  return tokens
+    .map((token) => {
+      if (!/[,，;；\s]/.test(token)) return token;
+      if (!token.includes('"')) return `"${token}"`;
+      if (!token.includes("'")) return `'${token}'`;
+      return token;
+    })
+    .join(', ');
+}
+
+export function MobileAssistantSmsIphoneSection({
+  webhooks,
+  onCreate,
+  onUpdate,
+  onRotate,
+  onDelete,
+  onMessageReceived,
+}: MobileAssistantSmsIphoneSectionProps) {
+  const { t } = useTranslation();
+  const [formOpen, setFormOpen] = useState(false);
+  const [editing, setEditing] = useState<MobileAssistantSmsWebhook | null>(null);
+  const [name, setName] = useState('');
+  const [deviceLabel, setDeviceLabel] = useState('');
+  const [blockOtp, setBlockOtp] = useState(true);
+  const [useCustomFilter, setUseCustomFilter] = useState(false);
+  const [customMode, setCustomMode] = useState(MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST as MobileAssistantSmsFilterConfig['filterMode']);
+  const [customAllowSenders, setCustomAllowSenders] = useState('');
+  const [customAllowKeywords, setCustomAllowKeywords] = useState('');
+  const [customDenySenders, setCustomDenySenders] = useState('');
+  const [customDenyKeywords, setCustomDenyKeywords] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmRotateId, setConfirmRotateId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // Plaintext URL/token is held ONLY in transient React state right after create/rotate.
+  const [revealed, setRevealed] = useState<SmsWebhookSecretResponse | null>(null);
+  const [copiedUrl, setCopiedUrl] = useState(false);
+  const [copiedJson, setCopiedJson] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testOutcome, setTestOutcome] = useState<SmsWebhookTestResult | null>(null);
+
+  const openCreateForm = () => {
+    setEditing(null);
+    setName('');
+    setDeviceLabel('');
+    setBlockOtp(true);
+    setUseCustomFilter(false);
+    setCustomMode(MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST);
+    setCustomAllowSenders('');
+    setCustomAllowKeywords('');
+    setCustomDenySenders('');
+    setCustomDenyKeywords('');
+    setError(null);
+    setFormOpen(true);
+  };
+
+  const openEditForm = (wh: MobileAssistantSmsWebhook) => {
+    setEditing(wh);
+    setName(wh.name);
+    setDeviceLabel(wh.deviceLabel ?? '');
+    setBlockOtp(wh.blockOtp);
+    const cfg = wh.filterConfig;
+    setUseCustomFilter(Boolean(cfg));
+    setCustomMode(cfg?.filterMode ?? MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST);
+    setCustomAllowSenders(cfg ? formatSmsTokensForInput(cfg.allowSenders) : '');
+    setCustomAllowKeywords(cfg ? formatSmsTokensForInput(cfg.allowKeywords) : '');
+    setCustomDenySenders(cfg ? formatSmsTokensForInput(cfg.denySenders) : '');
+    setCustomDenyKeywords(cfg ? formatSmsTokensForInput(cfg.denyKeywords) : '');
+    setError(null);
+    setFormOpen(true);
+  };
+
+  const buildFilterConfig = (): MobileAssistantSmsFilterConfig | null => {
+    if (!useCustomFilter) return null;
+    const base = defaultMobileAssistantSmsFilterConfig();
+    return {
+      ...base,
+      filterMode: customMode,
+      blockOtp,
+      allowSenders: parseSmsMatchTokens(customAllowSenders),
+      allowKeywords: parseSmsMatchTokens(customAllowKeywords),
+      denySenders: parseSmsMatchTokens(customDenySenders),
+      denyKeywords: parseSmsMatchTokens(customDenyKeywords),
+    };
+  };
+
+  const handleSubmit = async (e: Event) => {
+    e.preventDefault();
+    const cleanName = name.trim();
+    if (!cleanName) {
+      setError(t('mobile_assistant_sms.iphone.error_name_required'));
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      const filterConfig = buildFilterConfig();
+      if (editing) {
+        await onUpdate(editing.id, {
+          name: cleanName,
+          deviceLabel: deviceLabel.trim() || null,
+          blockOtp,
+          filterConfig,
+        });
+      } else {
+        const created = await onCreate({
+          name: cleanName,
+          deviceLabel: deviceLabel.trim() || null,
+          blockOtp,
+          filterConfig,
+        });
+        setRevealed(created);
+        setCopiedUrl(false);
+        setTestOutcome(null);
+      }
+      setFormOpen(false);
+    } catch (err) {
+      setError(extractApiErrorMessage(err, t('mobile_assistant_sms.iphone.error_save')));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleEnabled = async (wh: MobileAssistantSmsWebhook) => {
+    setBusyId(wh.id);
+    setError(null);
+    try {
+      await onUpdate(wh.id, { enabled: !wh.enabled });
+    } catch (err) {
+      setError(extractApiErrorMessage(err, t('mobile_assistant_sms.iphone.error_save')));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRotate = async (id: string) => {
+    setBusyId(id);
+    setError(null);
+    try {
+      const rotated = await onRotate(id);
+      setRevealed(rotated);
+      setCopiedUrl(false);
+      setTestOutcome(null);
+      setConfirmRotateId(null);
+    } catch (err) {
+      setError(extractApiErrorMessage(err, t('mobile_assistant_sms.iphone.error_rotate')));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    setBusyId(id);
+    setError(null);
+    try {
+      await onDelete(id);
+      if (revealed?.webhook.id === id) setRevealed(null);
+      setConfirmDeleteId(null);
+    } catch (err) {
+      setError(extractApiErrorMessage(err, t('mobile_assistant_sms.iphone.error_delete')));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const copyText = async (text: string, which: 'url' | 'json') => {
+    try {
+      await navigator.clipboard.writeText(text);
+      if (which === 'url') {
+        setCopiedUrl(true);
+        setTimeout(() => setCopiedUrl(false), 2000);
+      } else {
+        setCopiedJson(true);
+        setTimeout(() => setCopiedJson(false), 2000);
+      }
+    } catch {
+      // Clipboard API may be unavailable in restricted contexts.
+    }
+  };
+
+  const handleTestSend = async () => {
+    if (!revealed) return;
+    setTesting(true);
+    setTestOutcome(null);
+    try {
+      const outcome = await sendSmsWebhookTest(revealed.webhookUrl, {
+        sender: 'IM.codes Test',
+        body: t('mobile_assistant_sms.iphone.test_sms_body'),
+        receivedAt: Date.now(),
+      });
+      setTestOutcome(outcome);
+      if (outcome.ok && (outcome.accepted ?? 0) > 0) {
+        onMessageReceived();
+      }
+    } catch (err) {
+      setTestOutcome({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  return (
+    <section class="mas-section" data-testid="mas-iphone-section">
+      <div class="mas-section-head">
+        <div>
+          <h3 class="mas-section-title">{t('mobile_assistant_sms.iphone.title')}</h3>
+          <p class="mas-section-desc">{t('mobile_assistant_sms.iphone.desc')}</p>
+        </div>
+      </div>
+
+      {/* Option A: Recommended native AppIntent path (zero URL/JSON) */}
+      <div class="mas-path-card is-recommended" data-testid="mas-iphone-option-a">
+        <div class="mas-path-head">
+          <h4 class="mas-path-title">{t('mobile_assistant_sms.iphone.option_a_title')}</h4>
+          <span class="mas-badge is-ok">{t('mobile_assistant_sms.iphone.recommended_badge')}</span>
+        </div>
+        <p class="mas-help">{t('mobile_assistant_sms.iphone.option_a_desc')}</p>
+        <ol class="mas-steps">
+          <li>{t('mobile_assistant_sms.iphone.option_a_step1')}</li>
+          <li>{t('mobile_assistant_sms.iphone.option_a_step2')}</li>
+          <li>{t('mobile_assistant_sms.iphone.option_a_step3')}</li>
+        </ol>
+        <p class="mas-help is-emphasis">{t('mobile_assistant_sms.iphone.option_a_filter_note')}</p>
+      </div>
+
+      {/* Option B: Spare iPhone without IM.codes App / Generic Webhook */}
+      <div class="mas-path-card" data-testid="mas-iphone-option-b">
+        <div class="mas-path-head">
+          <div>
+            <h4 class="mas-path-title">{t('mobile_assistant_sms.iphone.option_b_title')}</h4>
+            <p class="mas-help">{t('mobile_assistant_sms.iphone.option_b_desc')}</p>
+          </div>
+          <button
+            type="button"
+            class="settings-btn-primary mas-btn-compact"
+            data-testid="mas-webhook-add-btn"
+            onClick={openCreateForm}
+          >
+            {t('mobile_assistant_sms.iphone.add_webhook')}
+          </button>
+        </div>
+
+        <ol class="mas-steps">
+          <li>{t('mobile_assistant_sms.iphone.option_b_step1')}</li>
+          <li>{t('mobile_assistant_sms.iphone.option_b_step2')}</li>
+          <li>{t('mobile_assistant_sms.iphone.option_b_step3')}</li>
+          <li>{t('mobile_assistant_sms.iphone.option_b_step4')}</li>
+        </ol>
+
+        <div class="mas-template-box">
+          <div class="mas-template-head">
+            <span class="mas-label">{t('mobile_assistant_sms.iphone.json_template_label')}</span>
+            <button
+              type="button"
+              class="settings-btn-secondary mas-btn-compact"
+              onClick={() => void copyText(SAMPLE_JSON_TEMPLATE, 'json')}
+            >
+              {copiedJson ? t('mobile_assistant_sms.iphone.copied') : t('mobile_assistant_sms.iphone.copy_json')}
+            </button>
+          </div>
+          <pre class="mas-code">{SAMPLE_JSON_TEMPLATE}</pre>
+        </div>
+
+        {error && (
+          <div class="mas-banner is-err" role="alert" data-testid="mas-webhook-error">
+            {error}
+          </div>
+        )}
+
+        {revealed && (
+          <div class="mas-secret-card" data-testid="mas-webhook-secret-card">
+            <div class="mas-secret-head">
+              <strong>{t('mobile_assistant_sms.iphone.secret_once_title', { name: revealed.webhook.name })}</strong>
+              <button
+                type="button"
+                class="settings-btn-secondary mas-btn-compact"
+                data-testid="mas-webhook-secret-dismiss-btn"
+                onClick={() => setRevealed(null)}
+              >
+                {t('mobile_assistant_sms.iphone.dismiss_secret')}
+              </button>
+            </div>
+            <p class="mas-help">{t('mobile_assistant_sms.iphone.secret_once_hint')}</p>
+            <code class="mas-secret-url" data-testid="mas-webhook-secret-url">{revealed.webhookUrl}</code>
+            <div class="mas-secret-actions">
+              <button
+                type="button"
+                class="settings-btn-primary mas-btn-compact"
+                data-testid="mas-webhook-copy-url-btn"
+                onClick={() => void copyText(revealed.webhookUrl, 'url')}
+              >
+                {copiedUrl ? t('mobile_assistant_sms.iphone.copied') : t('mobile_assistant_sms.iphone.copy_url')}
+              </button>
+              <button
+                type="button"
+                class="settings-btn-secondary mas-btn-compact"
+                data-testid="mas-webhook-test-btn"
+                disabled={testing}
+                onClick={() => void handleTestSend()}
+              >
+                {testing ? t('common.loading') : t('mobile_assistant_sms.iphone.send_test_btn')}
+              </button>
+            </div>
+            {testOutcome && (
+              <p
+                class={`mas-inline-notice ${testOutcome.ok ? 'is-ok' : 'is-err'}`}
+                data-testid="mas-webhook-test-result"
+              >
+                {testOutcome.ok
+                  ? t('mobile_assistant_sms.iphone.test_ok', {
+                      accepted: testOutcome.accepted ?? 0,
+                      filtered: (testOutcome.filteredOtp ?? 0) + (testOutcome.filteredByRule ?? 0),
+                    })
+                  : t('mobile_assistant_sms.iphone.test_failed', { error: testOutcome.error || 'unknown' })}
+              </p>
+            )}
+          </div>
+        )}
+
+        {formOpen && (
+          <form class="mas-inline-form" data-testid="mas-webhook-form" onSubmit={(e) => void handleSubmit(e)}>
+            <h5 class="mas-form-title">
+              {editing
+                ? t('mobile_assistant_sms.iphone.edit_webhook_title')
+                : t('mobile_assistant_sms.iphone.add_webhook')}
+            </h5>
+            <div class="mas-grid-2">
+              <div class="mas-field">
+                <label class="mas-label" for="mas-wh-name">{t('mobile_assistant_sms.iphone.webhook_name')}</label>
+                <input
+                  id="mas-wh-name"
+                  type="text"
+                  class="mas-input"
+                  data-testid="mas-webhook-name-input"
+                  maxLength={MOBILE_ASSISTANT_SMS_LIMITS.MAX_WEBHOOK_NAME_CHARS}
+                  placeholder={t('mobile_assistant_sms.iphone.webhook_name_placeholder')}
+                  value={name}
+                  onInput={(e) => setName((e.currentTarget as HTMLInputElement).value)}
+                />
+              </div>
+              <div class="mas-field">
+                <label class="mas-label" for="mas-wh-device">{t('mobile_assistant_sms.iphone.device_label')}</label>
+                <input
+                  id="mas-wh-device"
+                  type="text"
+                  class="mas-input"
+                  data-testid="mas-webhook-device-input"
+                  maxLength={MOBILE_ASSISTANT_SMS_LIMITS.MAX_DEVICE_LABEL_CHARS}
+                  placeholder={t('mobile_assistant_sms.iphone.device_label_placeholder')}
+                  value={deviceLabel}
+                  onInput={(e) => setDeviceLabel((e.currentTarget as HTMLInputElement).value)}
+                />
+              </div>
+            </div>
+            <label class="mas-check-row">
+              <input
+                type="checkbox"
+                data-testid="mas-webhook-block-otp"
+                checked={blockOtp}
+                onChange={(e) => setBlockOtp((e.currentTarget as HTMLInputElement).checked)}
+              />
+              <span>{t('mobile_assistant_sms.filter.block_otp')}</span>
+            </label>
+            <label class="mas-check-row">
+              <input
+                type="checkbox"
+                data-testid="mas-webhook-custom-filter"
+                checked={useCustomFilter}
+                onChange={(e) => setUseCustomFilter((e.currentTarget as HTMLInputElement).checked)}
+              />
+              <span>{t('mobile_assistant_sms.iphone.use_custom_filter')}</span>
+            </label>
+            {useCustomFilter && (
+              <div class="mas-custom-filter-box">
+                <div class="mas-field">
+                  <span class="mas-label">{t('mobile_assistant_sms.filter.mode_label')}</span>
+                  <div class="mas-mini-toggle">
+                    <button
+                      type="button"
+                      class={`mas-mini-btn ${customMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST ? 'is-active' : ''}`}
+                      onClick={() => setCustomMode(MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST)}
+                    >
+                      {t('mobile_assistant_sms.filter.mode_blacklist')}
+                    </button>
+                    <button
+                      type="button"
+                      class={`mas-mini-btn ${customMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST ? 'is-active' : ''}`}
+                      onClick={() => setCustomMode(MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST)}
+                    >
+                      {t('mobile_assistant_sms.filter.mode_whitelist')}
+                    </button>
+                  </div>
+                </div>
+                <p class="mas-help">{t('mobile_assistant_sms.filter.separator_hint')}</p>
+                <div class="mas-grid-2">
+                  <input
+                    type="text"
+                    class="mas-input"
+                    placeholder={t('mobile_assistant_sms.filter.allow_senders_placeholder')}
+                    value={customAllowSenders}
+                    onInput={(e) => setCustomAllowSenders((e.currentTarget as HTMLInputElement).value)}
+                  />
+                  <input
+                    type="text"
+                    class="mas-input"
+                    placeholder={t('mobile_assistant_sms.filter.allow_keywords_placeholder')}
+                    value={customAllowKeywords}
+                    onInput={(e) => setCustomAllowKeywords((e.currentTarget as HTMLInputElement).value)}
+                  />
+                  <input
+                    type="text"
+                    class="mas-input"
+                    placeholder={t('mobile_assistant_sms.filter.deny_senders_placeholder')}
+                    value={customDenySenders}
+                    onInput={(e) => setCustomDenySenders((e.currentTarget as HTMLInputElement).value)}
+                  />
+                  <input
+                    type="text"
+                    class="mas-input"
+                    placeholder={t('mobile_assistant_sms.filter.deny_keywords_placeholder')}
+                    value={customDenyKeywords}
+                    onInput={(e) => setCustomDenyKeywords((e.currentTarget as HTMLInputElement).value)}
+                  />
+                </div>
+              </div>
+            )}
+            <div class="mas-form-actions">
+              <button type="button" class="settings-btn-secondary mas-btn-compact" onClick={() => setFormOpen(false)}>
+                {t('common.cancel')}
+              </button>
+              <button type="submit" class="settings-btn-primary mas-btn-compact" data-testid="mas-webhook-submit-btn" disabled={saving}>
+                {saving ? t('common.loading') : t('common.save')}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {webhooks.length === 0 ? (
+          <p class="mas-muted" data-testid="mas-webhooks-empty">{t('mobile_assistant_sms.iphone.webhooks_empty')}</p>
+        ) : (
+          <div class="mas-item-list" data-testid="mas-webhooks-list">
+            {webhooks.map((wh) => (
+              <div key={wh.id} class="mas-item-row" data-testid={`mas-webhook-row-${wh.id}`}>
+                <div class="mas-item-main">
+                  <div class="mas-item-title-line">
+                    <span class="mas-item-title">{wh.name}</span>
+                    <span class={`mas-badge ${wh.enabled ? 'is-ok' : 'is-off'}`}>
+                      {wh.enabled ? t('mobile_assistant.on') : t('mobile_assistant.off')}
+                    </span>
+                    <span class="mas-badge">
+                      {wh.filterConfig
+                        ? t('mobile_assistant_sms.iphone.custom_filter_badge')
+                        : t('mobile_assistant_sms.iphone.inherit_filter_badge')}
+                    </span>
+                  </div>
+                  <div class="mas-item-meta">
+                    <span class="mas-mono">{wh.tokenPrefix}…</span>
+                    {wh.deviceLabel && <span>{wh.deviceLabel}</span>}
+                    <span>{t('mobile_assistant_sms.iphone.receive_count', { count: wh.receiveCount })}</span>
+                    {wh.lastReceivedAt && <span>{formatTime(wh.lastReceivedAt)}</span>}
+                  </div>
+                </div>
+                <div class="mas-item-actions">
+                  <button
+                    type="button"
+                    class="settings-btn-secondary mas-btn-compact"
+                    disabled={busyId === wh.id}
+                    onClick={() => void handleToggleEnabled(wh)}
+                  >
+                    {wh.enabled ? t('mobile_assistant_sms.disable') : t('mobile_assistant_sms.enable')}
+                  </button>
+                  <button
+                    type="button"
+                    class="settings-btn-secondary mas-btn-compact"
+                    disabled={busyId === wh.id}
+                    onClick={() => openEditForm(wh)}
+                  >
+                    {t('mobile_assistant_geofences.edit')}
+                  </button>
+                  {confirmRotateId === wh.id ? (
+                    <>
+                      <button
+                        type="button"
+                        class="settings-btn-primary mas-btn-compact"
+                        data-testid={`mas-webhook-rotate-confirm-${wh.id}`}
+                        disabled={busyId === wh.id}
+                        onClick={() => void handleRotate(wh.id)}
+                      >
+                        {t('mobile_assistant_sms.iphone.confirm_rotate')}
+                      </button>
+                      <button
+                        type="button"
+                        class="settings-btn-secondary mas-btn-compact"
+                        onClick={() => setConfirmRotateId(null)}
+                      >
+                        {t('common.cancel')}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      class="settings-btn-secondary mas-btn-compact"
+                      data-testid={`mas-webhook-rotate-btn-${wh.id}`}
+                      disabled={busyId === wh.id}
+                      onClick={() => { setConfirmDeleteId(null); setConfirmRotateId(wh.id); }}
+                    >
+                      {t('mobile_assistant_sms.iphone.rotate_btn')}
+                    </button>
+                  )}
+                  {confirmDeleteId === wh.id ? (
+                    <>
+                      <button
+                        type="button"
+                        class="mas-btn-danger mas-btn-compact"
+                        data-testid={`mas-webhook-delete-confirm-${wh.id}`}
+                        disabled={busyId === wh.id}
+                        onClick={() => void handleDelete(wh.id)}
+                      >
+                        {t('common.delete')}
+                      </button>
+                      <button
+                        type="button"
+                        class="settings-btn-secondary mas-btn-compact"
+                        onClick={() => setConfirmDeleteId(null)}
+                      >
+                        {t('common.cancel')}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      class="mas-btn-danger mas-btn-compact"
+                      data-testid={`mas-webhook-delete-btn-${wh.id}`}
+                      disabled={busyId === wh.id}
+                      onClick={() => { setConfirmRotateId(null); setConfirmDeleteId(wh.id); }}
+                    >
+                      {t('common.delete')}
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

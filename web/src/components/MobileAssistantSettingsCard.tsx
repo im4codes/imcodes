@@ -14,23 +14,31 @@ import {
 } from '@shared/mobile-assistant.js';
 import {
   getNativePersonalAssistantCurrentLocation,
+  getNativePersonalAssistantPlatform,
   getNativePersonalAssistantStatus,
   hasNativePersonalAssistant,
   hasNativePersonalAssistantDeviceName,
   hasNativePersonalAssistantOpenSettings,
   hasNativePersonalAssistantSelfCheck,
+  hasNativePersonalAssistantSmsSync,
   notifyMobileAssistantLocationUpdated,
   openNativePersonalAssistantSettings,
   runNativePersonalAssistantSelfCheck,
   setNativePersonalAssistantCapability,
   setNativePersonalAssistantDeviceName,
   syncNativePersonalAssistantDevice,
+  syncNativePersonalAssistantSmsNow,
   type NativePersonalAssistantStatus,
 } from '../mobile-assistant-bridge.js';
 
-const SETTINGS_CAPABILITY_LIST: readonly MobileAssistantCapability[] = MOBILE_ASSISTANT_CAPABILITY_LIST.filter(
-  (cap) => cap !== MOBILE_ASSISTANT_CAPABILITY.SMS,
-);
+function getVisibleCapabilities(status: NativePersonalAssistantStatus | null): readonly MobileAssistantCapability[] {
+  const platform = status?.platform ?? getNativePersonalAssistantPlatform();
+  // Never show a non-working native READ_SMS toggle on iOS or web.
+  if (platform === 'android') {
+    return MOBILE_ASSISTANT_CAPABILITY_LIST;
+  }
+  return MOBILE_ASSISTANT_CAPABILITY_LIST.filter((cap) => cap !== MOBILE_ASSISTANT_CAPABILITY.SMS);
+}
 
 function isPermissionReady(cap: MobileAssistantCapability, perm?: string): boolean {
   const normalized = normalizeMobileAssistantPermissionKey(perm);
@@ -101,6 +109,7 @@ export function MobileAssistantSettingsCard() {
   const [deviceNameDraft, setDeviceNameDraft] = useState<string>('');
   const [deviceNameNotice, setDeviceNameNotice] = useState<string | null>(null);
   const [locationRefreshError, setLocationRefreshError] = useState<string | null>(null);
+  const [smsSyncNotice, setSmsSyncNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const deviceNameDirtyRef = useRef(false);
   const seqRef = useRef(0);
   const statusRef = useRef<NativePersonalAssistantStatus | null>(null);
@@ -159,6 +168,8 @@ export function MobileAssistantSettingsCard() {
   const canRenameDevice = hasNativePersonalAssistantDeviceName();
   const canOpenSettings = hasNativePersonalAssistantOpenSettings();
   const canSelfCheck = hasNativePersonalAssistantSelfCheck();
+  const canSyncSms = hasNativePersonalAssistantSmsSync();
+  const visibleCapabilities = getVisibleCapabilities(status);
 
   const applyDeviceName = async (nextName: string) => {
     const trimmed = nextName.trim().slice(0, MOBILE_ASSISTANT_LIMITS.MAX_DEVICE_NAME_CHARS);
@@ -204,12 +215,13 @@ export function MobileAssistantSettingsCard() {
       if (checked) {
         seqRef.current += 1;
         setStatus((prev) => mergeAuthorizedStatusLocation(prev, checked));
-        const readyCount = SETTINGS_CAPABILITY_LIST.filter(
+        const checkedVisible = getVisibleCapabilities(checked);
+        const readyCount = checkedVisible.filter(
           (cap) => isPermissionReady(cap, checked.permissions?.[cap]?.permission),
         ).length;
         setSelfCheckMsg(t('mobile_assistant.self_check_result', {
           ready: readyCount,
-          total: SETTINGS_CAPABILITY_LIST.length,
+          total: checkedVisible.length,
         }));
       }
     } finally {
@@ -257,6 +269,30 @@ export function MobileAssistantSettingsCard() {
       await syncNativePersonalAssistantDevice().catch(() => undefined);
       await refresh();
       notifyMobileAssistantLocationUpdated(mergedForEvent, currentStatus?.deviceId ?? null);
+    } finally {
+      setBusyCap(null);
+    }
+  };
+
+  const handleSyncSmsNow = async () => {
+    if (busyCap !== null) return;
+    setBusyCap('__sync_sms__');
+    setSmsSyncNotice(null);
+    try {
+      const res = await syncNativePersonalAssistantSmsNow();
+      if (!res || !res.ok) {
+        setSmsSyncNotice({
+          kind: 'err',
+          text: res?.errorMessage || t('mobile_assistant.sms_sync_failed'),
+        });
+        return;
+      }
+      const count = res.accepted ?? res.synced ?? 0;
+      setSmsSyncNotice({
+        kind: 'ok',
+        text: t('mobile_assistant.sms_sync_done', { count }),
+      });
+      await refresh();
     } finally {
       setBusyCap(null);
     }
@@ -351,12 +387,14 @@ export function MobileAssistantSettingsCard() {
       )}
 
       <div class="ma-cap-list">
-        {SETTINGS_CAPABILITY_LIST.map((cap) => {
+        {visibleCapabilities.map((cap) => {
           const info = status?.permissions?.[cap];
           const enabled = Boolean(info?.enabled);
           const perm = normalizeMobileAssistantPermissionKey(info?.permission ?? 'denied');
           const isBusy = busyCap === cap;
           const locationErrorForRow = cap === MOBILE_ASSISTANT_CAPABILITY.LOCATION ? locationRefreshError : null;
+          const isSmsRow = cap === MOBILE_ASSISTANT_CAPABILITY.SMS;
+          const isSyncingSms = busyCap === '__sync_sms__';
           return (
             <div key={cap} class="ma-cap-row" data-testid={`mobile-assistant-row-${cap}`}>
               <div class="ma-cap-info">
@@ -367,6 +405,45 @@ export function MobileAssistantSettingsCard() {
                   </span>
                 </div>
                 <span class="ma-cap-desc">{t(`mobile_assistant.cap.${cap}.desc`)}</span>
+                {isSmsRow && (enabled || perm !== 'granted') && (
+                  <div class="ma-cap-location-block" data-testid="mobile-assistant-sms-actions">
+                    <span class="ma-cap-desc">{t('mobile_assistant.sms_restricted_hint')}</span>
+                    <div class="ma-cap-location-meta">
+                      {enabled && canSyncSms && (
+                        <button
+                          type="button"
+                          class="settings-btn-secondary ma-cap-refresh-btn"
+                          data-testid="mobile-assistant-sync-sms-btn"
+                          disabled={busyCap !== null}
+                          onClick={() => void handleSyncSmsNow()}
+                        >
+                          {isSyncingSms
+                            ? t('mobile_assistant.sms_syncing')
+                            : t('mobile_assistant.sms_sync_now')}
+                        </button>
+                      )}
+                      {canOpenSettings && perm !== 'granted' && (
+                        <button
+                          type="button"
+                          class="settings-btn-secondary ma-cap-refresh-btn"
+                          data-testid="mobile-assistant-sms-settings-btn"
+                          disabled={busyCap !== null}
+                          onClick={() => void openNativePersonalAssistantSettings(MOBILE_ASSISTANT_CAPABILITY.SMS)}
+                        >
+                          {t('mobile_assistant.open_system_settings')}
+                        </button>
+                      )}
+                    </div>
+                    {smsSyncNotice && (
+                      <p
+                        class={smsSyncNotice.kind === 'err' ? 'ma-cap-location-err' : 'ma-device-name-notice'}
+                        data-testid="mobile-assistant-sms-sync-notice"
+                      >
+                        {smsSyncNotice.text}
+                      </p>
+                    )}
+                  </div>
+                )}
                 {cap === MOBILE_ASSISTANT_CAPABILITY.LOCATION && enabled && (
                   <div class="ma-cap-location-block" data-testid="mobile-assistant-location-block">
                     <span

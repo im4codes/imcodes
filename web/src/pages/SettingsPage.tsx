@@ -86,6 +86,7 @@ import { LocalAutomationPanel, consumePendingLocalAutomationTab } from '../compo
 import { ProximityPresenceSettingsCard } from '../components/ProximityPresenceSettingsCard.js';
 import { MobileAssistantSettingsCard } from '../components/MobileAssistantSettingsCard.js';
 import { MobileAssistantGeofencesCard } from '../components/MobileAssistantGeofencesCard.js';
+import { MobileAssistantSmsCard } from '../components/MobileAssistantSmsCard.js';
 import { PersonalAssistantIcon } from '../components/PersonalAssistantButton.js';
 import { LOCAL_AUTOMATION_OPEN_EVENT } from '@shared/local-automation.js';
 import { getPcAppBridge, getPcAppScreenCaptureBridge } from '../native-platform.js';
@@ -2674,6 +2675,12 @@ export function SettingsPage({
               <MobileAssistantSettingsCard />
 
               <MobileAssistantGeofencesCard
+                activeServerId={activeServerId}
+                activeSessionName={activeSessionName}
+                serverNamesById={serverNamesById}
+              />
+
+              <MobileAssistantSmsCard
                 activeServerId={activeServerId}
                 activeSessionName={activeSessionName}
                 serverNamesById={serverNamesById}
