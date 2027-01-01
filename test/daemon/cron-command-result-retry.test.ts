@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../src/store/session-store.js', () => ({
   getSession: vi.fn(),
+  listSessions: vi.fn(() => []),
 }));
 
 vi.mock('../../src/agent/session-manager.js', () => ({

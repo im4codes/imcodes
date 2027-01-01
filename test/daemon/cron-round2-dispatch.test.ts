@@ -11,7 +11,7 @@ const mockBindProcessAuth = vi.fn(() => ({
 }));
 const mockGetTransportRuntime = vi.fn();
 const mockGetSession = vi.fn();
-const mockListSessions = vi.fn();
+const mockListSessions = vi.fn<() => unknown[]>(() => []);
 
 vi.mock('../../src/store/session-store.js', () => ({
   getSession: (...args: unknown[]) => mockGetSession(...args),

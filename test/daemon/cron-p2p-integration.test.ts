@@ -16,6 +16,7 @@ const {
   capturePaneMock,
   sendKeyMock,
   getSessionMock,
+  listSessionsMock,
   detectStatusMock,
   detectStatusAsyncMock,
   serverLinkMock,
@@ -24,6 +25,7 @@ const {
   capturePaneMock: vi.fn().mockResolvedValue(['$']),
   sendKeyMock: vi.fn().mockResolvedValue(undefined),
   getSessionMock: vi.fn(),
+  listSessionsMock: vi.fn<() => unknown[]>(() => []),
   detectStatusMock: vi.fn().mockReturnValue('idle'),
   detectStatusAsyncMock: vi.fn().mockResolvedValue('idle'),
   serverLinkMock: { send: vi.fn() },
@@ -38,6 +40,7 @@ vi.mock('../../src/agent/tmux.js', () => ({
 
 vi.mock('../../src/store/session-store.js', () => ({
   getSession: getSessionMock,
+  listSessions: listSessionsMock,
 }));
 
 vi.mock('../../src/agent/detect.js', () => ({
@@ -302,13 +305,18 @@ describe('Cron → P2P integration', () => {
 
   it('cross-project sub-session targeting is blocked', async () => {
     // Sub-session exists but belongs to a different project
+    const brainSession = { name: 'deck_myapp_brain', projectName: 'myapp', agentType: 'claude-code', projectDir: tempProjectDir };
+    const otherSub = {
+      name: 'deck_sub_other_project',
+      projectName: 'otherproject',
+      agentType: 'claude-code',
+      projectDir: '/other/project',
+      parentSession: 'deck_otherproject_brain', // different project!
+    };
+    listSessionsMock.mockReturnValue([brainSession, otherSub]);
     getSessionMock.mockImplementation((name: string) => {
-      if (name === 'deck_myapp_brain') return { agentType: 'claude-code', projectDir: tempProjectDir };
-      if (name === 'deck_sub_other_project') return {
-        agentType: 'claude-code',
-        projectDir: '/other/project',
-        parentSession: 'deck_otherproject_brain', // different project!
-      };
+      if (name === 'deck_myapp_brain') return brainSession;
+      if (name === 'deck_sub_other_project') return otherSub;
       return null;
     });
 

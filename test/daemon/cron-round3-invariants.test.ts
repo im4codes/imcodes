@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockGetSession = vi.fn();
-const mockListSessions = vi.fn();
+const mockListSessions = vi.fn<() => unknown[]>(() => []);
 const mockGetTransportRuntime = vi.fn();
 const mockDetectStatusAsync = vi.fn(async () => 'idle');
 const mockSendProcessMessage = vi.fn(async () => 'queued' as const);

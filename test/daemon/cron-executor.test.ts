@@ -2653,6 +2653,89 @@ describe('executeCronJob', () => {
         status: 'error',
         detail: expect.stringContaining('ambiguous'),
       }));
+
+      // 6. Canonical getSession hit skips listSessions full-table enumeration.
+      const canonical = makeSession({ name: 'deck_myapp_brain', projectName: 'myapp', role: 'brain', runtimeType: 'process', agentType: 'claude-code' });
+      mockedGetSession.mockImplementation((name: string) => (name === canonical.name ? canonical : null));
+      mockedListSessions.mockClear();
+      cronProcessSendMock.mockClear();
+      await executeCronJob(makeMsg({
+        jobId: 'job-canonical-fast',
+        executionId: 'exec-canonical-fast',
+        projectName: 'myapp',
+        targetRole: 'brain',
+        action: { ...selfManagedAction('job-canonical-fast', 'Canonical fast path'), onlyWhenIdle: false },
+      }), mockServerLink);
+      expect(mockedListSessions).not.toHaveBeenCalled();
+      expect(cronProcessSendMock).toHaveBeenCalledWith(canonical.name, expect.stringContaining('Canonical fast path'), expect.anything());
+
+      // 7. exactTargetSessionName fails closed when parent is missing (both `app` and `app_tools`)
+      //    and accepts when custom-prefix parent record is present.
+      const childAppTools = makeSession({
+        name: 'deck_sub_app_tools_child',
+        projectName: 'app_tools',
+        parentSession: 'deck_app_tools_brain',
+        role: 'w1',
+        runtimeType: 'process',
+        agentType: 'claude-code',
+      });
+      mockedListSessions.mockImplementation(() => [childAppTools]);
+      mockedGetSession.mockImplementation((name: string) => (name === childAppTools.name ? childAppTools : null));
+      for (const [proj, expectedDetail] of [
+        ['app', 'does not belong to project app'],
+        ['app_tools', 'exact target unavailable'],
+      ] as const) {
+        mockServerLink.send.mockClear();
+        await executeCronJob(makeMsg({
+          jobId: `job-exact-missing-${proj}`,
+          executionId: `exec-exact-missing-${proj}`,
+          projectName: proj,
+          targetRole: 'brain',
+          targetSessionName: childAppTools.name,
+          exactTargetSessionName: childAppTools.name,
+          action: { type: 'send', target: childAppTools.name, message: 'ping' },
+        }), mockServerLink);
+        expect(mockServerLink.send).toHaveBeenCalledWith(expect.objectContaining({
+          type: CRON_MSG.COMMAND_RESULT,
+          executionId: `exec-exact-missing-${proj}`,
+          status: 'error',
+          detail: expect.stringContaining(expectedDetail),
+        }));
+      }
+
+      const customParent = makeSession({
+        name: 'deck_e2emcp_parent_brain',
+        projectName: 'e2e-memory-mcp',
+        role: 'brain',
+        runtimeType: 'process',
+        agentType: 'claude-code',
+      });
+      const customExactChild = makeSession({
+        name: 'deck_sub_custom_exact',
+        projectName: 'e2e-memory-mcp',
+        parentSession: customParent.name,
+        role: 'w1',
+        runtimeType: 'process',
+        agentType: 'claude-code',
+      });
+      mockedListSessions.mockImplementation(() => [customParent, customExactChild]);
+      mockedGetSession.mockImplementation((name: string) => [customParent, customExactChild].find((s) => s.name === name) ?? null);
+      mockServerLink.send.mockClear();
+      await executeCronJob(makeMsg({
+        jobId: 'job-exact-custom-present',
+        executionId: 'exec-exact-custom-present',
+        projectName: 'e2e-memory-mcp',
+        targetRole: 'brain',
+        targetSessionName: customExactChild.name,
+        exactTargetSessionName: customExactChild.name,
+        action: { type: 'send', target: customExactChild.name, message: 'ping custom' },
+      }), mockServerLink);
+      expect(mockServerLink.send).not.toHaveBeenCalledWith(expect.objectContaining({
+        type: CRON_MSG.COMMAND_RESULT,
+        executionId: 'exec-exact-custom-present',
+        status: 'error',
+        detail: expect.stringContaining('exact target unavailable'),
+      }));
     } finally {
       mockedGetSession.mockReset();
       if (prevGetImpl) mockedGetSession.mockImplementation(prevGetImpl);

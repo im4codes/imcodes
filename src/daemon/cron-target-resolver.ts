@@ -41,12 +41,16 @@ export function getCronMainSessionRole(
 /**
  * Check whether a session belongs to `projectName`. When its parent record is
  * present in `sessions`, trust `resolveEffectiveProjectName` (supports parents
- * with sanitized/custom prefixes); otherwise fall back to canonical prefix check.
+ * with sanitized/custom prefixes). When the parent record is missing, fail
+ * closed by default (required for exact-target delivery); callers explicitly
+ * opting into legacy missing-parent compatibility must match the full canonical
+ * `deck_<projectName>_<role>` name instead of a bare prefix.
  */
 export function cronSessionBelongsToProject(
   session: CronTargetSessionRecord,
   projectName: string,
   sessions: readonly CronTargetSessionRecord[],
+  options?: { allowMissingParentCanonicalMatch?: boolean },
 ): boolean {
   if (!session.parentSession) {
     return resolveEffectiveProjectName(session, sessions) === projectName;
@@ -55,7 +59,15 @@ export function cronSessionBelongsToProject(
   if (parent) {
     return resolveEffectiveProjectName(session, sessions) === projectName;
   }
-  return session.parentSession.startsWith(`deck_${projectName}_`);
+  if (!options?.allowMissingParentCanonicalMatch) {
+    return false;
+  }
+  const expectedPrefix = `deck_${projectName}_`;
+  if (!session.parentSession.startsWith(expectedPrefix)) {
+    return false;
+  }
+  const roleSuffix = session.parentSession.slice(expectedPrefix.length);
+  return CRON_MAIN_ROLE_PATTERN.test(roleSuffix);
 }
 
 export type CronMainSessionLookupResult<T extends CronTargetSessionRecord> =

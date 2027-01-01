@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { resolveCronTargetForProject, type CronTargetSessionRecord } from '../../src/daemon/cron-target-resolver.js';
+import {
+  cronSessionBelongsToProject,
+  resolveCronTargetForProject,
+  type CronTargetSessionRecord,
+} from '../../src/daemon/cron-target-resolver.js';
 import { createMemoryMcpToolHandlers } from '../../src/daemon/memory-mcp-tools.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
@@ -330,6 +334,42 @@ describe('resolveCronTargetForProject', () => {
       sessions: shellCustomSessions,
       isCreate: true,
     })).toMatchObject({ ok: false, reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN });
+  });
+
+  it('prevents prefix confusion when parent is missing and fails closed by default for exact delivery', () => {
+    const childOfAppTools = makeSession({
+      name: 'deck_sub_child',
+      projectName: 'app_tools',
+      parentSession: 'deck_app_tools_brain',
+      role: 'w1',
+      agentType: 'codex-sdk',
+    });
+
+    // Exact-target default mode (allowMissingParentCanonicalMatch omitted/false) fails closed when parent record is absent.
+    expect(cronSessionBelongsToProject(childOfAppTools, 'app', [childOfAppTools])).toBe(false);
+    expect(cronSessionBelongsToProject(childOfAppTools, 'app_tools', [childOfAppTools])).toBe(false);
+
+    // Legacy canonical-match opt-in distinguishes `app` from `app_tools` instead of using startsWith.
+    expect(cronSessionBelongsToProject(childOfAppTools, 'app', [childOfAppTools], { allowMissingParentCanonicalMatch: true })).toBe(false);
+    expect(cronSessionBelongsToProject(childOfAppTools, 'app_tools', [childOfAppTools], { allowMissingParentCanonicalMatch: true })).toBe(true);
+
+    // When the parent record IS present (even with a custom sanitized prefix), both modes agree on the effective project.
+    const customParent = makeSession({
+      name: 'deck_e2emcp_abc_brain',
+      projectName: 'e2e-memory-mcp',
+      role: 'brain',
+      agentType: 'claude-code',
+    });
+    const customChild = makeSession({
+      name: 'deck_sub_custom_child',
+      projectName: 'e2e-memory-mcp',
+      parentSession: customParent.name,
+      role: 'w1',
+      agentType: 'codex-sdk',
+    });
+    expect(cronSessionBelongsToProject(customChild, 'e2e-memory-mcp', [customParent, customChild])).toBe(true);
+    expect(cronSessionBelongsToProject(customChild, 'other', [customParent, customChild])).toBe(false);
+    expect(cronSessionBelongsToProject(customChild, 'e2e-memory-mcp', [customChild])).toBe(false);
   });
 });
 

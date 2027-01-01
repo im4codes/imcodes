@@ -1045,10 +1045,16 @@ function validateManagedCronCommandTarget(
     return { ok: false, reason: 'managed_command_clone_target_forbidden' };
   }
   if (projectName) {
-    const allSessions = listSessions();
-    const candidateSessions = allSessions.length > 0 ? allSessions : [session];
-    if (!cronSessionBelongsToProject(session, projectName, candidateSessions)) {
-      return { ok: false, reason: 'managed_command_cross_project_target_forbidden' };
+    if (!session.parentSession) {
+      if (session.projectName !== projectName) {
+        return { ok: false, reason: 'managed_command_cross_project_target_forbidden' };
+      }
+    } else {
+      const allSessions = listSessions();
+      const candidateSessions = allSessions.length > 0 ? allSessions : [session];
+      if (!cronSessionBelongsToProject(session, projectName, candidateSessions, { allowMissingParentCanonicalMatch: true })) {
+        return { ok: false, reason: 'managed_command_cross_project_target_forbidden' };
+      }
     }
   }
   return { ok: true };
@@ -1903,7 +1909,7 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
   const action = normalizeCronSendActionForInterval(msg.action);
 
   // Resolve target session: prefer direct session name, fall back to canonical role lookup
-  // with unique same-effective-project main-session fallback for sanitized/custom prefixes.
+  // with unique same-effective-project main-session fallback only on canonical miss.
   let name: string;
   let session: SessionRecord | undefined;
   let lookupSessions: readonly SessionRecord[] = [];
@@ -1921,21 +1927,25 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
     }
     const canonicalName = sessionName(projectName, targetRole as 'brain' | `w${number}`);
     const fast = getSession(canonicalName);
-    const allSessions = listSessions();
-    lookupSessions = allSessions.length > 0 ? allSessions : (fast ? [fast] : []);
-    const lookup = findCronMainSession(
-      projectName,
-      targetRole,
-      lookupSessions,
-      (candidateName) => (candidateName === canonicalName ? fast : getSession(candidateName)),
-    );
-    if (!lookup.ok) {
-      logger.warn({ jobId, projectName, targetRole, matches: lookup.matches }, 'Cron: ambiguous main target session, skipping');
-      reportCronFailure(serverLink, jobId, executionId, `Cron target session is ambiguous for ${projectName}/${targetRole}: ${lookup.matches.join(', ')}`);
-      return;
+    if (fast) {
+      session = fast;
+      name = canonicalName;
+    } else {
+      lookupSessions = listSessions();
+      const lookup = findCronMainSession(
+        projectName,
+        targetRole,
+        lookupSessions,
+        () => undefined,
+      );
+      if (!lookup.ok) {
+        logger.warn({ jobId, projectName, targetRole, matches: lookup.matches }, 'Cron: ambiguous main target session, skipping');
+        reportCronFailure(serverLink, jobId, executionId, `Cron target session is ambiguous for ${projectName}/${targetRole}: ${lookup.matches.join(', ')}`);
+        return;
+      }
+      session = lookup.session ?? undefined;
+      name = session?.name ?? canonicalName;
     }
-    session = lookup.session ?? undefined;
-    name = session?.name ?? canonicalName;
   }
 
   if (!session) {
@@ -1947,7 +1957,7 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
   // Cross-project guard: verify sub-session belongs to the expected project
   if (targetSessionName && session.parentSession) {
     const candidateSessions = lookupSessions.length > 0 ? lookupSessions : [session];
-    if (!cronSessionBelongsToProject(session, projectName, candidateSessions)) {
+    if (!cronSessionBelongsToProject(session, projectName, candidateSessions, { allowMissingParentCanonicalMatch: true })) {
       logger.warn({ jobId, targetSessionName, projectName, parentSession: session.parentSession }, 'Cron: cross-project sub-session targeting blocked');
       reportCronFailure(serverLink, jobId, executionId, `Cron target session ${targetSessionName} does not belong to project ${projectName}`);
       return;
