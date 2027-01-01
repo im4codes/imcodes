@@ -115,19 +115,25 @@ export interface ParsedOrgDispatchDeliveryMessage {
   raw: string;
 }
 
+const KNOWN_RECEIPT_BULLET_RE = /^-\s+(?:Completed|Blocked(?:\s*\(keep open\))?|Escalation\s*\/\s*decision needed(?:\s*\(keep open\))?):\s*dispatch=\{[\s\S]*\}\s*$/u;
+const KNOWN_RECEIPT_FOOTER_LINE = 'Never mark blockers or escalations as completed, and never re-dispatch on receipts.';
+
 function isReceiptInstructionTail(tail: string): boolean {
   const lines = tail.split('\n');
-  let sawInstruction = false;
+  let sawBullet = false;
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) continue;
-    if (line.startsWith('- ') || line.startsWith('Never mark blockers')) {
-      sawInstruction = true;
+    if (KNOWN_RECEIPT_BULLET_RE.test(line)) {
+      sawBullet = true;
+      continue;
+    }
+    if (line === KNOWN_RECEIPT_FOOTER_LINE) {
       continue;
     }
     return false;
   }
-  return sawInstruction;
+  return sawBullet;
 }
 
 function splitTrailingReceiptProtocol(body: string): { body: string; receiptProtocol?: string } {
@@ -140,7 +146,7 @@ function splitTrailingReceiptProtocol(body: string): { body: string; receiptProt
     if (atLineStart) {
       const candidate = body.slice(idx);
       const afterHeader = candidate.slice(header.length);
-      if (afterHeader === '' || (afterHeader.startsWith('\n') && isReceiptInstructionTail(afterHeader.slice(1)))) {
+      if (afterHeader.startsWith('\n') && isReceiptInstructionTail(afterHeader.slice(1))) {
         const before = body.slice(0, idx).replace(/\s+$/u, '');
         return {
           body: before,

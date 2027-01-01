@@ -208,6 +208,53 @@ describe('shared/org-dispatches', () => {
     expect(trickyParsed?.details).toContain('This explanatory line is user prose and must remain visible.');
     expect(trickyParsed?.receiptProtocol).toBeUndefined();
 
+    // Custom checklist bullets, bare headers, footer-only blocks, or non-dispatch bullets must NEVER be stripped
+    const checklistDetails = [
+      envelope,
+      'Task: Invoice checklist',
+      `Details: checklist\nReceipt (${ORG_DISPATCH_REPORT_ACTION}):\n- confirm invoice\n- send PDF`,
+    ].join('\n');
+    const checklistParsed = parseOrgDispatchDeliveryMessage(checklistDetails);
+    expect(checklistParsed?.details).toContain('- confirm invoice');
+    expect(checklistParsed?.details).toContain('- send PDF');
+    expect(checklistParsed?.receiptProtocol).toBeUndefined();
+
+    const bareHeaderDetails = [
+      envelope,
+      'Task: Bare header',
+      `Details: Keep header\nReceipt (${ORG_DISPATCH_REPORT_ACTION}):`,
+    ].join('\n');
+    const bareHeaderParsed = parseOrgDispatchDeliveryMessage(bareHeaderDetails);
+    expect(bareHeaderParsed?.details).toContain(`Receipt (${ORG_DISPATCH_REPORT_ACTION}):`);
+    expect(bareHeaderParsed?.receiptProtocol).toBeUndefined();
+
+    const footerOnlyDetails = [
+      envelope,
+      'Task: Footer only',
+      `Details: Keep note\nReceipt (${ORG_DISPATCH_REPORT_ACTION}):\nNever mark blockers or escalations as completed, and never re-dispatch on receipts.`,
+    ].join('\n');
+    const footerOnlyParsed = parseOrgDispatchDeliveryMessage(footerOnlyDetails);
+    expect(footerOnlyParsed?.details).toContain('Never mark blockers or escalations as completed');
+    expect(footerOnlyParsed?.receiptProtocol).toBeUndefined();
+
+    const missingPayloadBullet = [
+      envelope,
+      'Task: Missing dispatch payload',
+      `Details: Keep bullet\nReceipt (${ORG_DISPATCH_REPORT_ACTION}):\n- Completed: confirm invoice`,
+    ].join('\n');
+    const missingPayloadParsed = parseOrgDispatchDeliveryMessage(missingPayloadBullet);
+    expect(missingPayloadParsed?.details).toContain('- Completed: confirm invoice');
+    expect(missingPayloadParsed?.receiptProtocol).toBeUndefined();
+
+    const mixedKnownAndCustom = [
+      envelope,
+      'Task: Mixed tail',
+      `Details: Keep all\nReceipt (${ORG_DISPATCH_REPORT_ACTION}):\n- Completed: dispatch={}\n- send PDF copy to finance`,
+    ].join('\n');
+    const mixedParsed = parseOrgDispatchDeliveryMessage(mixedKnownAndCustom);
+    expect(mixedParsed?.details).toContain('- send PDF copy to finance');
+    expect(mixedParsed?.receiptProtocol).toBeUndefined();
+
     // Mid-message mention must NEVER match
     expect(parseOrgDispatchDeliveryMessage(`FYI here is the marker:\n${envelope}\nTask: Fake`)).toBeNull();
     // Malformed / missing required fields must NEVER match
