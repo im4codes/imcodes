@@ -230,6 +230,39 @@ type ResolveTargetResult =
 
 const MAX_AVAILABLE_SESSION_DIAGNOSTICS = 12;
 
+const GENERIC_PLACEHOLDER_TERMS = new Set([
+  'session',
+  'terminal',
+  'assistant',
+  'default',
+  'current',
+  'active',
+  'main',
+  'brain',
+  'agent',
+  'chat',
+  'console',
+  'shell',
+  'bot',
+  'ai',
+  'project',
+]);
+
+function normalizeAliasTokens(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[-_./:\s]+/g, ' ')
+    .trim();
+}
+
+function isGenericPlaceholderQuery(rawLower: string): boolean {
+  const collapsed = normalizeAliasTokens(rawLower);
+  if (!collapsed) return true;
+  const tokens = collapsed.split(' ');
+  return tokens.length > 0 && tokens.every((tok) => GENERIC_PLACEHOLDER_TERMS.has(tok));
+}
+
 function escapeRegexLiteral(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -308,9 +341,11 @@ function matchByAlias(
   if (exactPick.status !== 'none') return exactPick;
 
   // 2b: Case-insensitive substring or word-boundary match (handles "Project Welcome" -> deck_welcome_brain).
-  if (queryLower.length < 2) return { status: 'none' };
+  // Block generic placeholder queries ("terminal-session", "assistant", "default", "session", etc.)
+  // and never reverse-match generic field values (e.g. label="Brain").
+  if (queryLower.length < 2 || isGenericPlaceholderQuery(queryLower)) return { status: 'none' };
   const fuzzy = candidates.filter((s) => sessionMatchFields(s).some(
-    (f) => f.includes(queryLower) || containsWordBoundary(queryLower, f),
+    (f) => f.includes(queryLower) || (!isGenericPlaceholderQuery(f) && containsWordBoundary(queryLower, f)),
   ));
   return pickSingleSessionMatch(fuzzy, activeSessionName);
 }
@@ -453,10 +488,28 @@ export class LiveControlBrainBridge {
     }
 
     if (explicitProjectLower) {
-      const matched = sessions.find((s) => (s.project ?? '').trim().toLowerCase() === explicitProjectLower)
-        ?? sessions.find((s) => s.name.toLowerCase().includes(explicitProjectLower) || (s.label ?? '').toLowerCase().includes(explicitProjectLower));
-      if (!matched) return buildNotFoundDiagnostics(sessions, active);
-      return toResolvedTarget(matched, explicitProject);
+      const exactProjectMatches = sessions.filter(
+        (s) => (s.project ?? '').trim().toLowerCase() === explicitProjectLower,
+      );
+      const exactPick = pickSingleSessionMatch(exactProjectMatches, active);
+      if (exactPick.status === 'matched') {
+        return toResolvedTarget(exactPick.session, explicitProject);
+      }
+      if (exactPick.status === 'ambiguous') {
+        return buildNotFoundDiagnostics(sessions, active, true);
+      }
+      if (explicitProjectLower.length < 2 || isGenericPlaceholderQuery(explicitProjectLower)) {
+        return buildNotFoundDiagnostics(sessions, active);
+      }
+      const fallbackMatches = sessions.filter(
+        (s) => s.name.toLowerCase().includes(explicitProjectLower)
+          || (s.label ?? '').toLowerCase().includes(explicitProjectLower),
+      );
+      const fallbackPick = pickSingleSessionMatch(fallbackMatches, active);
+      if (fallbackPick.status === 'matched') {
+        return toResolvedTarget(fallbackPick.session, explicitProject);
+      }
+      return buildNotFoundDiagnostics(sessions, active, fallbackPick.status === 'ambiguous');
     }
 
     if (!active) return buildNotFoundDiagnostics(sessions, '');

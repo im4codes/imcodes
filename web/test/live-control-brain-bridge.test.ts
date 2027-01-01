@@ -295,4 +295,76 @@ describe('LiveControlBrainBridge', () => {
       status: 'stopped',
     });
   });
+
+  it('blocks placeholder variants from fuzzy-matching similar non-exact sessions across dispatch/query/stop and disambiguates project-only calls', () => {
+    let activeName = 'deck_other_brain';
+    bridge.registerHost({
+      getCurrentScope: () => currentScope,
+      getSessions: () => [
+        { name: 'deck_terminal_brain', project: 'terminal', state: 'idle', isSub: false, label: 'Terminal', runtimeType: 'transport', agentType: 'agy-sdk' },
+        { name: 'deck_asst_ui', project: 'assistant-ui', state: 'idle', isSub: false, label: 'Assistant UI', runtimeType: 'transport', agentType: 'agy-sdk' },
+        { name: 'deck_default_theme', project: 'default-theme', state: 'idle', isSub: false, label: 'Default Theme', runtimeType: 'transport', agentType: 'agy-sdk' },
+        { name: 'deck_sess_mgr', project: 'session-manager', state: 'idle', isSub: false, label: 'Session Manager', runtimeType: 'transport', agentType: 'agy-sdk' },
+        { name: 'deck_welcome_brain', project: 'welcome', state: 'idle', isSub: false, label: 'Welcome', runtimeType: 'transport', agentType: 'agy-sdk' },
+        { name: 'deck_app_brain', project: 'app', state: 'idle', isSub: false, label: 'Brain', runtimeType: 'transport', agentType: 'agy-sdk' },
+        { name: 'deck_sub_worker1', project: 'app', state: 'running', isSub: true, label: 'W1', runtimeType: 'transport', agentType: 'codex-sdk' },
+        { name: 'deck_other_brain', project: 'other', state: 'running', isSub: false, label: 'Other', runtimeType: 'transport', agentType: 'claude-code-sdk' },
+      ],
+      getActiveSessionName: () => activeName,
+      getCurrentServerId: () => currentScope?.serverId ?? null,
+      sendMessage: sendMessage as never,
+      stopSession: stopSession as never,
+    });
+
+    // Placeholder words and separator variants MUST NOT fuzzy-match similar real projects.
+    for (const badName of ['terminal-session', 'terminal session', 'terminal_session', 'assistant', 'default', 'session', 'active-brain', 'default project']) {
+      const res = bridge.dispatchToBrain({ session_name: badName, instruction: 'hi' });
+      expect(res, badName).toMatchObject({
+        ok: false,
+        error: 'target_session_not_found',
+        activeSession: 'deck_other_brain',
+      });
+      expect(Array.isArray(res.availableSessions)).toBe(true);
+    }
+    // Project-only fuzzy fallback must also reject generic placeholder terms.
+    for (const badProject of ['assistant', 'default', 'session']) {
+      const res = bridge.dispatchToBrain({ project: badProject, instruction: 'hi' });
+      expect(res, badProject).toMatchObject({
+        ok: false,
+        error: 'target_session_not_found',
+        activeSession: 'deck_other_brain',
+      });
+    }
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(bridge.hasTrackedSessions()).toBe(false);
+
+    // Positive check: "Project Welcome" still resolves cleanly, and non-generic reverse match works.
+    expect(bridge.dispatchToBrain({ session_name: 'Project Welcome', instruction: 'hello' }))
+      .toMatchObject({ ok: true, sessionName: 'deck_welcome_brain', project: 'welcome' });
+
+    // Generic label "Brain" must NOT reverse-match unrelated phrase "mystery brain".
+    expect(bridge.dispatchToBrain({ session_name: 'mystery brain', instruction: 'nope' }))
+      .toMatchObject({ ok: false, error: 'target_session_not_found' });
+
+    // Even when a real task IS active on deck_terminal_brain, placeholder "terminal-session" must NOT query or stop it.
+    const termTask = bridge.dispatchToBrain({ session_name: 'deck_terminal_brain', instruction: 'ls' });
+    expect(termTask).toMatchObject({ ok: true, sessionName: 'deck_terminal_brain' });
+    expect(bridge.queryTaskStatus({ session_name: 'terminal-session' })).toEqual({ ok: false, error: 'task_not_tracked' });
+    expect(bridge.stopTask({ session_name: 'terminal-session' })).toEqual({ ok: false, error: 'task_not_tracked' });
+    expect(stopSession).not.toHaveBeenCalled();
+
+    // Project-only ambiguity: when neither matching session is active, reject instead of picking array[0].
+    expect(bridge.dispatchToBrain({ project: 'app', instruction: 'check' })).toMatchObject({
+      ok: false,
+      error: 'target_session_not_found',
+      ambiguous: true,
+      activeSession: 'deck_other_brain',
+    });
+
+    // When the SECOND matching session IS active, project-only dispatch MUST pick deck_sub_worker1 (not deck_app_brain).
+    activeName = 'deck_sub_worker1';
+    expect(bridge.dispatchToBrain({ project: 'app', instruction: 'check active' }))
+      .toMatchObject({ ok: true, sessionName: 'deck_sub_worker1', project: 'app' });
+    expect(sendMessage).toHaveBeenLastCalledWith('deck_sub_worker1', 'check active', currentScope);
+  });
 });
