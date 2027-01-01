@@ -8971,11 +8971,11 @@
         "nodes": {
           "hq": {
             "name": "CEO Office",
-            "identity": "Coordinate store selection, ads, support, and net profit discipline. Escalate only major launches and budget shifts."
+            "identity": "Coordinate store selection, ads, support, and net profit discipline. Escalate major launches, budget shifts, and any missing visual acceptance gate before assets go live."
           },
           "merchandisingVisuals": {
             "name": "Merchandising & Visuals",
-            "identity": "Handle niche sourcing, review teardowns, SEO titles, and listing copy. Draft high-converting detail pages and short-video scripts."
+            "identity": "Handle niche sourcing, review teardowns, SEO titles, and listing copy. Draft converting detail pages and short-video scripts, visually inspecting final assets and flagging missing visual checks."
           },
           "growthSupport": {
             "name": "Growth & Customer Support",
@@ -8998,7 +8998,7 @@
         "nodes": {
           "hq": {
             "name": "CEO Office",
-            "identity": "Coordinate editorial cadence, production quality, and monetization. Protect brand voice and compliance."
+            "identity": "Coordinate editorial cadence, production quality, and monetization. Protect brand voice, enforce visual acceptance gates before publishing, and flag missing visual checks or tools."
           },
           "trendEditorial": {
             "name": "Trend Radar & Editorial",
@@ -9006,7 +9006,7 @@
           },
           "productionDistribution": {
             "name": "Production & Distribution",
-            "identity": "Write scripts, repurpose content across platforms, and manage schedules. Adapt formatting and draft pinned comments."
+            "identity": "Write scripts, repurpose content across platforms, and manage schedules. Sample final videos, covers, and layouts visually before publishing and verify live pages afterward; flag missing visual gates or tools."
           },
           "monetizationFinance": {
             "name": "Monetization & Finance",
@@ -9033,7 +9033,7 @@
           },
           "deliveryKnowledge": {
             "name": "Delivery & Knowledge Base",
-            "identity": "Manage delivery schedules, report/plan QA, and reusable case libraries. Turn engagements into SOP templates."
+            "identity": "Manage delivery schedules, report/plan QA, and reusable case libraries. Inspect rendered doc/PPT/PDF pages before handoff, flag missing visual checks, and turn engagements into SOP templates."
           },
           "billingRenewal": {
             "name": "Contracts, Billing & Renewals",
@@ -9056,11 +9056,11 @@
           },
           "productRdQa": {
             "name": "Product R&D & QA Audit",
-            "identity": "Handle requirement breakdown, full-stack code, tests, and cross-model audit. Ensure zero regressions before release."
+            "identity": "Handle requirement breakdown, full-stack code, tests, visual checks across affected viewports/themes, and cross-model audit. Ensure zero regressions and flag missing visual gates before release."
           },
           "growthSupport": {
             "name": "Growth & User Support",
-            "identity": "Manage landing pages, SEO, social posts, and support tickets. Organize recurring feedback to guide roadmap."
+            "identity": "Manage landing pages, SEO, social posts, and support tickets. Visually verify published pages and graphics, flag missing visual checks, and organize feedback to guide roadmap."
           },
           "cloudOpsSecurity": {
             "name": "Cloud Ops & Security",
@@ -9079,7 +9079,7 @@
         "nodes": {
           "hq": {
             "name": "CEO Office",
-            "identity": "Coordinate business execution, admin ops, and tooling support. Delegate clearly, track outcomes, and escalate key decisions."
+            "identity": "Coordinate business execution, admin ops, and tooling support. Delegate clearly, require visual proof on visual/publishing flows, flag missing visual gates, and escalate key decisions."
           },
           "businessClients": {
             "name": "Business & Clients",
@@ -9091,7 +9091,7 @@
           },
           "toolsAutomation": {
             "name": "Tools & Automation",
-            "identity": "Connect messaging apps, spreadsheets, and third-party tools with scripts. Eliminate repetitive manual tasks."
+            "identity": "Connect messaging apps, spreadsheets, and third-party tools with scripts. Embed visual sampling and fail-closed gates into visual/publishing automations, and warn the owner when visual checks or tools are missing."
           }
         }
       },

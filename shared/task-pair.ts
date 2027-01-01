@@ -860,7 +860,12 @@ export const TASK_PAIR_BRIEF_STRUCTURE_RULE: string =
   + 'machines, accounts or credentials it needs); Out of scope. Acceptance is '
   + 'risk-tiered by default: full coverage for paths the change touches '
   + 'directly, a smoke check for paths it only rides on, unless the owner '
-  + 'asks for more. '
+  + 'asks for more. For visual deliverables or external visual publishing '
+  + 'workflows (UI/web, images/posters, video/covers/subtitles, formatted '
+  + 'docs/PPT/PDF), Acceptance and Evidence must include explicit visual '
+  + 'acceptance stages (final-artifact sampling, fail-closed independent '
+  + 'visual gate, and post-publish live verification when applicable) or '
+  + 'flag any missing gate/tool to the user. '
   + TASK_PAIR_WORKSPACE_PICK_GUIDANCE + ' ' + TASK_PAIR_WORKTREE_ONLY_WHEN_NECESSARY;
 
 export const TASK_PAIR_ENVIRONMENT_PREFLIGHT_RULE: string =
@@ -890,16 +895,21 @@ export const TASK_PAIR_BOUNDARY_AUDIT_RULE: string =
   + 'message carries (fields dropped, partial frames), list every consumer '
   + 'and show it keeps the last good values. For code that runs per event, '
   + 'per streamed chunk or per heartbeat, state its per-call cost at '
-  + 'production-shaped data size with a measurement. For user-visible UI, '
+  + 'For user-visible UI, '
   + 'layout, preview, media, or rendering changes, visually inspect rendered '
   + 'screenshots at affected target viewports (including narrow mobile widths '
-  + 'and touched themes when applicable) as a real user; HTTP 200, zero '
+  + 'and touched themes when applicable) as a real user; for video, '
+  + 'image/poster, formatted doc/PPT/PDF, or external visual publishing '
+  + 'deliverables, inspect actual final visual artifacts directly (keyframe '
+  + 'contact sheets + cover/subtitle/freeze/black-frame/audio checks, '
+  + 'rendered pages, and live post-publish re-open checks), never approving '
+  + 'solely from producer JSON/text summaries or exit 0. HTTP 200, zero '
   + 'console errors, or DOM/canvas presence never suffice, and visible '
   + 'overflow, clipping, occlusion, broken framing, unreadable scale/contrast, '
-  + 'or missing visual inspection are P0 (never non-blocking visual '
-  + 'observations), while pure non-UI changes are exempt and subjective '
-  + 'micro-polish remains P4. A missed boundary that breaks existing '
-  + 'behaviour is a P0.';
+  + 'freeze/black frames, illegible covers, or missing visual inspection are '
+  + 'P0 (never non-blocking visual observations), while pure non-UI changes '
+  + 'are exempt and subjective micro-polish remains P4. A missed boundary that '
+  + 'breaks existing behaviour is a P0.';
 
 export const TASK_PAIR_MERGE_VERIFICATION_RULE: string =
   'Merge verification (Brain): read the diff for removed lines of recently '
@@ -974,13 +984,18 @@ export const TASK_PAIR_READY_SELF_CHECK_RULE: string =
   + 'resolve and re-verify green first. For user-visible UI, layout, preview, '
   + 'media, or rendering changes, open and visually inspect rendered screenshots '
   + 'at affected target viewports (including narrow mobile widths and touched '
-  + 'themes when applicable) as a real user — HTTP 200, zero console errors, '
+  + 'themes when applicable) as a real user; for video, image/poster, '
+  + 'formatted doc/PPT/PDF, or external visual publishing deliverables, '
+  + 'inspect final visual artifacts directly (keyframe contact sheets + '
+  + 'cover/subtitle/freeze/black-frame/audio checks, rendered pages, and live '
+  + 'post-publish re-open checks) rather than producer JSON/text summaries or '
+  + 'exit 0 alone. HTTP 200, zero console errors, '
   + 'DOM/canvas presence, or unit tests never suffice as visual PASS, and '
   + 'visible overflow, clipped/truncated primary content, occluded '
-  + 'controls/overlays, broken framing, or unreadable scale/contrast block '
-  + 'READY_FOR_AUDIT and must be fixed rather than noted as non-blocking '
-  + 'visual observations (pure non-UI backend/CLI/protocol changes are exempt; '
-  + 'subjective micro-polish remains P4). '
+  + 'controls/overlays, broken framing, unreadable scale/contrast, or '
+  + 'freeze/black frames block READY_FOR_AUDIT and must be fixed rather than '
+  + 'noted as non-blocking visual observations (pure non-UI backend/CLI/'
+  + 'protocol changes are exempt; subjective micro-polish remains P4). '
   + 'Any unmapped item means not READY: keep '
   + 'working or raise NEEDS_INPUT. Send the validation report together with '
   + 'the READY. While a pair is in audit, nobody writes WORKING or STARTED: '
@@ -1314,13 +1329,13 @@ export const TASK_PAIR_NON_CODE_NO_AUDIT_RULE: string =
   'First-principles audit decision rule (applies when audit mode is on, or whenever the user explicitly requests auditing; when audit mode is off, pair dispatch is unchanged and auditor defaults to `auditor="none"` unless explicitly requested): '
   + '(1) Objective self-verifiable tasks default to single-executor (`auditor="none"`) with direct Brain acceptance (`pair_close action=done`): tasks whose success is directly proven by a single, deterministic, objective external truth check, with bounded blast radius and no broad regression, security/permission, compliance, or subjective quality blind spots (for example: configuring network connectivity verified by reaching the target IP, installing/starting a service verified by a passing health check, deterministic single-point ops, and routine lightweight internal non-code drafts/notes, temporary summaries, or everyday read-only lookups). '
   + 'Safety gate — NOT exempt regardless of task size: tasks involving high-risk or irreversible production changes, security/permission boundaries, wide regression surface, or hidden edge-case risks remain subject to blind spots even when small or when a single probe or unit test passes and do NOT qualify for the `auditor="none"` exemption. '
-  + '(2) Blind-spot, subjective, or high-consequence deliverables MUST use a single independent `executor + auditor` task pair (never `auditor="none"`, and Brain must not bypass a task pair by authoring and publishing them alone): tasks whose correctness or quality cannot be proven by a single objective binary check or that carry multi-dimensional review or high-consequence risk — including important files, formal external or executive reports/proposals/business plans/PPT decks/public copy, compliance/security/contract review materials, critical financial/business/statistical data tables and reconciliations, and complex/cross-file/protocol/state-machine/security/concurrency/migration engineering tasks. '
+  + '(2) Blind-spot, subjective, or high-consequence deliverables MUST use a single independent `executor + auditor` task pair (never `auditor="none"`, and Brain must not bypass a task pair by authoring and publishing them alone): tasks whose correctness or quality cannot be proven by a single objective binary check or that carry multi-dimensional review or high-consequence risk — including important files, formal external or executive reports/proposals/business plans/PPT decks/public copy, user-facing visual deliverables (UI/web, video/cover/poster/images, formatted PPT/PDF) and external visual publishing workflows, compliance/security/contract review materials, critical financial/business/statistical data tables and reconciliations, and complex/cross-file/protocol/state-machine/security/concurrency/migration engineering tasks. '
   + 'Always enable an independent auditor whenever the user explicitly requests one. '
   + 'Never split a single goal requiring execution plus audit (or dual-model review) into two parallel `auditor="none"` tasks — combine it into one `executor + auditor` pair driven by `REWORK`/`PASS`.';
 
 /** Short form for MCP tool schema descriptions with a tight byte budget. */
 export const TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE: string =
-  'When audit mode is on (or user requests audit): objective self-verifiable, bounded low-risk tasks (e.g. target-IP reachability, service health check, routine lightweight internal non-code work) default to auditor="none"; irreversible/security/wide-regression changes are NOT exempt regardless of size; subjective/multi-dimensional/high-consequence work (important/formal docs, decks, reports, public copy, compliance/contract files, key financial/business/stats data & complex engineering) MUST use one executor+auditor pair (never split into two auditor="none" tasks). When audit mode is off, pair dispatch is unchanged and auditor defaults to "none" unless explicitly requested.';
+  'When audit mode is on (or user requests audit): objective self-verifiable, bounded low-risk tasks (e.g. target-IP reachability, service health check, routine lightweight internal non-code work) default to auditor="none"; irreversible/security/wide-regression changes are NOT exempt regardless of size; subjective/multi-dimensional/high-consequence work (important/formal docs, decks, reports, public copy, user-facing visual deliverables/external visual publishing, compliance/contract files, key financial/business/stats data & complex engineering) MUST use one executor+auditor pair (never split into two auditor="none" tasks). When audit mode is off, pair dispatch is unchanged and auditor defaults to "none" unless explicitly requested.';
 
 /**
  * Routing rule: when an economy pool is configured (executionPoolsState="configured"),
@@ -3586,7 +3601,7 @@ export const TASK_PAIR_NON_DEVELOPER_POOL_AUTO_RULE: string =
   'Execution pool auto-handling (Non-Developer Mode): do NOT ask the user to configure an execution pool or pick executor/auditor models, and do NOT block waiting for execution-pool setup prompts. Call pair_create directly so the daemon automatically picks or provisions sub-sessions (configured pool -> same-family secondary tier -> Brain\'s own exact model fallback).';
 
 export const TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY: string =
-  'Automatic pairing policy (Non-Developer Mode): quick small tasks that finish right away are handled directly by Brain (only when they pass the objective/low-risk gate below). Longer, multi-step, or parallel tasks default to `pair_create` regardless of whether audit mode is on or off (the audit toggle only controls whether auditing is enabled, never task dispatch). When audit mode is on (or whenever the user explicitly requests auditing), keep auditing proportional using the first-principles binary rule: (1) tasks whose success is directly proven by a single deterministic objective external truth check with bounded impact and no security/compliance/subjective/wide-regression blind spots (e.g. network reachability to target IP, service health check, deterministic single-point ops, and simple/routine lightweight internal non-code drafts, notes, temporary summaries, or everyday read-only lookups) run as single-executor with auditor="none" (direct Brain acceptance, no complex audit). High-risk/irreversible production changes, security/permission boundaries, or wide-regression tasks are NOT exempt regardless of task size even if one probe passes. (2) Deliverables with subjective/multi-dimensional blind spots or high-consequence risk MUST use one independent executor + auditor pair (never auditor="none", and Brain must not skip the pair to author and ship them alone): important files, formal external/executive reports, proposals, business plans, PPT decks, public copy, compliance/security/contract materials, critical financial/business/statistical data tables and reconciliations, and complex/high-difficulty or large/cross-cutting engineering tasks. Never split a single task that needs execution plus audit (or dual-model review) into two parallel auditor="none" tasks — use one executor + auditor pair driven by REWORK/PASS. When audit mode is off, pair dispatch is unchanged and auditor defaults to auditor="none" unless the user explicitly requests auditing. Explicit user choices always win. Never ask the user to select models, configure execution pools, or create sub-sessions manually: pair_create automatically selects or creates distinct sub-sessions via configured pool -> same-family secondary tier -> fallback to the Brain\'s exact own model up to the per-project cap ('
+  'Automatic pairing policy (Non-Developer Mode): quick small tasks that finish right away are handled directly by Brain (only when they pass the objective/low-risk gate below). Longer, multi-step, or parallel tasks default to `pair_create` regardless of whether audit mode is on or off (the audit toggle only controls whether auditing is enabled, never task dispatch). When audit mode is on (or whenever the user explicitly requests auditing), keep auditing proportional using the first-principles binary rule: (1) tasks whose success is directly proven by a single deterministic objective external truth check with bounded impact and no security/compliance/subjective/wide-regression blind spots (e.g. network reachability to target IP, service health check, deterministic single-point ops, and simple/routine lightweight internal non-code drafts, notes, temporary summaries, or everyday read-only lookups) run as single-executor with auditor="none" (direct Brain acceptance, no complex audit). High-risk/irreversible production changes, security/permission boundaries, or wide-regression tasks are NOT exempt regardless of task size even if one probe passes. (2) Deliverables with subjective/multi-dimensional blind spots or high-consequence risk MUST use one independent executor + auditor pair (never auditor="none", and Brain must not skip the pair to author and ship them alone): important files, formal external/executive reports, proposals, business plans, PPT decks, public copy, user-facing visual deliverables (UI/web, video/cover/poster/images, formatted PPT/PDF) and external visual publishing workflows, compliance/security/contract materials, critical financial/business/statistical data tables and reconciliations, and complex/high-difficulty or large/cross-cutting engineering tasks. Never split a single task that needs execution plus audit (or dual-model review) into two parallel auditor="none" tasks — use one executor + auditor pair driven by REWORK/PASS. When audit mode is off, pair dispatch is unchanged and auditor defaults to auditor="none" unless the user explicitly requests auditing. Explicit user choices always win. Never ask the user to select models, configure execution pools, or create sub-sessions manually: pair_create automatically selects or creates distinct sub-sessions via configured pool -> same-family secondary tier -> fallback to the Brain\'s exact own model up to the per-project cap ('
   + TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT
   + ').';
 

@@ -179,7 +179,7 @@ describe('buildProviderContextPayload', () => {
     expect(suppressed.systemText).toBe(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE);
     expect(suppressed.systemText).not.toContain(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE);
     expect(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE.length).toBeGreaterThanOrEqual(700);
-    expect(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE.length).toBeLessThanOrEqual(960);
+    expect(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE.length).toBeLessThanOrEqual(1180);
   });
 
   it('injects mobile assistant personal-reminder guidance alongside cron guidance and suppresses it on raw slash controls', () => {

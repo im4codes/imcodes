@@ -52,7 +52,7 @@ describe('scheduled task naming-language system contract', () => {
     expect(CRON_JOB_NAME_LANGUAGE_RULE).toContain('human-readable');
     expect(CRON_JOB_NAME_LANGUAGE_RULE).toMatch(/Never use English kebab-case or snake_case slugs/);
     expect(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE.length).toBeGreaterThanOrEqual(700);
-    expect(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE.length).toBeLessThanOrEqual(960);
+    expect(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE.length).toBeLessThanOrEqual(1180);
   });
 
   it('injects CRON_JOB_NAME_LANGUAGE_RULE into sessionSystemText right after script-first guidance across all providers, roles, modes, and engines, and suppresses it on raw slash controls', () => {

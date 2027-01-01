@@ -8971,11 +8971,11 @@
         "nodes": {
           "hq": {
             "name": "Dirección General",
-            "identity": "Coordina selección, anuncios, soporte y beneficio neto. Escala solo cambios de presupuesto."
+            "identity": "Coordina selección, anuncios, soporte y beneficio neto. Escala cambios de presupuesto y exige control visual antes de lanzar piezas; avisa si falta."
           },
           "merchandisingVisuals": {
             "name": "Catálogo y Visuales",
-            "identity": "Gestiona selección de productos, SEO y guiones visuales. Optimiza fichas de conversión."
+            "identity": "Gestiona selección de productos, SEO y guiones visuales. Optimiza fichas de conversión, inspecciona visualmente el resultado final y reporta controles visuales faltantes."
           },
           "growthSupport": {
             "name": "Crecimiento y Soporte",
@@ -8998,7 +8998,7 @@
         "nodes": {
           "hq": {
             "name": "Dirección General",
-            "identity": "Coordina calendario editorial, calidad y monetización. Protege la voz de marca."
+            "identity": "Coordina calendario editorial, calidad y monetización. Protege la marca, exige revisión visual antes de publicar y avisa si faltan controles o herramientas visuales."
           },
           "trendEditorial": {
             "name": "Tendencias y Guiones",
@@ -9006,7 +9006,7 @@
           },
           "productionDistribution": {
             "name": "Producción y Distribución",
-            "identity": "Adapta contenido multicanal, programa entregas y comentarios fijados."
+            "identity": "Adapta contenido multicanal, programa entregas y comentarios fijados. Revisa visualmente videos, portadas y diseños antes y después de publicar, y alerta si faltan controles visuales."
           },
           "monetizationFinance": {
             "name": "Monetización y Finanzas",
@@ -9033,7 +9033,7 @@
           },
           "deliveryKnowledge": {
             "name": "Entrega y Conocimiento",
-            "identity": "Gestiona cronogramas, QA de informes y biblioteca de casos SOP."
+            "identity": "Gestiona cronogramas, QA de informes y casos SOP. Revisa páginas renderizadas de doc/PPT/PDF antes de entregar y advierte si faltan revisiones visuales."
           },
           "billingRenewal": {
             "name": "Contratos, Cobros y Renovación",
@@ -9056,11 +9056,11 @@
           },
           "productRdQa": {
             "name": "Producto, I+D y Auditoría",
-            "identity": "Desglosa requisitos, programa full-stack, prueba y audita sin regresiones."
+            "identity": "Desglosa requisitos, programa full-stack, prueba, verifica UI en múltiples viewports/temas y audita sin regresiones; alerta si faltan controles visuales."
           },
           "growthSupport": {
             "name": "Crecimiento y Soporte",
-            "identity": "Gestiona landing, SEO, redes y tickets. Clasifica feedback recurrente."
+            "identity": "Gestiona landing, SEO, redes y tickets. Comprueba visualmente páginas y gráficos publicados, avisa si faltan revisiones y clasifica feedback."
           },
           "cloudOpsSecurity": {
             "name": "Cloud Ops y Seguridad",
@@ -9079,7 +9079,7 @@
         "nodes": {
           "hq": {
             "name": "Dirección General",
-            "identity": "Coordina negocio, administración y herramientas. Delega y da seguimiento a resultados."
+            "identity": "Coordina negocio, administración y herramientas. Delega, exige evidencia visual en flujos visuales o de publicación y avisa si faltan controles."
           },
           "businessClients": {
             "name": "Negocio y Clientes",
@@ -9091,7 +9091,7 @@
           },
           "toolsAutomation": {
             "name": "Herramientas y Automatización",
-            "identity": "Integra mensajería, hojas de cálculo y scripts para ahorrar tiempo manual."
+            "identity": "Integra mensajería, hojas de cálculo y scripts. Añade muestreo visual y bloqueo ante fallo en flujos visuales/de publicación y avisa si faltan herramientas."
           }
         }
       },
