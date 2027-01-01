@@ -461,4 +461,571 @@ public class MobileAssistantSmsTest {
         assertTrue(store.isSmsBlockOtp());
         assertEquals("blacklist", store.getSmsFilterConfig().filterMode);
     }
+
+    @Test
+    public void atomicEnableAndAccountSwitch_preventSkippedSmsAndCrossAccountSeed() {
+        MobileAssistantStore store = new MobileAssistantStore(new InMemoryBacking());
+        assertTrue(store.configureAuth("https://sms.example.com", "alice", "k-a"));
+        String scopeA = store.getActiveScope();
+        long genA = store.currentAccountGeneration();
+
+        // Unavailable inbox leaves CAP_SMS disabled and watermark unset.
+        FakeInboxSource broken = new FakeInboxSource();
+        broken.unavailable = true;
+        assertEquals(-1L, MobileAssistantSmsHelper.enableSmsAfterSeeding(store, broken, scopeA, genA, () -> true));
+        assertFalse(store.isCapabilityEnabled(MobileAssistantStore.CAP_SMS, scopeA, genA));
+        assertEquals(-1L, store.getLastSyncedSmsId(scopeA, genA));
+
+        // seedInitialWatermarkIfUnset must refuse to seed when CAP_SMS is disabled.
+        FakeInboxSource inbox = new FakeInboxSource();
+        inbox.rows.add(sms(100, "95555", "old", 100L));
+        assertEquals(-1L, MobileAssistantSmsHelper.seedInitialWatermarkIfUnset(store, inbox, scopeA, genA));
+        assertEquals(-1L, store.getLastSyncedSmsId(scopeA, genA));
+
+        // Atomic enable seeds watermark=100 BEFORE CAP_SMS becomes true; immediate restart + new 101-103 syncs all 3.
+        assertEquals(100L, MobileAssistantSmsHelper.enableSmsAfterSeeding(store, inbox, scopeA, genA, () -> true));
+        assertTrue(store.isCapabilityEnabled(MobileAssistantStore.CAP_SMS, scopeA, genA));
+        assertEquals(100L, store.getLastSyncedSmsId(scopeA, genA));
+
+        inbox.rows.add(sms(101, "95555", "msg101", 101L));
+        inbox.rows.add(sms(102, "95555", "msg102", 102L));
+        inbox.rows.add(sms(103, "95555", "msg103", 103L));
+        List<String> uploadedIds = new ArrayList<>();
+        MobileAssistantSmsHelper.SmsIngestTransport okTransport = (url, apiKey, jsonBody) -> {
+            try {
+                JSONArray msgs = new JSONObject(jsonBody).getJSONArray("messages");
+                for (int i = 0; i < msgs.length(); i++) {
+                    uploadedIds.add(msgs.getJSONObject(i).getString("sourceMsgId"));
+                }
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+            return new MobileAssistantBackgroundRunner.HttpResponse(200, "{\"accepted\":3,\"duplicates\":0}");
+        };
+        MobileAssistantSmsHelper.SmsSyncResult res = MobileAssistantSmsHelper.syncIncrementalToServer(
+                store, inbox, okTransport, MobileAssistantSmsHelper.SOURCE_ANDROID_PULL, "Pixel", scopeA, genA
+        );
+        assertTrue(res.ok);
+        assertFalse(res.seededInitialWatermark);
+        assertEquals(Arrays.asList("101", "102", "103"), uploadedIds);
+        assertEquals(103L, store.getLastSyncedSmsId(scopeA, genA));
+
+        // Switching A -> B during getMaxInboxId() must NOT enable CAP_SMS or write watermark for B.
+        assertTrue(store.configureAuth("https://sms.example.com", "bob", "k-b"));
+        String scopeB = store.getActiveScope();
+        long genB = store.currentAccountGeneration();
+        MobileAssistantSmsHelper.SmsInboxSource switchingSource = new MobileAssistantSmsHelper.SmsInboxSource() {
+            @Override
+            public long getMaxInboxId() {
+                store.configureAuth("https://sms.example.com", "carol", "k-c");
+                return 777L;
+            }
+
+            @Override
+            public List<MobileAssistantSmsHelper.SmsMessageRecord> queryInbox(
+                    Long sinceId, Long sinceMs, Long untilMs, String senderFilter, String queryFilter,
+                    int maxScanLimit, boolean ascending) {
+                return Collections.emptyList();
+            }
+        };
+        assertEquals(-1L, MobileAssistantSmsHelper.enableSmsAfterSeeding(store, switchingSource, scopeB, genB, () -> true));
+        assertFalse(store.isCapabilityEnabled(MobileAssistantStore.CAP_SMS));
+        assertEquals(-1L, store.getLastSyncedSmsId());
+    }
+
+    @Test
+    public void livePermissionFilterVersionAndCasRefresh_preventStaleLeakAndOverwrite() throws Exception {
+        MobileAssistantStore store = new MobileAssistantStore(new InMemoryBacking());
+        assertTrue(store.configureAuth("https://sms.example.com", "alice", "k-a"));
+        String scope = store.getActiveScope();
+        long gen = store.currentAccountGeneration();
+        store.setCapabilityEnabled(MobileAssistantStore.CAP_SMS, true);
+        store.setLastSyncedSmsId(0L);
+
+        FakeInboxSource inbox = new FakeInboxSource();
+        inbox.rows.add(sms(1, "95555", "活动通知回T退订", 1_000L));
+        inbox.rows.add(sms(2, "95555", "正常入账500元", 2_000L));
+
+        // Read-only / missing RECEIVE_SMS permission rejected on listSms, enable, sync, push, and retry.
+        JSONObject deniedList = MobileAssistantSmsHelper.listSms(store, inbox, new JSONObject(), scope, gen, () -> false);
+        assertFalse(deniedList.getBoolean("ok"));
+        assertEquals(MobileAssistantStore.ERROR_PERMISSION_DENIED, deniedList.getString("errorCode"));
+        assertEquals(-1L, MobileAssistantSmsHelper.enableSmsAfterSeeding(store, inbox, scope, gen, () -> false));
+        MobileAssistantSmsHelper.SmsIngestTransport noopTransport = (u, k, b) -> {
+            throw new AssertionError("network must not be called when permission denied");
+        };
+        assertEquals(
+                MobileAssistantStore.ERROR_PERMISSION_DENIED,
+                MobileAssistantSmsHelper.syncIncrementalToServer(
+                        store, inbox, noopTransport, MobileAssistantSmsHelper.SOURCE_ANDROID_PULL, "Pixel", scope, gen, () -> false
+                ).errorCode
+        );
+        assertEquals(
+                MobileAssistantStore.ERROR_PERMISSION_DENIED,
+                MobileAssistantSmsHelper.ingestPushMessages(
+                        store, noopTransport, "Pixel", inbox.rows, scope, gen, () -> false
+                ).errorCode
+        );
+
+        // Filter edited during listSms query re-evaluates and drops newly blocked message before returning.
+        MobileAssistantSmsHelper.SmsInboxSource mutatingFilterSource = new MobileAssistantSmsHelper.SmsInboxSource() {
+            @Override
+            public long getMaxInboxId() { return 2L; }
+
+            @Override
+            public List<MobileAssistantSmsHelper.SmsMessageRecord> queryInbox(
+                    Long sinceId, Long sinceMs, Long untilMs, String senderFilter, String queryFilter,
+                    int maxScanLimit, boolean ascending) {
+                store.setSmsFilter(new MobileAssistantSmsHelper.SmsFilterConfig(
+                        "blacklist", true, null, null, null, Collections.singletonList("退订")
+                ));
+                return new ArrayList<>(inbox.rows);
+            }
+        };
+        JSONObject filteredList = MobileAssistantSmsHelper.listSms(store, mutatingFilterSource, new JSONObject(), scope, gen, () -> true);
+        assertTrue(filteredList.getBoolean("ok"));
+        JSONArray msgs = filteredList.getJSONObject("data").getJSONArray("messages");
+        assertEquals(1, msgs.length());
+        assertEquals("2", msgs.getJSONObject(0).getString("sourceMsgId"));
+
+        // Capability disabled during listSms query aborts cleanly.
+        MobileAssistantSmsHelper.SmsInboxSource disablingSource = new MobileAssistantSmsHelper.SmsInboxSource() {
+            @Override
+            public long getMaxInboxId() { return 2L; }
+
+            @Override
+            public List<MobileAssistantSmsHelper.SmsMessageRecord> queryInbox(
+                    Long sinceId, Long sinceMs, Long untilMs, String senderFilter, String queryFilter,
+                    int maxScanLimit, boolean ascending) {
+                store.setCapabilityEnabled(MobileAssistantStore.CAP_SMS, false);
+                return new ArrayList<>(inbox.rows);
+            }
+        };
+        JSONObject disabledRes = MobileAssistantSmsHelper.listSms(store, disablingSource, new JSONObject(), scope, gen, () -> true);
+        assertFalse(disabledRes.getBoolean("ok"));
+        assertEquals(MobileAssistantStore.ERROR_CAPABILITY_DISABLED, disabledRes.getString("errorCode"));
+
+        // Stale GET filter refresh must NOT overwrite a newer local edit (CAS version guard).
+        store.setCapabilityEnabled(MobileAssistantStore.CAP_SMS, true);
+        store.setSmsFilter(MobileAssistantSmsHelper.SmsFilterConfig.defaultConfig());
+        MobileAssistantSmsHelper.SmsIngestTransport staleRefreshTransport = new MobileAssistantSmsHelper.SmsIngestTransport() {
+            @Override
+            public MobileAssistantBackgroundRunner.HttpResponse get(String url, String apiKey) throws Exception {
+                // Simulate user editing filter locally while GET is in flight.
+                store.updateSmsFilterFromPatch(
+                        new JSONObject().put("filterMode", "whitelist").put("allowSenders", new JSONArray(Collections.singletonList("95555"))),
+                        scope, gen
+                );
+                return new MobileAssistantBackgroundRunner.HttpResponse(
+                        200,
+                        "{\"ok\":true,\"filter\":{\"filterMode\":\"blacklist\",\"blockOtp\":false,\"allowSenders\":[],\"allowKeywords\":[],\"denySenders\":[],\"denyKeywords\":[]}}"
+                );
+            }
+
+            @Override
+            public MobileAssistantBackgroundRunner.HttpResponse post(String url, String apiKey, String jsonBody) {
+                throw new AssertionError("no post expected");
+            }
+        };
+        assertFalse(MobileAssistantSmsHelper.refreshFilterFromServerIfPossible(store, staleRefreshTransport, scope, gen));
+        assertEquals("whitelist", store.getSmsFilterConfig(scope, gen).filterMode);
+        assertTrue(store.getSmsFilterConfig(scope, gen).blockOtp);
+        assertEquals(Collections.singletonList("95555"), store.getSmsFilterConfig(scope, gen).allowSenders);
+
+        // Filter edited after syncIncrementalToServer query (right before POST) re-filters and skips POST.
+        store.setSmsFilter(MobileAssistantSmsHelper.SmsFilterConfig.defaultConfig());
+        store.setLastSyncedSmsId(0L);
+        AtomicInteger postCalls = new AtomicInteger(0);
+        MobileAssistantSmsHelper.SmsIngestTransport denyBeforePostTransport = new MobileAssistantSmsHelper.SmsIngestTransport() {
+            @Override
+            public MobileAssistantBackgroundRunner.HttpResponse get(String url, String apiKey) {
+                return new MobileAssistantBackgroundRunner.HttpResponse(404, "");
+            }
+
+            @Override
+            public MobileAssistantBackgroundRunner.HttpResponse post(String url, String apiKey, String jsonBody) {
+                postCalls.incrementAndGet();
+                return new MobileAssistantBackgroundRunner.HttpResponse(200, "{\"accepted\":1,\"duplicates\":0}");
+            }
+        };
+        MobileAssistantSmsHelper.SmsInboxSource singleSpamSource = new FakeInboxSource();
+        ((FakeInboxSource) singleSpamSource).rows.add(sms(1, "95555", "活动通知回T退订", 1_000L));
+        MobileAssistantSmsHelper.SmsInboxSource mutateBeforePostSource = new MobileAssistantSmsHelper.SmsInboxSource() {
+            @Override
+            public long getMaxInboxId() { return 1L; }
+
+            @Override
+            public List<MobileAssistantSmsHelper.SmsMessageRecord> queryInbox(
+                    Long sinceId, Long sinceMs, Long untilMs, String senderFilter, String queryFilter,
+                    int maxScanLimit, boolean ascending) {
+                store.setSmsFilter(new MobileAssistantSmsHelper.SmsFilterConfig(
+                        "blacklist", true, null, null, null, Collections.singletonList("退订")
+                ));
+                return ((FakeInboxSource) singleSpamSource).rows;
+            }
+        };
+        MobileAssistantSmsHelper.SmsSyncResult resBeforePost = MobileAssistantSmsHelper.syncIncrementalToServer(
+                store, mutateBeforePostSource, denyBeforePostTransport, MobileAssistantSmsHelper.SOURCE_ANDROID_PULL, "Pixel", scope, gen
+        );
+        assertTrue(resBeforePost.ok);
+        assertEquals(0, postCalls.get());
+        assertEquals(1, resBeforePost.filteredByFilter);
+        assertEquals(1L, resBeforePost.lastSyncedSmsId);
+    }
+
+    @Test
+    public void longSmsFiltering_evaluatesFullBodyBeforeTruncatingForWire() throws Exception {
+        StringBuilder prefix = new StringBuilder();
+        for (int i = 0; i < 1999; i++) prefix.append('a');
+        String longDenyBody = prefix + "退订";
+        String longOtpBody = prefix + "验证码 123456";
+        String longAllowedBody = prefix + "正常入账100元XYZ";
+
+        // 1. Multipart PDU reassembly path must keep full text for filtering.
+        List<MobileAssistantSmsHelper.SmsMessageRecord> reassembled = MobileAssistantSmsHelper.reassembleMultipartSms(Arrays.asList(
+                new MobileAssistantSmsHelper.SmsPduPart("95555", prefix.toString(), 1_000L),
+                new MobileAssistantSmsHelper.SmsPduPart("95555", "退订", 1_005L)
+        ));
+        assertEquals(1, reassembled.size());
+        assertEquals(2001, reassembled.get(0).body.length());
+        MobileAssistantSmsHelper.SmsFilterConfig cfg = new MobileAssistantSmsHelper.SmsFilterConfig(
+                "blacklist", true, null, null, null, Collections.singletonList("退订")
+        );
+        assertEquals(
+                MobileAssistantSmsHelper.FilterDecision.DROP_DENY_KEYWORD,
+                MobileAssistantSmsHelper.evaluateSmsFilter(reassembled.get(0).sender, reassembled.get(0).body, cfg)
+        );
+        // Wire JSON output must still be truncated to MAX_BODY_CHARS.
+        assertEquals(MobileAssistantSmsHelper.MAX_BODY_CHARS, reassembled.get(0).toJson().getString("body").length());
+
+        // 2. Inbox listSms & sync path must drop long SMS whose tail triggers deny or OTP rules.
+        MobileAssistantStore store = new MobileAssistantStore(new InMemoryBacking());
+        assertTrue(store.configureAuth("https://sms.example.com", "alice", "k-a"));
+        String scope = store.getActiveScope();
+        long gen = store.currentAccountGeneration();
+        store.setCapabilityEnabled(MobileAssistantStore.CAP_SMS, true);
+        store.setSmsFilter(cfg);
+        store.setLastSyncedSmsId(0L);
+
+        FakeInboxSource inbox = new FakeInboxSource();
+        inbox.rows.add(sms(1, "95555", longDenyBody, 1_000L));
+        inbox.rows.add(sms(2, "95555", longOtpBody, 2_000L));
+        inbox.rows.add(sms(3, "95555", longAllowedBody, 3_000L));
+
+        JSONObject listRes = MobileAssistantSmsHelper.listSms(store, inbox, new JSONObject().put("sinceId", "0"), scope, gen);
+        assertTrue(listRes.getBoolean("ok"));
+        JSONObject data = listRes.getJSONObject("data");
+        assertEquals(1, data.getInt("filteredByFilterCount"));
+        assertEquals(1, data.getInt("filteredOtpCount"));
+        JSONArray returned = data.getJSONArray("messages");
+        assertEquals(1, returned.length());
+        assertEquals("3", returned.getJSONObject(0).getString("sourceMsgId"));
+        assertEquals(MobileAssistantSmsHelper.MAX_BODY_CHARS, returned.getJSONObject(0).getString("body").length());
+
+        AtomicInteger postCount = new AtomicInteger(0);
+        List<String> sentIds = new ArrayList<>();
+        MobileAssistantSmsHelper.SmsIngestTransport transport = (url, apiKey, jsonBody) -> {
+            postCount.incrementAndGet();
+            try {
+                JSONArray arr = new JSONObject(jsonBody).getJSONArray("messages");
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject item = arr.getJSONObject(i);
+                    sentIds.add(item.getString("sourceMsgId"));
+                    assertTrue(item.getString("body").length() <= MobileAssistantSmsHelper.MAX_BODY_CHARS);
+                }
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+            return new MobileAssistantBackgroundRunner.HttpResponse(200, "{\"accepted\":1,\"duplicates\":0}");
+        };
+        MobileAssistantSmsHelper.SmsSyncResult syncRes = MobileAssistantSmsHelper.syncIncrementalToServer(
+                store, inbox, transport, MobileAssistantSmsHelper.SOURCE_ANDROID_PULL, "Pixel", scope, gen
+        );
+        assertTrue(syncRes.ok);
+        assertEquals(1, postCount.get());
+        assertEquals(Collections.singletonList("3"), sentIds);
+        assertEquals(1, syncRes.filteredOtp);
+        assertEquals(1, syncRes.filteredByFilter);
+    }
+
+    @Test
+    public void boundedContinuationAndMultiPageList_drainOver500FilteredAndFindSparseMatch() throws Exception {
+        MobileAssistantStore store = new MobileAssistantStore(new InMemoryBacking());
+        assertTrue(store.configureAuth("https://sms.example.com", "alice", "k-a"));
+        String scope = store.getActiveScope();
+        long gen = store.currentAccountGeneration();
+        store.setCapabilityEnabled(MobileAssistantStore.CAP_SMS, true);
+        store.setSmsFilter(new MobileAssistantSmsHelper.SmsFilterConfig(
+                "blacklist", true, null, null, null, Collections.singletonList("垃圾广告")
+        ));
+        store.setLastSyncedSmsId(100L);
+
+        // 501 filtered rows (101..601) + 1 allowed row (602).
+        FakeInboxSource inbox = new FakeInboxSource();
+        for (long id = 101; id <= 601; id++) {
+            inbox.rows.add(sms(id, "10688", "垃圾广告 #" + id, id * 100L));
+        }
+        inbox.rows.add(sms(602, "95555", "【招商银行】入账999元", 60_200L));
+
+        List<String> sentIds = new ArrayList<>();
+        MobileAssistantSmsHelper.SmsIngestTransport transport = (url, apiKey, jsonBody) -> {
+            try {
+                JSONArray arr = new JSONObject(jsonBody).getJSONArray("messages");
+                for (int i = 0; i < arr.length(); i++) {
+                    sentIds.add(arr.getJSONObject(i).getString("sourceMsgId"));
+                }
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+            return new MobileAssistantBackgroundRunner.HttpResponse(200, "{\"accepted\":1,\"duplicates\":0}");
+        };
+
+        // Single chunk reports hasMore=true at 500-row budget.
+        MobileAssistantSmsHelper.SmsSyncResult chunk1 = MobileAssistantSmsHelper.syncIncrementalToServer(
+                store, inbox, transport, MobileAssistantSmsHelper.SOURCE_ANDROID_PULL, "Pixel", scope, gen
+        );
+        assertTrue(chunk1.ok);
+        assertTrue(chunk1.hasMore);
+        assertEquals(600L, chunk1.lastSyncedSmsId);
+        assertTrue(sentIds.isEmpty());
+
+        // Continuation drains the remaining filtered row 601 and uploads allowed row 602.
+        MobileAssistantSmsHelper.SmsSyncResult full = MobileAssistantSmsHelper.syncIncrementalWithContinuation(
+                store, inbox, transport, MobileAssistantSmsHelper.SOURCE_ANDROID_PULL, "Pixel", scope, gen,
+                () -> true, MobileAssistantSmsHelper.MAX_SYNC_CONTINUATIONS
+        );
+        assertTrue(full.ok);
+        assertFalse(full.hasMore);
+        assertEquals(602L, full.lastSyncedSmsId);
+        assertEquals(602L, store.getLastSyncedSmsId(scope, gen));
+        assertEquals(Collections.singletonList("602"), sentIds);
+
+        // Sparse match after 800 raw non-matching rows is found across InboxPage boundaries.
+        store.setSmsFilter(MobileAssistantSmsHelper.SmsFilterConfig.defaultConfig());
+        MobileAssistantSmsHelper.SmsInboxSource sparseSource = new MobileAssistantSmsHelper.SmsInboxSource() {
+            @Override
+            public long getMaxInboxId() { return 801L; }
+
+            @Override
+            public List<MobileAssistantSmsHelper.SmsMessageRecord> queryInbox(
+                    Long sinceId, Long sinceMs, Long untilMs, String senderFilter, String queryFilter,
+                    int maxScanLimit, boolean ascending) {
+                return Collections.emptyList();
+            }
+
+            @Override
+            public MobileAssistantSmsHelper.InboxPage queryInboxPage(
+                    Long sinceId, Long sinceMs, Long untilMs, String senderFilter, String queryFilter,
+                    int maxScanLimit, boolean ascending, Long beforeId) {
+                long cursor = sinceId != null ? sinceId : 0L;
+                if (cursor < 800L) {
+                    return new MobileAssistantSmsHelper.InboxPage(Collections.emptyList(), true, 800L);
+                }
+                return new MobileAssistantSmsHelper.InboxPage(
+                        Collections.singletonList(sms(801, "95555", "稀有命中", 90_000L)),
+                        false,
+                        801L
+                );
+            }
+        };
+        JSONObject sparseRes = MobileAssistantSmsHelper.listSms(
+                store, sparseSource, new JSONObject().put("sinceId", "0").put("sender", "95555"), scope, gen
+        );
+        assertTrue(sparseRes.getBoolean("ok"));
+        JSONObject sparseData = sparseRes.getJSONObject("data");
+        assertFalse(sparseData.getBoolean("truncated"));
+        assertEquals(1, sparseData.getJSONArray("messages").length());
+        assertEquals("801", sparseData.getJSONArray("messages").getJSONObject(0).getString("sourceMsgId"));
+
+        // Page-cap exhaustion returns truncated=true and non-null maxSourceId instead of false end-of-inbox.
+        MobileAssistantSmsHelper.SmsInboxSource endlessNonMatch = new MobileAssistantSmsHelper.SmsInboxSource() {
+            @Override
+            public long getMaxInboxId() { return 99_999L; }
+
+            @Override
+            public List<MobileAssistantSmsHelper.SmsMessageRecord> queryInbox(
+                    Long sinceId, Long sinceMs, Long untilMs, String senderFilter, String queryFilter,
+                    int maxScanLimit, boolean ascending) {
+                return Collections.emptyList();
+            }
+
+            @Override
+            public MobileAssistantSmsHelper.InboxPage queryInboxPage(
+                    Long sinceId, Long sinceMs, Long untilMs, String senderFilter, String queryFilter,
+                    int maxScanLimit, boolean ascending, Long beforeId) {
+                long next = (sinceId != null ? sinceId : 0L) + 800L;
+                return new MobileAssistantSmsHelper.InboxPage(Collections.emptyList(), true, next);
+            }
+        };
+        JSONObject cappedRes = MobileAssistantSmsHelper.listSms(
+                store, endlessNonMatch, new JSONObject().put("sinceId", "0").put("sender", "95555"), scope, gen
+        );
+        assertTrue(cappedRes.getBoolean("ok"));
+        JSONObject cappedData = cappedRes.getJSONObject("data");
+        assertTrue(cappedData.getBoolean("truncated"));
+        assertEquals("8000", cappedData.getString("maxSourceId"));
+    }
+
+    @Test
+    public void handleIncomingPushWithRetry_reconcilesDelayedPreSyncedMissingAndRefilteredPdus() {
+        long baseTs = 1_700_000_000_000L;
+        MobileAssistantSmsHelper.SmsMessageRecord pdu102 = MobileAssistantSmsHelper.reassembleMultipartSms(
+                Collections.singletonList(new MobileAssistantSmsHelper.SmsPduPart("+86 95555", "【招商银行】入账102元", baseTs))
+        ).get(0);
+
+        // Case (a): Old row 101 filtered on attempt 1 while 102 is delayed; 102 appears on attempt 2 -> synced ONCE with inbox ID "102".
+        {
+            MobileAssistantStore store = new MobileAssistantStore(new InMemoryBacking());
+            assertTrue(store.configureAuth("https://sms.example.com", "alice", "k-a"));
+            String scope = store.getActiveScope();
+            long gen = store.currentAccountGeneration();
+            store.setCapabilityEnabled(MobileAssistantStore.CAP_SMS, true);
+            store.setSmsFilter(new MobileAssistantSmsHelper.SmsFilterConfig(
+                    "blacklist", true, null, null, null, Collections.singletonList("广告")
+            ));
+            store.setLastSyncedSmsId(100L);
+
+            FakeInboxSource inbox = new FakeInboxSource();
+            inbox.rows.add(sms(101, "10688", "广告短信101", baseTs - 5_000L));
+            AtomicInteger sleepCount = new AtomicInteger(0);
+            List<String> sentIds = new ArrayList<>();
+            MobileAssistantSmsHelper.SmsIngestTransport transport = (url, apiKey, jsonBody) -> {
+                try {
+                    JSONArray arr = new JSONObject(jsonBody).getJSONArray("messages");
+                    for (int i = 0; i < arr.length(); i++) {
+                        sentIds.add(arr.getJSONObject(i).getString("sourceMsgId"));
+                    }
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+                return new MobileAssistantBackgroundRunner.HttpResponse(200, "{\"accepted\":1,\"duplicates\":0}");
+            };
+
+            MobileAssistantSmsHelper.SmsSyncResult res = MobileAssistantSmsHelper.handleIncomingPushWithRetry(
+                    store, inbox, transport, "Pixel", Collections.singletonList(pdu102),
+                    scope, gen, () -> true, new long[] { 10L, 10L },
+                    ms -> {
+                        if (sleepCount.incrementAndGet() == 2) {
+                            inbox.rows.add(sms(102, "95555", "【招商银行】入账102元", baseTs + 1_000L));
+                        }
+                    }
+            );
+            assertTrue(res.ok);
+            assertEquals(2, sleepCount.get());
+            assertEquals(Collections.singletonList("102"), sentIds);
+        }
+
+        // Case (b): Service already synced & ACKed row 102 before receiver wakes -> ZERO duplicate POST.
+        {
+            MobileAssistantStore store = new MobileAssistantStore(new InMemoryBacking());
+            assertTrue(store.configureAuth("https://sms.example.com", "alice", "k-a"));
+            String scope = store.getActiveScope();
+            long gen = store.currentAccountGeneration();
+            store.setCapabilityEnabled(MobileAssistantStore.CAP_SMS, true);
+            store.setLastSyncedSmsId(102L);
+
+            FakeInboxSource inbox = new FakeInboxSource();
+            inbox.rows.add(sms(102, "95555", "【招商银行】入账102元", baseTs + 500L));
+            AtomicInteger postCount = new AtomicInteger(0);
+            MobileAssistantSmsHelper.SmsIngestTransport transport = (url, apiKey, jsonBody) -> {
+                postCount.incrementAndGet();
+                return new MobileAssistantBackgroundRunner.HttpResponse(200, "{\"accepted\":1,\"duplicates\":0}");
+            };
+            MobileAssistantSmsHelper.SmsSyncResult res = MobileAssistantSmsHelper.handleIncomingPushWithRetry(
+                    store, inbox, transport, "Pixel", Collections.singletonList(pdu102),
+                    scope, gen, () -> true, new long[] { 10L, 10L }, ms -> {}
+            );
+            assertTrue(res.ok);
+            assertEquals(0, postCount.get());
+        }
+
+        // Case (c): Provider never inserts 102 -> single fallback android_push POST with pdu: ID.
+        {
+            MobileAssistantStore store = new MobileAssistantStore(new InMemoryBacking());
+            assertTrue(store.configureAuth("https://sms.example.com", "alice", "k-a"));
+            String scope = store.getActiveScope();
+            long gen = store.currentAccountGeneration();
+            store.setCapabilityEnabled(MobileAssistantStore.CAP_SMS, true);
+            store.setLastSyncedSmsId(100L);
+
+            FakeInboxSource inbox = new FakeInboxSource();
+            List<String> sentIds = new ArrayList<>();
+            MobileAssistantSmsHelper.SmsIngestTransport transport = (url, apiKey, jsonBody) -> {
+                try {
+                    JSONArray arr = new JSONObject(jsonBody).getJSONArray("messages");
+                    for (int i = 0; i < arr.length(); i++) {
+                        sentIds.add(arr.getJSONObject(i).getString("sourceMsgId"));
+                    }
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+                return new MobileAssistantBackgroundRunner.HttpResponse(200, "{\"accepted\":1,\"duplicates\":0}");
+            };
+            MobileAssistantSmsHelper.SmsSyncResult res = MobileAssistantSmsHelper.handleIncomingPushWithRetry(
+                    store, inbox, transport, "Pixel", Collections.singletonList(pdu102),
+                    scope, gen, () -> true, new long[] { 10L, 10L }, ms -> {}
+            );
+            assertTrue(res.ok);
+            assertEquals(1, sentIds.size());
+            assertTrue(sentIds.get(0).startsWith("pdu:"));
+        }
+
+        // Case (d): Filter updated during retry wait to block 102 -> ZERO POST.
+        {
+            MobileAssistantStore store = new MobileAssistantStore(new InMemoryBacking());
+            assertTrue(store.configureAuth("https://sms.example.com", "alice", "k-a"));
+            String scope = store.getActiveScope();
+            long gen = store.currentAccountGeneration();
+            store.setCapabilityEnabled(MobileAssistantStore.CAP_SMS, true);
+            store.setLastSyncedSmsId(100L);
+
+            FakeInboxSource inbox = new FakeInboxSource();
+            AtomicInteger postCount = new AtomicInteger(0);
+            MobileAssistantSmsHelper.SmsIngestTransport transport = (url, apiKey, jsonBody) -> {
+                postCount.incrementAndGet();
+                return new MobileAssistantBackgroundRunner.HttpResponse(200, "{\"accepted\":1,\"duplicates\":0}");
+            };
+            MobileAssistantSmsHelper.SmsSyncResult res = MobileAssistantSmsHelper.handleIncomingPushWithRetry(
+                    store, inbox, transport, "Pixel", Collections.singletonList(pdu102),
+                    scope, gen, () -> true, new long[] { 10L, 10L },
+                    ms -> store.setSmsFilter(new MobileAssistantSmsHelper.SmsFilterConfig(
+                            "blacklist", true, null, null, Collections.singletonList("95555"), null
+                    ))
+            );
+            assertTrue(res.ok);
+            assertEquals(0, postCount.get());
+        }
+
+        // Case (e): OTP-only PDU dropped locally -> zero sleeps and zero network calls; permission denied rejected.
+        {
+            MobileAssistantStore store = new MobileAssistantStore(new InMemoryBacking());
+            assertTrue(store.configureAuth("https://sms.example.com", "alice", "k-a"));
+            String scope = store.getActiveScope();
+            long gen = store.currentAccountGeneration();
+            store.setCapabilityEnabled(MobileAssistantStore.CAP_SMS, true);
+            store.setLastSyncedSmsId(100L);
+
+            MobileAssistantSmsHelper.SmsMessageRecord otpPdu = MobileAssistantSmsHelper.reassembleMultipartSms(
+                    Collections.singletonList(new MobileAssistantSmsHelper.SmsPduPart("95555", "验证码 123456", baseTs))
+            ).get(0);
+            AtomicInteger sleepCount = new AtomicInteger(0);
+            MobileAssistantSmsHelper.SmsIngestTransport noop = (u, k, b) -> {
+                throw new AssertionError("network must not be called");
+            };
+            MobileAssistantSmsHelper.SmsSyncResult otpRes = MobileAssistantSmsHelper.handleIncomingPushWithRetry(
+                    store, new FakeInboxSource(), noop, "Pixel", Collections.singletonList(otpPdu),
+                    scope, gen, () -> true, new long[] { 10L, 10L }, ms -> sleepCount.incrementAndGet()
+            );
+            assertTrue(otpRes.ok);
+            assertEquals(0, sleepCount.get());
+
+            MobileAssistantSmsHelper.SmsSyncResult deniedRes = MobileAssistantSmsHelper.handleIncomingPushWithRetry(
+                    store, new FakeInboxSource(), noop, "Pixel", Collections.singletonList(pdu102),
+                    scope, gen, () -> false, new long[] { 10L, 10L }, ms -> sleepCount.incrementAndGet()
+            );
+            assertFalse(deniedRes.ok);
+            assertEquals(MobileAssistantStore.ERROR_PERMISSION_DENIED, deniedRes.errorCode);
+            assertEquals(0, sleepCount.get());
+        }
+    }
 }

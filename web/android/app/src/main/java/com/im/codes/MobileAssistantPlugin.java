@@ -8,6 +8,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
 
+import androidx.annotation.Nullable;
 import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.JSObject;
@@ -23,6 +24,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.Iterator;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -71,6 +73,19 @@ import java.util.concurrent.Executors;
         }
 )
 public class MobileAssistantPlugin extends Plugin {
+    private static final class ScopedCallBinding {
+        @Nullable final String scope;
+        final long gen;
+
+        ScopedCallBinding(@Nullable String scope, long gen) {
+            this.scope = scope;
+            this.gen = gen;
+        }
+    }
+
+    private final ConcurrentHashMap<String, ScopedCallBinding> pendingPermissionBindings =
+            new ConcurrentHashMap<>();
+
     private static final ExecutorService EXEC = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "imcodes-pa-plugin");
         t.setDaemon(true);
@@ -109,7 +124,7 @@ public class MobileAssistantPlugin extends Plugin {
         }
         MobileAssistantLocationHelper.syncBackgroundMonitoring(ctx, store);
         if (store.isCapabilityEnabled(MobileAssistantStore.CAP_SMS)
-                && MobileAssistantSmsHelper.hasSmsReadPermission(ctx)) {
+                && MobileAssistantSmsHelper.hasSmsPermission(ctx)) {
             MobileAssistantSmsHelper.syncIncrementalToServerAsync(ctx, MobileAssistantSmsHelper.SOURCE_ANDROID_PULL);
         }
         call.resolve(buildStatusObject(ctx));
@@ -158,35 +173,38 @@ public class MobileAssistantPlugin extends Plugin {
         }
         boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
         MobileAssistantStore store = new MobileAssistantStore(ctx);
+        final MobileAssistantStore.AuthCredentials capturedAuth = store.loadAuth();
+        final long capturedGen = store.currentAccountGeneration();
+        final String capturedScope = capturedAuth != null ? capturedAuth.scopeKey() : store.getActiveScope();
 
         if (!enabled) {
-            store.setCapabilityEnabled(capability, false);
+            boolean ok = store.setCapabilityEnabledScoped(capability, false, capturedScope, capturedGen);
             MobileAssistantLocationHelper.syncBackgroundMonitoring(ctx, store);
-            call.resolve(buildToggleResponse(ctx, true, false));
+            call.resolve(buildToggleResponse(ctx, ok, false));
             return;
         }
 
         // Request required runtime permission on demand ONLY when toggling ON.
         if (MobileAssistantStore.CAP_LOCATION.equals(capability)) {
             if (!MobileAssistantLocationHelper.hasForegroundLocationPermission(ctx)) {
-                requestPermissionForAlias("location", call, "onPermissionResult");
+                requestScopedPermission(call, "location", "onPermissionResult", capturedScope, capturedGen);
                 return;
             }
         } else if (MobileAssistantStore.CAP_BACKGROUND_LOCATION.equals(capability)) {
             // Android 10+ requires two-step request: foreground location FIRST, then background location.
             if (!MobileAssistantLocationHelper.hasForegroundLocationPermission(ctx)) {
-                requestPermissionForAlias("location", call, "onBgStepForegroundResult");
+                requestScopedPermission(call, "location", "onBgStepForegroundResult", capturedScope, capturedGen);
                 return;
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
                     && !MobileAssistantLocationHelper.hasBackgroundLocationPermission(ctx)) {
-                requestPermissionForAlias("backgroundLocation", call, "onPermissionResult");
+                requestScopedPermission(call, "backgroundLocation", "onPermissionResult", capturedScope, capturedGen);
                 return;
             }
         } else if (MobileAssistantStore.CAP_CALENDAR.equals(capability)) {
             if (!MobileAssistantCalendarHelper.hasCalendarReadPermission(ctx)
                     || !MobileAssistantCalendarHelper.hasCalendarWritePermission(ctx)) {
-                requestPermissionForAlias("calendar", call, "onPermissionResult");
+                requestScopedPermission(call, "calendar", "onPermissionResult", capturedScope, capturedGen);
                 return;
             }
         } else if (MobileAssistantStore.CAP_ALARM.equals(capability)
@@ -194,68 +212,110 @@ public class MobileAssistantPlugin extends Plugin {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                     && ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
-                requestPermissionForAlias("notifications", call, "onPermissionResult");
+                requestScopedPermission(call, "notifications", "onPermissionResult", capturedScope, capturedGen);
                 return;
             }
         } else if (MobileAssistantStore.CAP_SMS.equals(capability)) {
             if (!MobileAssistantSmsHelper.hasSmsPermission(ctx)) {
-                requestPermissionForAlias("sms", call, "onPermissionResult");
+                requestScopedPermission(call, "sms", "onPermissionResult", capturedScope, capturedGen);
                 return;
             }
+            // Seed the initial inbox watermark on EXEC and enable CAP_SMS atomically before resolving.
+            enableSmsOnExecutor(ctx, call, capturedScope, capturedGen);
+            return;
         }
 
-        store.setCapabilityEnabled(capability, true);
-        if (MobileAssistantStore.CAP_SMS.equals(capability)) {
-            MobileAssistantSmsHelper.seedInitialWatermarkIfUnsetAsync(ctx);
-        }
+        boolean ok = store.setCapabilityEnabledScoped(capability, true, capturedScope, capturedGen);
         MobileAssistantLocationHelper.syncBackgroundMonitoring(ctx, store);
-        call.resolve(buildToggleResponse(ctx, true, true));
+        call.resolve(buildToggleResponse(ctx, ok, ok));
+    }
+
+    private void requestScopedPermission(
+            PluginCall call,
+            String alias,
+            String callbackName,
+            @Nullable String scope,
+            long gen) {
+        String callbackId = call.getCallbackId();
+        if (callbackId != null) {
+            pendingPermissionBindings.put(callbackId, new ScopedCallBinding(scope, gen));
+        }
+        requestPermissionForAlias(alias, call, callbackName);
+    }
+
+    @Nullable
+    private ScopedCallBinding consumePermissionBinding(PluginCall call) {
+        String callbackId = call.getCallbackId();
+        return callbackId != null ? pendingPermissionBindings.remove(callbackId) : null;
+    }
+
+    private void enableSmsOnExecutor(
+            Context ctx,
+            PluginCall call,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        EXEC.execute(() -> {
+            MobileAssistantStore store = new MobileAssistantStore(ctx);
+            long watermark = MobileAssistantSmsHelper.enableSmsAfterSeeding(ctx, store, expectedScope, expectedGen);
+            boolean ok = watermark >= 0L;
+            if (ok) {
+                MobileAssistantLocationHelper.syncBackgroundMonitoring(ctx, store);
+            }
+            call.resolve(buildToggleResponse(ctx, ok, ok));
+        });
     }
 
     @PermissionCallback
     private void onBgStepForegroundResult(PluginCall call) {
         Context ctx = getContext();
-        if (!MobileAssistantLocationHelper.hasForegroundLocationPermission(ctx)) {
-            MobileAssistantStore store = new MobileAssistantStore(ctx);
-            store.setCapabilityEnabled(MobileAssistantStore.CAP_BACKGROUND_LOCATION, false);
+        ScopedCallBinding binding = consumePermissionBinding(call);
+        MobileAssistantStore store = new MobileAssistantStore(ctx);
+        if (binding == null || !store.isAccountMatching(binding.scope, binding.gen)) {
             call.resolve(buildToggleResponse(ctx, false, false));
             return;
         }
-        MobileAssistantStore store = new MobileAssistantStore(ctx);
-        store.setCapabilityEnabled(MobileAssistantStore.CAP_LOCATION, true);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                && !MobileAssistantLocationHelper.hasBackgroundLocationPermission(ctx)) {
-            requestPermissionForAlias("backgroundLocation", call, "onPermissionResult");
+        if (!MobileAssistantLocationHelper.hasForegroundLocationPermission(ctx)) {
+            store.setCapabilityEnabledScoped(MobileAssistantStore.CAP_BACKGROUND_LOCATION, false, binding.scope, binding.gen);
+            call.resolve(buildToggleResponse(ctx, false, false));
             return;
         }
-        store.setCapabilityEnabled(MobileAssistantStore.CAP_BACKGROUND_LOCATION, true);
+        store.setCapabilityEnabledScoped(MobileAssistantStore.CAP_LOCATION, true, binding.scope, binding.gen);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                && !MobileAssistantLocationHelper.hasBackgroundLocationPermission(ctx)) {
+            requestScopedPermission(call, "backgroundLocation", "onPermissionResult", binding.scope, binding.gen);
+            return;
+        }
+        boolean ok = store.setCapabilityEnabledScoped(MobileAssistantStore.CAP_BACKGROUND_LOCATION, true, binding.scope, binding.gen);
         MobileAssistantLocationHelper.syncBackgroundMonitoring(ctx, store);
-        call.resolve(buildToggleResponse(ctx, true, true));
+        call.resolve(buildToggleResponse(ctx, ok, ok));
     }
 
     @PermissionCallback
     private void onPermissionResult(PluginCall call) {
         Context ctx = getContext();
+        ScopedCallBinding binding = consumePermissionBinding(call);
         String capability = MobileAssistantStore.normalizeCapability(call.getString("capability"));
-        if (capability == null) {
+        if (capability == null || binding == null) {
+            call.resolve(buildToggleResponse(ctx, false, false));
+            return;
+        }
+        MobileAssistantStore store = new MobileAssistantStore(ctx);
+        if (!store.isAccountMatching(binding.scope, binding.gen)) {
             call.resolve(buildToggleResponse(ctx, false, false));
             return;
         }
         boolean granted = isCapabilityPermissionGranted(ctx, capability);
-        MobileAssistantStore store = new MobileAssistantStore(ctx);
         // Never force-enable alarm/reminders when notifications are denied — receiver relies on notifications.
-        boolean enable;
-        if (MobileAssistantStore.CAP_ALARM.equals(capability)) {
-            enable = hasNotificationPermission(ctx);
-        } else {
-            enable = granted;
-        }
-        store.setCapabilityEnabled(capability, enable);
+        boolean enable = MobileAssistantStore.CAP_ALARM.equals(capability)
+                ? hasNotificationPermission(ctx)
+                : granted;
         if (MobileAssistantStore.CAP_SMS.equals(capability) && enable) {
-            MobileAssistantSmsHelper.seedInitialWatermarkIfUnsetAsync(ctx);
+            enableSmsOnExecutor(ctx, call, binding.scope, binding.gen);
+            return;
         }
+        boolean applied = store.setCapabilityEnabledScoped(capability, enable, binding.scope, binding.gen);
         MobileAssistantLocationHelper.syncBackgroundMonitoring(ctx, store);
-        call.resolve(buildToggleResponse(ctx, enable, enable));
+        call.resolve(buildToggleResponse(ctx, applied && enable, applied && enable));
     }
 
     @PluginMethod
@@ -431,9 +491,18 @@ public class MobileAssistantPlugin extends Plugin {
     public void setPersonalAssistantSmsOptions(PluginCall call) {
         Context ctx = getContext();
         MobileAssistantStore store = new MobileAssistantStore(ctx);
+        MobileAssistantStore.AuthCredentials auth = store.loadAuth();
+        long capturedGen = store.currentAccountGeneration();
+        String capturedScope = auth != null ? auth.scopeKey() : store.getActiveScope();
         JSONObject patch = call.getData() != null ? toJSONObject(call.getData()) : new JSONObject();
-        MobileAssistantSmsHelper.SmsFilterConfig next = store.getSmsFilterConfig().mergeFromJson(patch);
-        store.setSmsFilter(next);
+        MobileAssistantSmsHelper.SmsFilterConfig next = store.updateSmsFilterFromPatch(patch, capturedScope, capturedGen);
+        if (next == null) {
+            JSObject err = buildStatusObject(ctx);
+            err.put("ok", false);
+            err.put("errorCode", MobileAssistantStore.ERROR_ACCOUNT_MISMATCH);
+            call.resolve(err);
+            return;
+        }
         JSObject ret = buildStatusObject(ctx);
         ret.put("ok", true);
         ret.put("smsBlockOtp", next.blockOtp);
@@ -444,13 +513,19 @@ public class MobileAssistantPlugin extends Plugin {
     @PluginMethod
     public void syncPersonalAssistantSmsNow(PluginCall call) {
         Context ctx = getContext();
+        MobileAssistantStore enqueueStore = new MobileAssistantStore(ctx);
+        final MobileAssistantStore.AuthCredentials auth = enqueueStore.loadAuth();
+        final long capturedGen = enqueueStore.currentAccountGeneration();
+        final String capturedScope = auth != null ? auth.scopeKey() : enqueueStore.getActiveScope();
         EXEC.execute(() -> {
             MobileAssistantStore store = new MobileAssistantStore(ctx);
             MobileAssistantSmsHelper.SmsSyncResult res =
                     MobileAssistantSmsHelper.syncIncrementalToServer(
                             ctx,
                             store,
-                            MobileAssistantSmsHelper.SOURCE_ANDROID_PULL
+                            MobileAssistantSmsHelper.SOURCE_ANDROID_PULL,
+                            capturedScope,
+                            capturedGen
                     );
             call.resolve(toJSObject(res.toJson()));
         });
