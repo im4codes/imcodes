@@ -279,7 +279,13 @@ import {
   ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT,
   hasRenderableDriftAlertPayload,
 } from '@shared/advisory-council-drift.js';
+import {
+  LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT,
+  hasRenderableVoiceSummaryPayload,
+} from '@shared/live-control-voice-summary.js';
 import { AdvisoryCouncilDriftAlertPill } from './AdvisoryCouncilDriftAlertPill.js';
+import { LiveChatVoiceTrigger } from './LiveChatVoiceTrigger.js';
+import { LiveVoiceSummaryCard } from './LiveVoiceSummaryCard.js';
 import { OrgDispatchChatStrip } from './opc/OrgDispatchChatStrip.js';
 import { setAdvisoryCouncilDriftAlertUpdate } from '../stores/advisory-council-store.js';
 import { setQuickCollabAddApprovalUpdate } from '../stores/quick-collab-add-approval-store.js';
@@ -1353,6 +1359,7 @@ function isVisibleChatTimelineEvent(event: TimelineEvent, showToolCalls: boolean
     (event.type !== QUICK_COLLAB_VOTE_TIMELINE_EVENT || hasRenderableQuickCollabVotePayload(event.payload)) &&
     (event.type !== QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT || hasRenderableQuickCollabAddApprovalPayload(event.payload)) &&
     (event.type !== ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT || hasRenderableDriftAlertPayload(event.payload)) &&
+    (event.type !== LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT || hasRenderableVoiceSummaryPayload(event.payload)) &&
     (showToolCalls || !TOOL_LIKE_EVENT_TYPES.has(event.type) || isAskQuestionToolCallEvent(event))
   );
 }
@@ -9674,8 +9681,18 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     <ChatVisibilityContext.Provider value={visible}>
     <ChatQuickCollabHostContext.Provider value={quickCollabHostContext}>
     <div class={`chat-view-wrap${hasRightPanel ? ' chat-split' : ''}`}>
-      {(canShowAgentsControl || onForceSync || canShowFilePanel) && (
+      {(canShowAgentsControl || onForceSync || canShowFilePanel || (!preview && !readOnlyFiles && Boolean(sessionId))) && (
         <div ref={chatTopActionsRef} class="chat-top-actions">
+          {!preview && !readOnlyFiles && sessionId && (
+            <LiveChatVoiceTrigger
+              sessionId={sessionId}
+              sessionLabel={sessions?.find((s) => s.name === sessionId)?.label || sessionId}
+              serverId={serverId}
+              externalRelayOrigin={resolvedExternalRelayOrigin}
+              connected={ws ? ws.connected : true}
+              readOnly={readOnlyFiles}
+            />
+          )}
           {onForceSync && (
             <button
               class={`chat-panel-toggle chat-sync-btn${refreshing ? ' spinning' : ''}`}
@@ -12973,6 +12990,16 @@ const ChatEvent = memo(function ChatEvent({
           initialAlert={alert}
           serverId={serverId}
           relayOrigin={externalRelayOrigin ?? null}
+        />
+      );
+    }
+
+    case LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT: {
+      if (!hasRenderableVoiceSummaryPayload(event.payload)) return null;
+      return (
+        <LiveVoiceSummaryCard
+          payload={event.payload}
+          ts={event.ts}
         />
       );
     }

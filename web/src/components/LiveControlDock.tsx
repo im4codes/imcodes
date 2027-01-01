@@ -11,6 +11,7 @@ import {
   useLiveControlState,
   useLiveControlTargets,
 } from '../lib/live-control/session-hub.js';
+import { LiveChatMediaButtons, LiveChatMediaPreview } from './LiveChatMediaControls.js';
 
 const WALL_VIEW_MODES: readonly LiveControlViewMode[] = ['wall_grid', 'single', 'carousel'];
 const AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 48;
@@ -163,7 +164,12 @@ export function LiveControlDock() {
   const connected = state.connectionState === 'connected';
   const isLocalContext = canLocal && state.entryContext === 'local' && state.viewMode === 'local';
   const isWallContext = state.entryContext === 'wall';
-  const isSingleRemoteContext = !isLocalContext && !isWallContext;
+  const isChatContext = state.entryContext === 'chat';
+  const isSingleRemoteContext = !isLocalContext && !isWallContext && !isChatContext;
+  const showRebindButton = isChatContext
+    && Boolean(state.currentChatSessionName)
+    && Boolean(state.boundChatSession)
+    && state.currentChatSessionName !== state.boundChatSession?.sessionName;
   const showLogToggle = canShowLog;
   const showInterrupt = isActiveCall && state.assistantSpeaking;
   const showSettings = true;
@@ -189,15 +195,17 @@ export function LiveControlDock() {
   const focusedTarget = state.focusedTargetId
     ? targets.find((item) => item.id === state.focusedTargetId)
     : undefined;
-  const focusedHostLabel = isLocalContext
-    ? t('live_control.this_computer')
-    : (focusedTarget
-        ? (focusedTarget.selector === '#0' && focusedTarget.name === '#0'
-            ? t('live_control.this_computer')
-            : focusedTarget.name)
-        : null);
+  const focusedHostLabel = isChatContext
+    ? (state.boundChatSession?.label ?? null)
+    : (isLocalContext
+      ? t('live_control.this_computer')
+      : (focusedTarget
+          ? (focusedTarget.selector === '#0' && focusedTarget.name === '#0'
+              ? t('live_control.this_computer')
+              : focusedTarget.name)
+          : null));
 
-  const showHostBadge = (isSingleRemoteContext || isLocalContext) && Boolean(focusedHostLabel);
+  const showHostBadge = (isSingleRemoteContext || isLocalContext || isChatContext) && Boolean(focusedHostLabel);
 
   const statusLabel = (() => {
     switch (state.connectionState) {
@@ -251,6 +259,30 @@ export function LiveControlDock() {
             >
               {routeBadgeLabel}
             </span>
+          )}
+
+          {isChatContext && state.chatBoundSessionBusy && (
+            <span class="live-chat-bound-busy-pill" data-testid="live-chat-bound-busy-pill">
+              {t('live_control.chat_session_working')}
+            </span>
+          )}
+
+          {showRebindButton && state.currentChatSessionName && (
+            <button
+              type="button"
+              class="live-chat-rebind-btn"
+              data-testid="live-chat-rebind-btn"
+              onClick={() => {
+                liveControlSessionHub.rebindChatSession(
+                  state.currentChatSessionName!,
+                  state.currentChatSessionLabel ?? state.currentChatSessionName!,
+                );
+              }}
+            >
+              {t('live_control.chat_rebind_btn', {
+                session: state.currentChatSessionLabel || state.currentChatSessionName,
+              })}
+            </button>
           )}
         </div>
 
@@ -381,6 +413,10 @@ export function LiveControlDock() {
                   </span>
                   <span class="live-control-btn-label">{t(state.muted ? 'live_control.unmute' : 'live_control.mute')}</span>
                 </button>
+
+                {isChatContext && (
+                  <LiveChatMediaButtons state={state} connected={connected} />
+                )}
 
                 <button
                   type="button"
@@ -581,6 +617,21 @@ export function LiveControlDock() {
         </div>
       )}
 
+      {isChatContext && state.chatMediaNotice && (
+        <div class="live-control-banner is-warning" role="status">
+          <span>{t(`live_control.chat_notice_${state.chatMediaNotice}`, { defaultValue: localizeReason(t, state.chatMediaNotice) })}</span>
+          <div class="live-control-banner-actions">
+            <button
+              type="button"
+              class="live-control-btn"
+              onClick={() => liveControlSessionHub.dismissChatMediaNotice()}
+            >
+              {t('window.close')}
+            </button>
+          </div>
+        </div>
+      )}
+
       {connected && !effectiveLogExpanded && (
         <div class="live-control-live-strip" aria-live="polite">
           <LiveControlMicMeter muted={state.muted} speaking={state.assistantSpeaking} />
@@ -608,6 +659,10 @@ export function LiveControlDock() {
             );
           })()}
         </div>
+      )}
+
+      {isChatContext && connected && (
+        <LiveChatMediaPreview state={state} />
       )}
 
       {drawerVisible && (

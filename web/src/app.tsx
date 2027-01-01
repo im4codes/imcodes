@@ -9950,6 +9950,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const activeSessionRef = useRef(activeSession);
   activeSessionRef.current = activeSession;
   useEffect(() => {
+    const label = activeSession
+      ? (sessionsRef.current.find((s) => s.name === activeSession)?.label
+        ?? subSessionsRef.current.find((s) => s.sessionName === activeSession)?.label
+        ?? activeSession)
+      : null;
+    liveControlFleetRegistry.patchState({
+      currentChatSessionName: activeSession || null,
+      currentChatSessionLabel: label,
+    });
+  }, [activeSession]);
+  useEffect(() => {
     const adapter = createLiveControlBrainHostAdapter<ShareTarget>({
       getAccountScope: () => liveControlFleetRegistry.getAccountScope(),
       getAuthUserId: () => authRef.current?.userId ?? null,
@@ -9957,6 +9968,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       getSelectedServerId: () => selectedServerIdRef.current,
       getExternalRelayUserId: (origin) => externalRelaysRef.current.find((r) => r.origin === origin)?.userId ?? null,
       getShareTargetKey: shareTargetKey,
+      isReadOnlyShareTarget: (shareTarget) => Boolean(
+        shareTarget && selectedShareCoverageRoleRef.current && selectedShareCoverageRoleRef.current !== 'participant',
+      ),
       getSessions: () => [
         ...sessionsRef.current.map((s) => ({
           name: s.name,

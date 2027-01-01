@@ -19,11 +19,13 @@ import {
 } from '@shared/live-control-p2p.js';
 import {
   buildLiveControlToolSchemas,
+  type LiveChatMediaMode,
   type LiveControlProvider,
   type LiveControlTargetDescriptor,
   type LiveControlToolName,
   type LiveControlViewMode,
 } from '@shared/live-control.js';
+import type { LiveControlVoiceSummaryMediaMode } from '@shared/live-control-voice-summary.js';
 import { getLiveControlConfig, saveLiveControlConfig, type LiveControlConfigUpdate } from '../../api/live-control.js';
 import {
   liveControlFleetRegistry,
@@ -37,8 +39,14 @@ import { P2pRealtimeWebSocket } from './p2p-realtime-socket.js';
 import { VisionSourceRouter } from './vision-router.js';
 import { LiveControlActionExecutor } from './control-executor.js';
 import { LiveAudioIo } from './audio-io.js';
-import { liveControlBrainBridge } from './brain-bridge.js';
+import { liveControlBrainBridge, type BrainTargetScope } from './brain-bridge.js';
 import { createLiveControlProvider } from './provider-registry.js';
+import {
+  ChatMediaCaptureController,
+  canShareLocalScreenInChat,
+  canUseCameraInChat,
+} from './chat-media-capture.js';
+import { buildChatSystemPrompt } from './chat-history-bridge.js';
 
 const TRANSIENT_MODEL_TOOL_PARSE_ERROR_PATTERNS: readonly RegExp[] = [
   /only\s+<param>\s+is\s+allowed\s+inside\s+<function>/i,
@@ -84,6 +92,14 @@ export class LiveControlSessionHub {
   readonly executor: LiveControlActionExecutor;
   private audioIo: LiveAudioIo | null = null;
   private provider: LiveControlProvider | null = null;
+  private chatMedia: ChatMediaCaptureController | null = null;
+  private activeCallMeta: {
+    callId: string;
+    startedAt: number;
+    usedMediaModes: Set<LiveControlVoiceSummaryMediaMode>;
+    provider: string | null;
+    model: string | null;
+  } | null = null;
   private frameUnsub: (() => void) | null = null;
   private sourceChangeUnsub: (() => void) | null = null;
   private topologyUnsub: (() => void) | null = null;
@@ -101,6 +117,7 @@ export class LiveControlSessionHub {
         dispatchToBrain: (args) => liveControlBrainBridge.dispatchToBrain(args),
         queryTaskStatus: (args) => liveControlBrainBridge.queryTaskStatus(args),
         stopTask: (args) => liveControlBrainBridge.stopTask(args),
+        getSessionHistory: (args) => liveControlBrainBridge.getSessionHistory(args),
       },
       onPreempt: (target, hostKey) => {
         this.audioIo?.interrupt();
@@ -116,8 +133,146 @@ export class LiveControlSessionHub {
     liveControlFleetRegistry.registerResetHandler(() => {
       this.configLoaded = false;
       this.sessionEpoch += 1;
+      this.chatMedia?.resetForAccountSwitch();
+      liveControlBrainBridge.clearPinnedChatSession();
       void this.cleanupSession('idle', null);
     });
+  }
+
+  private ensureChatMediaController(): ChatMediaCaptureController {
+    if (!this.chatMedia) {
+      this.chatMedia = new ChatMediaCaptureController({
+        onFrame: (frame) => {
+          if (this.provider && liveControlFleetRegistry.getState().entryContext === 'chat') {
+            void this.provider.sendVisionFrame(frame).catch(() => {});
+          }
+        },
+        onStateChange: (snapshot) => {
+          const prevMode = liveControlFleetRegistry.getState().chatMediaMode;
+          liveControlFleetRegistry.patchState({
+            chatMediaMode: snapshot.mode,
+            chatCameraFacing: snapshot.facing,
+            chatMediaNotice: snapshot.notice,
+            chatPreviewStream: snapshot.previewStream,
+            chatPreviewSnapshotUrl: snapshot.previewSnapshotUrl,
+          });
+          if (prevMode !== 'audio' && snapshot.mode === 'audio') {
+            (this.provider as { invalidateVisionFrame?: () => void } | null)?.invalidateVisionFrame?.();
+            void Promise.resolve(this.provider?.setInputMode?.('audio')).catch(() => {});
+          }
+        },
+        captureFallbackScreen: canUseLocalLiveControl()
+          ? async () => {
+              const local = liveControlFleetRegistry.getLocalTarget();
+              if (!local) return null;
+              return this.visionRouter.captureFrame(local.hostKey, { maxWidth: 864, quality: 0.72 });
+            }
+          : undefined,
+      });
+    }
+    return this.chatMedia;
+  }
+
+  openChatCall(
+    sessionName: string,
+    label?: string,
+    scope?: BrainTargetScope | null,
+    options?: { autoConnect?: boolean },
+  ): boolean {
+    const cleanName = sessionName.trim();
+    if (!cleanName) return false;
+    if (liveControlBrainBridge.isCurrentScopeReadOnlyShare(scope)) return false;
+    const pinned = liveControlBrainBridge.pinChatSession(cleanName, label, scope);
+    if (!pinned) return false;
+    const hasLocalFallback = Boolean(canUseLocalLiveControl() && liveControlFleetRegistry.getLocalTarget());
+    liveControlFleetRegistry.patchState({
+      open: true,
+      entryContext: 'chat',
+      viewMode: 'chat',
+      focusedTargetId: null,
+      chatMediaMode: 'audio',
+      chatMediaNotice: null,
+      chatPreviewStream: null,
+      chatPreviewSnapshotUrl: null,
+      chatCanUseCamera: canUseCameraInChat(),
+      chatCanShareScreen: canShareLocalScreenInChat({ hasLocalNodeFallback: hasLocalFallback }),
+      lastError: null,
+      lastFallbackReason: null,
+      localScreenDenied: false,
+      activeCallId: null,
+    });
+    const shouldAutoConnect = options?.autoConnect !== false;
+    const startConnectIfIdle = () => {
+      const cur = liveControlFleetRegistry.getState();
+      if (!cur.open || cur.entryContext !== 'chat') return;
+      if (cur.connectionState === 'connected' || cur.connectionState === 'connecting') return;
+      if (cur.profiles.length > 0) {
+        void this.connect();
+      } else {
+        liveControlFleetRegistry.patchState({ settingsOpen: true });
+      }
+    };
+    if (!this.configLoaded) {
+      const accountEpoch = liveControlFleetRegistry.getAccountEpoch();
+      void this.loadConfig().then(() => {
+        if (accountEpoch !== liveControlFleetRegistry.getAccountEpoch()) return;
+        if (shouldAutoConnect) startConnectIfIdle();
+      });
+    } else if (shouldAutoConnect) {
+      startConnectIfIdle();
+    }
+    return true;
+  }
+
+  async setChatMediaMode(nextMode: LiveChatMediaMode): Promise<void> {
+    const cur = liveControlFleetRegistry.getState();
+    if (cur.entryContext !== 'chat') return;
+    const prevMode = cur.chatMediaMode;
+    const controller = this.ensureChatMediaController();
+    const res = await controller.setMode(nextMode);
+    if (!res.ok) {
+      if (prevMode !== 'audio') {
+        (this.provider as { invalidateVisionFrame?: () => void } | null)?.invalidateVisionFrame?.();
+        void Promise.resolve(this.provider?.setInputMode?.('audio')).catch(() => {});
+      }
+      return;
+    }
+    if (nextMode !== 'audio' && this.activeCallMeta) {
+      this.activeCallMeta.usedMediaModes.add(nextMode);
+    }
+    if (prevMode === 'audio' && nextMode !== 'audio') {
+      void Promise.resolve(this.provider?.setInputMode?.('multimodal')).catch(() => {});
+    } else if (prevMode !== 'audio' && nextMode !== 'audio' && prevMode !== nextMode) {
+      // camera <-> screen stays in multimodal: swap frame source in place with zero reconnect.
+      (this.provider as { invalidateVisionFrame?: () => void } | null)?.invalidateVisionFrame?.();
+    }
+  }
+
+  async flipChatCamera(): Promise<void> {
+    if (liveControlFleetRegistry.getState().entryContext !== 'chat') return;
+    const controller = this.ensureChatMediaController();
+    await controller.flipCamera();
+    (this.provider as { invalidateVisionFrame?: () => void } | null)?.invalidateVisionFrame?.();
+  }
+
+  dismissChatMediaNotice(): void {
+    liveControlFleetRegistry.patchState({ chatMediaNotice: null });
+  }
+
+  rebindChatSession(sessionName: string, label?: string, scope?: BrainTargetScope | null): boolean {
+    const cleanName = sessionName.trim();
+    if (!cleanName) return false;
+    if (liveControlBrainBridge.isCurrentScopeReadOnlyShare(scope)) return false;
+    const pinned = liveControlBrainBridge.pinChatSession(cleanName, label, scope);
+    if (!pinned) return false;
+    if (this.provider?.sendText && this.provider.isReady?.() !== false) {
+      const seed = liveControlBrainBridge.buildInitialChatHistorySeed(pinned.sessionName, pinned.label);
+      const notice = seed
+        ? `Conversation rebound to chat session "${pinned.label}" (${pinned.sessionName}).\n${seed}`
+        : `Conversation rebound to chat session "${pinned.label}" (${pinned.sessionName}).`;
+      void this.provider.sendText(notice).catch(() => {});
+    }
+    return true;
   }
 
   openDock(
@@ -177,7 +332,9 @@ export class LiveControlSessionHub {
 
   closeDock(): void {
     void this.disconnect();
-    liveControlFleetRegistry.patchState({ open: false, settingsOpen: false });
+    this.chatMedia?.stop(true);
+    liveControlBrainBridge.clearPinnedChatSession();
+    liveControlFleetRegistry.patchState({ open: false, settingsOpen: false, activeCallId: null });
   }
 
   setSettingsOpen(open: boolean): void {
@@ -277,14 +434,37 @@ export class LiveControlSessionHub {
     nextState: 'idle' | 'disconnected' | 'error',
     errorCode: string | null,
     detail: string | null = null,
-    options?: { releaseLocalStream?: boolean; clearTransient?: boolean },
+    options?: { releaseLocalStream?: boolean; clearTransient?: boolean; persistVoiceSummary?: boolean },
   ): Promise<void> {
     if (this.cleaningUp) return;
     this.cleaningUp = true;
     this.stopEpoch += 1;
     const releaseLocal = options?.releaseLocalStream !== false;
     const clearTransient = options?.clearTransient === true;
+    const callMeta = this.activeCallMeta;
+    const transcriptSnapshot = liveControlFleetRegistry.getState().transcript;
+    const dispatchCountSnapshot = liveControlBrainBridge.getPinnedChatDispatchCount();
+    const shouldPersistSummary = Boolean(
+      options?.persistVoiceSummary !== false
+      && callMeta
+      && liveControlFleetRegistry.getState().entryContext === 'chat',
+    );
+    this.activeCallMeta = null;
     try {
+      if (shouldPersistSummary && callMeta) {
+        liveControlBrainBridge.sendVoiceSummaryOnHangup({
+          callId: callMeta.callId,
+          startedAt: callMeta.startedAt,
+          dispatchCount: dispatchCountSnapshot,
+          usedMediaModes: [...callMeta.usedMediaModes],
+          provider: callMeta.provider,
+          model: callMeta.model,
+          transcript: transcriptSnapshot,
+        });
+      }
+      const provider = this.provider;
+      this.provider = null;
+      this.chatMedia?.stop(true);
       if (this.frameUnsub) {
         this.frameUnsub();
         this.frameUnsub = null;
@@ -309,8 +489,6 @@ export class LiveControlSessionHub {
         this.audioIo = null;
       }
       liveControlFleetRegistry.setMicLevel(0, false);
-      const provider = this.provider;
-      this.provider = null;
       await this.executor.stopActions(undefined, { recordLog: false });
       if (provider) {
         await provider.disconnect().catch(() => {});
@@ -324,6 +502,7 @@ export class LiveControlSessionHub {
         pendingFleetConfirmation: null,
         activeRouteKind: null,
         lastMetrics: null,
+        activeCallId: null,
         ...(!isBusyError ? { busyTakeoverPending: false, busyHostName: null } : {}),
         ...(clearTransient ? { transcript: [], actionLog: [], lastFallbackReason: null } : {}),
         ...(errorCode !== null ? { lastError: errorCode } : {}),
@@ -350,12 +529,15 @@ export class LiveControlSessionHub {
     await this.cleanupSession('idle', null, null, {
       releaseLocalStream: !preservePreConnectShare,
       clearTransient: false,
+      persistVoiceSummary: false,
     });
     const myEpoch = this.sessionEpoch + 1;
     this.sessionEpoch = myEpoch;
     const accountEpoch = liveControlFleetRegistry.getAccountEpoch();
 
     const state = liveControlFleetRegistry.getState();
+    const isChatMode = state.entryContext === 'chat' && state.viewMode === 'chat';
+    const pinnedChat = isChatMode ? liveControlBrainBridge.getPinnedChatSession() : null;
     const chosenId = profileId ?? state.activeProfileId ?? state.profiles[0]?.id ?? null;
     const profile = state.profiles.find((p) => p.id === chosenId) ?? null;
     if (!profile) {
@@ -384,11 +566,22 @@ export class LiveControlSessionHub {
     this.audioIo = audioIo;
 
     const isP2pProfile = profile.transport === 'p2p' && Boolean(profile.hostServerId);
+    const callId = isChatMode ? `vc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}` : null;
+    this.activeCallMeta = isChatMode && callId
+      ? {
+          callId,
+          startedAt: Date.now(),
+          usedMediaModes: new Set<LiveControlVoiceSummaryMediaMode>(['audio']),
+          provider: profile.provider,
+          model: profile.model,
+        }
+      : null;
     liveControlFleetRegistry.patchState({
       activeProfileId: profile.id,
       connectionState: 'connecting',
       connectionDetail: profile.name,
       activeRouteKind: isP2pProfile ? 'unknown' : null,
+      activeCallId: callId,
       busyTakeoverPending: false,
       busyHostName: null,
       lastError: null,
@@ -424,12 +617,25 @@ export class LiveControlSessionHub {
       : undefined;
 
     try {
+      const chatSeed = isChatMode && pinnedChat
+        ? liveControlBrainBridge.buildInitialChatHistorySeed(pinnedChat.sessionName, pinnedChat.label)
+        : '';
       await provider.connect({
         config: profile,
         apiKey: liveControlFleetRegistry.getEphemeralApiKey(profile),
         visionSource: this.visionRouter,
         executor: this.executor,
-        tools: buildLiveControlToolSchemas(),
+        tools: buildLiveControlToolSchemas({ mode: isChatMode ? 'chat' : 'desktop' }),
+        ...(isChatMode
+          ? {
+              inputModeOverride: state.chatMediaMode === 'audio' ? 'audio' : 'multimodal',
+              systemPromptOverride: buildChatSystemPrompt(
+                pinnedChat?.label ?? 'Chat',
+                pinnedChat?.sessionName ?? 'active',
+              ),
+              ...(chatSeed ? { initialContextSummary: chatSeed } : {}),
+            }
+          : {}),
         ...(p2pSocketFactory ? { createWebSocket: p2pSocketFactory, takeover: options?.takeover === true } : {}),
         getContextSummary: () => {
           const cur = liveControlFleetRegistry.getState();
@@ -585,6 +791,7 @@ export class LiveControlSessionHub {
       await this.cleanupSession('error', errMsg, null, {
         releaseLocalStream: true,
         clearTransient: true,
+        persistVoiceSummary: false,
       });
       return;
     }
@@ -616,28 +823,30 @@ export class LiveControlSessionHub {
       },
     });
 
-    this.sourceChangeUnsub = this.visionRouter.onSourceChange(() => {
-      if (isCurrentEpoch() && this.provider === provider) {
-        (provider as { invalidateVisionFrame?: () => void }).invalidateVisionFrame?.();
-      }
-    });
-    this.frameUnsub = this.visionRouter.subscribeFrames((frame) => {
-      if (isCurrentEpoch() && this.provider === provider) {
-        void provider.sendVisionFrame(frame).catch(() => {});
-      }
-    });
-    this.visionRouter.start();
+    if (!isChatMode) {
+      this.sourceChangeUnsub = this.visionRouter.onSourceChange(() => {
+        if (isCurrentEpoch() && this.provider === provider) {
+          (provider as { invalidateVisionFrame?: () => void }).invalidateVisionFrame?.();
+        }
+      });
+      this.frameUnsub = this.visionRouter.subscribeFrames((frame) => {
+        if (isCurrentEpoch() && this.provider === provider) {
+          void provider.sendVisionFrame(frame).catch(() => {});
+        }
+      });
+      this.visionRouter.start();
 
-    this.topologyUnsub = liveControlFleetRegistry.onTopologyChange((targets) => {
-      if (!isCurrentEpoch()) return;
-      const fp = targets.map((t) => `${t.id}:${t.online ? 1 : 0}:${t.selector}`).join('|');
-      if (fp === this.lastTopologyFingerprint) return;
-      this.lastTopologyFingerprint = fp;
-      if (this.provider === provider && provider.sendText) {
-        const list = targets.map((t) => `${t.selector} ${t.name} (${t.online ? 'online' : 'offline'})`).join(', ');
-        void provider.sendText(`Machines updated: ${list || 'none'}`).catch(() => {});
-      }
-    });
+      this.topologyUnsub = liveControlFleetRegistry.onTopologyChange((targets) => {
+        if (!isCurrentEpoch()) return;
+        const fp = targets.map((t) => `${t.id}:${t.online ? 1 : 0}:${t.selector}`).join('|');
+        if (fp === this.lastTopologyFingerprint) return;
+        this.lastTopologyFingerprint = fp;
+        if (this.provider === provider && provider.sendText) {
+          const list = targets.map((t) => `${t.selector} ${t.name} (${t.online ? 'online' : 'offline'})`).join(', ');
+          void provider.sendText(`Machines updated: ${list || 'none'}`).catch(() => {});
+        }
+      });
+    }
 
     if (typeof document !== 'undefined' || typeof window !== 'undefined') {
       const handleResume = () => {

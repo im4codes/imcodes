@@ -51,6 +51,7 @@ export interface LiveControlBrainToolHandlers {
   dispatchToBrain: (args: Record<string, unknown>) => Record<string, unknown>;
   queryTaskStatus: (args: Record<string, unknown>) => Record<string, unknown>;
   stopTask: (args: Record<string, unknown>) => Record<string, unknown>;
+  getSessionHistory?: (args: Record<string, unknown>) => Promise<Record<string, unknown>> | Record<string, unknown>;
 }
 
 export interface LiveControlExecutorOptions {
@@ -1116,6 +1117,12 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
           ok: res.ok === true,
         });
         return res;
+      }
+      case LIVE_CONTROL_TOOLS.GET_SESSION_HISTORY: {
+        if (!this.brainHandlers?.getSessionHistory) {
+          return { ok: false, error: 'session_history_unavailable' };
+        }
+        return this.brainHandlers.getSessionHistory(args);
       }
     }
   }

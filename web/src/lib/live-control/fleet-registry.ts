@@ -16,6 +16,7 @@
  *   UI renders every string via i18n.
  */
 import type {
+  LiveChatMediaMode,
   LiveControlFleetOsFilter,
   LiveControlProviderConfig,
   LiveControlProviderType,
@@ -39,7 +40,17 @@ export type LiveControlConnectionState =
   | 'error';
 
 export type LiveControlTargetKind = 'local' | 'wall' | 'panel' | 'discovered';
-export type LiveControlEntryContext = 'single_remote' | 'wall' | 'local';
+export type LiveControlEntryContext = 'single_remote' | 'wall' | 'local' | 'chat';
+
+export interface BoundChatSessionInfo {
+  sessionName: string;
+  label: string;
+  project?: string;
+  serverId: string;
+  externalRelayOrigin?: string | null;
+  accountUserId?: string | null;
+  shareTargetKey?: string | null;
+}
 
 export interface RegisteredLiveTarget {
   hostKey: string;
@@ -125,6 +136,18 @@ export interface LiveControlUiState {
   profiles: LiveControlProviderConfig[];
   transcript: LiveControlTranscriptEntry[];
   actionLog: LiveControlActionLogEntry[];
+  boundChatSession: BoundChatSessionInfo | null;
+  chatMediaMode: LiveChatMediaMode;
+  chatCameraFacing: 'user' | 'environment';
+  chatMediaNotice: string | null;
+  chatPreviewStream: MediaStream | null;
+  chatPreviewSnapshotUrl: string | null;
+  chatCanShareScreen: boolean;
+  chatCanUseCamera: boolean;
+  chatBoundSessionBusy: boolean;
+  currentChatSessionName: string | null;
+  currentChatSessionLabel: string | null;
+  activeCallId: string | null;
   activeRouteKind: 'direct' | 'relay' | 'unknown' | null;
   busyTakeoverPending: boolean;
   busyHostName: string | null;
@@ -256,6 +279,18 @@ function createInitialUiState(): LiveControlUiState {
     profiles: [],
     transcript: [],
     actionLog: [],
+    boundChatSession: null,
+    chatMediaMode: 'audio',
+    chatCameraFacing: 'user',
+    chatMediaNotice: null,
+    chatPreviewStream: null,
+    chatPreviewSnapshotUrl: null,
+    chatCanShareScreen: false,
+    chatCanUseCamera: false,
+    chatBoundSessionBusy: false,
+    currentChatSessionName: null,
+    currentChatSessionLabel: null,
+    activeCallId: null,
     activeRouteKind: null,
     busyTakeoverPending: false,
     busyHostName: null,

@@ -40,6 +40,7 @@ import { REPO_MSG } from '../../../shared/repo-types.js';
 import { FS_SESSION_ROOT_PATH } from '../../../src/shared/transport/fs.js';
 import { TIMELINE_MESSAGES } from '../../../shared/timeline-protocol.js';
 import { TASK_PAIR_TIMELINE_EVENT } from '../../../shared/task-pair.js';
+import { LIVE_CONTROL_VOICE_SUMMARY_COMMAND } from '../../../shared/live-control-voice-summary.js';
 import { SESSION_CONTROL_RPC_MSG } from '../../../shared/session-mcp-control.js';
 import {
   DIRECT_FILE_TRANSFER_DIRECTION,
@@ -210,6 +211,7 @@ export const SHARE_WS_COMMAND_POLICY_INVENTORY: readonly ShareBridgeCommandInven
   { bridgeCommand: 'session.send', sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_SEND, policy: { kind: 'participant-send' } },
   { bridgeCommand: ASK_ANSWER_COMMAND, sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_SEND, policy: { kind: 'deny', reason: SHARE_REASONS.DIRECT_SURFACE_DENIED } },
   { bridgeCommand: ASK_CANCEL_COMMAND, sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_SEND, policy: { kind: 'deny', reason: SHARE_REASONS.DIRECT_SURFACE_DENIED } },
+  { bridgeCommand: LIVE_CONTROL_VOICE_SUMMARY_COMMAND, sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_SEND, policy: { kind: 'deny', reason: SHARE_REASONS.DIRECT_SURFACE_DENIED } },
   { bridgeCommand: SESSION_GROUP_CLONE_MSG.START, sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_GROUP_CLONE, policy: { kind: 'server-participant-action' } },
   { bridgeCommand: SESSION_GROUP_CLONE_MSG.CANCEL, sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_GROUP_CLONE, policy: { kind: 'server-participant-action' } },
   { bridgeCommand: 'subsession.set_model', sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_MODEL_SWITCH, policy: { kind: 'participant-model-switch' } },

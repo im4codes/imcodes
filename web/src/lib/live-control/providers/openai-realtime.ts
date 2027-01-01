@@ -243,6 +243,9 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
     executor: LiveControlExecutor;
     tools: LiveControlToolSchema[];
     events?: LiveControlProviderEvents;
+    systemPromptOverride?: string;
+    initialContextSummary?: string;
+    inputModeOverride?: 'audio' | 'multimodal';
   }): Promise<void> {
     this.events = opts.events;
     this.executor = opts.executor;
@@ -271,11 +274,14 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
         if (this.ws !== ws) return;
         this.connected = true;
         // GA Realtime session.update format.
+        const baseInstructions = opts.systemPromptOverride?.trim() || DEFAULT_INSTRUCTIONS;
+        const seedSummary = opts.initialContextSummary?.trim() || '';
+        const instructions = seedSummary ? `${baseInstructions}\n\n${seedSummary}` : baseInstructions;
         this.sendJson({
           type: 'session.update',
           session: {
             type: 'realtime',
-            instructions: DEFAULT_INSTRUCTIONS,
+            instructions,
             audio: {
               input: {
                 format: { type: 'audio/pcm', rate: 24_000 },

@@ -27,6 +27,10 @@ import {
   ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT,
   hasRenderableDriftAlertPayload,
 } from '../../../shared/advisory-council-drift.js';
+import {
+  LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT,
+  hasRenderableVoiceSummaryPayload,
+} from '../../../shared/live-control-voice-summary.js';
 import { NATIVE_COLLABORATION_POLICY_TIMELINE_EVENT } from '../../../shared/native-collaboration-policy.js';
 import { SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT } from '../../../shared/supervision-assignment-start.js';
 import { TASK_PAIR_TIMELINE_EVENT, stripTaskPairMarkersForDisplay } from '../../../shared/task-pair.js';
@@ -87,6 +91,7 @@ export type TimelineEventType =
   | typeof QUICK_COLLAB_VOTE_TIMELINE_EVENT
   | typeof QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT
   | typeof ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT
+  | typeof LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT
   // Emitted once per memory-compression call (NOT manual /compact, which is
   // forwarded to the SDK transport unchanged). Carries the backend+model that
   // did the compression plus token telemetry. Persisted to JSONL history for
@@ -161,6 +166,7 @@ export const TIMELINE_CHAT_RENDERABLE_TYPES: readonly string[] = [
   QUICK_COLLAB_VOTE_TIMELINE_EVENT,
   QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT,
   ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT,
+  LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT,
   'ask.question',
 ];
 
@@ -260,6 +266,9 @@ export function isGuaranteedVisibleTimelineEvent(
   if (event.type === ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT) {
     return hasRenderableDriftAlertPayload(event.payload);
   }
+  if (event.type === LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT) {
+    return hasRenderableVoiceSummaryPayload(event.payload);
+  }
   return true;
 }
 
@@ -309,6 +318,7 @@ export const TIMELINE_HISTORY_CONTENT_TYPES = [
   QUICK_COLLAB_VOTE_TIMELINE_EVENT,
   QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT,
   ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT,
+  LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT,
   'memory.compression',
 ] as const satisfies readonly TimelineEventType[];
 

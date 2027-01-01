@@ -138,6 +138,19 @@ function ev(type: string, hidden = false): TimelineEvent {
         trigger: ADVISORY_DRIFT_TRIGGERS.MILESTONE,
         createdAt: 1,
       },
+      callId: 'vc_contract_1',
+      startedAt: 1,
+      endedAt: 5_001,
+      durationMs: 5_000,
+      turnCount: 2,
+      dispatchCount: 0,
+      usedMediaModes: ['audio'],
+      summary: 'Voice summary contract fixture',
+      turns: [
+        { role: 'user', text: 'Hello', ts: 1 },
+        { role: 'assistant', text: 'Hi there', ts: 2 },
+      ],
+      memoryExcluded: true,
     },
   } as unknown as TimelineEvent;
 }

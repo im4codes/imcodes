@@ -13,6 +13,8 @@
  *    separately), exact `externalRelayOrigin`, and `shareTarget` so both
  *    `sendMessage` and `stopSession` always target the original bound socket.
  */
+import type { LiveControlVoiceSummaryPayload } from '@shared/live-control-voice-summary.js';
+import type { TimelineEvent } from '../../ws-client.js';
 import {
   resolveBrainStopStrategy,
   type BrainEventScope,
@@ -28,6 +30,9 @@ export interface LiveControlBoundWsClient {
   subSessionStop: (sessionName: string) => void;
   sendSessionCommandUrgent: (cmd: 'cancel', payload: { sessionName: string }) => void;
   sendInput: (sessionName: string, data: string) => void;
+  sendVoiceSummary?: (sessionName: string, payload: LiveControlVoiceSummaryPayload) => boolean;
+  sendLiveControlVoiceSummary?: (sessionName: string, payload: LiveControlVoiceSummaryPayload) => boolean;
+  requestTimelinePage?: (sessionName: string, beforeTs?: number, limit?: number) => Promise<TimelineEvent[]>;
 }
 
 export interface LiveControlBoundTargetSnapshot<TShareTarget = unknown> {
@@ -45,6 +50,7 @@ export interface LiveControlBrainHostDeps<TShareTarget = unknown> {
   getSelectedServerId: () => string | null;
   getExternalRelayUserId?: (origin: string) => string | null;
   getShareTargetKey?: (shareTarget: TShareTarget) => string | null;
+  isReadOnlyShareTarget?: (shareTarget: TShareTarget | null | undefined) => boolean;
   getSessions: () => BrainSessionDescriptor[];
   getActiveSessionName: () => string | null;
   getBoundWs: (
@@ -181,6 +187,27 @@ export function createLiveControlBrainHostAdapter<TShareTarget = unknown>(
         ws.sendInput(sessionName, strategy.interruptKey);
       }
       return { ok: true };
+    },
+    isReadOnlyShare: (scope) => {
+      const shareTarget = (scope?.routing?.shareTarget ?? deps.getActiveBoundTarget().shareTarget ?? null) as TShareTarget | null;
+      if (!shareTarget) return false;
+      return Boolean(deps.isReadOnlyShareTarget?.(shareTarget));
+    },
+    sendVoiceSummary: (sessionName, payload, scope) => {
+      const ws = lookupWsByScope(scope);
+      if (!ws?.connected) return false;
+      if (typeof ws.sendVoiceSummary === 'function') {
+        return Boolean(ws.sendVoiceSummary(sessionName, payload));
+      }
+      if (typeof ws.sendLiveControlVoiceSummary === 'function') {
+        return Boolean(ws.sendLiveControlVoiceSummary(sessionName, payload));
+      }
+      return false;
+    },
+    fetchOlderTimelineEvents: async (sessionName, opts, scope) => {
+      const ws = lookupWsByScope(scope);
+      if (!ws?.connected || typeof ws.requestTimelinePage !== 'function') return [];
+      return ws.requestTimelinePage(sessionName, opts?.beforeTs, opts?.limit);
     },
   };
 }

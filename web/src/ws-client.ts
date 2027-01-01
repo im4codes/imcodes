@@ -79,6 +79,10 @@ import {
   type SessionGroupCloneRequest,
 } from '@shared/session-group-clone.js';
 import {
+  LIVE_CONTROL_VOICE_SUMMARY_COMMAND,
+  type LiveControlVoiceSummaryPayload,
+} from '@shared/live-control-voice-summary.js';
+import {
   TIMELINE_MESSAGES,
   TIMELINE_ASSISTANT_TEXT_EVENT_TYPE,
   TIMELINE_PROTOCOL_CAPABILITY,
@@ -1655,6 +1659,26 @@ export class WsClient {
     };
     this.send(request);
     return commandId;
+  }
+
+  /** Fire-and-forget durable persistence for a non-triggering chat voice summary card. */
+  sendLiveControlVoiceSummary(
+    sessionName: string,
+    payload: LiveControlVoiceSummaryPayload,
+    commandId?: string,
+  ): boolean {
+    if (!this.connected || !sessionName) return false;
+    try {
+      this.send({
+        type: LIVE_CONTROL_VOICE_SUMMARY_COMMAND,
+        commandId: commandId ?? crypto.randomUUID(),
+        sessionName,
+        payload,
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**

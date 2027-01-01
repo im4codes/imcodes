@@ -1,5 +1,7 @@
 import { R2_RELAY_MSG } from '../../shared/r2-relay.js';
 import { LIVE_CONTROL_P2P_MSG_PREFIX } from '../../shared/live-control-p2p.js';
+import { LIVE_CONTROL_VOICE_SUMMARY_COMMAND } from '../../shared/live-control-voice-summary.js';
+import { handleAppendVoiceSummary } from './live-control-voice-summary.js';
 import { expandTilde } from '../util/expand-tilde.js';
 import { scanTaggedAttachmentReferences } from '../../shared/cross-server-collab.js';
 import { isIncognitoSession, supportsSessionIncognito, SESSION_INCOGNITO_UNSUPPORTED } from '../../shared/session-incognito-types.js';
@@ -3447,6 +3449,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       break;
     case TIMELINE_MESSAGES.DELETE:
       void handleDeleteTimelineMessage(cmd, serverLink);
+      break;
+    case LIVE_CONTROL_VOICE_SUMMARY_COMMAND:
+      void handleAppendVoiceSummary(cmd, serverLink);
       break;
     case 'session.input':
       void handleInput(cmd, serverLink);

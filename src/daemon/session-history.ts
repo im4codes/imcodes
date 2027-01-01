@@ -2,6 +2,10 @@ import type { ContextNamespace, ProcessedContextProjection } from '../../shared/
 import { getContextStoreClient } from '../store/context-store-worker-client.js';
 import { SESSION_HISTORY_TOOL_EVENT_TYPES, SESSION_TEXT_HISTORY_DEFAULT_LIMIT, SESSION_TEXT_HISTORY_MAX_CHARS, SESSION_TEXT_HISTORY_MAX_LIMIT, type SessionTextMessage } from '../../shared/session-history.js';
 import { QUICK_COLLAB_TIMELINE_EVENTS } from '../../shared/quick-collab-agents.js';
+import {
+  LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT,
+  formatVoiceSummaryForHistory,
+} from '../../shared/live-control-voice-summary.js';
 import { redactSensitiveText } from '../../shared/redact-secrets.js';
 import { isSensitiveKey, isSensitiveValue, REDACTED, scrubSensitiveQueryParams } from '../../shared/logging/redact.js';
 import { timelineStore } from './timeline-store.js';
@@ -27,7 +31,11 @@ export async function readSessionTextMessages(
   const quickCollabEvents = includeQuickCollab
     ? await timelineStore.readByTypesPreferred(
         sessionName,
-        [QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND, QUICK_COLLAB_TIMELINE_EVENTS.REPLY],
+        [
+          QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND,
+          QUICK_COLLAB_TIMELINE_EVENTS.REPLY,
+          LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT,
+        ],
         { limit },
       ).catch(() => [])
     : [];
@@ -43,6 +51,14 @@ export async function readSessionTextMessages(
   const qcItems = quickCollabEvents
     .filter((event) => event.hidden !== true && event.payload.hidden !== true)
     .map((event) => {
+      if (event.type === LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT) {
+        return {
+          eventId: event.eventId,
+          role: 'assistant' as const,
+          text: formatVoiceSummaryForHistory(event.payload),
+          ts: event.ts,
+        };
+      }
       const p = event.payload as Record<string, unknown>;
       if (event.type === QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND) {
         const displayText = typeof p.displayText === 'string' ? p.displayText.trim() : '';

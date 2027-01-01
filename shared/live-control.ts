@@ -50,8 +50,12 @@ export const LIVE_CONTROL_VIEW_MODES = [
   'single',
   'wall_grid',
   'carousel',
+  'chat',
 ] as const;
 export type LiveControlViewMode = (typeof LIVE_CONTROL_VIEW_MODES)[number];
+
+export const LIVE_CHAT_MEDIA_MODES = ['audio', 'camera', 'screen'] as const;
+export type LiveChatMediaMode = (typeof LIVE_CHAT_MEDIA_MODES)[number];
 
 export const LIVE_CONTROL_TARGET_HIGHLIGHT = [
   'idle',
@@ -85,9 +89,18 @@ export const LIVE_CONTROL_TOOLS = Object.freeze({
   DISPATCH_TO_BRAIN: 'dispatch_to_brain',
   QUERY_TASK_STATUS: 'query_task_status',
   STOP_TASK: 'stop_task',
+  GET_SESSION_HISTORY: 'get_session_history',
 } as const);
 export type LiveControlToolName = (typeof LIVE_CONTROL_TOOLS)[keyof typeof LIVE_CONTROL_TOOLS];
 export const LIVE_CONTROL_TOOL_LIST: readonly LiveControlToolName[] = Object.values(LIVE_CONTROL_TOOLS);
+
+const CHAT_MODE_TOOLS = new Set<LiveControlToolName>([
+  LIVE_CONTROL_TOOLS.DISPATCH_TO_BRAIN,
+  LIVE_CONTROL_TOOLS.QUERY_TASK_STATUS,
+  LIVE_CONTROL_TOOLS.STOP_TASK,
+  LIVE_CONTROL_TOOLS.GET_SESSION_HISTORY,
+  LIVE_CONTROL_TOOLS.LIST_MACHINES,
+]);
 
 export const LIVE_CONTROL_CONFIG_ERRORS = Object.freeze({
   INVALID_REQUEST: 'live_control_invalid_request',
@@ -115,7 +128,8 @@ export interface LiveControlToolSchema {
   parameters: Record<string, unknown>;
 }
 
-export function buildLiveControlToolSchemas(): LiveControlToolSchema[] {
+export function buildLiveControlToolSchemas(options?: { mode?: 'chat' | 'desktop' }): LiveControlToolSchema[] {
+  const mode = options?.mode === 'chat' ? 'chat' : 'desktop';
   const targetProp = {
     type: 'string',
     description: 'Target machine selector: #0/local, #1..#16, machine name, or canonical nodeId/serverId.',
@@ -331,7 +345,31 @@ export function buildLiveControlToolSchemas(): LiveControlToolSchema[] {
         },
       },
     },
-  ];
+    ...(mode === 'chat'
+      ? [{
+          name: LIVE_CONTROL_TOOLS.GET_SESSION_HISTORY,
+          description: 'Read earlier clean user/assistant conversation turns (and prior voice call summaries) from the currently bound chat session.',
+          parameters: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              limit: {
+                type: 'integer',
+                minimum: 1,
+                maximum: 20,
+                description: 'Maximum number of recent turns to return (default 8).',
+              },
+              before_ts: {
+                type: 'number',
+                description: 'Optional Unix millisecond timestamp to read turns strictly earlier than this time.',
+              },
+            },
+          },
+        }]
+      : []),
+  ].filter((schema) => mode === 'chat'
+    ? CHAT_MODE_TOOLS.has(schema.name)
+    : schema.name !== LIVE_CONTROL_TOOLS.GET_SESSION_HISTORY);
 }
 
 // ─── Pluggable Runtime Interfaces ───────────────────────────────────────────
@@ -533,11 +571,19 @@ export interface LiveControlProvider {
     createWebSocket?: (url: string, protocols?: string | string[]) => WebSocket;
     /** Optional takeover flag for account-shared realtime hosts. */
     takeover?: boolean;
+    /** Optional runtime input mode override (e.g. chat starts in 'audio' and switches to 'multimodal' on camera/screen). */
+    inputModeOverride?: 'audio' | 'multimodal';
+    /** Optional custom system prompt override for chat realtime conversations. */
+    systemPromptOverride?: string;
+    /** Optional clean initial context summary (e.g. bound chat session history) injected on connect & reconnect. */
+    initialContextSummary?: string;
   }): Promise<void>;
   sendAudioChunk(pcmBase64: string, sampleRate: number): Promise<void>;
   sendVisionFrame(frame: LiveVisionFrame): Promise<void>;
   sendToolResult(callId: string, result: unknown): Promise<void>;
   sendText?(text: string): Promise<void>;
+  /** Dynamically switch input mode on an active session (e.g. audio <-> multimodal rolling switch). */
+  setInputMode?(mode: 'audio' | 'multimodal'): Promise<void> | void;
   interrupt?(): Promise<void>;
   /** Called when the app returns to foreground or network comes back online. */
   onResume?(): void;

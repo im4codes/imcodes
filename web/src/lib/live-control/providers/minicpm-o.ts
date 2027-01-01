@@ -45,6 +45,9 @@ interface MiniCpmOConnectOptions {
   getContextSummary?: () => string;
   createWebSocket?: (url: string, protocols?: string | string[]) => WebSocket;
   takeover?: boolean;
+  inputModeOverride?: 'audio' | 'multimodal';
+  systemPromptOverride?: string;
+  initialContextSummary?: string;
 }
 
 const DEFAULT_SYSTEM_PROMPT = [
@@ -228,7 +231,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   // listen heartbeats remain silent no-ops.
   private spokenOrAudioActive = false;
   private rollingInFlight = false;
-  private rollingReason: 'threshold' | 'context_full' | 'retry' | 'interrupt' | 'unexpected_close' | 'liveness_timeout' | null = null;
+  private rollingReason: 'threshold' | 'context_full' | 'retry' | 'interrupt' | 'mode_switch' | 'unexpected_close' | 'liveness_timeout' | null = null;
   private rollingSeq = 0;
   private pendingInterruptDirective = false;
   private rollingRetryCount = 0;
@@ -491,7 +494,12 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   }
 
   private buildInitPayload(opts: MiniCpmOConnectOptions, isRolling: boolean): Record<string, unknown> {
-    const segments: Array<{ kind: 'text'; text: string }> = [{ kind: 'text', text: DEFAULT_SYSTEM_PROMPT }];
+    const basePrompt = opts.systemPromptOverride?.trim() || DEFAULT_SYSTEM_PROMPT;
+    const segments: Array<{ kind: 'text'; text: string }> = [{ kind: 'text', text: basePrompt }];
+    const seedSummary = opts.initialContextSummary?.trim() ?? '';
+    if (seedSummary) {
+      segments.push({ kind: 'text', text: seedSummary });
+    }
     const contextSummary = isRolling ? (opts.getContextSummary?.().trim() ?? '') : '';
     if (contextSummary) {
       segments.push({ kind: 'text', text: contextSummary });
@@ -574,12 +582,13 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     return true;
   }
 
-  private scheduleRollingReconnect(reason: 'threshold' | 'context_full' | 'retry' | 'interrupt' | 'unexpected_close' | 'liveness_timeout'): void {
+  private scheduleRollingReconnect(reason: 'threshold' | 'context_full' | 'retry' | 'interrupt' | 'mode_switch' | 'unexpected_close' | 'liveness_timeout'): void {
     if (this.manuallyDisconnected || !this.connectOpts) return;
 
     const isInterrupt = reason === 'interrupt';
-    if (isInterrupt) {
-      // Do not charge a fresh user-initiated interrupt against rollingRetryCount;
+    const isFreshUserRoll = isInterrupt || reason === 'mode_switch';
+    if (isFreshUserRoll) {
+      // Do not charge a fresh user-initiated interrupt or mode switch against rollingRetryCount;
       // subsequent reconnect failures still increment and exhaust maxRollingRetries.
       this.rollingRetryCount = 0;
     } else if (this.rollingRetryCount >= this.maxRollingRetries) {
@@ -652,7 +661,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     // Forced or threshold rollover abandons any stale in-flight replies from older generations.
     this.pendingToolResults.clear();
     let attemptIdx = 0;
-    if (!isInterrupt) {
+    if (!isFreshUserRoll) {
       attemptIdx = this.rollingRetryCount;
       this.rollingRetryCount += 1;
     }
@@ -673,7 +682,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       this.ws = null;
       if (oldWs) {
         // Notify direct single-worker gateways with session.close before closing socket so the slot releases cleanly.
-        if (reason !== 'interrupt' && reason !== 'retry' && oldWs.readyState === WebSocket.OPEN) {
+        if (!isFreshUserRoll && oldWs.readyState === WebSocket.OPEN) {
           try {
             oldWs.send(JSON.stringify({
               type: 'session.close',
@@ -691,7 +700,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       }
     }
 
-    const backoffDelayMs = !isInterrupt && (reason === 'retry' || attemptIdx > 0)
+    const backoffDelayMs = !isFreshUserRoll && (reason === 'retry' || attemptIdx > 0)
       ? Math.min(MAX_ROLLING_BACKOFF_MS, this.rollingBackoffMs * (2 ** Math.max(0, attemptIdx - (reason === 'retry' ? 0 : 1))))
       : 0;
     // Allow single-worker direct gateways a brief release pause before re-opening.
@@ -1319,7 +1328,9 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.rollingReconnectCount = 0;
     this.clearRollingTimer();
     const extra = opts.config.extraConfig;
-    this.inputMode = extra?.inputMode === 'audio' ? 'audio' : 'omni';
+    this.inputMode = opts.inputModeOverride
+      ? (opts.inputModeOverride === 'audio' ? 'audio' : 'omni')
+      : (extra?.inputMode === 'audio' ? 'audio' : 'omni');
     this.rollKvThreshold = readPositiveNumber(extra, 'rollKvThreshold', DEFAULT_ROLL_KV_THRESHOLD);
     this.rollUnitThreshold = readPositiveNumber(extra, 'rollUnitThreshold', DEFAULT_ROLL_UNIT_THRESHOLD);
     this.maxRollingRetries = Math.max(1, Math.floor(readPositiveNumber(extra, 'maxRollingRetries', DEFAULT_MAX_ROLLING_RETRIES)));
@@ -1342,6 +1353,22 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       }
     } catch {
       return;
+    }
+  }
+
+  setInputMode(mode: 'audio' | 'multimodal'): void {
+    const mapped: 'audio' | 'omni' = mode === 'audio' ? 'audio' : 'omni';
+    if (this.inputMode === mapped) return;
+    this.inputMode = mapped;
+    if (mapped === 'audio') {
+      this.invalidateVisionFrame();
+    }
+    if (
+      this.connectOpts
+      && !this.manuallyDisconnected
+      && (this.sessionReady || this.connected || this.rollingInFlight)
+    ) {
+      this.scheduleRollingReconnect('mode_switch');
     }
   }
 

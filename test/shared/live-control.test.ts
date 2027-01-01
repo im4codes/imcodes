@@ -35,7 +35,7 @@ describe('shared/live-control contracts and pure helpers', () => {
     expect(LIVE_CONTROL_CONFIG_PREF_KEY).toBe('live_control_config_v1');
     expect(LIVE_CONTROL_AUDIT_SOURCE_ID).toBe('live-control-user');
     expect(LIVE_CONTROL_PROVIDER_TYPES).toEqual(['minicpm-o', 'openai-realtime', 'gemini-live', 'custom']);
-    expect(LIVE_CONTROL_VIEW_MODES).toEqual(['local', 'single', 'wall_grid', 'carousel']);
+    expect(LIVE_CONTROL_VIEW_MODES).toEqual(['local', 'single', 'wall_grid', 'carousel', 'chat']);
     expect(LIVE_CONTROL_TARGET_HIGHLIGHT).toEqual(['idle', 'viewing', 'acting']);
   });
 
@@ -52,7 +52,15 @@ describe('shared/live-control contracts and pure helpers', () => {
       LIVE_CONTROL_TOOLS.QUERY_TASK_STATUS,
       LIVE_CONTROL_TOOLS.STOP_TASK,
     ]);
-    expect(LIVE_CONTROL_TOOL_LIST).toHaveLength(9);
+    expect(LIVE_CONTROL_TOOL_LIST).toHaveLength(10);
+    const chatSchemas = buildLiveControlToolSchemas({ mode: 'chat' });
+    expect(chatSchemas.map((s) => s.name)).toEqual([
+      LIVE_CONTROL_TOOLS.LIST_MACHINES,
+      LIVE_CONTROL_TOOLS.DISPATCH_TO_BRAIN,
+      LIVE_CONTROL_TOOLS.QUERY_TASK_STATUS,
+      LIVE_CONTROL_TOOLS.STOP_TASK,
+      LIVE_CONTROL_TOOLS.GET_SESSION_HISTORY,
+    ]);
 
     const assertStrictSchemaNode = (node: unknown, path: string, isRoot = false): void => {
       expect(node && typeof node === 'object' && !Array.isArray(node), `${path} must be object`).toBe(true);

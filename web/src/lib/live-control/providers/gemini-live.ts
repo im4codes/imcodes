@@ -283,6 +283,9 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
     executor: LiveControlExecutor;
     tools: LiveControlToolSchema[];
     events?: LiveControlProviderEvents;
+    systemPromptOverride?: string;
+    initialContextSummary?: string;
+    inputModeOverride?: 'audio' | 'multimodal';
   }): Promise<void> {
     this.events = opts.events;
     this.executor = opts.executor;
@@ -303,11 +306,14 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
       ws.addEventListener('open', () => {
         if (this.ws !== ws) return;
         this.connected = true;
+        const baseInstruction = opts.systemPromptOverride?.trim() || DEFAULT_SYSTEM_INSTRUCTION;
+        const seedSummary = opts.initialContextSummary?.trim() || '';
+        const instructionText = seedSummary ? `${baseInstruction}\n\n${seedSummary}` : baseInstruction;
         this.sendJson({
           setup: {
             model: normalizeModelResourceName(opts.config.model),
             systemInstruction: {
-              parts: [{ text: DEFAULT_SYSTEM_INSTRUCTION }],
+              parts: [{ text: instructionText }],
             },
             generationConfig: {
               responseModalities: ['AUDIO'],
