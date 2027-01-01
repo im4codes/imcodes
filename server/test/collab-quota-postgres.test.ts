@@ -519,33 +519,39 @@ describePg('collab quota persistence & race safety on real PostgreSQL', () => {
     let releaseSubSingleUpdate: (() => void) | null = null;
     let releaseSubBatchUpdate: (() => void) | null = null;
 
-    const gatedDb: Database = {
-      exec: (sql) => db.exec(sql),
-      execute: (sql, params) => db.execute(sql, params),
-      queryOne: (sql, params) => db.queryOne(sql, params),
-      transaction: (fn) => db.transaction(fn),
-      withConnection: (fn) => db.withConnection(fn),
-      close: () => db.close(),
-      query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
-        if (holdSessionsUpdate && sql.startsWith('UPDATE sessions AS t')) {
-          holdSessionsUpdate = false;
-          await new Promise<void>((resolveHold) => {
-            releaseSessionsUpdate = resolveHold;
-          });
-        } else if (holdSubSingleUpdate && sql.startsWith('UPDATE sub_sessions AS t')) {
-          holdSubSingleUpdate = false;
-          await new Promise<void>((resolveHold) => {
-            releaseSubSingleUpdate = resolveHold;
-          });
-        } else if (holdSubBatchUpdate && sql.startsWith('UPDATE sub_sessions AS t')) {
-          holdSubBatchUpdate = false;
-          await new Promise<void>((resolveHold) => {
-            releaseSubBatchUpdate = resolveHold;
-          });
-        }
-        return db.query<T>(sql, params);
-      },
-    } as Database;
+    const interceptQuotaQuery = async <T = unknown>(target: Database, sql: string, params: unknown[] = []): Promise<T[]> => {
+      const isSessionsQuotaSql = sql.startsWith('UPDATE sessions AS t')
+        || sql.startsWith('SELECT name AS entity_key, quota_meta');
+      const isSubSessionsQuotaSql = sql.startsWith('UPDATE sub_sessions AS t')
+        || sql.startsWith('SELECT id AS entity_key, quota_meta');
+      if (holdSessionsUpdate && isSessionsQuotaSql) {
+        holdSessionsUpdate = false;
+        await new Promise<void>((resolveHold) => {
+          releaseSessionsUpdate = resolveHold;
+        });
+      } else if (holdSubSingleUpdate && isSubSessionsQuotaSql) {
+        holdSubSingleUpdate = false;
+        await new Promise<void>((resolveHold) => {
+          releaseSubSingleUpdate = resolveHold;
+        });
+      } else if (holdSubBatchUpdate && isSubSessionsQuotaSql) {
+        holdSubBatchUpdate = false;
+        await new Promise<void>((resolveHold) => {
+          releaseSubBatchUpdate = resolveHold;
+        });
+      }
+      return target.query<T>(sql, params);
+    };
+    const wrapGatedDb = (target: Database): Database => ({
+      exec: (sql) => target.exec(sql),
+      execute: (sql, params) => target.execute(sql, params),
+      queryOne: (sql, params) => target.queryOne(sql, params),
+      transaction: (fn, options) => target.transaction((tx) => fn(wrapGatedDb(tx)), options),
+      withConnection: (fn, options) => target.withConnection((conn) => fn(wrapGatedDb(conn)), options),
+      close: () => target.close(),
+      query: <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => interceptQuotaQuery<T>(target, sql, params),
+    } as Database);
+    const gatedDb: Database = wrapGatedDb(db);
 
     const conn = await attachMockDaemon(SRC_ID, SRC_TOK, gatedDb);
 
@@ -861,20 +867,20 @@ describePg('collab quota persistence & race safety on real PostgreSQL', () => {
 
     let stallNextSubInsertMs = 0;
     let subQuotaUpdateCount = 0;
-    const countedDb: Database = {
-      exec: (sql) => db.exec(sql),
-      execute: (sql, params) => db.execute(sql, params),
+    const wrapCountedDb = (target: Database): Database => ({
+      exec: (sql) => target.exec(sql),
+      execute: (sql, params) => target.execute(sql, params),
       queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
         if (stallNextSubInsertMs > 0 && sql.includes('INSERT INTO sub_sessions')) {
           const delay = stallNextSubInsertMs;
           stallNextSubInsertMs = 0;
           await new Promise((r) => setTimeout(r, delay));
         }
-        return db.queryOne<T>(sql, params);
+        return target.queryOne<T>(sql, params);
       },
-      transaction: (fn) => db.transaction(fn),
-      withConnection: (fn) => db.withConnection(fn),
-      close: () => db.close(),
+      transaction: (fn, options) => target.transaction((tx) => fn(wrapCountedDb(tx)), options),
+      withConnection: (fn, options) => target.withConnection((conn) => fn(wrapCountedDb(conn)), options),
+      close: () => target.close(),
       query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
         if (stallNextSubInsertMs > 0 && sql.includes('INSERT INTO sub_sessions')) {
           const delay = stallNextSubInsertMs;
@@ -884,9 +890,10 @@ describePg('collab quota persistence & race safety on real PostgreSQL', () => {
         if (sql.startsWith('UPDATE sub_sessions AS t')) {
           subQuotaUpdateCount += 1;
         }
-        return db.query<T>(sql, params);
+        return target.query<T>(sql, params);
       },
-    } as Database;
+    } as Database);
+    const countedDb: Database = wrapCountedDb(db);
 
     const conn = await attachMockDaemon(SRC_ID, SRC_TOK, countedDb);
 
@@ -1699,20 +1706,20 @@ describePg('collab quota persistence & race safety on real PostgreSQL', () => {
       let gateBatchInsert = true;
       let subQuotaUpdates = 0;
 
-      const gatedDb: Database = {
-        exec: (sql) => db.exec(sql),
-        execute: (sql, params) => db.execute(sql, params),
+      const wrapPreswDb = (target: Database): Database => ({
+        exec: (sql) => target.exec(sql),
+        execute: (sql, params) => target.execute(sql, params),
         queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
           if (gateSingleInsert && sql.includes('INSERT INTO sub_sessions')) {
             gateSingleInsert = false;
             singleArrivedResolve();
             await singleGate;
           }
-          return db.queryOne<T>(sql, params);
+          return target.queryOne<T>(sql, params);
         },
-        transaction: (fn) => db.transaction(fn),
-        withConnection: (fn) => db.withConnection(fn),
-        close: () => db.close(),
+        transaction: (fn, options) => target.transaction((tx) => fn(wrapPreswDb(tx)), options),
+        withConnection: (fn, options) => target.withConnection((conn) => fn(wrapPreswDb(conn)), options),
+        close: () => target.close(),
         query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
           if (gateBatchInsert && sql.includes('INSERT INTO sub_sessions')) {
             gateBatchInsert = false;
@@ -1722,9 +1729,10 @@ describePg('collab quota persistence & race safety on real PostgreSQL', () => {
           if (sql.startsWith('UPDATE sub_sessions AS t')) {
             subQuotaUpdates += 1;
           }
-          return db.query<T>(sql, params);
+          return target.query<T>(sql, params);
         },
-      } as Database;
+      } as Database);
+      const gatedDb: Database = wrapPreswDb(db);
 
       const conn = await attachMockDaemon(SRC_ID, SRC_TOK, gatedDb);
 

@@ -2752,7 +2752,7 @@ async function updateEntityQuotaBatch(
         quota_usage_label?: unknown;
         quota_updated_at?: unknown;
       }>(
-        `SELECT ${keyCol} AS entity_key, quota_meta, quota_usage_label, quota_updated_at FROM ${table} WHERE server_id = $1 AND ${keyCol} IN (${placeholders})${lockClause}`,
+        `SELECT ${keyCol} AS entity_key, quota_meta, quota_usage_label, quota_updated_at FROM ${table} WHERE server_id = $1 AND ${keyCol} IN (${placeholders}) ORDER BY ${keyCol}${lockClause}`,
         [serverId, ...guardedItems.map((i) => i.key)],
       );
       const existingByKey = new Map<string, {
