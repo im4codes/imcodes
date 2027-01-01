@@ -47,6 +47,7 @@ public final class MobileAssistantAlarmReceiver extends BroadcastReceiver {
         String action = intent.getAction();
         if (Intent.ACTION_BOOT_COMPLETED.equals(action) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
             MobileAssistantAlarmHelper.rescheduleAll(context);
+            MobileAssistantSmsHelper.syncIncrementalToServerAsync(context, MobileAssistantSmsHelper.SOURCE_ANDROID_PULL);
             return;
         }
         if (ACTION_ALARM_FIRE.equals(action)) {

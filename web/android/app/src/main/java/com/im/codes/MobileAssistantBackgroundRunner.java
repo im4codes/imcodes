@@ -163,6 +163,8 @@ public final class MobileAssistantBackgroundRunner {
                 return MobileAssistantCalendarHelper.completeReminder(context, store, payload, expectedScope, expectedGen);
             case MobileAssistantStore.CMD_REMINDERS_DELETE:
                 return MobileAssistantCalendarHelper.deleteReminder(context, store, payload, expectedScope, expectedGen);
+            case MobileAssistantStore.CMD_SMS_LIST:
+                return MobileAssistantSmsHelper.listSms(context, store, payload, expectedScope, expectedGen);
             default:
                 return MobileAssistantStore.errorResult(
                         MobileAssistantStore.ERROR_UNSUPPORTED,

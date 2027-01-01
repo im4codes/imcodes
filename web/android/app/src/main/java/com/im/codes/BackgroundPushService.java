@@ -256,6 +256,7 @@ public class BackgroundPushService extends Service {
             registerNetworkCallback();
             restartWorker(serviceGen, nextWorkerGen);
         }
+        MobileAssistantSmsHelper.syncIncrementalToServerAsync(this, MobileAssistantSmsHelper.SOURCE_ANDROID_PULL);
         BackgroundPushPlugin.notifyStateChanged(currentConnectionState, true);
         return START_STICKY;
     }
@@ -456,6 +457,7 @@ public class BackgroundPushService extends Service {
                 if (!tracker.hasReceivedValidFrame() && isValidSseProtocolLine(line)) {
                     tracker.markFrameReceived();
                     updateConnectionState(myServiceGen, myWorkerGen, STATE_CONNECTED);
+                    MobileAssistantSmsHelper.syncIncrementalToServerAsync(this, MobileAssistantSmsHelper.SOURCE_ANDROID_PULL);
                 }
                 if (line.isEmpty()) {
                     if (dataBuf.length() > 0 && isActiveGeneration(myServiceGen, myWorkerGen)) {

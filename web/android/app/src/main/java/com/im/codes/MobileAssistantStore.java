@@ -43,6 +43,7 @@ public final class MobileAssistantStore {
     public static final String CAP_ALARM = "alarm";
     public static final String CAP_CALENDAR = "calendar";
     public static final String CAP_REMINDERS = "reminders";
+    public static final String CAP_SMS = "sms";
 
     public static final String[] ALL_CAPABILITIES = {
             CAP_LOCATION,
@@ -50,6 +51,7 @@ public final class MobileAssistantStore {
             CAP_ALARM,
             CAP_CALENDAR,
             CAP_REMINDERS,
+            CAP_SMS,
     };
 
     public static final String CMD_LOCATION_GET_CURRENT = "location.get_current";
@@ -64,6 +66,7 @@ public final class MobileAssistantStore {
     public static final String CMD_REMINDERS_CREATE = "reminders.create";
     public static final String CMD_REMINDERS_COMPLETE = "reminders.complete";
     public static final String CMD_REMINDERS_DELETE = "reminders.delete";
+    public static final String CMD_SMS_LIST = "sms.list";
 
     public static final int MAX_STORED_ITEMS = 200;
     public static final int MAX_LIST_LIMIT = 50;
@@ -107,6 +110,8 @@ public final class MobileAssistantStore {
     private static final String KEY_ALARMS_JSON = "alarms_json";
     private static final String KEY_REMINDERS_JSON = "reminders_json";
     private static final String KEY_DEDUP_JSON = "dedup_json";
+    private static final String KEY_SMS_FILTER_PREFIX = "sms_filter";
+    private static final String KEY_SMS_LAST_SYNCED_ID_PREFIX = "sms_last_synced_id";
 
     private static final Pattern SAFE_ID_PATTERN = Pattern.compile("^[A-Za-z0-9._:-]{1,128}$");
     private static final Pattern RAW_AUTHORITY_USERINFO_PATTERN = Pattern.compile("^(?:imcodes|https)://[^/?#]*@", Pattern.CASE_INSENSITIVE);
@@ -436,6 +441,7 @@ public final class MobileAssistantStore {
             String alarmKey = scopedKey(KEY_CAP_PREFIX + CAP_ALARM, scope);
             String calKey = scopedKey(KEY_CAP_PREFIX + CAP_CALENDAR, scope);
             String remKey = scopedKey(KEY_CAP_PREFIX + CAP_REMINDERS, scope);
+            String smsKey = scopedKey(KEY_CAP_PREFIX + CAP_SMS, scope);
             boolean loc = locKey != null && backing.getBoolean(locKey, false);
             try {
                 out.put(CAP_LOCATION, loc);
@@ -443,6 +449,7 @@ public final class MobileAssistantStore {
                 out.put(CAP_ALARM, alarmKey != null && backing.getBoolean(alarmKey, false));
                 out.put(CAP_CALENDAR, calKey != null && backing.getBoolean(calKey, false));
                 out.put(CAP_REMINDERS, remKey != null && backing.getBoolean(remKey, false));
+                out.put(CAP_SMS, smsKey != null && backing.getBoolean(smsKey, false));
             } catch (JSONException ignored) {
             }
         }
@@ -473,6 +480,10 @@ public final class MobileAssistantStore {
                 ACCOUNT_GENERATION.incrementAndGet();
                 backing.remove(KEY_CACHED_LOCATION);
                 backing.remove(KEY_DEDUP_JSON);
+                removeSmsWatermarkForScopeLocked(prevScope);
+                removeSmsWatermarkForScopeLocked(nextScope);
+                removeSmsFilterForScopeLocked(prevScope);
+                removeSmsFilterForScopeLocked(nextScope);
                 IN_FLIGHT_COMMANDS.clear();
                 backing.putString(KEY_ACTIVE_SCOPE, nextScope);
                 STORE_LOCK.notifyAll();
@@ -505,6 +516,8 @@ public final class MobileAssistantStore {
             backing.remove(KEY_ACTIVE_SCOPE);
             backing.remove(KEY_CACHED_LOCATION);
             backing.remove(KEY_DEDUP_JSON);
+            removeSmsWatermarkForScopeLocked(prevScope);
+            removeSmsFilterForScopeLocked(prevScope);
             IN_FLIGHT_COMMANDS.clear();
             STORE_LOCK.notifyAll();
             return new AuthChange(prevScope, null, prevScope != null);
@@ -540,6 +553,8 @@ public final class MobileAssistantStore {
                             ACCOUNT_GENERATION.incrementAndGet();
                             backing.remove(KEY_CACHED_LOCATION);
                             backing.remove(KEY_DEDUP_JSON);
+                            removeSmsWatermarkForScopeLocked(prevScope);
+                            removeSmsWatermarkForScopeLocked(nextScope);
                             IN_FLIGHT_COMMANDS.clear();
                             backing.putString(KEY_ACTIVE_SCOPE, nextScope);
                             STORE_LOCK.notifyAll();
@@ -775,6 +790,238 @@ public final class MobileAssistantStore {
     public void clearCachedLocation() {
         synchronized (STORE_LOCK) {
             backing.remove(KEY_CACHED_LOCATION);
+        }
+    }
+
+    // ── Account-Scoped SMS Filter & Incremental Watermark ────────────────────
+
+    private void removeSmsWatermarkForScopeLocked(@Nullable String scopeKey) {
+        String key = scopedKey(KEY_SMS_LAST_SYNCED_ID_PREFIX, scopeKey);
+        if (key != null) {
+            backing.remove(key);
+        }
+    }
+
+    private void removeSmsFilterForScopeLocked(@Nullable String scopeKey) {
+        String key = scopedKey(KEY_SMS_FILTER_PREFIX, scopeKey);
+        if (key != null) {
+            backing.remove(key);
+        }
+    }
+
+    /** Returns raw persisted SMS filter JSON for the active account, or {@code null} when unset. */
+    @Nullable
+    public String getSmsFilterJson() {
+        synchronized (STORE_LOCK) {
+            String key = scopedKey(KEY_SMS_FILTER_PREFIX, resolveActiveScopeLocked());
+            if (key == null) return null;
+            String raw = backing.getString(key, null);
+            return (raw == null || raw.trim().isEmpty()) ? null : raw;
+        }
+    }
+
+    /** Account-checked raw SMS filter JSON reader; returns {@code null} on mismatch or when unset. */
+    @Nullable
+    public String getSmsFilterJson(@Nullable String expectedScope, long expectedGen) {
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) return null;
+            String active = resolveActiveScopeLocked();
+            if (expectedScope == null || expectedScope.isEmpty() || !expectedScope.equals(active)) {
+                return null;
+            }
+            String key = scopedKey(KEY_SMS_FILTER_PREFIX, expectedScope);
+            if (key == null) return null;
+            String raw = backing.getString(key, null);
+            return (raw == null || raw.trim().isEmpty()) ? null : raw;
+        }
+    }
+
+    public MobileAssistantSmsHelper.SmsFilterConfig getSmsFilterConfig() {
+        String raw = getSmsFilterJson();
+        if (raw == null) {
+            return MobileAssistantSmsHelper.SmsFilterConfig.defaultConfig();
+        }
+        try {
+            return MobileAssistantSmsHelper.SmsFilterConfig.fromJson(new JSONObject(raw));
+        } catch (JSONException ignored) {
+            return MobileAssistantSmsHelper.SmsFilterConfig.defaultConfig();
+        }
+    }
+
+    /** Account-checked SMS filter config reader; fails closed to default ({@code blockOtp=true}) on mismatch. */
+    public MobileAssistantSmsHelper.SmsFilterConfig getSmsFilterConfig(@Nullable String expectedScope, long expectedGen) {
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) {
+                return MobileAssistantSmsHelper.SmsFilterConfig.defaultConfig();
+            }
+            String active = resolveActiveScopeLocked();
+            if (expectedScope == null || expectedScope.isEmpty() || !expectedScope.equals(active)) {
+                return MobileAssistantSmsHelper.SmsFilterConfig.defaultConfig();
+            }
+            String key = scopedKey(KEY_SMS_FILTER_PREFIX, expectedScope);
+            if (key == null) {
+                return MobileAssistantSmsHelper.SmsFilterConfig.defaultConfig();
+            }
+            String raw = backing.getString(key, null);
+            if (raw == null || raw.trim().isEmpty()) {
+                return MobileAssistantSmsHelper.SmsFilterConfig.defaultConfig();
+            }
+            try {
+                return MobileAssistantSmsHelper.SmsFilterConfig.fromJson(new JSONObject(raw));
+            } catch (JSONException ignored) {
+                return MobileAssistantSmsHelper.SmsFilterConfig.defaultConfig();
+            }
+        }
+    }
+
+    public void setSmsFilter(MobileAssistantSmsHelper.SmsFilterConfig config) {
+        MobileAssistantSmsHelper.SmsFilterConfig safe = config != null
+                ? config
+                : MobileAssistantSmsHelper.SmsFilterConfig.defaultConfig();
+        synchronized (STORE_LOCK) {
+            String key = scopedKey(KEY_SMS_FILTER_PREFIX, resolveActiveScopeLocked());
+            if (key != null) {
+                backing.putString(key, safe.toJson().toString());
+            }
+        }
+    }
+
+    /** Account-checked writer for SMS filter config (used after async server refresh). */
+    public boolean setSmsFilterScoped(
+            MobileAssistantSmsHelper.SmsFilterConfig config,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        MobileAssistantSmsHelper.SmsFilterConfig safe = config != null
+                ? config
+                : MobileAssistantSmsHelper.SmsFilterConfig.defaultConfig();
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) return false;
+            String active = resolveActiveScopeLocked();
+            if (expectedScope == null || expectedScope.isEmpty() || !expectedScope.equals(active)) {
+                return false;
+            }
+            String key = scopedKey(KEY_SMS_FILTER_PREFIX, expectedScope);
+            if (key == null) return false;
+            backing.putString(key, safe.toJson().toString());
+            return true;
+        }
+    }
+
+    /** Returns whether on-device OTP filtering is enabled for the active account (default {@code true}). */
+    public boolean isSmsBlockOtp() {
+        return getSmsFilterConfig().blockOtp;
+    }
+
+    /** Account-checked OTP shield reader; fails closed to {@code true} on scope/generation mismatch. */
+    public boolean isSmsBlockOtp(@Nullable String expectedScope, long expectedGen) {
+        return getSmsFilterConfig(expectedScope, expectedGen).blockOtp;
+    }
+
+    public void setSmsBlockOtp(boolean blockOtp) {
+        synchronized (STORE_LOCK) {
+            String scope = resolveActiveScopeLocked();
+            String key = scopedKey(KEY_SMS_FILTER_PREFIX, scope);
+            if (key == null) return;
+            MobileAssistantSmsHelper.SmsFilterConfig cur = MobileAssistantSmsHelper.SmsFilterConfig.defaultConfig();
+            String raw = backing.getString(key, null);
+            if (raw != null && !raw.trim().isEmpty()) {
+                try {
+                    cur = MobileAssistantSmsHelper.SmsFilterConfig.fromJson(new JSONObject(raw));
+                } catch (JSONException ignored) {
+                }
+            }
+            MobileAssistantSmsHelper.SmsFilterConfig updated = cur.withBlockOtp(blockOtp);
+            backing.putString(key, updated.toJson().toString());
+        }
+    }
+
+    /** Returns last ACKed system inbox `_id`, or {@code -1L} when unset. */
+    public long getLastSyncedSmsId() {
+        synchronized (STORE_LOCK) {
+            return readSmsWatermarkLocked(resolveActiveScopeLocked());
+        }
+    }
+
+    /** Account-checked reader for the incremental SMS sync watermark ({@code -1L} if unset or mismatched). */
+    public long getLastSyncedSmsId(@Nullable String expectedScope, long expectedGen) {
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) return -1L;
+            String active = resolveActiveScopeLocked();
+            if (expectedScope == null || expectedScope.isEmpty() || !expectedScope.equals(active)) {
+                return -1L;
+            }
+            return readSmsWatermarkLocked(expectedScope);
+        }
+    }
+
+    public void setLastSyncedSmsId(long smsId) {
+        synchronized (STORE_LOCK) {
+            String key = scopedKey(KEY_SMS_LAST_SYNCED_ID_PREFIX, resolveActiveScopeLocked());
+            if (key == null) return;
+            if (smsId < 0L) {
+                backing.remove(key);
+            } else {
+                backing.putString(key, Long.toString(smsId));
+            }
+        }
+    }
+
+    /**
+     * Atomically seeds the initial SMS watermark to {@code maxInboxId} only if unset ({@code < 0})
+     * and the account still matches. Returns the resulting watermark, or {@code -1L} on mismatch.
+     */
+    public long seedLastSyncedSmsIdIfUnset(long maxInboxId, @Nullable String expectedScope, long expectedGen) {
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) return -1L;
+            String active = resolveActiveScopeLocked();
+            if (expectedScope == null || expectedScope.isEmpty() || !expectedScope.equals(active)) {
+                return -1L;
+            }
+            long current = readSmsWatermarkLocked(expectedScope);
+            if (current >= 0L) {
+                return current;
+            }
+            long seed = Math.max(0L, maxInboxId);
+            String key = scopedKey(KEY_SMS_LAST_SYNCED_ID_PREFIX, expectedScope);
+            if (key != null) {
+                backing.putString(key, Long.toString(seed));
+            }
+            return seed;
+        }
+    }
+
+    /**
+     * Monotonically advances the SMS watermark only while {@code (expectedScope, expectedGen)}
+     * still match the active account.
+     */
+    public boolean advanceLastSyncedSmsId(long candidateId, @Nullable String expectedScope, long expectedGen) {
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) return false;
+            String active = resolveActiveScopeLocked();
+            if (expectedScope == null || expectedScope.isEmpty() || !expectedScope.equals(active)) {
+                return false;
+            }
+            long current = readSmsWatermarkLocked(expectedScope);
+            if (candidateId > current) {
+                String key = scopedKey(KEY_SMS_LAST_SYNCED_ID_PREFIX, expectedScope);
+                if (key != null) {
+                    backing.putString(key, Long.toString(candidateId));
+                }
+            }
+            return true;
+        }
+    }
+
+    private long readSmsWatermarkLocked(@Nullable String scopeKey) {
+        String key = scopedKey(KEY_SMS_LAST_SYNCED_ID_PREFIX, scopeKey);
+        if (key == null) return -1L;
+        String raw = backing.getString(key, null);
+        if (raw == null || raw.trim().isEmpty()) return -1L;
+        try {
+            long val = Long.parseLong(raw.trim());
+            return val >= 0L ? val : -1L;
+        } catch (NumberFormatException ignored) {
+            return -1L;
         }
     }
 

@@ -28,8 +28,8 @@ import java.util.concurrent.Executors;
 
 /**
  * Pure Android SDK / Capacitor plugin implementing the platform-neutral Personal
- * Assistant contract (`location`, `backgroundLocation`, `alarm`, `calendar`, `reminders`).
- * All 5 capabilities default strictly to {@code false}; permissions are requested
+ * Assistant contract (`location`, `backgroundLocation`, `alarm`, `calendar`, `reminders`, `sms`).
+ * All capabilities default strictly to {@code false}; permissions are requested
  * strictly on demand when the user toggles a capability ON.
  */
 @CapacitorPlugin(
@@ -59,6 +59,13 @@ import java.util.concurrent.Executors;
                         alias = "notifications",
                         strings = {
                                 Manifest.permission.POST_NOTIFICATIONS
+                        }
+                ),
+                @Permission(
+                        alias = "sms",
+                        strings = {
+                                Manifest.permission.READ_SMS,
+                                Manifest.permission.RECEIVE_SMS
                         }
                 )
         }
@@ -101,6 +108,10 @@ public class MobileAssistantPlugin extends Plugin {
             store.configureAuth(serverOrigin, userId, apiKey);
         }
         MobileAssistantLocationHelper.syncBackgroundMonitoring(ctx, store);
+        if (store.isCapabilityEnabled(MobileAssistantStore.CAP_SMS)
+                && MobileAssistantSmsHelper.hasSmsReadPermission(ctx)) {
+            MobileAssistantSmsHelper.syncIncrementalToServerAsync(ctx, MobileAssistantSmsHelper.SOURCE_ANDROID_PULL);
+        }
         call.resolve(buildStatusObject(ctx));
     }
 
@@ -186,9 +197,17 @@ public class MobileAssistantPlugin extends Plugin {
                 requestPermissionForAlias("notifications", call, "onPermissionResult");
                 return;
             }
+        } else if (MobileAssistantStore.CAP_SMS.equals(capability)) {
+            if (!MobileAssistantSmsHelper.hasSmsPermission(ctx)) {
+                requestPermissionForAlias("sms", call, "onPermissionResult");
+                return;
+            }
         }
 
         store.setCapabilityEnabled(capability, true);
+        if (MobileAssistantStore.CAP_SMS.equals(capability)) {
+            MobileAssistantSmsHelper.seedInitialWatermarkIfUnsetAsync(ctx);
+        }
         MobileAssistantLocationHelper.syncBackgroundMonitoring(ctx, store);
         call.resolve(buildToggleResponse(ctx, true, true));
     }
@@ -232,6 +251,9 @@ public class MobileAssistantPlugin extends Plugin {
             enable = granted;
         }
         store.setCapabilityEnabled(capability, enable);
+        if (MobileAssistantStore.CAP_SMS.equals(capability) && enable) {
+            MobileAssistantSmsHelper.seedInitialWatermarkIfUnsetAsync(ctx);
+        }
         MobileAssistantLocationHelper.syncBackgroundMonitoring(ctx, store);
         call.resolve(buildToggleResponse(ctx, enable, enable));
     }
@@ -406,6 +428,35 @@ public class MobileAssistantPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void setPersonalAssistantSmsOptions(PluginCall call) {
+        Context ctx = getContext();
+        MobileAssistantStore store = new MobileAssistantStore(ctx);
+        JSONObject patch = call.getData() != null ? toJSONObject(call.getData()) : new JSONObject();
+        MobileAssistantSmsHelper.SmsFilterConfig next = store.getSmsFilterConfig().mergeFromJson(patch);
+        store.setSmsFilter(next);
+        JSObject ret = buildStatusObject(ctx);
+        ret.put("ok", true);
+        ret.put("smsBlockOtp", next.blockOtp);
+        ret.put("smsFilter", toJSObject(next.toJson()));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void syncPersonalAssistantSmsNow(PluginCall call) {
+        Context ctx = getContext();
+        EXEC.execute(() -> {
+            MobileAssistantStore store = new MobileAssistantStore(ctx);
+            MobileAssistantSmsHelper.SmsSyncResult res =
+                    MobileAssistantSmsHelper.syncIncrementalToServer(
+                            ctx,
+                            store,
+                            MobileAssistantSmsHelper.SOURCE_ANDROID_PULL
+                    );
+            call.resolve(toJSObject(res.toJson()));
+        });
+    }
+
+    @PluginMethod
     public void runPermissionSelfCheck(PluginCall call) {
         Context ctx = getContext();
         JSObject out = buildStatusObject(ctx);
@@ -432,6 +483,8 @@ public class MobileAssistantPlugin extends Plugin {
                 return hasNotificationPermission(ctx) && MobileAssistantAlarmHelper.canScheduleExactAlarms(ctx);
             case MobileAssistantStore.CAP_REMINDERS:
                 return hasNotificationPermission(ctx);
+            case MobileAssistantStore.CAP_SMS:
+                return MobileAssistantSmsHelper.hasSmsPermission(ctx);
             default:
                 return false;
         }
@@ -456,6 +509,8 @@ public class MobileAssistantPlugin extends Plugin {
         boolean calRead = MobileAssistantCalendarHelper.hasCalendarReadPermission(ctx);
         boolean calWrite = MobileAssistantCalendarHelper.hasCalendarWritePermission(ctx);
         boolean notifGranted = hasNotificationPermission(ctx);
+        boolean smsRead = MobileAssistantSmsHelper.hasSmsReadPermission(ctx);
+        boolean smsGranted = MobileAssistantSmsHelper.hasSmsPermission(ctx);
 
         JSObject effectiveCaps = new JSObject();
         boolean locEnabled = storedCaps.optBoolean(MobileAssistantStore.CAP_LOCATION, false);
@@ -463,12 +518,14 @@ public class MobileAssistantPlugin extends Plugin {
         boolean alarmEnabled = storedCaps.optBoolean(MobileAssistantStore.CAP_ALARM, false);
         boolean calEnabled = storedCaps.optBoolean(MobileAssistantStore.CAP_CALENDAR, false);
         boolean remEnabled = storedCaps.optBoolean(MobileAssistantStore.CAP_REMINDERS, false);
+        boolean smsEnabled = storedCaps.optBoolean(MobileAssistantStore.CAP_SMS, false);
 
         effectiveCaps.put(MobileAssistantStore.CAP_LOCATION, locEnabled && fgLocGranted);
         effectiveCaps.put(MobileAssistantStore.CAP_BACKGROUND_LOCATION, locEnabled && bgLocEnabled && bgLocGranted);
         effectiveCaps.put(MobileAssistantStore.CAP_ALARM, alarmEnabled && notifGranted);
         effectiveCaps.put(MobileAssistantStore.CAP_CALENDAR, calEnabled && calRead && calWrite);
         effectiveCaps.put(MobileAssistantStore.CAP_REMINDERS, remEnabled && notifGranted);
+        effectiveCaps.put(MobileAssistantStore.CAP_SMS, smsEnabled && smsGranted);
 
         String alarmPermState = !notifGranted ? "denied" : (exactAlarmAllowed ? "granted" : "inexact");
         JSObject alarmPermEntry = permissionEntry(alarmEnabled, alarmPermState);
@@ -481,6 +538,7 @@ public class MobileAssistantPlugin extends Plugin {
         permissions.put(MobileAssistantStore.CAP_ALARM, alarmPermEntry);
         permissions.put(MobileAssistantStore.CAP_CALENDAR, permissionEntry(calEnabled, (calRead && calWrite) ? "granted" : (calRead ? "read_only" : "denied")));
         permissions.put(MobileAssistantStore.CAP_REMINDERS, permissionEntry(remEnabled, notifGranted ? "granted" : "denied"));
+        permissions.put(MobileAssistantStore.CAP_SMS, permissionEntry(smsEnabled, smsGranted ? "granted" : (smsRead ? "read_only" : "denied")));
 
         String defaultName = resolveDefaultDeviceName(Build.MANUFACTURER, Build.MODEL);
         String customName = store.getCustomDeviceName();
@@ -498,6 +556,9 @@ public class MobileAssistantPlugin extends Plugin {
         status.put("permissions", permissions);
         status.put("exactAlarmAllowed", exactAlarmAllowed);
         status.put("notificationsAllowed", notifGranted);
+        MobileAssistantSmsHelper.SmsFilterConfig smsFilter = store.getSmsFilterConfig();
+        status.put("smsBlockOtp", smsFilter.blockOtp);
+        status.put("smsFilter", toJSObject(smsFilter.toJson()));
 
         if (locEnabled && fgLocGranted && activeScope != null) {
             JSONObject cachedLoc = store.loadCachedLocation(activeScope);
