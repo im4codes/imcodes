@@ -65,6 +65,7 @@ fn builds_ws_url_and_bounded_auth_frame() {
             MACHINE_TERMINAL_CAPABILITY,
             MACHINE_TERMINAL_REATTACH_CAPABILITY,
             COMPUTER_USE_UI_TREE_BLOCKLIST_CAPABILITY,
+            crate::live_control_p2p::LIVE_CONTROL_P2P_CAPABILITY,
         ]
     );
     assert!(
@@ -77,6 +78,7 @@ fn builds_ws_url_and_bounded_auth_frame() {
     assert!(posix_caps.contains(&MACHINE_TERMINAL_CAPABILITY.to_string()));
     assert!(posix_caps.contains(&MACHINE_TERMINAL_REATTACH_CAPABILITY.to_string()));
     assert!(posix_caps.contains(&COMPUTER_USE_UI_TREE_BLOCKLIST_CAPABILITY.to_string()));
+    assert!(posix_caps.contains(&crate::live_control_p2p::LIVE_CONTROL_P2P_CAPABILITY.to_string()));
     assert!(posix_caps.contains(&"file.transfer.upload_fetch.v1".to_string()));
     assert!(posix_caps.contains(&"file.transfer.download_stream.v1".to_string()));
     assert!(posix_caps.contains(&"file.transfer.path_handle.v1".to_string()));
@@ -84,7 +86,7 @@ fn builds_ws_url_and_bounded_auth_frame() {
     assert!(posix_caps.contains(&"file.transfer.directory.query.v1".to_string()));
     assert!(posix_caps.contains(&"file.transfer.machine_direct.v1".to_string()));
     assert!(posix_caps.contains(&"file.transfer.machine_direct_fetch.v1".to_string()));
-    assert_eq!(posix_caps.len(), 11);
+    assert_eq!(posix_caps.len(), 12);
 
     let noop_obj = auth.as_object().unwrap();
     assert!(!noop_obj.contains_key(CONTROLLED_NODE_WORKER_VERSION_FIELD));

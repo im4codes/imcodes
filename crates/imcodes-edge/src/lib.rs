@@ -10,6 +10,9 @@ pub mod hardware_id;
 pub mod install_report;
 pub mod instance_lock;
 pub mod kvm;
+pub mod live_control_p2p;
+#[cfg(test)]
+mod live_control_p2p_tests;
 pub mod local_panel;
 pub mod local_panel_window;
 pub mod local_proximity_unlock;

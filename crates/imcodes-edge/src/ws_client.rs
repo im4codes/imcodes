@@ -14,6 +14,7 @@ use crate::extension::{
 use crate::external_mcp::{ExternalMcpManager, EXTERNAL_MCP_INVOKE_MSG};
 use crate::file_transfer::{handle_file_message, FileTransferState};
 use crate::kvm::KvmPlugin;
+use crate::live_control_p2p::{LiveControlP2pManager, LIVE_CONTROL_P2P_CAPABILITY, MSG_PREFIX as LIVE_CONTROL_P2P_MSG_PREFIX};
 use crate::local_panel::ServerConnectionWarning;
 use crate::port_forward::manager::{ManagerOptions, PortForwardManager};
 use crate::remote_desktop::{
@@ -371,6 +372,7 @@ pub fn is_privileged_command(msg_type: &str) -> bool {
         || msg_type.starts_with("file.")
         || msg_type.starts_with("remote_desktop.")
         || msg_type.starts_with("port_forward.")
+        || msg_type.starts_with(LIVE_CONTROL_P2P_MSG_PREFIX)
         || msg_type.starts_with("kvm.")
 }
 
@@ -1036,6 +1038,7 @@ pub fn build_advertised_capabilities_for_with_extension(
         MACHINE_TERMINAL_CAPABILITY.to_string(),
         MACHINE_TERMINAL_REATTACH_CAPABILITY.to_string(),
         COMPUTER_USE_UI_TREE_BLOCKLIST_CAPABILITY.to_string(),
+        LIVE_CONTROL_P2P_CAPABILITY.to_string(),
     ];
     if posix_edge_supported {
         caps.extend([
@@ -1571,6 +1574,7 @@ async fn run_connected_ws_loop<S, R, SE, RE>(
     kvm_plugin: &Arc<KvmPlugin>,
     edge_ext: &Arc<dyn EdgeExtension>,
     external_mcp: &Arc<ExternalMcpManager>,
+    live_control_p2p: &Arc<LiveControlP2pManager>,
     shutdown_rx: &mut watch::Receiver<bool>,
     shutdown_tx: &watch::Sender<bool>,
     cred_watch_tx: Option<&watch::Sender<ControlledNodeCredential>>,
@@ -1875,6 +1879,7 @@ where
                         .await;
                         if !was_auth && session_auth.authenticated {
                             *backoff_ms = INITIAL_BACKOFF_MS;
+                            live_control_p2p.set_outbound(out_tx.clone()).await;
                             terminal_manager
                                 .on_ws_authenticated(
                                     out_tx.clone(),
@@ -1902,6 +1907,14 @@ where
                             failure_reason = Some(SERVER_CONN_REASON_REJECTED);
                             let _ = auth_tx.send(false);
                             break;
+                        }
+                        if session_auth.authenticated
+                            && *auth_rx.borrow()
+                            && txt.contains(LIVE_CONTROL_P2P_MSG_PREFIX)
+                        {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(&txt) {
+                                live_control_p2p.handle_inbound_message(&parsed, out_tx).await;
+                            }
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {
@@ -2048,6 +2061,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
     kvm_plugin.probe_if_explicitly_configured().await;
     bridge.attach_kvm_plugin(Arc::clone(&kvm_plugin));
     let external_mcp = Arc::new(ExternalMcpManager::new());
+    let live_control_p2p = Arc::new(LiveControlP2pManager::new());
     let terminal_manager = Arc::new(MachineTerminalManager::with_bound_user(
         initial_cred.bound_user.clone(),
     ));
@@ -2219,6 +2233,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                         let _ = auth_tx.send(false);
                         bridge.on_disconnected();
                         pf_manager.close_all("shutdown").await;
+                        live_control_p2p.close_all("shutdown").await;
                         return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
                             .await;
                     }
@@ -2226,6 +2241,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                         let _ = auth_tx.send(false);
                         bridge.on_disconnected();
                         pf_manager.close_all("cred_changed").await;
+                        live_control_p2p.close_all("cred_changed").await;
                         backoff_ms = INITIAL_BACKOFF_MS;
                         continue;
                     }
@@ -2286,6 +2302,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                         let _ = auth_tx.send(false);
                         bridge.on_disconnected();
                         pf_manager.close_all("shutdown").await;
+                        live_control_p2p.close_all("shutdown").await;
                         return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
                             .await;
                     }
@@ -2293,6 +2310,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                         let _ = auth_tx.send(false);
                         bridge.on_disconnected();
                         pf_manager.close_all("cred_changed").await;
+                        live_control_p2p.close_all("cred_changed").await;
                         backoff_ms = INITIAL_BACKOFF_MS;
                         continue;
                     }
@@ -2357,6 +2375,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     &kvm_plugin,
                     &edge_ext,
                     &external_mcp,
+                    &live_control_p2p,
                     &mut shutdown_rx,
                     &shutdown_tx,
                     cred_watch_tx.as_ref(),
@@ -2380,6 +2399,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                 {
                     ConnectedLoopOutcome::Shutdown => {
                         pf_manager.close_all("shutdown").await;
+                        live_control_p2p.close_all("shutdown").await;
                         return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
                             .await;
                     }
@@ -2408,10 +2428,12 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                 if permanent_close.is_some() {
                     bridge.on_auth_revoked();
                     computer_use.cancel_all().await;
+                    live_control_p2p.close_all("authority_revoked").await;
                     close_all_terminals_checked(&terminal_manager, "authority_revoked").await;
                     terminal_manager.clear_metered_sink();
                 } else if authority_revoked {
                     computer_use.cancel_all().await;
+                    live_control_p2p.close_all("authority_revoked").await;
                     close_all_terminals_checked(&terminal_manager, "authority_revoked").await;
                     terminal_manager.clear_metered_sink();
                 } else {
@@ -2421,6 +2443,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                 exec_worker.cancel_all().await;
                 pf_manager.close_all("ws_disconnected").await;
                 if *shutdown_rx.borrow() {
+                    live_control_p2p.close_all("shutdown").await;
                     return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader, &kvm_plugin)
                         .await;
                 }

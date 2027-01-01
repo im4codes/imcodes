@@ -255,6 +255,7 @@ async fn spawn_pausable_ws_loop_with_kvm(
             &kvm_for_task,
             &ext_for_task,
             &ext_mcp_for_task,
+            &Arc::new(crate::live_control_p2p::LiveControlP2pManager::new()),
             &mut shutdown_rx,
             &shutdown_tx_for_task,
             None,

@@ -24,6 +24,20 @@ import { resolveAuth, type AuthContext } from '../security/authorization.js';
 import { decryptBotConfig, encryptBotConfig } from '../security/crypto.js';
 import { getUserPref, setUserPref } from '../db/queries.js';
 import { resolveControlledMachineOperatorAccess, resolveMachineTargetServerId } from '../share/machine-access.js';
+import { MACHINE_PRESENCE_STALENESS_MS } from '../../../shared/remote-exec.js';
+import {
+  LIVE_CONTROL_P2P_CAPABILITY,
+  LIVE_CONTROL_P2P_ERROR,
+  LIVE_CONTROL_P2P_SIGNALING_PATH,
+  type LiveControlSharedHost,
+} from '../../../shared/live-control-p2p.js';
+import {
+  defaultLiveControlP2pRouter,
+  type LiveControlP2pHostAdapter,
+  type LiveControlP2pRouter,
+} from '../ws/live-control-p2p-router.js';
+import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
+import { WsBridge } from '../ws/bridge.js';
 import {
   describeActionPayload,
   recordThrottledMachineActionDenial,
@@ -127,8 +141,123 @@ function toPublicConfig(
   };
 }
 
-export function createLiveControlRoutes(dispatcher?: ComputerUseDispatcher) {
+export interface LiveControlRouteDeps {
+  p2pRouter?: LiveControlP2pRouter;
+  hostAdapter?: LiveControlP2pHostAdapter;
+}
+
+const defaultHostAdapter: LiveControlP2pHostAdapter = {
+  isHostOnline: (serverId) => Boolean(WsBridge.find(serverId)?.isDaemonConnected()),
+  hostHasCapability: (serverId, cap) => Boolean(WsBridge.find(serverId)?.hasDaemonCapability(cap)),
+  sendToHost: (serverId, message) => WsBridge.find(serverId)?.sendToDaemon(JSON.stringify(message)) === true,
+};
+
+export function createLiveControlRoutes(dispatcher?: ComputerUseDispatcher, deps?: LiveControlRouteDeps) {
   const routes = new Hono<{ Bindings: Env }>();
+  const p2pRouter = deps?.p2pRouter ?? defaultLiveControlP2pRouter;
+  const hostAdapter = deps?.hostAdapter ?? defaultHostAdapter;
+
+  routes.get('/shared-hosts', async (c) => {
+    const authRes = await requireHumanLiveControlAuth(c);
+    if (!authRes.ok) {
+      return c.json(
+        { ok: false, error: authRes.status === 401 ? LIVE_CONTROL_CONFIG_ERRORS.SCOPED_AUTH : LIVE_CONTROL_CONFIG_ERRORS.FORBIDDEN },
+        authRes.status,
+      );
+    }
+    const rows = await c.env.DB.query<{
+      id: string;
+      node_id: string | null;
+      display_name: string | null;
+      ref_name: string | null;
+      os: string | null;
+      node_role: string | null;
+      status: string | null;
+      last_heartbeat_at: number | null;
+      exec_enabled: boolean | null;
+      controlled_capabilities: unknown;
+    }>(
+      `SELECT id, node_id, display_name, ref_name, os, node_role, status, last_heartbeat_at, exec_enabled, controlled_capabilities
+         FROM servers
+        WHERE user_id = $1 AND revoked_at IS NULL
+        ORDER BY created_at DESC`,
+      [authRes.auth.userId],
+    );
+    const now = Date.now();
+    const hosts: LiveControlSharedHost[] = rows.map((row) => {
+      const connectedHere = hostAdapter.isHostOnline(row.id);
+      const dbFresh = row.status === 'online'
+        && typeof row.last_heartbeat_at === 'number'
+        && now - row.last_heartbeat_at <= MACHINE_PRESENCE_STALENESS_MS;
+      const p2pSupported = connectedHere
+        ? hostAdapter.hostHasCapability(row.id, LIVE_CONTROL_P2P_CAPABILITY)
+        : (Array.isArray(row.controlled_capabilities)
+          && row.controlled_capabilities.includes(LIVE_CONTROL_P2P_CAPABILITY));
+      return {
+        serverId: row.id,
+        nodeId: row.node_id ?? null,
+        displayName: row.display_name || row.ref_name || row.node_id || row.id,
+        os: row.os ?? null,
+        online: connectedHere || dbFresh,
+        isControlledNode: row.node_role === NODE_ROLE.CONTROLLED,
+        p2pSupported,
+        execEnabled: row.exec_enabled === true,
+      };
+    });
+    return c.json({ ok: true, hosts });
+  });
+
+  routes.post('/p2p/ticket', async (c) => {
+    const authRes = await requireHumanLiveControlAuth(c);
+    if (!authRes.ok) {
+      return c.json(
+        { ok: false, error: authRes.status === 401 ? LIVE_CONTROL_CONFIG_ERRORS.SCOPED_AUTH : LIVE_CONTROL_CONFIG_ERRORS.FORBIDDEN },
+        authRes.status,
+      );
+    }
+    const rawServerId = c.req.query('serverId')?.trim();
+    if (!rawServerId) {
+      return c.json({ ok: false, error: LIVE_CONTROL_P2P_ERROR.INVALID_REQUEST, message: 'serverId query parameter is required' }, 400);
+    }
+    const resolvedServerId = await resolveMachineTargetServerId(c.env.DB, rawServerId);
+    if (!resolvedServerId) {
+      return c.json({ ok: false, error: LIVE_CONTROL_P2P_ERROR.FORBIDDEN, message: 'Target host not found or inaccessible' }, 403);
+    }
+    const rows = await c.env.DB.query<{ id: string; user_id: string; revoked_at: number | null }>(
+      'SELECT id, user_id, revoked_at FROM servers WHERE id = $1 LIMIT 1',
+      [resolvedServerId],
+    );
+    const serverRow = rows[0];
+    if (!serverRow || serverRow.revoked_at != null || serverRow.user_id !== authRes.auth.userId) {
+      return c.json({ ok: false, error: LIVE_CONTROL_P2P_ERROR.FORBIDDEN, message: 'Cross-account access denied' }, 403);
+    }
+    if (!hostAdapter.isHostOnline(resolvedServerId)) {
+      try {
+        daemonPodRebalancer.requestDaemonRebalance(resolvedServerId, c.env.DB);
+      } catch {
+        // best-effort rebalance hint
+      }
+      return c.json({ ok: false, error: LIVE_CONTROL_P2P_ERROR.HOST_OFFLINE, message: 'Target host is offline' }, 503);
+    }
+    if (!hostAdapter.hostHasCapability(resolvedServerId, LIVE_CONTROL_P2P_CAPABILITY)) {
+      return c.json(
+        { ok: false, error: LIVE_CONTROL_P2P_ERROR.HOST_UPGRADE_REQUIRED, message: 'Target host requires upgrade for P2P live control' },
+        501,
+      );
+    }
+    const { ticket, expiresInMs } = p2pRouter.issueTicket({
+      userId: authRes.auth.userId,
+      serverId: resolvedServerId,
+    });
+    c.header('Cache-Control', 'no-store');
+    return c.json({
+      ok: true,
+      ticket,
+      serverId: resolvedServerId,
+      wsPath: `${LIVE_CONTROL_P2P_SIGNALING_PATH}?serverId=${encodeURIComponent(resolvedServerId)}`,
+      expiresInMs,
+    });
+  });
 
   routes.get('/config', async (c) => {
     const authRes = await requireHumanLiveControlAuth(c);

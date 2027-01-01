@@ -6,6 +6,12 @@
  * and propagates `accountUserId` so companion-account scopes stay isolated.
  */
 import {
+  LIVE_CONTROL_P2P_SHARED_HOSTS_PATH,
+  LIVE_CONTROL_P2P_TICKET_PATH,
+  type LiveControlP2pTicketResponse,
+  type LiveControlSharedHost,
+} from '@shared/live-control-p2p.js';
+import {
   LIVE_CONTROL_COMPUTER_USE_PATH,
   LIVE_CONTROL_CONFIG_PATH,
   type LiveControlProviderType,
@@ -24,13 +30,18 @@ export interface LiveControlProfileUpdate {
   id: string;
   name: string;
   provider: LiveControlProviderType;
-  endpointUrl: string;
+  endpointUrl?: string;
   model: string;
   voice?: string | null;
   speed?: number | null;
   apiKey?: string | null;
   clearApiKey?: boolean;
   extraConfig?: Record<string, unknown> | null;
+  transport?: 'direct' | 'p2p';
+  hostServerId?: string | null;
+  hostDisplayName?: string | null;
+  localPort?: number | null;
+  wsPath?: string | null;
 }
 
 export interface LiveControlConfigUpdate {
@@ -92,6 +103,38 @@ export async function invokeLiveControlComputerUse(
       body: JSON.stringify(payload),
       signal: opts.signal,
       ...(opts.accountUserId !== undefined ? { accountUserId: opts.accountUserId } : {}),
+    },
+  );
+}
+
+export interface LiveControlSharedHostsResponse {
+  ok: boolean;
+  hosts: LiveControlSharedHost[];
+}
+
+export async function listSharedLiveControlHosts(
+  signal?: AbortSignal,
+): Promise<LiveControlSharedHost[]> {
+  const res = await apiFetch<LiveControlSharedHostsResponse>(LIVE_CONTROL_P2P_SHARED_HOSTS_PATH, {
+    method: 'GET',
+    signal,
+  });
+  return Array.isArray(res.hosts) ? res.hosts : [];
+}
+
+export async function fetchLiveControlP2pTicket(
+  hostServerId: string,
+  signal?: AbortSignal,
+): Promise<LiveControlP2pTicketResponse> {
+  const target = hostServerId.trim();
+  if (!target) {
+    throw new Error('live_control_target_required');
+  }
+  return apiFetch<LiveControlP2pTicketResponse>(
+    withServerId(LIVE_CONTROL_P2P_TICKET_PATH, target),
+    {
+      method: 'POST',
+      signal,
     },
   );
 }

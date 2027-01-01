@@ -279,6 +279,7 @@ import {
   type KvmStateMessage,
 } from '../../../shared/kvm.js';
 import { defaultPortForwardRouter } from './port-forward-router.js';
+import { defaultLiveControlP2pRouter } from './live-control-p2p-router.js';
 import { PORT_FORWARD_LIMITS, PORT_FORWARD_MSG } from '../../../shared/port-forward.js';
 import type {
   RemoteDesktopGuestDeliveryResult,
@@ -5183,6 +5184,11 @@ export class WsBridge {
     defaultPortForwardRouter.configure({
       lookupBridge: (serverId) => WsBridge.find(serverId),
     });
+    defaultLiveControlP2pRouter.configureHostAdapter({
+      isHostOnline: (serverId) => Boolean(WsBridge.find(serverId)?.isDaemonConnected()),
+      hostHasCapability: (serverId, cap) => Boolean(WsBridge.find(serverId)?.hasDaemonCapability(cap)),
+      sendToHost: (serverId, message) => WsBridge.find(serverId)?.sendToDaemon(JSON.stringify(message)) === true,
+    });
     configureGlobalTaskLiveBrainStateLookup((serverId, sessionName) =>
       WsBridge.find(serverId)?.getLiveMainSessionStateForGlobalTask(sessionName),
     );
@@ -8500,6 +8506,7 @@ export class WsBridge {
       this.pendingTerminalReplayRequests.clear();
       clearPendingIncognitoPinsForHost(this.subSessionPinSyncHost(), 'daemon_disconnected', replacedGeneration);
       defaultPortForwardRouter.onDaemonDisconnected(this.serverId, replacedGeneration);
+      defaultLiveControlP2pRouter.handleHostDisconnected(this.serverId);
       revokeAllTurnAuthorityGrantsForServer(this.serverId);
       const oldWs = this.daemonWs;
       this.authenticated = false;
@@ -9908,6 +9915,9 @@ export class WsBridge {
       if (defaultPortForwardRouter.handleDaemonMessage(this.serverId, connectionGeneration, msg)) {
         return;
       }
+      if (defaultLiveControlP2pRouter.handleHostMessage(this.serverId, msg)) {
+        return;
+      }
 
       // Admitted for both CONTROLLED nodes and FULL daemons (unclaimed connections already returned above).
       if (isExternalMcpHostRole(this.daemonNodeRole)) {
@@ -10508,6 +10518,7 @@ export class WsBridge {
         this.rejectAllPendingHttpTimelineRequests('daemon_disconnected');
         this.rejectAllPendingAgyBankedResetsRequests(AGY_BANKED_RESETS_ERROR.OFFLINE);
         defaultPortForwardRouter.onDaemonDisconnected(this.serverId, connectionGeneration);
+        defaultLiveControlP2pRouter.handleHostDisconnected(this.serverId);
         revokeAllTurnAuthorityGrantsForServer(this.serverId);
         // Close all L4 TCP tunnel sessions — daemon is gone
         this.closeAllTcpTunnels(1001, 'daemon_disconnected');
@@ -10655,6 +10666,7 @@ export class WsBridge {
       this.rejectAllPendingHttpTimelineRequests('daemon_error');
       this.rejectAllPendingAgyBankedResetsRequests(AGY_BANKED_RESETS_ERROR.OFFLINE);
       defaultPortForwardRouter.onDaemonDisconnected(this.serverId, connectionGeneration);
+      defaultLiveControlP2pRouter.handleHostDisconnected(this.serverId);
       this.closeAllTcpTunnels(1001, 'daemon_error');
       this.clearPendingDaemonTunnelAbortsForGeneration(connectionGeneration);
     });

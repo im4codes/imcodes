@@ -1,4 +1,5 @@
 import { R2_RELAY_MSG } from '../../shared/r2-relay.js';
+import { LIVE_CONTROL_P2P_MSG_PREFIX } from '../../shared/live-control-p2p.js';
 import { expandTilde } from '../util/expand-tilde.js';
 import { scanTaggedAttachmentReferences } from '../../shared/cross-server-collab.js';
 import { isIncognitoSession, supportsSessionIncognito, SESSION_INCOGNITO_UNSUPPORTED } from '../../shared/session-incognito-types.js';
@@ -3961,7 +3962,13 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
         .catch((err) => { logger.debug({ err }, 'repo callback command failed'); });
       break;
     default:
-      if (typeof cmd.type === 'string' && cmd.type.startsWith(`${OPENSPEC_AUTO_DELIVER_PROTOCOL_NAMESPACE}.`)) {
+      if (typeof cmd.type === 'string' && cmd.type.startsWith(LIVE_CONTROL_P2P_MSG_PREFIX)) {
+        void import('./live-control-p2p.js')
+          .then(({ defaultDaemonLiveControlP2pManager }) => {
+            defaultDaemonLiveControlP2pManager.handleMessage(cmd, (msg) => serverLink.send(msg));
+          })
+          .catch((err) => { logger.debug({ err }, 'live_control_p2p command failed'); });
+      } else if (typeof cmd.type === 'string' && cmd.type.startsWith(`${OPENSPEC_AUTO_DELIVER_PROTOCOL_NAMESPACE}.`)) {
         logger.debug({ type: cmd.type }, 'Ignoring retired legacy openspec_auto_deliver command');
       } else if (typeof cmd.type === 'string') {
         logger.warn({ type: cmd.type }, 'Unknown web command type');

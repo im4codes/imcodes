@@ -82,6 +82,7 @@ import { dispatchSessionMessageByName } from './session-dispatch.js';
 import { dispatchReadyAuditSweep } from './send-tool.js';
 import { initFileTransfer, startCleanupTimer } from './file-transfer-handler.js';
 import { initializeDirectFileTransfer, shutdownDirectFileTransfers } from './direct-file-transfer.js';
+import { initializeLiveControlP2p, defaultDaemonLiveControlP2pManager } from './live-control-p2p.js';
 import { loadMemoryShortRefsFromStore } from '../context/memory-short-ref.js';
 import { notifySessionIdle, listP2pRuns, serializeP2pRun } from './p2p-orchestrator.js';
 import { isP2pParticipantMemoryNoise } from './p2p-memory-filter.js';
@@ -1079,6 +1080,7 @@ export async function startup(): Promise<DaemonContext> {
   startCleanupTimer();
   logger.info('File transfer initialized');
   await initializeDirectFileTransfer();
+  await initializeLiveControlP2p();
 
   const useContextStoreWorker = !(process.env.VITEST || process.env.NODE_ENV === 'test');
   if (useContextStoreWorker) {
@@ -2731,6 +2733,7 @@ async function performShutdown(exitCode: number): Promise<void> {
       logger.info({ shutdownPhase: 'container' }, 'Daemon shutdown phase container started');
       closeDaemonPortForwards('daemon_shutdown');
       await shutdownDirectFileTransfers();
+      defaultDaemonLiveControlP2pManager.closeAll('shutdown');
       await cgroupValidationProbes?.stopPhase('container');
       logger.info({ shutdownPhase: 'container' }, 'Daemon shutdown phase container completed');
     },

@@ -7,6 +7,17 @@
  * can plug in cleanly.
  */
 import { maskTtsApiKey } from './tts-config.js';
+import {
+  LIVE_CONTROL_P2P_DEFAULT_PORT,
+  LIVE_CONTROL_P2P_DEFAULT_WS_PATH,
+  LIVE_CONTROL_P2P_MAX_HOST_DISPLAY_NAME_CHARS,
+  LIVE_CONTROL_P2P_MAX_HOST_SERVER_ID_CHARS,
+  buildLiveControlP2pLoopbackUrl,
+  isLiveControlTransport,
+  validateLiveControlP2pLocalPort,
+  validateLiveControlP2pWsPath,
+  type LiveControlTransport,
+} from './live-control-p2p.js';
 
 export const LIVE_CONTROL_API_PATH = '/api/live-control' as const;
 export const LIVE_CONTROL_COMPUTER_USE_PATH = '/api/live-control/computer-use' as const;
@@ -409,6 +420,11 @@ export interface LiveControlProviderProfileStored {
   speed?: number | null;
   apiKeyEncrypted?: string | null;
   extraConfig?: Record<string, unknown> | null;
+  transport?: LiveControlTransport;
+  hostServerId?: string | null;
+  hostDisplayName?: string | null;
+  localPort?: number | null;
+  wsPath?: string | null;
 }
 
 export interface LiveControlProviderConfig {
@@ -422,6 +438,11 @@ export interface LiveControlProviderConfig {
   hasApiKey: boolean;
   maskedApiKey: string | null;
   extraConfig: Record<string, unknown> | null;
+  transport?: LiveControlTransport;
+  hostServerId?: string | null;
+  hostDisplayName?: string | null;
+  localPort?: number | null;
+  wsPath?: string | null;
 }
 
 export interface LiveControlStoredConfig {
@@ -627,9 +648,33 @@ export function parseStoredLiveControlConfig(raw: unknown): LiveControlStoredCon
     const id = sanitizeOptionalString(entry.id, LIVE_CONTROL_MAX_PROFILE_ID_CHARS);
     const name = sanitizeOptionalString(entry.name, LIVE_CONTROL_MAX_PROFILE_NAME_CHARS);
     const model = sanitizeOptionalString(entry.model, LIVE_CONTROL_MAX_MODEL_CHARS);
-    const urlRes = validateLiveControlEndpointUrl(entry.endpointUrl);
-    if (!id || seenIds.has(id) || !name || !model || !urlRes.ok || !isValidProviderType(entry.provider)) {
+    if (!id || seenIds.has(id) || !name || !model || !isValidProviderType(entry.provider)) {
       continue;
+    }
+    const transport: LiveControlTransport = isLiveControlTransport(entry.transport) ? entry.transport : 'direct';
+    let endpointUrl: string;
+    let hostServerId: string | null = null;
+    let hostDisplayName: string | null = null;
+    let localPort: number | null = null;
+    let wsPath: string | null = null;
+    if (transport === 'p2p') {
+      hostServerId = sanitizeOptionalString(entry.hostServerId, LIVE_CONTROL_P2P_MAX_HOST_SERVER_ID_CHARS);
+      if (!hostServerId) continue;
+      hostDisplayName = sanitizeOptionalString(entry.hostDisplayName, LIVE_CONTROL_P2P_MAX_HOST_DISPLAY_NAME_CHARS);
+      const portRes = entry.localPort === undefined || entry.localPort === null
+        ? { ok: true as const, port: LIVE_CONTROL_P2P_DEFAULT_PORT }
+        : validateLiveControlP2pLocalPort(entry.localPort);
+      const pathRes = entry.wsPath === undefined || entry.wsPath === null
+        ? { ok: true as const, path: LIVE_CONTROL_P2P_DEFAULT_WS_PATH }
+        : validateLiveControlP2pWsPath(entry.wsPath);
+      if (!portRes.ok || !pathRes.ok) continue;
+      localPort = portRes.port;
+      wsPath = pathRes.path;
+      endpointUrl = buildLiveControlP2pLoopbackUrl(localPort, wsPath);
+    } else {
+      const urlRes = validateLiveControlEndpointUrl(entry.endpointUrl);
+      if (!urlRes.ok) continue;
+      endpointUrl = urlRes.url;
     }
     const speedRes = sanitizeSpeed(entry.speed);
     const voice = sanitizeOptionalString(entry.voice, LIVE_CONTROL_MAX_VOICE_CHARS);
@@ -645,12 +690,15 @@ export function parseStoredLiveControlConfig(raw: unknown): LiveControlStoredCon
       id,
       name,
       provider: entry.provider,
-      endpointUrl: urlRes.url,
+      endpointUrl,
       model,
       voice,
       speed: speedRes.ok ? speedRes.speed : null,
       apiKeyEncrypted,
       extraConfig,
+      ...(transport === 'p2p'
+        ? { transport, hostServerId, hostDisplayName, localPort, wsPath }
+        : { transport: 'direct' as const }),
     });
   }
   const activeCandidate = sanitizeOptionalString(obj.activeProfileId, LIVE_CONTROL_MAX_PROFILE_ID_CHARS);
@@ -669,6 +717,11 @@ export interface SanitizedLiveControlProfileUpdate {
   voice: string | null;
   speed: number | null;
   extraConfig: Record<string, unknown> | null;
+  transport: LiveControlTransport;
+  hostServerId: string | null;
+  hostDisplayName: string | null;
+  localPort: number | null;
+  wsPath: string | null;
   /** Non-empty plaintext API key submitted on PUT; caller MUST encrypt before storing. */
   apiKeyToEncrypt?: string;
   /** Explicit removal requested by caller. */
@@ -702,6 +755,11 @@ const ALLOWED_PROFILE_UPDATE_KEYS = new Set([
   'apiKey',
   'clearApiKey',
   'extraConfig',
+  'transport',
+  'hostServerId',
+  'hostDisplayName',
+  'localPort',
+  'wsPath',
 ]);
 const PROFILE_ID_RE = /^[A-Za-z0-9._:-]+$/;
 
@@ -767,9 +825,69 @@ export function sanitizeLiveControlConfigUpdate(
         message: `profiles[${i}].provider must be one of ${LIVE_CONTROL_PROVIDER_TYPES.join(', ')}`,
       };
     }
-    const urlRes = validateLiveControlEndpointUrl(entry.endpointUrl);
-    if (!urlRes.ok) {
-      return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `profiles[${i}]: ${urlRes.error}` };
+    let transport: LiveControlTransport = 'direct';
+    if (entry.transport !== undefined && entry.transport !== null) {
+      if (!isLiveControlTransport(entry.transport)) {
+        return {
+          ok: false,
+          error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST,
+          message: `profiles[${i}].transport must be direct or p2p`,
+        };
+      }
+      transport = entry.transport;
+    }
+    let endpointUrl: string;
+    let hostServerId: string | null = null;
+    let hostDisplayName: string | null = null;
+    let localPort: number | null = null;
+    let wsPath: string | null = null;
+    if (transport === 'p2p') {
+      if (typeof entry.hostServerId !== 'string' || CONTROL_CHAR_RE.test(entry.hostServerId)) {
+        return {
+          ok: false,
+          error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST,
+          message: `profiles[${i}].hostServerId is required for p2p transport`,
+        };
+      }
+      hostServerId = sanitizeOptionalString(entry.hostServerId, LIVE_CONTROL_P2P_MAX_HOST_SERVER_ID_CHARS);
+      if (!hostServerId) {
+        return {
+          ok: false,
+          error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST,
+          message: `profiles[${i}].hostServerId is required for p2p transport`,
+        };
+      }
+      if (entry.hostDisplayName !== undefined && entry.hostDisplayName !== null && typeof entry.hostDisplayName !== 'string') {
+        return {
+          ok: false,
+          error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST,
+          message: `profiles[${i}].hostDisplayName must be a string or null`,
+        };
+      }
+      hostDisplayName = sanitizeOptionalString(entry.hostDisplayName, LIVE_CONTROL_P2P_MAX_HOST_DISPLAY_NAME_CHARS);
+      const portRes = entry.localPort === undefined || entry.localPort === null
+        ? { ok: true as const, port: LIVE_CONTROL_P2P_DEFAULT_PORT }
+        : validateLiveControlP2pLocalPort(entry.localPort);
+      if (!portRes.ok) {
+        return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `profiles[${i}]: ${portRes.error}` };
+      }
+      const pathRes = entry.wsPath === undefined || entry.wsPath === null
+        ? { ok: true as const, path: LIVE_CONTROL_P2P_DEFAULT_WS_PATH }
+        : validateLiveControlP2pWsPath(entry.wsPath);
+      if (!pathRes.ok) {
+        return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `profiles[${i}]: ${pathRes.error}` };
+      }
+      localPort = portRes.port;
+      wsPath = pathRes.path;
+      // Always normalize endpointUrl to loopback for P2P profiles so legacy consumers
+      // remain compatible and no external host can be smuggled through endpointUrl.
+      endpointUrl = buildLiveControlP2pLoopbackUrl(localPort, wsPath);
+    } else {
+      const urlRes = validateLiveControlEndpointUrl(entry.endpointUrl);
+      if (!urlRes.ok) {
+        return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `profiles[${i}]: ${urlRes.error}` };
+      }
+      endpointUrl = urlRes.url;
     }
     const model = sanitizeOptionalString(entry.model, LIVE_CONTROL_MAX_MODEL_CHARS);
     if (!model) {
@@ -828,11 +946,16 @@ export function sanitizeLiveControlConfigUpdate(
       id,
       name,
       provider: entry.provider,
-      endpointUrl: urlRes.url,
+      endpointUrl,
       model,
       voice,
       speed: speedRes.speed,
       extraConfig,
+      transport,
+      hostServerId,
+      hostDisplayName,
+      localPort,
+      wsPath,
       ...(apiKeyToEncrypt ? { apiKeyToEncrypt } : {}),
       ...(clearApiKey ? { clearApiKey: true } : {}),
       preservedApiKeyEncrypted: clearApiKey ? null : (existingById.get(id)?.apiKeyEncrypted ?? null),

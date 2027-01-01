@@ -129,6 +129,8 @@ import { machineExecRoutes } from './routes/machine-exec.js';
 import { machineComputerUseRoutes } from './routes/machine-computer-use.js';
 import { liveControlRoutes } from './routes/live-control.js';
 import { LIVE_CONTROL_API_PATH } from '../../shared/live-control.js';
+import { LIVE_CONTROL_P2P_SIGNALING_PATH } from '../../shared/live-control-p2p.js';
+import { handleLiveControlP2pWsUpgrade } from './ws/live-control-p2p-router.js';
 import { kvmRoutes } from './routes/kvm.js';
 import { portForwardRoutes } from './routes/port-forward.js';
 import { defaultPortForwardRouter } from './ws/port-forward-router.js';
@@ -1737,6 +1739,11 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
     const tcpTunnelWsMatch = url.pathname.match(/^\/api\/server\/([^/]+)\/tcp-tunnel$/);
     if (tcpTunnelWsMatch) {
       await handleTcpTunnelWsUpgrade(tcpTunnelWsMatch[1]!, req, socket, head, url, wss, env, validateOrigin);
+      return;
+    }
+
+    if (url.pathname === LIVE_CONTROL_P2P_SIGNALING_PATH) {
+      handleLiveControlP2pWsUpgrade(req, socket, head, url, wss, env, validateOrigin);
       return;
     }
 
