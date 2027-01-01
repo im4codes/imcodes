@@ -77,7 +77,7 @@ export function OpcChairmanOnboardingCard({
 
   return (
     <form
-      class="chat-event ask-question-timeline-card ask-question-timeline-card-interactive"
+      class="chat-event ask-question-timeline-card ask-question-timeline-card-interactive opc-chairman-starter-card"
       data-chat-empty="true"
       data-starter-mode="opc_chairman"
       data-testid="opc-chairman-starter"

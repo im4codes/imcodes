@@ -827,13 +827,29 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
 
   const activateExistingUnit = useCallback(async (
     unit: OrgUnitRecord,
-    opts?: { preflightExisting?: boolean },
+    opts?: {
+      preflightExisting?: boolean;
+      targetServerIdOverride?: string | null;
+      availabilityOverride?: AgentAvailabilityMap | null;
+      requireVerifiedLogin?: boolean;
+      wsOverride?: OrgQuickLaunchWsLike | null;
+    },
   ): Promise<{ ok: true; serverId: string; sessionName: string } | { ok: false; error: string }> => {
-    const srvId = unit.headServerId?.trim() || targetServerId;
+    const srvId = opts?.targetServerIdOverride?.trim() || unit.headServerId?.trim() || targetServerId;
     if (!srvId) {
       return { ok: false, error: t('orgUnits.errors.server_offline') };
     }
-    if (usableAgentCount === 0) {
+    const effectiveAvailability = opts?.availabilityOverride !== undefined
+      ? opts.availabilityOverride
+      : availability;
+    const mustVerifyLogin = opts?.requireVerifiedLogin ?? requireVerifiedLogin;
+    const effectiveUsableOptions = effectiveAvailability
+      ? agentOptions.filter((opt) => isAgentAvailabilityEntryUsable(effectiveAvailability[opt.id]))
+      : (mustVerifyLogin ? [] : agentOptions);
+    if (mustVerifyLogin && !effectiveAvailability) {
+      return { ok: false, error: t('opcHub.wizard.noAiLoggedInHint') };
+    }
+    if (effectiveAvailability && effectiveUsableOptions.length === 0) {
       return { ok: false, error: t('opcHub.wizard.noAiLoggedInHint') };
     }
     if (unitLocksRef.current.has(unit.id)) {
@@ -852,8 +868,8 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
       };
       const plan = allocateOrgUnitLaunchTargets([draft], baseWorkspaceDir, existingProjectNames);
       const target = plan[unit.id]!;
-      const effectiveAgentType = (availability && usableAgentOptions.length > 0 && !usableAgentOptions.some((o) => o.id === agentType))
-        ? usableAgentOptions[0]!.id
+      const effectiveAgentType = (effectiveAvailability && effectiveUsableOptions.length > 0 && !effectiveUsableOptions.some((o) => o.id === agentType))
+        ? effectiveUsableOptions[0]!.id
         : agentType;
       let sessionName: string;
       if (onSpawnMainSession) {
@@ -866,7 +882,9 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
           ...(opts?.preflightExisting ? { preflightExisting: true } : {}),
         });
       } else {
-        const targetWs = getValidatedServerWs(srvId);
+        const targetWs = opts?.wsOverride && opts.wsOverride.connected && doesWsMatchTarget(opts.wsOverride, srvId)
+          ? opts.wsOverride
+          : getValidatedServerWs(srvId);
         if (!targetWs) {
           return { ok: false, error: t('orgUnits.errors.server_no_connection') };
         }
@@ -897,6 +915,7 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
     }
   }, [
     accountUserId,
+    agentOptions,
     agentType,
     availability,
     baseWorkspaceDir,
@@ -905,10 +924,9 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
     onSpawnMainSession,
     relayOrigin,
     requestedModel,
+    requireVerifiedLogin,
     t,
     targetServerId,
-    usableAgentCount,
-    usableAgentOptions,
   ]);
 
   const allSpawnDone = createdByRefId !== null && draftNodes.every((n) => {

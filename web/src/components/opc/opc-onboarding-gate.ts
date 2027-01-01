@@ -164,7 +164,14 @@ export function resolveMatchedOrgUnitForSession(
     );
     if (projBinding) {
       const unit = unitsById.get(projBinding.unitId);
-      if (unit) return unit;
+      if (unit) {
+        // A project binding must never reclassify an unrelated main session as
+        // the Chairman's Office once the root unit already has a bound head session.
+        if (unit.parentId === null && unit.headSessionKey?.trim()) {
+          return null;
+        }
+        return unit;
+      }
     }
   }
 
@@ -183,7 +190,6 @@ export interface ResolveChatStarterModeInput {
   orgUnitsError: string | null;
   units: readonly OrgUnitRecord[];
   bindings: readonly OrgUnitBinding[];
-  legacyPaneSkipped?: boolean;
 }
 
 export interface ChatStarterModeResult {
@@ -204,10 +210,9 @@ export function resolveChatStarterMode(input: ResolveChatStarterModeInput): Chat
     orgUnitsError,
     units,
     bindings,
-    legacyPaneSkipped = false,
   } = input;
 
-  if (!sessionId || isSubSessionName(sessionId)) {
+  if (!sessionId || isSubSessionName(sessionId) || !accountKey) {
     return { mode: 'suppress', matchedUnit: null };
   }
 
@@ -226,13 +231,14 @@ export function resolveChatStarterMode(input: ResolveChatStarterModeInput): Chat
     return { mode: 'opc_chairman', matchedUnit: matched };
   }
 
-  // Defer rendering while org-unit snapshot is still loading on an active server
-  // so OPC department sessions never flash the generic wizard during hydration.
-  if (orgUnitsLoading || (hasActiveServerContext && !orgUnitsLoaded && !orgUnitsError)) {
+  // Only show the generic onboarding wizard when the current account's org-unit
+  // snapshot has SUCCESSFULLY loaded empty with zero errors. Loading, cold cache,
+  // or load failures must stay suppressed so OPC accounts never see a wrong wizard.
+  if (orgUnitsLoading || orgUnitsError || (hasActiveServerContext && !orgUnitsLoaded) || !orgUnitsLoaded) {
     return { mode: 'suppress', matchedUnit: null };
   }
 
-  if (legacyPaneSkipped || isAccountOnboardingDone(accountKey, 'generic')) {
+  if (isAccountOnboardingDone(accountKey, 'generic')) {
     return { mode: 'suppress', matchedUnit: null };
   }
 

@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import { AGENT_SKILLS_ACTION, type AgentSkillEntry } from '@shared/agent-skills.js';
-import type { AgentAvailabilityMap } from '@shared/agent-availability.js';
 import {
   ORG_UNIT_KINDS,
   orgUnitNameError,
@@ -14,12 +13,16 @@ import {
   recommendOpcCapabilitiesForDepartment,
   type OpcRecommendedSkill,
 } from '@shared/opc-capability-packs.js';
-import type { SessionInfo } from '../../types.js';
 import { createOrgUnitApi, updateOrgUnitApi } from '../../org-units-api.js';
 import { applyOrgUnitsSnapshot } from '../../stores/org-units-store.js';
 import { runAgentSkills } from '../../api/agent-skills.js';
+import { useAgentAvailability } from '../../hooks/useAgentAvailability.js';
+import type { OrgQuickLaunchWsLike } from '../../hooks/useOrgUnitQuickLaunch.js';
 import { AdvisoryCouncilSettingsSection } from '../AdvisoryCouncilSettingsSection.js';
-import { buildDepartmentCouncilContext } from './opc-council-models.js';
+import {
+  buildDepartmentCouncilContext,
+  type DepartmentCouncilSessionMeta,
+} from './opc-council-models.js';
 
 function renderInPortal(node: preact.JSX.Element) {
   return typeof document !== 'undefined' ? createPortal(node, document.body) : node;
@@ -306,25 +309,76 @@ export function EquipDepartmentSkillsModal({
 
 export interface DepartmentCouncilModalProps {
   unit: OrgUnitRecord;
-  sessions?: readonly SessionInfo[];
-  availability?: AgentAvailabilityMap | null;
+  serverSessions?: readonly DepartmentCouncilSessionMeta[];
+  hostWs?: OrgQuickLaunchWsLike | null;
+  acquireServerWs?: (serverId: string) => Promise<{ ws: OrgQuickLaunchWsLike | null; release: () => void }>;
+  activating?: boolean;
+  activationError?: string;
   onActivateUnit?: (unit: OrgUnitRecord) => void;
   onClose: () => void;
 }
 
 export function DepartmentCouncilModal({
   unit,
-  sessions = [],
-  availability,
+  serverSessions = [],
+  hostWs = null,
+  acquireServerWs,
+  activating = false,
+  activationError,
   onActivateUnit,
   onClose,
 }: DepartmentCouncilModalProps) {
   const { t } = useTranslation();
   const overlayRef = useRef<HTMLDivElement | null>(null);
   useTopmostOverlayEscape(overlayRef, onClose);
+  const [acquiredWs, setAcquiredWs] = useState<OrgQuickLaunchWsLike | null>(null);
+  const [acquiring, setAcquiring] = useState(false);
+
+  useEffect(() => {
+    const serverId = unit.headServerId?.trim() ?? '';
+    if (!serverId || !unit.headSessionKey || hostWs || !acquireServerWs) {
+      setAcquiredWs(null);
+      setAcquiring(false);
+      return undefined;
+    }
+    let cancelled = false;
+    let releaseFn: (() => void) | null = null;
+    setAcquiring(true);
+    void acquireServerWs(serverId).then((res) => {
+      if (cancelled) {
+        res.release();
+        return;
+      }
+      releaseFn = res.release;
+      setAcquiredWs(res.ws);
+      setAcquiring(false);
+    }).catch(() => {
+      if (!cancelled) {
+        setAcquiredWs(null);
+        setAcquiring(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+      releaseFn?.();
+      setAcquiredWs(null);
+    };
+  }, [acquireServerWs, hostWs, unit.headServerId, unit.headSessionKey]);
+
+  const effectiveWs = hostWs ?? acquiredWs;
+  const availabilityState = useAgentAvailability(
+    (effectiveWs ?? null) as never,
+    { enabled: Boolean(unit.headServerId && unit.headSessionKey && effectiveWs) },
+  );
   const councilCtx = useMemo(
-    () => buildDepartmentCouncilContext({ unit, sessions, availability }),
-    [availability, sessions, unit],
+    () => buildDepartmentCouncilContext({
+      unit,
+      serverSessions,
+      availability: effectiveWs && !availabilityState.detecting ? availabilityState.availability : null,
+      availabilityDetecting: acquiring || Boolean(effectiveWs && availabilityState.detecting),
+      hasHostConnection: Boolean(effectiveWs),
+    }),
+    [acquiring, availabilityState.availability, availabilityState.detecting, effectiveWs, serverSessions, unit],
   );
   return renderInPortal(
     <div ref={overlayRef} class="dialog-overlay opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-council-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
@@ -335,29 +389,51 @@ export function DepartmentCouncilModal({
         </div>
         <div class="opc-inline-body">
           {unit.headServerId && unit.headSessionKey ? (
-            <AdvisoryCouncilSettingsSection
-              serverId={unit.headServerId}
-              sessionName={unit.headSessionKey}
-              isMainSession={!unit.headSessionKey.startsWith('deck_sub_')}
-              brainAgentType={councilCtx.brainAgentType}
-              brainProviderFamily={councilCtx.brainProviderFamily}
-              brainModel={councilCtx.brainModel}
-              availableModels={councilCtx.availableModels}
-            />
+            <>
+              {councilCtx.availabilityStatus === 'loading' && (
+                <div class="opc-notice-bar" role="status" data-testid="opc-council-models-loading">
+                  {t('common.loading', 'Loading...')}
+                </div>
+              )}
+              {councilCtx.availabilityStatus === 'unavailable' && (
+                <div class="org-error-banner" role="alert" data-testid="opc-council-models-unavailable">
+                  {t('orgUnits.errors.server_no_connection')}
+                </div>
+              )}
+              {councilCtx.availabilityStatus === 'empty' && (
+                <div class="org-error-banner" role="alert" data-testid="opc-council-models-empty">
+                  {t('opcHub.wizard.noAiLoggedInHint')}
+                </div>
+              )}
+              <AdvisoryCouncilSettingsSection
+                serverId={unit.headServerId}
+                sessionName={unit.headSessionKey}
+                isMainSession={!unit.headSessionKey.startsWith('deck_sub_')}
+                brainAgentType={councilCtx.brainAgentType}
+                brainProviderFamily={councilCtx.brainProviderFamily}
+                brainModel={councilCtx.brainModel}
+                availableModels={councilCtx.availableModels}
+              />
+            </>
           ) : (
             <div class="opc-hub-state-card">
               <p class="opc-muted">{t('opcHub.modals.councilNeedsSession')}</p>
+              {activationError && (
+                <div class="opc-error-text" role="alert" data-testid="opc-council-activate-error">{activationError}</div>
+              )}
               {onActivateUnit && (
                 <button
                   type="button"
                   class="opc-btn opc-btn-primary opc-btn-xs"
                   data-testid="opc-council-activate-btn"
+                  disabled={activating}
                   onClick={() => {
-                    onClose();
                     onActivateUnit(unit);
                   }}
                 >
-                  {t('opcHub.actions.activateNow')}
+                  {activating
+                    ? t('opcHub.status.activating', { defaultValue: 'Starting...' })
+                    : t('opcHub.actions.activateNow')}
                 </button>
               )}
             </div>

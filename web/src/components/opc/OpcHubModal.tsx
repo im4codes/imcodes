@@ -19,6 +19,7 @@ export interface OpcHubModalProps {
   sessions?: readonly SessionInfo[];
   ws?: OrgQuickLaunchWsLike | null;
   resolveServerWs?: (serverId: string) => OrgQuickLaunchWsLike | null;
+  acquireServerWs?: (serverId: string) => Promise<{ ws: OrgQuickLaunchWsLike | null; release: () => void }>;
   existingProjectNamesByServer?: Readonly<Record<string, readonly string[]>>;
   onSpawnMainSession?: (params: {
     serverId: string;
@@ -44,6 +45,7 @@ export function OpcHubModal({
   sessions = [],
   ws,
   resolveServerWs,
+  acquireServerWs,
   existingProjectNamesByServer,
   onSpawnMainSession,
   onOpenAdvancedManager,
@@ -163,6 +165,7 @@ export function OpcHubModal({
               sessions={sessions}
               ws={ws}
               resolveServerWs={resolveServerWs}
+              acquireServerWs={acquireServerWs}
               onSpawnMainSession={onSpawnMainSession}
               onOpenAdvancedManager={onOpenAdvancedManager}
               onOpenSetupWizard={() => setForceWizard(true)}

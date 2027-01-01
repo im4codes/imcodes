@@ -46,6 +46,17 @@ vi.mock('../src/api/advisory-council.js', () => ({
   acknowledgeAdvisoryCouncilDriftAlert: (...args: unknown[]) => mockAckDriftAlert(...args),
 }));
 
+vi.mock('../src/hooks/useAgentAvailability.js', () => ({
+  useAgentAvailability: () => ({
+    detecting: false,
+    availability: { 'claude-code-sdk': { installed: true, loggedIn: true } },
+    installStates: {},
+    refresh: vi.fn(),
+    installAgent: vi.fn(),
+  }),
+  probeAgentAvailability: async () => ({ 'claude-code-sdk': { installed: true, loggedIn: true } }),
+}));
+
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: vi.fn() },
   useTranslation: () => ({
@@ -266,6 +277,7 @@ describe('OpcCompanyDashboard inside OpcHubModal', () => {
         selectedServerId="srv-1"
         onlineServers={[{ id: 'srv-1', name: 'Main Mac', online: true }]}
         sessions={sessions}
+        resolveServerWs={(sid) => ({ connected: true, serverId: sid, onMessage: () => () => {}, sendSessionCommand: vi.fn(), requestSessionList: vi.fn() } as never)}
         onSpawnMainSession={onSpawn}
         onOpenAdvancedManager={onOpenAdvanced}
         onClose={() => {}}
@@ -414,6 +426,7 @@ describe('OpcCompanyDashboard inside OpcHubModal', () => {
           { id: 'srv-c', name: 'Server C', online: true },
         ]}
         sessions={[{ name: 'deck_a_brain', state: 'idle' }] as unknown as SessionInfo[]}
+        resolveServerWs={(sid) => ({ connected: true, serverId: sid, onMessage: () => () => {}, sendSessionCommand: vi.fn(), requestSessionList: vi.fn() } as never)}
         onSpawnMainSession={onSpawn}
         onOpenAdvancedManager={() => {}}
         onClose={() => {}}

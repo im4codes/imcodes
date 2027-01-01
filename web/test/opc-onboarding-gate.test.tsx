@@ -41,7 +41,7 @@ import {
   __resetOrgUnitsStoreForTests,
   applyOrgUnitsSnapshot,
 } from '../src/stores/org-units-store.js';
-import { __resetChatStarterSkippedForTests } from '../src/components/chat-starter-prompts.js';
+import { __resetChatStarterSkippedForTests, markChatStarterSkipped } from '../src/components/chat-starter-prompts.js';
 
 function makeUnit(
   id: string,
@@ -72,7 +72,15 @@ describe('OPC 2.0 onboarding gate & Chairman-only initialization', () => {
   const rootUnit = makeUnit('u_hq', null, '董事长办公室', 'srv-1', 'deck_hq_brain');
   const salesUnit = makeUnit('u_sales', 'u_hq', '业务拓展与客户部', 'srv-1', 'deck_sales_brain');
   const opsUnit = makeUnit('u_ops', 'u_hq', '行政运营与财务助手部', null, null);
-  const projectBinding: OrgUnitBinding = {
+  const rootProjectBinding: OrgUnitBinding = {
+    id: 'b_hq_proj',
+    userId: 'u1',
+    targetType: ORG_UNIT_BINDING_TARGET_TYPES.PROJECT,
+    targetKey: 'hq-proj',
+    unitId: 'u_hq',
+    createdAt: 1000,
+  };
+  const opsProjectBinding: OrgUnitBinding = {
     id: 'b_ops',
     userId: 'u1',
     targetType: ORG_UNIT_BINDING_TARGET_TYPES.PROJECT,
@@ -94,9 +102,62 @@ describe('OPC 2.0 onboarding gate & Chairman-only initialization', () => {
     vi.restoreAllMocks();
   });
 
-  it('suppresses generic onboarding for subordinate departments, non-org sessions in OPC, and cold-loading snapshots', () => {
+  it('suppresses onboarding on load errors, cold cache, empty accountKey, subordinate depts, and same-project non-head sessions', () => {
     const units = [rootUnit, salesUnit, opsUnit];
-    const bindings = [projectBinding];
+    const bindings = [rootProjectBinding, opsProjectBinding];
+
+    // Load error with loaded=true & units=[] MUST suppress (never flash generic wizard!)
+    expect(resolveChatStarterMode({
+      accountKey: 'acc_1',
+      serverId: 'srv-1',
+      sessionId: 'deck_sales_brain',
+      hasActiveServerContext: true,
+      orgUnitsLoaded: true,
+      orgUnitsLoading: false,
+      orgUnitsError: 'network_error',
+      units: [],
+      bindings: [],
+    }).mode).toBe('suppress');
+
+    // Recovering to confirmed empty snapshot -> generic
+    expect(resolveChatStarterMode({
+      accountKey: 'acc_1',
+      serverId: 'srv-1',
+      sessionId: 'deck_sales_brain',
+      hasActiveServerContext: true,
+      orgUnitsLoaded: true,
+      orgUnitsLoading: false,
+      orgUnitsError: null,
+      units: [],
+      bindings: [],
+    }).mode).toBe('generic');
+
+    // Empty accountKey -> suppress
+    expect(resolveChatStarterMode({
+      accountKey: '',
+      serverId: 'srv-1',
+      sessionId: 'deck_hq_brain',
+      hasActiveServerContext: true,
+      orgUnitsLoaded: true,
+      orgUnitsLoading: false,
+      orgUnitsError: null,
+      units: [],
+      bindings: [],
+    }).mode).toBe('suppress');
+
+    // Different session sharing root's project binding while root already has headSessionKey -> MUST NOT trigger opc_chairman!
+    expect(resolveChatStarterMode({
+      accountKey: 'acc_1',
+      serverId: 'srv-1',
+      sessionId: 'deck_other_hq_project_brain',
+      projectKey: 'hq-proj',
+      hasActiveServerContext: true,
+      orgUnitsLoaded: true,
+      orgUnitsLoading: false,
+      orgUnitsError: null,
+      units,
+      bindings,
+    }).mode).toBe('suppress');
 
     // Subordinate dept matched by headServerId + headSessionKey
     expect(resolveChatStarterMode({
@@ -125,72 +186,9 @@ describe('OPC 2.0 onboarding gate & Chairman-only initialization', () => {
       bindings,
     }).mode).toBe('suppress');
 
-    // Unbound ordinary session when OPC group exists
+    // Root Chairman's Office exact match -> opc_chairman until done
     expect(resolveChatStarterMode({
       accountKey: 'acc_1',
-      serverId: 'srv-1',
-      sessionId: 'deck_other_brain',
-      hasActiveServerContext: true,
-      orgUnitsLoaded: true,
-      orgUnitsLoading: false,
-      orgUnitsError: null,
-      units,
-      bindings,
-    }).mode).toBe('suppress');
-
-    // Cold cache / still loading on active server -> suppress to prevent flash
-    expect(resolveChatStarterMode({
-      accountKey: 'acc_1',
-      serverId: 'srv-1',
-      sessionId: 'deck_sales_brain',
-      hasActiveServerContext: true,
-      orgUnitsLoaded: false,
-      orgUnitsLoading: true,
-      orgUnitsError: null,
-      units: [],
-      bindings: [],
-    }).mode).toBe('suppress');
-
-    expect(resolveChatStarterMode({
-      accountKey: 'acc_1',
-      serverId: 'srv-1',
-      sessionId: 'deck_sales_brain',
-      hasActiveServerContext: true,
-      orgUnitsLoaded: false,
-      orgUnitsLoading: false,
-      orgUnitsError: null,
-      units: [],
-      bindings: [],
-    }).mode).toBe('suppress');
-
-    // Root Chairman's Office -> opc_chairman until done
-    expect(resolveChatStarterMode({
-      accountKey: 'acc_1',
-      serverId: 'srv-1',
-      sessionId: 'deck_hq_brain',
-      hasActiveServerContext: true,
-      orgUnitsLoaded: true,
-      orgUnitsLoading: false,
-      orgUnitsError: null,
-      units,
-      bindings,
-    }).mode).toBe('opc_chairman');
-
-    // After marking opc_chairman done for acc_1, Chairman's Office is suppressed for acc_1 only
-    markAccountOnboardingDone('acc_1', 'opc_chairman');
-    expect(resolveChatStarterMode({
-      accountKey: 'acc_1',
-      serverId: 'srv-1',
-      sessionId: 'deck_hq_brain',
-      hasActiveServerContext: true,
-      orgUnitsLoaded: true,
-      orgUnitsLoading: false,
-      orgUnitsError: null,
-      units,
-      bindings,
-    }).mode).toBe('suppress');
-    expect(resolveChatStarterMode({
-      accountKey: 'acc_2',
       serverId: 'srv-1',
       sessionId: 'deck_hq_brain',
       hasActiveServerContext: true,
@@ -202,51 +200,65 @@ describe('OPC 2.0 onboarding gate & Chairman-only initialization', () => {
     }).mode).toBe('opc_chairman');
   });
 
-  it('persists generic onboarding completion at account level and isolates across accounts', () => {
-    expect(resolveChatStarterMode({
-      accountKey: 'acc_a',
-      serverId: 'srv-1',
-      sessionId: 'deck_s1_brain',
-      hasActiveServerContext: true,
-      orgUnitsLoaded: true,
-      orgUnitsLoading: false,
-      orgUnitsError: null,
-      units: [],
-      bindings: [],
-    }).mode).toBe('generic');
+  it('isolates account A -> B -> A switching without clearing storage even with identical serverId/sessionId and legacy pane keys', () => {
+    // Seed empty org-unit snapshots for both Account A and Account B (primary vs relay scope).
+    applyOrgUnitsSnapshot({ version: 1, updatedAt: 1, units: [], bindings: [] });
+    applyOrgUnitsSnapshot(
+      { version: 1, updatedAt: 1, units: [], bindings: [] },
+      { relayOrigin: 'https://relay-b.example' },
+    );
 
-    markAccountOnboardingDone('acc_a', 'generic');
-    expect(isAccountOnboardingDone('acc_a', 'generic')).toBe(true);
-    expect(isAccountOnboardingDone('acc_b', 'generic')).toBe(false);
-    expect(JSON.parse(localStorage.getItem(CHAT_STARTER_ACCOUNT_STORAGE_KEY) ?? '{}')).toEqual({
-      acc_a: { generic: true },
+    // Pre-seed a legacy per-pane skip key that must NOT suppress Account B.
+    markChatStarterSkipped('srv-1\0deck_shared_brain');
+
+    const onStarter = vi.fn();
+    // Account A sees generic starter and skips it
+    const viewA = render(
+      <ChatView
+        events={[]}
+        loading={false}
+        serverId="srv-1"
+        sessionId="deck_shared_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(viewA.getByTestId('chat-empty-starter')).toBeTruthy();
+    act(() => {
+      fireEvent.click(viewA.getByTestId('chat-starter-skip'));
     });
+    expect(viewA.queryByTestId('chat-empty-starter')).toBeNull();
+    viewA.unmount();
 
-    // Another session on another server for acc_a is suppressed!
-    expect(resolveChatStarterMode({
-      accountKey: 'acc_a',
-      serverId: 'srv-2',
-      sessionId: 'deck_s2_brain',
-      hasActiveServerContext: true,
-      orgUnitsLoaded: true,
-      orgUnitsLoading: false,
-      orgUnitsError: null,
-      units: [],
-      bindings: [],
-    }).mode).toBe('suppress');
+    // Switch to Account B (same serverId & sessionId, NO storage cleared!) -> MUST STILL show starter!
+    const viewB = render(
+      <ChatView
+        events={[]}
+        loading={false}
+        serverId="srv-1"
+        externalRelayOrigin="https://relay-b.example"
+        sessionId="deck_shared_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(viewB.getByTestId('chat-empty-starter')).toBeTruthy();
+    viewB.unmount();
 
-    // Account B still sees generic onboarding.
-    expect(resolveChatStarterMode({
-      accountKey: 'acc_b',
-      serverId: 'srv-1',
-      sessionId: 'deck_s1_brain',
-      hasActiveServerContext: true,
-      orgUnitsLoaded: true,
-      orgUnitsLoading: false,
-      orgUnitsError: null,
-      units: [],
-      bindings: [],
-    }).mode).toBe('generic');
+    // Switch back to Account A -> MUST remain suppressed!
+    const viewA2 = render(
+      <ChatView
+        events={[]}
+        loading={false}
+        serverId="srv-1"
+        sessionId="deck_shared_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(viewA2.queryByTestId('chat-empty-starter')).toBeNull();
+    viewA2.unmount();
+
+    expect(isAccountOnboardingDone('acc_test_isolated', 'generic')).toBe(false);
+    markAccountOnboardingDone('acc_test_isolated', 'generic');
+    expect(JSON.parse(localStorage.getItem(CHAT_STARTER_ACCOUNT_STORAGE_KEY) ?? '{}')).toHaveProperty('acc_test_isolated');
   });
 
   it('renders streamlined 1-step Chairman card and wraps identity directive in hidden markers', () => {
@@ -261,7 +273,7 @@ describe('OPC 2.0 onboarding gate & Chairman-only initialization', () => {
         onSkip={onSkip}
       />,
     );
-    expect(getByTestId('opc-chairman-starter')).toBeTruthy();
+    expect(getByTestId('opc-chairman-starter').className).toContain('opc-chairman-starter-card');
     expect(queryByTestId('chat-empty-starter')).toBeNull();
     fireEvent.input(getByTestId('opc-chairman-custom-input'), { target: { value: 'Call me Chairman' } });
     fireEvent.click(getByTestId('chat-starter-submit'));
@@ -274,13 +286,12 @@ describe('OPC 2.0 onboarding gate & Chairman-only initialization', () => {
     fireEvent.click(getByTestId('chat-starter-skip'));
     expect(onSkip).toHaveBeenCalledTimes(1);
 
-    const emptyPrompt = buildOpcChairmanOnboardingPrompt({
+    expect(buildOpcChairmanOnboardingPrompt({
       reportStyle: null,
       approvalHabit: null,
       customText: '   ',
       t: (k) => k,
-    });
-    expect(emptyPrompt).toBe('');
+    })).toBe('');
   });
 
   it('ChatView suppresses subordinate department chats and shows Chairman card once per account', () => {

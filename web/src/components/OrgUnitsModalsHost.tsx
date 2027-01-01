@@ -29,6 +29,7 @@ export interface OrgUnitsModalsHostProps {
   sessions: readonly SessionInfo[];
   ws: WsClient | null;
   getServerWs?: (serverId: string) => WsClient | null;
+  acquireServerWs?: (serverId: string) => Promise<{ ws: WsClient | null; release: () => void }>;
 }
 
 /**
@@ -42,6 +43,7 @@ export function OrgUnitsModalsHost({
   sessions,
   ws,
   getServerWs,
+  acquireServerWs,
 }: OrgUnitsModalsHostProps) {
   const modalState = useOrgUnitsModalState();
 
@@ -117,6 +119,7 @@ export function OrgUnitsModalsHost({
         sessions={sessions}
         ws={selectedServerId ? resolveServerWs(selectedServerId) : ws}
         resolveServerWs={resolveServerWs}
+        acquireServerWs={acquireServerWs}
         existingProjectNamesByServer={knownProjectNamesByServer}
         onOpenAdvancedManager={() => openOrgUnitsManager()}
         onClose={closeOrgUnitsModals}

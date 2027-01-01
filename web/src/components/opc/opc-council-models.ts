@@ -5,7 +5,6 @@ import {
   resolvePeerAuditNormalizedModelId,
   resolvePeerAuditProviderFamily,
 } from '@shared/peer-audit.js';
-import type { SessionInfo } from '../../types.js';
 import {
   formatTransportModelLabel,
   getStaticFallbackModels,
@@ -17,31 +16,56 @@ import {
 } from '../../hooks/useOrgUnitQuickLaunch.js';
 import type { AdvisoryCouncilModelOption } from '../AdvisoryCouncilSettingsSection.js';
 
+export interface DepartmentCouncilSessionMeta {
+  name: string;
+  state?: string;
+  agentType?: string | null;
+  activeModel?: string | null;
+  requestedModel?: string | null;
+  transportConfig?: { providerId?: unknown } | null;
+}
+
+export type DepartmentCouncilAvailabilityStatus =
+  | 'ready'
+  | 'loading'
+  | 'empty'
+  | 'unavailable';
+
 export interface DepartmentCouncilModelContext {
   brainAgentType?: string;
   brainProviderFamily?: string;
   brainModel?: string;
   availableModels: AdvisoryCouncilModelOption[];
+  availabilityStatus: DepartmentCouncilAvailabilityStatus;
 }
 
 /**
  * Resolve Brain identity and selectable heterogeneous advisor model options for
- * a department's `AdvisoryCouncilSettingsSection` inside OPC Hub.
+ * a department's `AdvisoryCouncilSettingsSection` strictly from the department's
+ * OWN host session list and availability probe.
  *
- * Sources (deduplicated, preserving live sessions first):
- * 1. Live sessions on the current/bound server (including the department head).
- * 2. Cached dynamic transport model catalogs & static fallbacks for usable
- *    (or selectable, when availability is still unavailable) agent types.
+ * When `availability` has resolved with zero usable/logged-in agents, this
+ * helper deliberately returns `availableModels: []` and `availabilityStatus: 'empty'`
+ * instead of silently falling back to unusable static models.
  */
 export function buildDepartmentCouncilContext(input: {
   unit: OrgUnitRecord;
-  sessions?: readonly SessionInfo[];
+  serverSessions?: readonly DepartmentCouncilSessionMeta[];
   availability?: AgentAvailabilityMap | null;
+  availabilityDetecting?: boolean;
+  hasHostConnection?: boolean;
 }): DepartmentCouncilModelContext {
-  const { unit, sessions = [], availability } = input;
+  const {
+    unit,
+    serverSessions = [],
+    availability,
+    availabilityDetecting = false,
+    hasHostConnection = true,
+  } = input;
+
   const boundSessionName = unit.headSessionKey?.trim() ?? '';
   const headSession = boundSessionName
-    ? sessions.find((s) => s.name === boundSessionName)
+    ? serverSessions.find((s) => s.name === boundSessionName)
     : undefined;
 
   const brainAgentType = headSession?.agentType?.trim() || undefined;
@@ -93,42 +117,80 @@ export function buildDepartmentCouncilContext(input: {
     });
   };
 
-  for (const session of sessions) {
-    const sAgent = session.agentType?.trim();
-    if (!sAgent) continue;
-    const sModel = resolvePeerAuditNormalizedModelId({
-      activeModel: session.activeModel,
-      requestedModel: session.requestedModel,
-    });
-    if (sModel === PEER_AUDIT_UNKNOWN_IDENTITY) continue;
-    const sFamily = resolvePeerAuditProviderFamily({
-      providerId: typeof session.transportConfig?.providerId === 'string'
-        ? session.transportConfig.providerId
-        : undefined,
-      agentType: sAgent,
-    });
-    pushOption(sAgent, sFamily, sModel);
+  if (availabilityDetecting) {
+    return {
+      brainAgentType,
+      brainProviderFamily,
+      brainModel,
+      availableModels: [],
+      availabilityStatus: 'loading',
+    };
   }
 
-  const candidateAgents = availability
-    ? selectableAgents.filter((a) => isAgentAvailabilityEntryUsable(availability[a.id]))
-    : selectableAgents;
-  const fallbackAgents = candidateAgents.length > 0 ? candidateAgents : selectableAgents;
-
-  for (const agent of fallbackAgents) {
-    const cached = readCachedTransportModels(agent.id);
-    const fallback = getStaticFallbackModels(agent.id);
-    const models = (cached?.models?.length ? cached.models : fallback?.models) ?? [];
-    const family = resolvePeerAuditProviderFamily({ agentType: agent.id });
-    for (const m of models) {
-      pushOption(agent.id, family, m.id, formatTransportModelLabel(m));
+  if (availability) {
+    const usableAgents = selectableAgents.filter((a) => isAgentAvailabilityEntryUsable(availability[a.id]));
+    if (usableAgents.length === 0) {
+      return {
+        brainAgentType,
+        brainProviderFamily,
+        brainModel,
+        availableModels: [],
+        availabilityStatus: 'empty',
+      };
     }
+
+    const usableSet = new Set(usableAgents.map((a) => a.id));
+    for (const session of serverSessions) {
+      const sAgent = session.agentType?.trim();
+      if (!sAgent || !usableSet.has(sAgent)) continue;
+      const sModel = resolvePeerAuditNormalizedModelId({
+        activeModel: session.activeModel,
+        requestedModel: session.requestedModel,
+      });
+      if (sModel === PEER_AUDIT_UNKNOWN_IDENTITY) continue;
+      const sFamily = resolvePeerAuditProviderFamily({
+        providerId: typeof session.transportConfig?.providerId === 'string'
+          ? session.transportConfig.providerId
+          : undefined,
+        agentType: sAgent,
+      });
+      pushOption(sAgent, sFamily, sModel);
+    }
+
+    for (const agent of usableAgents) {
+      const cached = readCachedTransportModels(agent.id);
+      const fallback = getStaticFallbackModels(agent.id);
+      const models = (cached?.models?.length ? cached.models : fallback?.models) ?? [];
+      const family = resolvePeerAuditProviderFamily({ agentType: agent.id });
+      for (const m of models) {
+        pushOption(agent.id, family, m.id, formatTransportModelLabel(m));
+      }
+    }
+
+    return {
+      brainAgentType,
+      brainProviderFamily,
+      brainModel,
+      availableModels,
+      availabilityStatus: availableModels.length > 0 ? 'ready' : 'empty',
+    };
+  }
+
+  if (!hasHostConnection) {
+    return {
+      brainAgentType,
+      brainProviderFamily,
+      brainModel,
+      availableModels: [],
+      availabilityStatus: 'unavailable',
+    };
   }
 
   return {
     brainAgentType,
     brainProviderFamily,
     brainModel,
-    availableModels,
+    availableModels: [],
+    availabilityStatus: 'loading',
   };
 }

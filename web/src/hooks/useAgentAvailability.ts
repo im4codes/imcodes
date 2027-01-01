@@ -424,3 +424,50 @@ export function useAgentAvailability(
     installAgent,
   };
 }
+
+/**
+ * Imperatively probe live agent availability for a specific WS connection,
+ * reusing the exact same per-WS cache and detection protocol as `useAgentAvailability`.
+ */
+export function probeAgentAvailability(
+  ws: WsClient | null | undefined,
+  options?: { force?: boolean; timeoutMs?: number },
+): Promise<AgentAvailabilityMap | null> {
+  if (!ws) return Promise.resolve(null);
+  const store = getOrCreateStore(ws);
+  if (!options?.force && store.agents) {
+    return Promise.resolve(store.agents);
+  }
+  if (typeof ws.detectAgents !== 'function') {
+    return Promise.resolve(store.agents ?? null);
+  }
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_DETECT_TIMEOUT_MS;
+  return new Promise<AgentAvailabilityMap | null>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (result: AgentAvailabilityMap | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      store.subscribers.delete(onChange);
+      cleanupWsSubscriptionIfIdle(store);
+      resolve(result);
+    };
+    const onChange = () => {
+      if (!store.detecting) {
+        finish(store.agents ?? null);
+      }
+    };
+    store.subscribers.add(onChange);
+    ensureWsSubscription(store, ws);
+    timer = setTimeout(() => {
+      finish(store.agents ?? null);
+    }, timeoutMs);
+    if (!store.detecting) {
+      requestDetect(store, ws, Boolean(options?.force));
+    }
+  });
+}

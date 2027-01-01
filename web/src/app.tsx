@@ -343,6 +343,7 @@ import {
 import { NewSessionDialog } from './components/NewSessionDialog.js';
 import { extractSessionOrgProjectKeys } from '@shared/org-units.js';
 import { OrgUnitsModalsHost } from './components/OrgUnitsModalsHost.js';
+import { acquireOpcServerWs } from './components/opc/opc-server-ws.js';
 import { closeOrgUnitsModals, openOpcHub } from './stores/org-units-modal-store.js';
 import { notifyOpcAggregateChanged, pinOpcPrimaryTargets, registerOpcAppBridge, removeOpcOwnerAlert, upsertOpcOwnerAlert } from './stores/opc-hub-store.js';
 import { SubSessionBar, SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY, SUBSESSION_BAR_COLLAPSED_STORAGE_KEY } from './components/SubSessionBar.js';
@@ -9008,6 +9009,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           aggregateViewActiveRef.current = true;
           writeWorkspaceAggregateViewActive(serverPreferenceScope, true);
           setAggregateViewActiveState(true);
+          const firstTarget = targets[0];
+          if (firstTarget?.sessionName) {
+            showSuccessToast(
+              trans('opcHub.status.pinnedToast', {
+                name: firstTarget.label?.trim() || firstTarget.sessionName,
+              }),
+            );
+          }
         }
       },
       isAggregateItemPinned: (serverId, sessionName) => {
@@ -33026,6 +33035,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       sessions={sessions}
       ws={boundRenderWs}
       getServerWs={(serverId) => getCurrentBoundWs(serverId)}
+      acquireServerWs={(serverId) => acquireOpcServerWs({
+        serverId,
+        baseUrl: auth?.baseUrl,
+        accountUserId: ownedServerIdsRef.current.has(serverId)
+          ? null
+          : (serversRef.current.find((srv) => srv.id === serverId)?.accountUserId ?? null),
+        getExistingWs: (id) => getCurrentBoundWs(id),
+      })}
     />
     </AskQuestionDismissContext.Provider>
     </NodeGroupsNavContext.Provider>

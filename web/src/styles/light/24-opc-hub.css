@@ -149,3 +149,11 @@ html[data-theme="light"] .session-tree-org-btn.is-opc-hub {
   color: #0369a1;
   border-color: #0284c7;
 }
+
+html[data-theme="light"] .opc-chairman-starter-card .ask-option-desc {
+  color: #334155;
+}
+
+html[data-theme="light"] .opc-chairman-starter-card .opc-muted {
+  color: #475569;
+}

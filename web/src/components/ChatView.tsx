@@ -333,12 +333,8 @@ import { SessionRepoBranchSummary } from './SessionRepoBranchSummary.js';
 import { usePref, parseBooleanish } from '../hooks/usePref.js';
 import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
 import { isSubSessionName } from '@shared/session-scope.js';
-import { ChatEmptyStarter } from './ChatEmptyStarter.js';
-import { isChatStarterSkipped, isViewItemsEligibleForChatStarter, markChatStarterSkipped } from './chat-starter-prompts.js';
-import { extractSessionOrgProjectKeys } from '@shared/org-units.js';
-import { getCurrentAuthScopeKey } from '../stores/auth-scope.js';
-import { useOrgUnitsSnapshot } from '../stores/org-units-store.js';
-import { markAccountOnboardingDone, resolveChatStarterMode } from './opc/opc-onboarding-gate.js';
+import { isViewItemsEligibleForChatStarter } from './chat-starter-prompts.js';
+import { OpcChatEmptyStarterGate } from './opc/OpcChatEmptyStarterGate.js';
 import { buildPaneSessionKey } from '../aggregate-ws-pool.js';
 import { PREF_KEY_MESSAGE_PIN_PREVIEW_MODE, PREF_KEY_SHOW_TOOL_CALLS } from '../constants/prefs.js';
 import type { TimelineHistoryStatus, TimelineHistoryStepKey } from '../hooks/useTimeline.js';
@@ -4635,8 +4631,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const starterSkipScopeKey = sessionId
     ? buildPaneSessionKey(serverId, sessionId, resolvedExternalRelayOrigin)
     : '';
-  const starterAccountKey = getCurrentAuthScopeKey(resolvedExternalRelayOrigin, resolvedAccountUserId);
-  const [, setStarterSkipTick] = useState(0);
   const seenContextSubmittedRef = useRef(new Map<string, { sessionName: string; eventId?: string; toolUseId?: string }>());
   const [submittedAskState, setSubmittedAskState] = useState<{ scopeKey: string; answers: Record<string, string> }>(() => ({
     scopeKey: askScopeKey,
@@ -6774,7 +6768,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       || historyStatus.steps.daemon === 'running' || historyStatus.steps.daemon === 'pending'
       || historyStatus.steps.http === 'running' || historyStatus.steps.http === 'pending'),
   );
-  const isCandidateEmptyStarter =
+  const shouldShowEmptyStarter =
     !isBootstrapInFlight
     && !loading
     && dockedPendingAskEntries.length === 0
@@ -6784,64 +6778,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     && Boolean(onStarterPrompt)
     && hiddenRenderedItemCount === 0
     && isViewItemsEligibleForChatStarter(viewItems);
-  const starterOrgUnitsState = useOrgUnitsSnapshot(
-    {
-      accountUserId: resolvedAccountUserId,
-      relayOrigin: resolvedExternalRelayOrigin,
-    },
-    { autoFetch: Boolean(serverId && isCandidateEmptyStarter) },
-  );
-  const starterSessionKeys = useMemo(() => {
-    if (!isCandidateEmptyStarter || !sessionId || !sessions) return undefined;
-    const match = sessions.find((s) => s.name === sessionId);
-    return match ? extractSessionOrgProjectKeys(match) : undefined;
-  }, [isCandidateEmptyStarter, sessionId, sessions]);
-  const starterModeResult = isCandidateEmptyStarter
-    ? resolveChatStarterMode({
-        accountKey: starterAccountKey,
-        serverId,
-        sessionId,
-        projectKey: starterSessionKeys?.projectKey,
-        canonicalProjectKey: starterSessionKeys?.canonicalProjectKey,
-        hasActiveServerContext: Boolean(serverId && !preview),
-        orgUnitsLoaded: starterOrgUnitsState.loaded,
-        orgUnitsLoading: starterOrgUnitsState.loading,
-        orgUnitsError: starterOrgUnitsState.error,
-        units: starterOrgUnitsState.units,
-        bindings: starterOrgUnitsState.bindings,
-        legacyPaneSkipped: isChatStarterSkipped(starterSkipScopeKey),
-      })
-    : { mode: 'suppress' as const, matchedUnit: null };
-  const shouldShowEmptyStarter = starterModeResult.mode !== 'suppress';
-  const starterOnboardingKind = starterModeResult.mode === 'opc_chairman' ? 'opc_chairman' : 'generic';
-  const handleSkipStarter = useCallback(() => {
-    if (starterAccountKey) {
-      markAccountOnboardingDone(starterAccountKey, starterOnboardingKind);
-    }
-    if (starterSkipScopeKey) {
-      markChatStarterSkipped(starterSkipScopeKey);
-    }
-    setStarterSkipTick((n) => (n + 1) % 1_000_000);
-  }, [starterAccountKey, starterOnboardingKind, starterSkipScopeKey]);
-  const handleSelectStarterPrompt = useCallback((prompt: string) => {
-    if (!onStarterPrompt) return false;
-    const markDone = () => {
-      if (starterAccountKey) {
-        markAccountOnboardingDone(starterAccountKey, starterOnboardingKind);
-      }
-      setStarterSkipTick((n) => (n + 1) % 1_000_000);
-    };
-    const result = onStarterPrompt(prompt);
-    if (result === false) return false;
-    if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
-      return Promise.resolve(result).then((resolved) => {
-        if (resolved !== false) markDone();
-        return resolved;
-      });
-    }
-    markDone();
-    return result;
-  }, [onStarterPrompt, starterAccountKey, starterOnboardingKind]);
   useEffect(() => {
     if (!visible || preview) return;
     if (viewItems.length > 0 || dockedPendingAskEntries.length > 0 || (!loading && !isBootstrapInFlight)) {
@@ -10143,15 +10079,22 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               ? null
               : shouldShowEmptyStarter
                 ? (
-                  <ChatEmptyStarter
-                    sessionId={starterSkipScopeKey}
-                    mode={starterOnboardingKind}
-                    chairmanName={starterModeResult.matchedUnit?.name}
+                  <OpcChatEmptyStarterGate
+                    serverId={serverId}
+                    sessionId={sessionId!}
+                    starterSkipScopeKey={starterSkipScopeKey}
+                    accountUserId={resolvedAccountUserId}
+                    externalRelayOrigin={resolvedExternalRelayOrigin}
+                    sessions={sessions}
                     nonDeveloperMode={nonDeveloperMode}
                     disabled={starterDisabled}
-                    onSelectPrompt={handleSelectStarterPrompt}
+                    onSelectPrompt={onStarterPrompt!}
                     onSetNonDeveloperMode={setNonDeveloperMode}
-                    onSkip={handleSkipStarter}
+                    fallback={
+                      <div class="chat-loading" data-chat-empty="true">
+                        {sessionState ? t('chat.session_state', { state: sessionState }) : t('chat.no_events')}
+                      </div>
+                    }
                   />
                 )
                 : (
@@ -10487,15 +10430,17 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             }}
           />
           {viewItems.length > 0 && shouldShowEmptyStarter && (
-            <ChatEmptyStarter
-              sessionId={starterSkipScopeKey}
-              mode={starterOnboardingKind}
-              chairmanName={starterModeResult.matchedUnit?.name}
+            <OpcChatEmptyStarterGate
+              serverId={serverId}
+              sessionId={sessionId!}
+              starterSkipScopeKey={starterSkipScopeKey}
+              accountUserId={resolvedAccountUserId}
+              externalRelayOrigin={resolvedExternalRelayOrigin}
+              sessions={sessions}
               nonDeveloperMode={nonDeveloperMode}
               disabled={starterDisabled}
-              onSelectPrompt={handleSelectStarterPrompt}
+              onSelectPrompt={onStarterPrompt!}
               onSetNonDeveloperMode={setNonDeveloperMode}
-              onSkip={handleSkipStarter}
             />
           )}
           {dockedPendingAskEntries.length > 0 && (
