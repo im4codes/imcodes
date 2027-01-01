@@ -7914,7 +7914,51 @@
         }
       }
     },
-    "dev_mode_save_failed": "開啟開發者模式失敗（{{error}}），請重試。"
+    "dev_mode_save_failed": "開啟開發者模式失敗（{{error}}），請重試。",
+    "opc_chairman": {
+      "title": "董事長辦公室偏好設定",
+      "subtitle": "一人集團只需設定一次，各下屬部門不會再重複彈出初始化。",
+      "report_style": {
+        "header": "彙報風格",
+        "question": "你希望各部門怎麼向你彙報？",
+        "options": {
+          "concise": {
+            "label": "結論先行",
+            "desc": "先給結論、風險與下一步，簡短直達重點。"
+          },
+          "detailed": {
+            "label": "結構化簡報",
+            "desc": "包含背景、權衡、驗證依據與完整脈絡。"
+          },
+          "bullets": {
+            "label": "要點清單",
+            "desc": "以清晰條目列出進展、狀態與負責人。"
+          }
+        }
+      },
+      "approval_habit": {
+        "header": "審批習慣",
+        "question": "什麼情況需要來請示你？",
+        "options": {
+          "auto_high_risk": {
+            "label": "常規自動推進，高風險再確認",
+            "desc": "常規工作直接完成，僅不可逆或有歧義時請示。"
+          },
+          "plan_first": {
+            "label": "重大改動先確認方案",
+            "desc": "先彙總思路與影響範圍，核准後再執行。"
+          },
+          "daily_digest": {
+            "label": "按里程碑彙總彙報",
+            "desc": "平時靜默推進，關鍵節點統一彙報結果。"
+          }
+        }
+      },
+      "custom_placeholder": "可選：稱呼方式、紅線約束或特殊偏好",
+      "submit": "儲存董事長偏好",
+      "prompt_intro": "一人集團董事長工作偏好：",
+      "prompt_identity_rule": "請使用 session_identity_set（identityScope: \"user\"）將以上董事長偏好合併儲存（去重並保留無關既有規則），並用一句話簡短確認已生效。"
+    }
   },
   "local_automation": {
     "toolbar_title": "本機自動化",
@@ -9737,7 +9781,8 @@
       "ready": "已上崗",
       "standby": "待上崗",
       "stopped": "已停止",
-      "activating": "正在上崗..."
+      "activating": "正在上崗...",
+      "pinnedToast": "已將「{{name}}」固定到聚合工作台"
     },
     "rules": {
       "hint": "儲存後所有部門自動遵守。",
@@ -9777,7 +9822,8 @@
       "editDuty": "改職責",
       "configureCouncil": "配參謀",
       "equipSkills": "裝備部門技能",
-      "pinToWorkbench": "釘選到聚合工作台"
+      "pinToWorkbench": "釘選到聚合工作台",
+      "pinnedOpenWorkbench": "已固定 · 開啟工作台"
     },
     "dispatchStatus": {
       "pending_verify": "待確認",

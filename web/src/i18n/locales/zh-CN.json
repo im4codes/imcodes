@@ -7914,7 +7914,51 @@
         }
       }
     },
-    "dev_mode_save_failed": "开启开发者模式失败（{{error}}），请重试。"
+    "dev_mode_save_failed": "开启开发者模式失败（{{error}}），请重试。",
+    "opc_chairman": {
+      "title": "董事长办公室偏好设置",
+      "subtitle": "一人集团只需设置一次，各下属部门不会再重复弹出初始化。",
+      "report_style": {
+        "header": "汇报风格",
+        "question": "你希望各部门怎么向你汇报？",
+        "options": {
+          "concise": {
+            "label": "结论先行",
+            "desc": "先给结论、风险和下一步，简短直达重点。"
+          },
+          "detailed": {
+            "label": "结构化简报",
+            "desc": "包含背景、权衡、验证依据与完整上下文。"
+          },
+          "bullets": {
+            "label": "要点清单",
+            "desc": "用清晰条目列出进展、状态和负责人。"
+          }
+        }
+      },
+      "approval_habit": {
+        "header": "审批习惯",
+        "question": "什么情况下需要来请示你？",
+        "options": {
+          "auto_high_risk": {
+            "label": "常规自动推进，高风险再确认",
+            "desc": "常规工作直接完成，仅不可逆或有歧义时请示。"
+          },
+          "plan_first": {
+            "label": "重大改动先确认方案",
+            "desc": "先汇总思路和影响范围，获批后再执行。"
+          },
+          "daily_digest": {
+            "label": "按里程碑汇总汇报",
+            "desc": "平时静默推进，关键节点统一汇报结果。"
+          }
+        }
+      },
+      "custom_placeholder": "可选：称呼方式、红线约束或特殊偏好",
+      "submit": "保存董事长偏好",
+      "prompt_intro": "一人集团董事长工作偏好：",
+      "prompt_identity_rule": "请使用 session_identity_set（identityScope: \"user\"）将以上董事长偏好合并保存（去重且保留无关现有规则），并用一句话简短确认已生效。"
+    }
   },
   "local_automation": {
     "toolbar_title": "本地自动化",
@@ -9737,7 +9781,8 @@
       "ready": "已上岗",
       "standby": "待上岗",
       "stopped": "已停止",
-      "activating": "正在上岗..."
+      "activating": "正在上岗...",
+      "pinnedToast": "已将「{{name}}」固定到聚合工作台"
     },
     "rules": {
       "hint": "保存后所有部门自动遵守。",
@@ -9777,7 +9822,8 @@
       "editDuty": "改职责",
       "configureCouncil": "配参谋",
       "equipSkills": "装备部门技能",
-      "pinToWorkbench": "固定到聚合工作台"
+      "pinToWorkbench": "固定到聚合工作台",
+      "pinnedOpenWorkbench": "已固定 · 打开工作台"
     },
     "dispatchStatus": {
       "pending_verify": "待确认",

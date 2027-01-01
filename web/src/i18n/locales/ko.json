@@ -7914,7 +7914,51 @@
         }
       }
     },
-    "dev_mode_save_failed": "개발자 모드를 켜지 못했습니다({{error}}). 다시 시도해 주세요."
+    "dev_mode_save_failed": "개발자 모드를 켜지 못했습니다({{error}}). 다시 시도해 주세요.",
+    "opc_chairman": {
+      "title": "회장실 환경 설정",
+      "subtitle": "1인 그룹에서 한 번만 설정하면 하위 부서에서는 다시 표시되지 않습니다.",
+      "report_style": {
+        "header": "보고 방식",
+        "question": "각 부서가 어떻게 보고하기를 원하시나요?",
+        "options": {
+          "concise": {
+            "label": "결론 먼저",
+            "desc": "결과, 리스크, 다음 행동을 몇 줄로 간결하게 보고합니다."
+          },
+          "detailed": {
+            "label": "구조화 브리핑",
+            "desc": "배경, 대안 비교, 검증 근거와 함께 보고합니다."
+          },
+          "bullets": {
+            "label": "핵심 요약 목록",
+            "desc": "진행 상태와 담당자가 한눈에 보이게 정리합니다."
+          }
+        }
+      },
+      "approval_habit": {
+        "header": "승인 기준",
+        "question": "언제 회장님의 확인을 받을까요?",
+        "options": {
+          "auto_high_risk": {
+            "label": "일반 작업 자동 진행, 고위험만 확인",
+            "desc": "일상 업무는 바로 처리하고 되돌릴 수 없거나 모호한 결정만 보고합니다."
+          },
+          "plan_first": {
+            "label": "중요 변경 전 계획 확인",
+            "desc": "접근 방식과 영향 범위를 먼저 요약해 승인 후 진행합니다."
+          },
+          "daily_digest": {
+            "label": "마일스톤별 요약 보고",
+            "desc": "조용히 진행하고 주요 단계마다 결과를 모아 보고합니다."
+          }
+        }
+      },
+      "custom_placeholder": "선택 사항: 호칭, 금지 사항 또는 특별 규칙",
+      "submit": "회장 선호 저장",
+      "prompt_intro": "1인 그룹 회장 업무 선호도:",
+      "prompt_identity_rule": "session_identity_set(identityScope: \"user\")를 사용해 무관한 기존 규칙은 유지하고 중복 없이 위 선호도를 저장한 뒤 한 줄로 간단히 확인해 주세요."
+    }
   },
   "local_automation": {
     "toolbar_title": "로컬 자동화",
@@ -9737,7 +9781,8 @@
       "ready": "가동 중",
       "standby": "대기 중",
       "stopped": "중지됨",
-      "activating": "가동 중..."
+      "activating": "가동 중...",
+      "pinnedToast": "「{{name}}」을(를) 통합 워크벤치에 고정했습니다"
     },
     "rules": {
       "hint": "저장하면 모든 부서에 자동 적용됩니다.",
@@ -9777,7 +9822,8 @@
       "editDuty": "역할 수정",
       "configureCouncil": "참모 설정",
       "equipSkills": "스킬 장착",
-      "pinToWorkbench": "워크벤치 고정"
+      "pinToWorkbench": "워크벤치 고정",
+      "pinnedOpenWorkbench": "고정됨 · 워크벤치 열기"
     },
     "dispatchStatus": {
       "pending_verify": "확인 대기",

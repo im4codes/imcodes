@@ -67,6 +67,8 @@ import { SessionIdentityTabs } from '../../src/components/SessionIdentityTabs.js
 import { SessionSettingsDialog } from '../../src/components/SessionSettingsDialog.js';
 import { __buildViewItemsForTests, ChatView } from '../../src/components/ChatView.js';
 import { MessagePinsBar } from '../../src/components/MessagePinsBar.js';
+import { __resetOrgUnitsStoreForTests, applyOrgUnitsSnapshot } from '../../src/stores/org-units-store.js';
+import { __resetOpcOnboardingGateForTests } from '../../src/components/opc/opc-onboarding-gate.js';
 
 function makeEvent(id: string): TimelineEvent {
   return {
@@ -87,6 +89,9 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
     nonDevMode.enabled = false;
     __resetStarterPromptSenderStoreForTests();
     __resetChatStarterSkippedForTests();
+    __resetOpcOnboardingGateForTests();
+    __resetOrgUnitsStoreForTests();
+    applyOrgUnitsSnapshot({ version: 1, updatedAt: 1, units: [], bindings: [] });
     fetchIdentityMock.mockReset();
     fetchIdentityMock.mockResolvedValue({ content: '', revision: 0 });
   });
@@ -349,7 +354,7 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
     expect(queryByTestId('chat-empty-starter')).toBeNull();
   });
 
-  it('skips starter per server/relay/session via buildPaneSessionKey across A -> B -> A and survives unmount+remount when sessionStorage throws', () => {
+  it('skips starter at account level across servers/sessions and survives unmount+remount when storage throws', () => {
     const onStarter = vi.fn();
 
     const { getByTestId, queryByTestId, rerender, unmount } = render(
@@ -367,7 +372,7 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
     fireEvent.click(getByTestId('chat-starter-skip'));
     expect(queryByTestId('chat-empty-starter')).toBeNull();
 
-    // Switch to same-name session on srv_b -> still shows starter!
+    // Switching to another session on srv_b stays skipped for the same account.
     rerender(
       <ChatView
         events={[]}
@@ -377,22 +382,9 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
         onStarterPrompt={onStarter}
       />,
     );
-    expect(getByTestId('chat-empty-starter')).toBeTruthy();
+    expect(queryByTestId('chat-empty-starter')).toBeNull();
 
-    // Switch to same-name session on external relay -> still shows starter!
-    rerender(
-      <ChatView
-        events={[]}
-        loading={false}
-        serverId="srv_a"
-        externalRelayOrigin="https://relay-a.example"
-        sessionId="deck_cd_brain"
-        onStarterPrompt={onStarter}
-      />,
-    );
-    expect(getByTestId('chat-empty-starter')).toBeTruthy();
-
-    // Switch back to srv_a / deck_cd_brain -> stays skipped (A -> B -> A).
+    // Switching back to srv_a / deck_cd_brain -> stays skipped.
     rerender(
       <ChatView
         events={[]}
@@ -404,7 +396,13 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
     );
     expect(queryByTestId('chat-empty-starter')).toBeNull();
 
-    // Even if sessionStorage throws, skipping srv_b survives unmount + remount via memory fallback.
+    // Different external relay account scope still shows starter; skipping survives unmount+remount when storage throws.
+    __resetOpcOnboardingGateForTests();
+    __resetChatStarterSkippedForTests();
+    applyOrgUnitsSnapshot(
+      { version: 1, updatedAt: 1, units: [], bindings: [] },
+      { relayOrigin: 'https://relay-a.example' },
+    );
     vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('blocked'); });
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('blocked'); });
     rerender(
@@ -412,6 +410,7 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
         events={[]}
         loading={false}
         serverId="srv_b"
+        externalRelayOrigin="https://relay-a.example"
         sessionId="deck_cd_brain"
         onStarterPrompt={onStarter}
       />,
@@ -426,6 +425,7 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
         events={[]}
         loading={false}
         serverId="srv_b"
+        externalRelayOrigin="https://relay-a.example"
         sessionId="deck_cd_brain"
         onStarterPrompt={onStarter}
       />,

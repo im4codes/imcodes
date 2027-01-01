@@ -17,6 +17,7 @@ import { registerAuthScopedCleanup } from './auth-scope.js';
 
 export interface OpcAppBridge {
   pinTargetsToAggregate?: (items: readonly WorkspaceAggregateItemInput[], activateView?: boolean) => void;
+  isAggregateItemPinned?: (serverId: string, sessionName: string) => boolean;
   jumpToSession?: (serverId: string, sessionName: string) => void;
   openMcpSettings?: (initialQuery: string) => void;
   openEnterpriseConsole?: () => void;
@@ -50,6 +51,7 @@ export interface OpcHubTransientState {
   pendingMcpQuery: PendingMcpQuery | null;
   pendingCeoDraft: PendingCeoDraft | null;
   sidebarGroupByOrgNonce: number;
+  aggregatePinVersion: number;
   skillsVersionByServer: Readonly<Record<string, number>>;
   ownerAlerts: readonly OpcOwnerAlert[];
 }
@@ -62,6 +64,7 @@ const INITIAL_STATE: OpcHubTransientState = Object.freeze({
   pendingMcpQuery: null,
   pendingCeoDraft: null,
   sidebarGroupByOrgNonce: 0,
+  aggregatePinVersion: 0,
   skillsVersionByServer: EMPTY_VERSIONS,
   ownerAlerts: EMPTY_ALERTS,
 });
@@ -245,6 +248,13 @@ export function notifySidebarGroupByOrgEnabled(): void {
   ensureCleanup();
   seq += 1;
   transientState = { ...transientState, sidebarGroupByOrgNonce: seq };
+  emit();
+}
+
+export function notifyOpcAggregateChanged(): void {
+  ensureCleanup();
+  seq += 1;
+  transientState = { ...transientState, aggregatePinVersion: seq };
   emit();
 }
 

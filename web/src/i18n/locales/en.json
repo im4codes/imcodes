@@ -7914,7 +7914,51 @@
         }
       }
     },
-    "dev_mode_save_failed": "Could not switch on Developer Mode ({{error}}). Please try again."
+    "dev_mode_save_failed": "Could not switch on Developer Mode ({{error}}). Please try again.",
+    "opc_chairman": {
+      "title": "Chairman’s Office Setup",
+      "subtitle": "Configure once for your One-Person Group — subordinate departments won’t ask again.",
+      "report_style": {
+        "header": "Reporting Style",
+        "question": "How should departments report to you?",
+        "options": {
+          "concise": {
+            "label": "Conclusion first",
+            "desc": "Lead with the outcome, risks, and next action in a few lines."
+          },
+          "detailed": {
+            "label": "Structured briefing",
+            "desc": "Include context, trade-offs, evidence, and verification details."
+          },
+          "bullets": {
+            "label": "Executive bullets",
+            "desc": "Scannable bullet points with clear status and owners."
+          }
+        }
+      },
+      "approval_habit": {
+        "header": "Approval Habit",
+        "question": "When should departments check in with you?",
+        "options": {
+          "auto_high_risk": {
+            "label": "Autonomous except high-risk",
+            "desc": "Execute routine work directly; escalate only irreversible or ambiguous decisions."
+          },
+          "plan_first": {
+            "label": "Confirm plan first",
+            "desc": "Summarize the approach before making major changes."
+          },
+          "daily_digest": {
+            "label": "Milestone digests",
+            "desc": "Keep advancing silently and report at key milestones."
+          }
+        }
+      },
+      "custom_placeholder": "Optional: preferred title, forbidden actions, or special rules",
+      "submit": "Save Preferences",
+      "prompt_intro": "One-Person Group Chairman Preferences:",
+      "prompt_identity_rule": "Please save these Chairman preferences into the user identity scope using session_identity_set (identityScope: \"user\") via a clean deduplicated update that preserves unrelated existing rules, then confirm briefly in one line."
+    }
   },
   "local_automation": {
     "toolbar_title": "Local Automation",
@@ -9737,7 +9781,8 @@
       "ready": "Ready",
       "standby": "Standby",
       "stopped": "Stopped",
-      "activating": "Starting..."
+      "activating": "Starting...",
+      "pinnedToast": "Pinned {{name}} to Aggregated Workbench"
     },
     "rules": {
       "hint": "Saved rules are automatically inherited by every department.",
@@ -9777,7 +9822,8 @@
       "editDuty": "Edit Duty",
       "configureCouncil": "Advisors",
       "equipSkills": "Skills",
-      "pinToWorkbench": "Pin to Workbench"
+      "pinToWorkbench": "Pin to Workbench",
+      "pinnedOpenWorkbench": "Pinned · Open Workbench"
     },
     "dispatchStatus": {
       "pending_verify": "Pending",

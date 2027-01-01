@@ -344,7 +344,7 @@ import { NewSessionDialog } from './components/NewSessionDialog.js';
 import { extractSessionOrgProjectKeys } from '@shared/org-units.js';
 import { OrgUnitsModalsHost } from './components/OrgUnitsModalsHost.js';
 import { closeOrgUnitsModals, openOpcHub } from './stores/org-units-modal-store.js';
-import { pinOpcPrimaryTargets, registerOpcAppBridge, removeOpcOwnerAlert, upsertOpcOwnerAlert } from './stores/opc-hub-store.js';
+import { notifyOpcAggregateChanged, pinOpcPrimaryTargets, registerOpcAppBridge, removeOpcOwnerAlert, upsertOpcOwnerAlert } from './stores/opc-hub-store.js';
 import { SubSessionBar, SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY, SUBSESSION_BAR_COLLAPSED_STORAGE_KEY } from './components/SubSessionBar.js';
 import { SubSessionRenameDialog } from './components/SubSessionRenameDialog.js';
 import {
@@ -8998,25 +8998,63 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             items: pinOpcPrimaryTargets(normalized.items, targets, primaryUrl),
           };
         });
+        notifyOpcAggregateChanged();
         if (activateView) {
+          closeOrgUnitsModals();
+          dismissNotificationBlockingViewsRef.current();
+          setShowEnterpriseConsole(false);
+          setMobileSidebarOpen(false);
+          setMobileFoldedOpen(false);
           aggregateViewActiveRef.current = true;
           writeWorkspaceAggregateViewActive(serverPreferenceScope, true);
           setAggregateViewActiveState(true);
         }
       },
+      isAggregateItemPinned: (serverId, sessionName) => {
+        if (!serverId || !sessionName) return false;
+        const primaryUrl = authRef.current?.baseUrl;
+        const key = workspaceAggregateItemKey(serverId, sessionName, undefined, primaryUrl);
+        return workspaceAggregateItemsRef.current.some(
+          (item) => workspaceAggregateItemKey(item.serverId, item.sessionName, item.relayUrl, primaryUrl) === key,
+        );
+      },
       jumpToSession: (serverId, sessionName) => {
-        if (serverId && serverId !== selectedServerIdRef.current) {
-          setSelectedServerId(serverId);
-        }
-        if (sessionName) {
-          setActiveSession(sessionName);
+        closeOrgUnitsModals();
+        dismissNotificationBlockingViewsRef.current();
+        setShowEnterpriseConsole(false);
+        setMobileSidebarOpen(false);
+        setMobileFoldedOpen(false);
+        const targetServerId = serverId?.trim() || selectedServerIdRef.current;
+        const targetSession = sessionName?.trim() || null;
+        if (targetSession) {
+          navigateToTargetServerAndSessionRef.current(
+            targetServerId,
+            targetSession,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            { preferWorkspaceAggregate: true },
+          );
+        } else if (targetServerId && targetServerId !== selectedServerIdRef.current) {
+          setSelectedServerId(targetServerId);
         }
       },
       openMcpSettings: () => {
+        closeOrgUnitsModals();
+        dismissNotificationBlockingViewsRef.current();
+        setShowEnterpriseConsole(false);
+        setMobileSidebarOpen(false);
+        setMobileFoldedOpen(false);
         setShowSharedContextManagement(true);
       },
       openEnterpriseConsole: () => {
         closeOrgUnitsModals();
+        dismissNotificationBlockingViewsRef.current();
+        setMobileSidebarOpen(false);
+        setMobileFoldedOpen(false);
         if (canAccessEnterpriseConsole) {
           setShowEnterpriseConsole(true);
         }
@@ -9026,6 +9064,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       registerOpcAppBridge(null);
     };
   }, [serverPreferenceScope, canAccessEnterpriseConsole, setShowEnterpriseConsole]);
+  useEffect(() => {
+    notifyOpcAggregateChanged();
+  }, [workspaceAggregateItems]);
 
   // ── Discussions ─────────────────────────────────────────────────────────────
   const [showDiscussionsPage, setShowDiscussionsPage] = useState(false);

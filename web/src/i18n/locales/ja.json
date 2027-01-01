@@ -7914,7 +7914,51 @@
         }
       }
     },
-    "dev_mode_save_failed": "開発者モードを有効にできませんでした（{{error}}）。もう一度お試しください。"
+    "dev_mode_save_failed": "開発者モードを有効にできませんでした（{{error}}）。もう一度お試しください。",
+    "opc_chairman": {
+      "title": "会長室の設定",
+      "subtitle": "一人グループにつき一度だけの設定です。配下部門で再表示されることはありません。",
+      "report_style": {
+        "header": "報告スタイル",
+        "question": "各部門からどのように報告を受けますか？",
+        "options": {
+          "concise": {
+            "label": "結論ファースト",
+            "desc": "結論・リスク・次の一手を数行で簡潔に報告します。"
+          },
+          "detailed": {
+            "label": "構造化レポート",
+            "desc": "背景・比較・検証根拠まで含めて報告します。"
+          },
+          "bullets": {
+            "label": "要点箇条書き",
+            "desc": "進捗・状態・担当を見やすい箇条書きでまとめます。"
+          }
+        }
+      },
+      "approval_habit": {
+        "header": "承認ルール",
+        "question": "どのタイミングで判断を求めますか？",
+        "options": {
+          "auto_high_risk": {
+            "label": "通常は自律実行、高リスクのみ確認",
+            "desc": "定型作業は自動で進め、不可逆・曖昧な判断のみ確認します。"
+          },
+          "plan_first": {
+            "label": "大きな変更は事前に方針確認",
+            "desc": "アプローチと影響範囲をまとめて承認を得てから実行します。"
+          },
+          "daily_digest": {
+            "label": "マイルストーンでまとめて報告",
+            "desc": "普段は静かに進め、節目ごとに結果を報告します。"
+          }
+        }
+      },
+      "custom_placeholder": "任意：呼び方、禁止事項、特別なルール",
+      "submit": "会長の好みを保存",
+      "prompt_intro": "一人グループ 会長のワークスタイル設定：",
+      "prompt_identity_rule": "session_identity_set（identityScope: \"user\"）を使い、既存の無関係なルールを保持しつつ重複なく上記の設定を保存し、1行で簡潔に確認してください。"
+    }
   },
   "local_automation": {
     "toolbar_title": "ローカル自動化",
@@ -9737,7 +9781,8 @@
       "ready": "稼働中",
       "standby": "待機中",
       "stopped": "停止中",
-      "activating": "起動中..."
+      "activating": "起動中...",
+      "pinnedToast": "「{{name}}」を統合ワークベンチに固定しました"
     },
     "rules": {
       "hint": "保存すると全部門へ自動適用されます。",
@@ -9777,7 +9822,8 @@
       "editDuty": "役割編集",
       "configureCouncil": "参謀設定",
       "equipSkills": "スキル装備",
-      "pinToWorkbench": "ワークベンチに固定"
+      "pinToWorkbench": "ワークベンチに固定",
+      "pinnedOpenWorkbench": "固定済み · ワークベンチを開く"
     },
     "dispatchStatus": {
       "pending_verify": "確認待ち",

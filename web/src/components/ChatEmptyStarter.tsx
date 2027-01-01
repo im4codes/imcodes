@@ -23,9 +23,12 @@ import {
   getChatStarterSeriesQuestions,
   hasStarterDevScenarioSelected,
 } from './chat-starter-prompts.js';
+import { OpcChairmanOnboardingCard } from './opc/OpcChairmanOnboardingCard.js';
 
 export interface ChatEmptyStarterProps {
   sessionId?: string | null;
+  mode?: 'generic' | 'opc_chairman';
+  chairmanName?: string;
   nonDeveloperMode: boolean;
   disabled?: boolean;
   onSelectPrompt: (prompt: string) => void | boolean | Promise<void | boolean>;
@@ -35,7 +38,21 @@ export interface ChatEmptyStarterProps {
 
 const CLICK_LOCK_MS = 600;
 
-export function ChatEmptyStarter({
+export function ChatEmptyStarter(props: ChatEmptyStarterProps) {
+  if (props.mode === 'opc_chairman') {
+    return (
+      <OpcChairmanOnboardingCard
+        chairmanName={props.chairmanName}
+        disabled={props.disabled}
+        onSelectPrompt={props.onSelectPrompt}
+        onSkip={props.onSkip}
+      />
+    );
+  }
+  return <ChatEmptyStarterGeneric {...props} />;
+}
+
+function ChatEmptyStarterGeneric({
   sessionId,
   nonDeveloperMode,
   disabled = false,

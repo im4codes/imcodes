@@ -39,6 +39,7 @@ import {
   saveOpcBlueprintPref,
   useOpcHubTransientState,
 } from '../../stores/opc-hub-store.js';
+import { useAgentAvailability } from '../../hooks/useAgentAvailability.js';
 import {
   useOrgUnitQuickLaunch,
   type OrgQuickLaunchServerOption,
@@ -100,11 +101,38 @@ export function OpcCompanyDashboard({
     return map;
   }, [orgState.units]);
 
+  const fallbackServerId = useMemo(() => {
+    const sel = selectedServerId?.trim() || '';
+    if (sel && (onlineServers.length === 0 || onlineServers.some((s) => s.id === sel && s.online))) {
+      return sel;
+    }
+    const rootSrv = rootUnit?.headServerId?.trim() || '';
+    if (rootSrv && (onlineServers.length === 0 || onlineServers.some((s) => s.id === rootSrv && s.online))) {
+      return rootSrv;
+    }
+    return onlineServers.find((s) => s.online)?.id ?? (sel || rootSrv);
+  }, [onlineServers, rootUnit?.headServerId, selectedServerId]);
+
+  const activeProbeWs = useMemo(() => {
+    if (!fallbackServerId) return null;
+    if (resolveServerWs) return resolveServerWs(fallbackServerId);
+    return fallbackServerId === selectedServerId ? (ws ?? null) : null;
+  }, [fallbackServerId, resolveServerWs, selectedServerId, ws]);
+
+  const availabilityState = useAgentAvailability(
+    (activeProbeWs ?? null) as never,
+    { enabled: Boolean(activeProbeWs) },
+  );
+  const effectiveAvailability = activeProbeWs && !availabilityState.detecting
+    ? availabilityState.availability
+    : null;
+
   const launch = useOrgUnitQuickLaunch({
     initialBlueprintId: ORG_INIT_BLUEPRINT_IDS.GENERAL_OWNER,
     accountUserId,
-    selectedServerId,
+    selectedServerId: fallbackServerId || selectedServerId,
     onlineServers,
+    availability: effectiveAvailability,
     ws,
     resolveServerWs,
     onSpawnMainSession,
@@ -127,12 +155,13 @@ export function OpcCompanyDashboard({
     const ids = new Set<string>();
     const sel = selectedServerId?.trim();
     if (sel) ids.add(sel);
+    if (fallbackServerId) ids.add(fallbackServerId);
     for (const u of orgState.units) {
       const sid = u.headServerId?.trim();
       if (sid) ids.add(sid);
     }
     return [...ids].sort();
-  }, [orgState.units, selectedServerId]);
+  }, [fallbackServerId, orgState.units, selectedServerId]);
   const deptServerIdsKey = deptServerIds.join('\0');
 
   const resolveServerSessionsEntry = useCallback(
@@ -222,6 +251,7 @@ export function OpcCompanyDashboard({
   const [addingDept, setAddingDept] = useState(false);
   const [equippingUnit, setEquippingUnit] = useState<OrgUnitRecord | null>(null);
   const [councilUnit, setCouncilUnit] = useState<OrgUnitRecord | null>(null);
+  const [pinnedNotice, setPinnedNotice] = useState<string>('');
 
   useEffect(() => {
     setCompanyRulesDraft(rootUnit?.identityContent ?? '');
@@ -405,6 +435,8 @@ export function OpcCompanyDashboard({
       sessionName: unit.headSessionKey,
       label: unit.name,
     }], true);
+    setPinnedNotice(t('opcHub.status.pinnedToast', { name: unit.name }));
+    onClose();
   };
 
   const deptUnits = useMemo(() => {
@@ -472,6 +504,9 @@ export function OpcCompanyDashboard({
         <div class="opc-section-head">
           <h4>{t('opcHub.sections.departments')}</h4>
         </div>
+        {pinnedNotice && (
+          <div class="opc-saved-hint" role="status" data-testid="opc-pin-notice">{pinnedNotice}</div>
+        )}
         <div class="opc-dept-grid">
           {deptUnits.map((unit) => {
             const boundServerId = unit.headServerId?.trim() || '';
@@ -496,12 +531,17 @@ export function OpcCompanyDashboard({
               duty: unit.identityContent,
               packOnlyWhenMatched: activeBlueprintId !== OPC_CAPABILITY_BLUEPRINT_IDS.BLANK_CUSTOM,
             });
-            const unitSkillServerId = boundServerId || selectedServerId?.trim() || '';
+            const unitSkillServerId = boundServerId || rootUnit?.headServerId?.trim() || fallbackServerId || '';
             const unitInstalledSkills = unitSkillServerId ? (skillsByServer[unitSkillServerId] ?? []) : [];
             const installedCount = recBundle.skills.filter((s) => isOpcSkillInstalled(s, unitInstalledSkills)).length;
             const totalSkillCount = recBundle.skills.length;
             const actErr = activationErrors[unit.id];
             const isActivating = activatingUnitId === unit.id;
+            const isPinned = Boolean(
+              isOnline
+              && opcTransient.aggregatePinVersion >= 0
+              && getOpcAppBridge().isAggregateItemPinned?.(boundServerId, boundSessionKey),
+            );
             return (
               <div key={unit.id} class={`opc-dept-card${unit.parentId === null ? ' is-root' : ''}`} data-testid={`opc-dept-card-${unit.id}`}>
                 <div class="opc-dept-card-head">
@@ -572,10 +612,13 @@ export function OpcCompanyDashboard({
                   {isOnline && (
                     <button
                       type="button"
-                      class="opc-btn opc-btn-ghost opc-btn-xs"
+                      class={`opc-btn opc-btn-xs${isPinned ? ' opc-btn-primary' : ' opc-btn-ghost'}`}
+                      data-testid={`opc-dept-pin-btn-${unit.id}`}
                       onClick={() => pinUnitToWorkbench(unit)}
                     >
-                      {t('opcHub.actions.pinToWorkbench')}
+                      {isPinned
+                        ? t('opcHub.actions.pinnedOpenWorkbench')
+                        : t('opcHub.actions.pinToWorkbench')}
                     </button>
                   )}
                 </div>
@@ -772,7 +815,10 @@ export function OpcCompanyDashboard({
         />
       )}
       {equippingUnit && (() => {
-        const equipServerId = equippingUnit.headServerId?.trim() || selectedServerId?.trim() || undefined;
+        const equipServerId = equippingUnit.headServerId?.trim()
+          || rootUnit?.headServerId?.trim()
+          || fallbackServerId
+          || undefined;
         const equipInstalledSkills = equipServerId ? (skillsByServer[equipServerId] ?? []) : [];
         return (
           <EquipDepartmentSkillsModal
@@ -790,6 +836,9 @@ export function OpcCompanyDashboard({
       {councilUnit && (
         <DepartmentCouncilModal
           unit={councilUnit}
+          sessions={sessions}
+          availability={effectiveAvailability}
+          onActivateUnit={(u) => { void handleActivateDepartment(u); }}
           onClose={() => setCouncilUnit(null)}
         />
       )}

@@ -7914,7 +7914,51 @@
         }
       }
     },
-    "dev_mode_save_failed": "No se pudo activar el modo desarrollador ({{error}}). Inténtalo de nuevo."
+    "dev_mode_save_failed": "No se pudo activar el modo desarrollador ({{error}}). Inténtalo de nuevo.",
+    "opc_chairman": {
+      "title": "Configuración de Oficina de Presidencia",
+      "subtitle": "Configúralo una vez para tu grupo unipersonal; los departamentos no volverán a preguntarlo.",
+      "report_style": {
+        "header": "Estilo de informe",
+        "question": "¿Cómo deben informarte los departamentos?",
+        "options": {
+          "concise": {
+            "label": "Conclusión primero",
+            "desc": "Empieza por el resultado, riesgos y siguiente paso en pocas líneas."
+          },
+          "detailed": {
+            "label": "Informe estructurado",
+            "desc": "Incluye contexto, alternativas, evidencia y verificación."
+          },
+          "bullets": {
+            "label": "Puntos ejecutivos",
+            "desc": "Lista breve con estado y responsables claros."
+          }
+        }
+      },
+      "approval_habit": {
+        "header": "Hábito de aprobación",
+        "question": "¿Cuándo deben consultarte?",
+        "options": {
+          "auto_high_risk": {
+            "label": "Autónomo salvo alto riesgo",
+            "desc": "Ejecutar lo rutinario directamente; escalar solo acciones irreversibles o ambiguas."
+          },
+          "plan_first": {
+            "label": "Confirmar plan antes",
+            "desc": "Resumir el enfoque antes de cambios importantes."
+          },
+          "daily_digest": {
+            "label": "Resumen por hitos",
+            "desc": "Avanzar en silencio y reportar en los hitos clave."
+          }
+        }
+      },
+      "custom_placeholder": "Opcional: trato preferido, límites o reglas especiales",
+      "submit": "Guardar preferencias",
+      "prompt_intro": "Preferencias de Presidencia del grupo unipersonal:",
+      "prompt_identity_rule": "Guarda estas preferencias en el ámbito de identidad user usando session_identity_set (identityScope: \"user\") sin duplicar ni borrar reglas existentes no relacionadas, y confirma en una sola línea."
+    }
   },
   "local_automation": {
     "toolbar_title": "Automatización local",
@@ -9737,7 +9781,8 @@
       "ready": "Activo",
       "standby": "En espera",
       "stopped": "Detenido",
-      "activating": "Iniciando..."
+      "activating": "Iniciando...",
+      "pinnedToast": "«{{name}}» fijado en el área agregada"
     },
     "rules": {
       "hint": "Todos los departamentos heredan estas reglas automáticamente.",
@@ -9777,7 +9822,8 @@
       "editDuty": "Editar función",
       "configureCouncil": "Asesores",
       "equipSkills": "Habilidades",
-      "pinToWorkbench": "Fijar al panel"
+      "pinToWorkbench": "Fijar al panel",
+      "pinnedOpenWorkbench": "Fijado · Abrir panel"
     },
     "dispatchStatus": {
       "pending_verify": "Pendiente",

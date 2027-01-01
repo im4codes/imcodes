@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import { AGENT_SKILLS_ACTION, type AgentSkillEntry } from '@shared/agent-skills.js';
+import type { AgentAvailabilityMap } from '@shared/agent-availability.js';
 import {
   ORG_UNIT_KINDS,
   orgUnitNameError,
@@ -12,10 +14,16 @@ import {
   recommendOpcCapabilitiesForDepartment,
   type OpcRecommendedSkill,
 } from '@shared/opc-capability-packs.js';
+import type { SessionInfo } from '../../types.js';
 import { createOrgUnitApi, updateOrgUnitApi } from '../../org-units-api.js';
 import { applyOrgUnitsSnapshot } from '../../stores/org-units-store.js';
 import { runAgentSkills } from '../../api/agent-skills.js';
 import { AdvisoryCouncilSettingsSection } from '../AdvisoryCouncilSettingsSection.js';
+import { buildDepartmentCouncilContext } from './opc-council-models.js';
+
+function renderInPortal(node: preact.JSX.Element) {
+  return typeof document !== 'undefined' ? createPortal(node, document.body) : node;
+}
 
 function useTopmostOverlayEscape(
   overlayRef: { current: HTMLDivElement | null },
@@ -72,7 +80,7 @@ export function EditDepartmentModal({ unit, accountUserId, onClose }: EditDepart
     }
   };
 
-  return (
+  return renderInPortal(
     <div ref={overlayRef} class="dialog-overlay opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-edit-dept-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="opc-inline-dialog">
         <div class="opc-inline-head">
@@ -138,7 +146,7 @@ export function AddDepartmentModal({ parentId, accountUserId, onClose }: AddDepa
     }
   };
 
-  return (
+  return renderInPortal(
     <div ref={overlayRef} class="dialog-overlay opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-add-dept-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="opc-inline-dialog">
         <div class="opc-inline-head">
@@ -248,7 +256,7 @@ export function EquipDepartmentSkillsModal({
     onInstalled();
   };
 
-  return (
+  return renderInPortal(
     <div ref={overlayRef} class="dialog-overlay opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-equip-skills-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="opc-inline-dialog">
         <div class="opc-inline-head">
@@ -256,6 +264,7 @@ export function EquipDepartmentSkillsModal({
           <button type="button" class="org-modal-close" onClick={onClose} aria-label={t('common.close', 'Close')}>×</button>
         </div>
         <div class="opc-inline-body">
+          {!serverId && <div class="org-error-banner" role="alert">{t('opcHub.skills.noServer')}</div>}
           {notice && <div class="opc-notice-bar" role="status">{notice}</div>}
           {bundle.skills.length === 0 ? (
             <p class="opc-muted">{t('opcHub.skills.noneRecommended')}</p>
@@ -297,14 +306,27 @@ export function EquipDepartmentSkillsModal({
 
 export interface DepartmentCouncilModalProps {
   unit: OrgUnitRecord;
+  sessions?: readonly SessionInfo[];
+  availability?: AgentAvailabilityMap | null;
+  onActivateUnit?: (unit: OrgUnitRecord) => void;
   onClose: () => void;
 }
 
-export function DepartmentCouncilModal({ unit, onClose }: DepartmentCouncilModalProps) {
+export function DepartmentCouncilModal({
+  unit,
+  sessions = [],
+  availability,
+  onActivateUnit,
+  onClose,
+}: DepartmentCouncilModalProps) {
   const { t } = useTranslation();
   const overlayRef = useRef<HTMLDivElement | null>(null);
   useTopmostOverlayEscape(overlayRef, onClose);
-  return (
+  const councilCtx = useMemo(
+    () => buildDepartmentCouncilContext({ unit, sessions, availability }),
+    [availability, sessions, unit],
+  );
+  return renderInPortal(
     <div ref={overlayRef} class="dialog-overlay opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-council-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="opc-inline-dialog opc-inline-dialog--wide">
         <div class="opc-inline-head">
@@ -317,9 +339,28 @@ export function DepartmentCouncilModal({ unit, onClose }: DepartmentCouncilModal
               serverId={unit.headServerId}
               sessionName={unit.headSessionKey}
               isMainSession={!unit.headSessionKey.startsWith('deck_sub_')}
+              brainAgentType={councilCtx.brainAgentType}
+              brainProviderFamily={councilCtx.brainProviderFamily}
+              brainModel={councilCtx.brainModel}
+              availableModels={councilCtx.availableModels}
             />
           ) : (
-            <p class="opc-muted">{t('opcHub.modals.councilNeedsSession')}</p>
+            <div class="opc-hub-state-card">
+              <p class="opc-muted">{t('opcHub.modals.councilNeedsSession')}</p>
+              {onActivateUnit && (
+                <button
+                  type="button"
+                  class="opc-btn opc-btn-primary opc-btn-xs"
+                  data-testid="opc-council-activate-btn"
+                  onClick={() => {
+                    onClose();
+                    onActivateUnit(unit);
+                  }}
+                >
+                  {t('opcHub.actions.activateNow')}
+                </button>
+              )}
+            </div>
           )}
         </div>
         <div class="opc-inline-foot">
