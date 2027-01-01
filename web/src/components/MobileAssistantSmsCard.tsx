@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { MOBILE_ASSISTANT_ERROR, type MobileAssistantDeviceSummary } from '@shared/mobile-assistant.js';
 import {
   defaultMobileAssistantSmsFilterConfig,
+  type MobileAssistantEventCategory,
   type MobileAssistantSmsFilterConfig,
   type MobileAssistantSmsMessage,
   type MobileAssistantSmsRule,
@@ -72,6 +73,9 @@ export function MobileAssistantSmsCard({
   const [loading, setLoading] = useState(true);
   const [inboxLoading, setInboxLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState<MobileAssistantEventCategory | 'all'>('all');
+  const [appliedCategory, setAppliedCategory] = useState<MobileAssistantEventCategory | 'all'>('all');
+  const [inboxError, setInboxError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [savingFilter, setSavingFilter] = useState(false);
   const [filterNotice, setFilterNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -83,21 +87,30 @@ export function MobileAssistantSmsCard({
   const tRef = useRef(t);
   tRef.current = t;
 
-  const refreshMessages = useCallback(async (query: string, signal?: AbortSignal) => {
+  const refreshMessages = useCallback(async (
+    query: string,
+    category: MobileAssistantEventCategory | 'all' = 'all',
+    signal?: AbortSignal,
+  ) => {
     const seq = ++searchSeqRef.current;
     setInboxLoading(true);
+    setInboxError(null);
     try {
       const res = await listSmsMessages(
         {
           limit: 30,
+          ...(category !== 'all' ? { category } : {}),
           ...(query.trim() ? { query: query.trim() } : {}),
         },
         signal,
       );
       if (signal?.aborted || seq !== searchSeqRef.current) return;
       setMessages(res.messages);
-    } catch {
-      // Keep last good list on transient refresh failure.
+      setAppliedCategory(category);
+      setInboxError(null);
+    } catch (err) {
+      if (signal?.aborted || seq !== searchSeqRef.current) return;
+      setInboxError(extractApiErrorMessage(err, tRef.current('mobile_assistant_sms.inbox.load_error')));
     } finally {
       if (!signal?.aborted && seq === searchSeqRef.current) setInboxLoading(false);
     }
@@ -128,7 +141,13 @@ export function MobileAssistantSmsCard({
       if (rulesRes.status === 'fulfilled') setRules(rulesRes.value);
       if (devicesRes.status === 'fulfilled') setDevices(devicesRes.value);
       if (sessionsRes.status === 'fulfilled') setAvailableSessions(sessionsRes.value.sessions);
-      if (msgsRes.status === 'fulfilled') setMessages(msgsRes.value.messages);
+      if (msgsRes.status === 'fulfilled') {
+        setMessages(msgsRes.value.messages);
+        setAppliedCategory('all');
+        setInboxError(null);
+      } else {
+        setInboxError(extractApiErrorMessage(msgsRes.reason, tRef.current('mobile_assistant_sms.inbox.load_error')));
+      }
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
@@ -209,7 +228,12 @@ export function MobileAssistantSmsCard({
 
   const handleSearchChange = (q: string) => {
     setSearchQuery(q);
-    void refreshMessages(q);
+    void refreshMessages(q, selectedCategory);
+  };
+
+  const handleCategoryChange = (cat: MobileAssistantEventCategory | 'all') => {
+    setSelectedCategory(cat);
+    void refreshMessages(searchQuery, cat);
   };
 
   const handleDeleteMessage = async (id: string) => {
@@ -255,7 +279,7 @@ export function MobileAssistantSmsCard({
             onUpdate={handleUpdateWebhook}
             onRotate={handleRotateWebhook}
             onDelete={handleDeleteWebhook}
-            onMessageReceived={() => void refreshMessages(searchQuery)}
+            onMessageReceived={() => void refreshMessages(searchQuery, selectedCategory)}
           />
 
           <MobileAssistantSmsRulesSection
@@ -274,9 +298,13 @@ export function MobileAssistantSmsCard({
           <MobileAssistantSmsInboxSection
             messages={messages}
             loading={inboxLoading}
+            loadError={inboxError}
+            categoryMismatch={selectedCategory !== appliedCategory}
             searchQuery={searchQuery}
+            selectedCategory={selectedCategory}
             onSearchChange={handleSearchChange}
-            onRefresh={() => void refreshMessages(searchQuery)}
+            onCategoryChange={handleCategoryChange}
+            onRefresh={() => void refreshMessages(searchQuery, selectedCategory)}
             onDelete={handleDeleteMessage}
             onClearAll={handleClearMessages}
           />

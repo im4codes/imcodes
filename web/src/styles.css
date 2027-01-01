@@ -70,6 +70,7 @@
 @import "./styles/38-memory-center.css";
 @import "./styles/39-knowledge-mounts.css";
 @import "./styles/40-memory-compaction.css";
+@import "./styles/41-mobile-assistant-actions.css";
 /* Feature modules must be imported above this line, before the Global Apple Liquid Glass Shell section in 15-node-terminal-mobile-part2.css. */
 @import "./styles/15-node-terminal-mobile-part1.css";
 @import "./styles/15-node-terminal-mobile-part2.css";

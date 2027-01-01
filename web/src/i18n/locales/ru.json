@@ -8869,6 +8869,14 @@
       "sms": {
         "title": "SMS (только чтение)",
         "desc": "Читать разрешённые SMS и синхронизировать отфильтрованные сообщения."
+      },
+      "appNotifications": {
+        "title": "Уведомления приложений",
+        "desc": "Пересылает разрешённые уведомления Android (банки, почта, мессенджеры) в общий ящик событий."
+      },
+      "actions": {
+        "title": "Обратные действия на телефоне",
+        "desc": "Разрешает авторизованным ИИ-сессиям запускать действия по нажатию или из очереди автоматизации."
       }
     },
     "device_name_label": "Имя устройства",
@@ -9979,13 +9987,13 @@
       "preset_ads": "Реклама",
       "preset_ads_tokens": "отписка, акция, скидка, промокод, реклама",
       "allow_senders": "Разрешённые отправители",
-      "allow_senders_placeholder": "напр. 95588, 95555 (запятая/пробел)",
+      "allow_senders_placeholder": "напр. 95588, 95555",
       "allow_keywords": "Разрешённые слова",
-      "allow_keywords_placeholder": "напр. баланс доставка (запятая/пробел)",
+      "allow_keywords_placeholder": "напр. баланс, посылка",
       "deny_senders": "Заблокированные отправители",
-      "deny_senders_placeholder": "напр. 106900, 10086 (запятая/пробел)",
+      "deny_senders_placeholder": "напр. 106900, 10086",
       "deny_keywords": "Заблокированные слова",
-      "deny_keywords_placeholder": "напр. акция отписка (запятая/пробел)",
+      "deny_keywords_placeholder": "напр. отписка, спам",
       "add_btn": "Добавить",
       "remove_chip": "Удалить {{value}}",
       "save_btn": "Сохранить фильтр",
@@ -10001,7 +10009,13 @@
       "reason_otp": "Заблокировано как OTP-код.",
       "reason_deny_sender": "Отправитель в чёрном списке.",
       "reason_deny_keyword": "Слово в чёрном списке.",
-      "reason_whitelist_miss": "Нет совпадения с белым списком."
+      "reason_whitelist_miss": "Нет совпадения с белым списком.",
+      "allow_apps": "Разрешённые приложения (Android)",
+      "allow_apps_placeholder": "напр. Gmail, Telegram",
+      "deny_apps": "Заблокированные приложения (Android)",
+      "deny_apps_placeholder": "напр. com.promo.app",
+      "reason_deny_app": "Заблокировано чёрным списком приложений.",
+      "tester_app_placeholder": "Пример приложения или пакета (необязательно)"
     },
     "iphone": {
       "title": "2. Настройка iPhone (без Mac)",
@@ -10049,7 +10063,25 @@
       "error_delete": "Не удалось удалить webhook.",
       "sample_sender": "Отправитель",
       "sample_body": "Текст сообщения",
-      "test_sms_sender": "Тест IM.codes"
+      "test_sms_sender": "Тест IM.codes",
+      "guide_6_title": "Все 6 действий iOS Super-Assistant",
+      "guide_1_title": "1. Отправить сообщение в сессию",
+      "guide_1_desc": "Действие «IM.codes: Отправить в сессию» передаёт текст или диктовку прямо в ИИ-сессию.",
+      "guide_2_title": "2. Отправить фото / файл в сессию",
+      "guide_2_desc": "Пересылайте фото, скриншоты, PDF и файлы из меню «Поделиться».",
+      "guide_3_title": "3. Голосовой чат в одно касание",
+      "guide_3_desc": "Назначьте кнопку действия или касание задней панели для запуска голосового чата.",
+      "guide_4_title": "4. Пересылка разных событий",
+      "guide_4_desc": "Автоматически отправляйте SMS, почту, оплаты Apple Pay и метки NFC.",
+      "guide_5_title": "5. Утренняя сводка и согласования",
+      "guide_5_desc": "Запросите «IM.codes: Получить сводку», чтобы озвучить задачи и отчёты через Siri.",
+      "guide_6_item_title": "6. Открыть сессию / Удалённый стол",
+      "guide_6_item_desc": "Мгновенный переход к нужной сессии или рабочему столу с виджета.",
+      "pull_title": "Шаблон очереди автоматизации Pull-to-Run",
+      "pull_step1": "Создайте автоматизацию (время / фокус / CarPlay) с опцией «Запускать сразу».",
+      "pull_step2": "Добавьте «IM.codes: Получить ожидающие действия» и обработайте каждый элемент по actionType.",
+      "pull_step3": "После каждого шага вызывайте «IM.codes: Отправить результат» для обновления истории.",
+      "pull_sms_tip": "Совет iOS: отключите «Показывать при запуске» у встроенного действия «Отправить сообщение», чтобы SMS уходили без ручного подтверждения."
     },
     "rules": {
       "title": "3. Необязательные правила автоотправки",
@@ -10078,7 +10110,15 @@
       "error_name_required": "Укажите название.",
       "error_session_required": "Выберите сессию.",
       "error_prompt_required": "Укажите инструкцию.",
-      "error_save": "Не удалось сохранить правило."
+      "error_save": "Не удалось сохранить правило.",
+      "categories_label": "Категории (необязательно)",
+      "categories_hint": "Оставьте пустым для всех категорий.",
+      "title_filter": "Заголовок / тема содержит (необязательно)",
+      "title_placeholder": "напр. Чек, Счёт, Оповещение",
+      "app_filter": "Приложение / пакет содержит (необязательно)",
+      "app_placeholder": "напр. Gmail, Банк",
+      "title_chip": "Заголовок: {{value}}",
+      "app_chip": "Приложение: {{value}}"
     },
     "inbox": {
       "title": "4. Недавние SMS",
@@ -10093,7 +10133,20 @@
       "source_webhook": "Webhook",
       "attachment_only": "Только вложение",
       "download_attachment": "Скачать {{name}}",
-      "attachment_download_failed": "Не удалось скачать вложение."
+      "attachment_download_failed": "Не удалось скачать вложение.",
+      "category_filter_aria": "Фильтр по категории",
+      "source_android_notification": "Уведомление",
+      "load_error": "Не удалось загрузить события категории. Повторите.",
+      "refresh_error": "Не удалось обновить. Показаны прошлые результаты."
+    },
+    "categories": {
+      "all": "Все",
+      "sms": "SMS",
+      "email": "Почта",
+      "transaction": "Операция",
+      "app_notification": "Уведомление",
+      "shortcut_event": "Команда",
+      "webhook": "Webhook"
     }
   },
   "memoryCenter": {
@@ -10287,5 +10340,95 @@
       "reason_decision_note": "Проектное решение или заметка контекста",
       "errIdentityChanged": "Профиль проекта был изменён на другом устройстве. Обновите предпросмотр."
     }
+  },
+  "mobile_assistant_actions": {
+    "title": "Обратные действия и безопасность",
+    "desc": "Управляйте действиями, которые авторизованные ИИ-сессии могут запускать на телефонах.",
+    "error_load": "Не удалось загрузить настройки действий.",
+    "error_server_upgrade_required": "Обратные действия требуют обновления сервера.",
+    "enabled_title": "Включить обратные действия",
+    "enabled_desc": "Выключено по умолчанию. Разрешает отправку карточек действий и задач в очередь.",
+    "allowed_types_label": "Разрешённые типы действий",
+    "ttl_label": "Срок действия по умолчанию",
+    "ttl_minutes": "{{count}} мин",
+    "ttl_hours": "{{count}} ч",
+    "ttl_days": "{{count}} дн",
+    "save_btn": "Сохранить политику",
+    "saved": "Политика сохранена.",
+    "save_failed": "Не удалось сохранить политику.",
+    "types": {
+      "run_shortcut": "Запустить команду",
+      "open_navigation": "Открыть навигацию",
+      "dial_phone": "Позвонить",
+      "compose_sms": "Создать SMS",
+      "compose_email": "Создать письмо",
+      "open_url": "Открыть ссылку",
+      "copy_clipboard": "В буфер обмена",
+      "android_broadcast": "Android Broadcast"
+    },
+    "delivery": {
+      "push_tap": "По нажатию push",
+      "queue": "Очередь автоматизации"
+    },
+    "status": {
+      "pending": "Ожидает",
+      "queued": "В очереди",
+      "claimed": "В работе",
+      "executed": "Выполнено",
+      "failed": "Ошибка",
+      "cancelled": "Отменено",
+      "expired": "Истекло"
+    },
+    "shortcuts": {
+      "title": "Белый список команд Apple",
+      "desc": "Удалённо запускаются только указанные точные названия, если не разрешены остальные.",
+      "placeholder": "Точное имя команды…",
+      "preset_brief": "Утренняя сводка",
+      "preset_home": "Еду домой",
+      "preset_focus": "Фокус",
+      "allow_unlisted": "Разрешить не перечисленные команды (по умолчанию выкл.)",
+      "exact_hint": "Одно точное имя на строку; запятые внутри имени сохраняются."
+    },
+    "android": {
+      "title": "Доступ к уведомлениям Android и Tasker",
+      "desc": "Выдайте доступ к уведомлениям на Android и укажите разрешённые intent для Tasker / MacroDroid.",
+      "open_notification_access": "Открыть доступ к уведомлениям",
+      "notification_access_opened": "Системные настройки открыты.",
+      "notification_access_unavailable": "Откройте эту кнопку на Android с обновлённым IM.codes.",
+      "cross_device_hint": "Список intent можно задать здесь; системный доступ включается на Android.",
+      "broadcast_allowlist_label": "Разрешённые broadcast intent",
+      "broadcast_placeholder": "напр. com.example.TASKER_EVENT",
+      "broadcast_case_hint": "Точные имена с учётом регистра (через запятую или с новой строки)."
+    },
+    "test": {
+      "default_title": "Тестовое действие IM.codes",
+      "default_body": "Отправлено из настроек.",
+      "title_placeholder": "Заголовок (необязательно)",
+      "target_placeholder": "Имя команды, URL, номер или текст…",
+      "send_btn": "Отправить тест",
+      "sent": "Тестовое действие отправлено.",
+      "failed": "Ошибка отправки теста.",
+      "target_required": "Укажите цель для выбранного типа действия.",
+      "target_placeholder_run_shortcut": "Точное имя команды",
+      "target_placeholder_open_navigation": "Адрес или место назначения",
+      "target_placeholder_dial_phone": "Номер телефона",
+      "target_placeholder_compose_sms": "Номер получателя (необяз.)",
+      "target_placeholder_compose_email": "Email получателя (необяз.)",
+      "target_placeholder_open_url": "Ссылка https:// или imcodes://",
+      "target_placeholder_copy_clipboard": "Текст для буфера (необяз.)",
+      "target_placeholder_android_broadcast": "Имя broadcast action"
+    },
+    "history": {
+      "title": "История обратных действий",
+      "desc": "Отслеживайте ожидающие, выполненные и ошибочные действия, отменяйте активные.",
+      "empty": "Обратных действий пока нет.",
+      "cancel_btn": "Отменить",
+      "load_error": "Не удалось обновить историю действий.",
+      "cancelled_notice": "Действие отменено.",
+      "cancel_conflict": "Действие уже выполнено или истекло. История обновлена.",
+      "cancel_not_found": "Действие не найдено. История обновлена.",
+      "cancel_failed": "Не удалось отменить действие. Повторите попытку."
+    },
+    "allowlist_limit_reached": "Достигнут лимит списка ({{max}} записей). Лишние не добавлены."
   }
 }

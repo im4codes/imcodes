@@ -8869,6 +8869,14 @@
       "sms": {
         "title": "SMS (solo lectura)",
         "desc": "Leer SMS autorizados y sincronizar mensajes filtrados a la bandeja."
+      },
+      "appNotifications": {
+        "title": "Notificaciones de apps",
+        "desc": "Reenvía notificaciones permitidas de Android (bancos, correo, mensajería) a la bandeja multisource."
+      },
+      "actions": {
+        "title": "Acciones inversas en el móvil",
+        "desc": "Permite a sesiones de IA autorizadas enviar acciones al tocar la notificación o tareas en cola."
       }
     },
     "device_name_label": "Nombre del dispositivo",
@@ -9979,13 +9987,13 @@
       "preset_ads": "Bloquear anuncios",
       "preset_ads_tokens": "baja, promo, descuento, cupón, oferta",
       "allow_senders": "Remitentes permitidos",
-      "allow_senders_placeholder": "ej. 95588, 95555 (coma o espacio)",
+      "allow_senders_placeholder": "ej. 95588, 95555",
       "allow_keywords": "Palabras permitidas",
-      "allow_keywords_placeholder": "ej. saldo paquete (coma o espacio)",
+      "allow_keywords_placeholder": "ej. saldo, paquete",
       "deny_senders": "Remitentes bloqueados",
-      "deny_senders_placeholder": "ej. 106900, 10086 (coma o espacio)",
+      "deny_senders_placeholder": "ej. 106900, 10086",
       "deny_keywords": "Palabras bloqueadas",
-      "deny_keywords_placeholder": "ej. promo baja (coma o espacio)",
+      "deny_keywords_placeholder": "ej. baja, promo",
       "add_btn": "Añadir",
       "remove_chip": "Quitar {{value}}",
       "save_btn": "Guardar filtro",
@@ -10001,7 +10009,13 @@
       "reason_otp": "Bloqueado como código OTP.",
       "reason_deny_sender": "Bloqueado por remitente.",
       "reason_deny_keyword": "Bloqueado por palabra clave.",
-      "reason_whitelist_miss": "No coincide con la lista blanca."
+      "reason_whitelist_miss": "No coincide con la lista blanca.",
+      "allow_apps": "Apps permitidas (Android)",
+      "allow_apps_placeholder": "ej. Gmail, WhatsApp",
+      "deny_apps": "Apps bloqueadas (Android)",
+      "deny_apps_placeholder": "p. ej. com.promo.app",
+      "reason_deny_app": "Bloqueado por la lista de apps bloqueadas.",
+      "tester_app_placeholder": "App o paquete de ejemplo (opcional)"
     },
     "iphone": {
       "title": "2. Configuración iPhone (sin Mac)",
@@ -10049,7 +10063,25 @@
       "error_delete": "Error al eliminar webhook.",
       "sample_sender": "Remitente del atajo",
       "sample_body": "Contenido del SMS",
-      "test_sms_sender": "Prueba de IM.codes"
+      "test_sms_sender": "Prueba de IM.codes",
+      "guide_6_title": "Las 6 acciones de iOS Super-Assistant",
+      "guide_1_title": "1. Enviar mensaje a sesión",
+      "guide_1_desc": "Usa \"IM.codes: Enviar a sesión\" para dictar o reenviar texto a cualquier sesión de IA en línea.",
+      "guide_2_title": "2. Enviar imagen / archivo a sesión",
+      "guide_2_desc": "Pasa fotos, capturas, PDF o archivos desde el menú Compartir a una sesión elegida.",
+      "guide_3_title": "3. Chat de voz en un toque",
+      "guide_3_desc": "Asigna el botón de acción o toque posterior para abrir IM.codes en modo voz en vivo.",
+      "guide_4_title": "4. Reenvío de eventos multisource",
+      "guide_4_desc": "Automatiza SMS, correo, pagos Apple Pay o etiquetas NFC con \"IM.codes: Reenviar evento\".",
+      "guide_5_title": "5. Resumen matutino y aprobaciones",
+      "guide_5_desc": "Llama a \"IM.codes: Obtener resumen\" para escuchar tareas, aprobaciones e informes con Siri.",
+      "guide_6_item_title": "6. Abrir sesión / Escritorio remoto",
+      "guide_6_item_desc": "Salta directo a una sesión o escritorio remoto desde widgets o Atajos.",
+      "pull_title": "Plantilla Pull-to-Run (cola de automatización)",
+      "pull_step1": "Crea una automatización horaria / Enfoque / CarPlay con Ejecutar inmediatamente.",
+      "pull_step2": "Añade \"IM.codes: Obtener acciones pendientes\", recorre los elementos y ramifica por actionType.",
+      "pull_step3": "Llama a \"IM.codes: Informar resultado\" tras cada paso para actualizar el historial.",
+      "pull_sms_tip": "Consejo iOS: desactiva \"Mostrar al ejecutar\" en la acción integrada Enviar mensaje para enviar SMS sin confirmación manual."
     },
     "rules": {
       "title": "3. Reglas opcionales de despacho",
@@ -10078,7 +10110,15 @@
       "error_name_required": "El nombre es obligatorio.",
       "error_session_required": "Elige una sesión destino.",
       "error_prompt_required": "La instrucción es obligatoria.",
-      "error_save": "Error al guardar la regla."
+      "error_save": "Error al guardar la regla.",
+      "categories_label": "Categorías (opcional)",
+      "categories_hint": "Déjalo vacío para coincidir con todas.",
+      "title_filter": "Título / Asunto contiene (opcional)",
+      "title_placeholder": "p. ej. Recibo, Factura, Alerta",
+      "app_filter": "App / Paquete contiene (opcional)",
+      "app_placeholder": "p. ej. Gmail, Banco",
+      "title_chip": "Título: {{value}}",
+      "app_chip": "App: {{value}}"
     },
     "inbox": {
       "title": "4. Bandeja reciente de SMS",
@@ -10093,7 +10133,20 @@
       "source_webhook": "Webhook",
       "attachment_only": "Solo archivo adjunto",
       "download_attachment": "Descargar {{name}}",
-      "attachment_download_failed": "No se pudo descargar el archivo adjunto."
+      "attachment_download_failed": "No se pudo descargar el archivo adjunto.",
+      "category_filter_aria": "Filtrar por categoría de evento",
+      "source_android_notification": "Notificación",
+      "load_error": "No se pudieron cargar los eventos de esta categoría. Reintenta.",
+      "refresh_error": "No se pudo actualizar. Mostrando últimos resultados."
+    },
+    "categories": {
+      "all": "Todo",
+      "sms": "SMS",
+      "email": "Correo",
+      "transaction": "Transacción",
+      "app_notification": "Notificación",
+      "shortcut_event": "Atajo",
+      "webhook": "Webhook"
     }
   },
   "memoryCenter": {
@@ -10287,5 +10340,95 @@
       "reason_decision_note": "Decisión o nota de contexto del proyecto",
       "errIdentityChanged": "La identidad del proyecto cambió en otro dispositivo. Actualiza y vuelve a previsualizar."
     }
+  },
+  "mobile_assistant_actions": {
+    "title": "Acciones inversas y seguridad",
+    "desc": "Controla qué acciones pueden enviar las sesiones de IA autorizadas a tus teléfonos.",
+    "error_load": "No se pudo cargar la configuración de acciones.",
+    "error_server_upgrade_required": "Las acciones inversas requieren una versión más reciente del servidor.",
+    "enabled_title": "Habilitar acciones inversas",
+    "enabled_desc": "Desactivado por defecto. Permite enviar tarjetas interactivas o tareas en cola.",
+    "allowed_types_label": "Tipos de acción permitidos",
+    "ttl_label": "Caducidad predeterminada",
+    "ttl_minutes": "{{count}} minutos",
+    "ttl_hours": "{{count}} horas",
+    "ttl_days": "{{count}} días",
+    "save_btn": "Guardar política",
+    "saved": "Política de acciones guardada.",
+    "save_failed": "No se pudo guardar la política.",
+    "types": {
+      "run_shortcut": "Ejecutar atajo",
+      "open_navigation": "Abrir navegación",
+      "dial_phone": "Llamar",
+      "compose_sms": "Redactar SMS",
+      "compose_email": "Redactar correo",
+      "open_url": "Abrir enlace",
+      "copy_clipboard": "Copiar portapapeles",
+      "android_broadcast": "Difusión Android"
+    },
+    "delivery": {
+      "push_tap": "Toque de notificación",
+      "queue": "Cola de automatización"
+    },
+    "status": {
+      "pending": "Pendiente",
+      "queued": "En cola",
+      "claimed": "Reclamada",
+      "executed": "Ejecutada",
+      "failed": "Fallida",
+      "cancelled": "Cancelada",
+      "expired": "Caducada"
+    },
+    "shortcuts": {
+      "title": "Lista permitida de Atajos de Apple",
+      "desc": "Solo pueden ejecutarse los nombres exactos de esta lista salvo autorización explícita.",
+      "placeholder": "Nombre exacto del atajo…",
+      "preset_brief": "Resumen matutino",
+      "preset_home": "Camino a casa",
+      "preset_focus": "Modo enfoque",
+      "allow_unlisted": "Permitir atajos no listados (opt-in explícito; desactivado por defecto)",
+      "exact_hint": "Un nombre exacto por línea; las comas dentro del nombre se conservan."
+    },
+    "android": {
+      "title": "Notificaciones Android y Tasker",
+      "desc": "Concede acceso a notificaciones en Android y autoriza intents para Tasker o MacroDroid.",
+      "open_notification_access": "Abrir acceso a notificaciones",
+      "notification_access_opened": "Configuración del sistema abierta.",
+      "notification_access_unavailable": "Pulsa este botón en un dispositivo Android con IM.codes actualizado.",
+      "cross_device_hint": "Configura la lista de intents aquí; activa el acceso a notificaciones en tu móvil Android.",
+      "broadcast_allowlist_label": "Intents permitidos",
+      "broadcast_placeholder": "p. ej. com.example.TASKER_EVENT",
+      "broadcast_case_hint": "Nombres exactos sensibles a mayúsculas (separados por coma o salto de línea)."
+    },
+    "test": {
+      "default_title": "Acción de prueba IM.codes",
+      "default_body": "Enviada desde los ajustes.",
+      "title_placeholder": "Título de prueba (opcional)",
+      "target_placeholder": "Atajo, URL, teléfono o texto…",
+      "send_btn": "Enviar acción de prueba",
+      "sent": "Acción de prueba enviada.",
+      "failed": "Error al enviar la acción de prueba.",
+      "target_required": "Introduce un destino para el tipo de acción seleccionado.",
+      "target_placeholder_run_shortcut": "Nombre exacto del atajo",
+      "target_placeholder_open_navigation": "Dirección o lugar de destino",
+      "target_placeholder_dial_phone": "Número de teléfono",
+      "target_placeholder_compose_sms": "Número destinatario (opcional)",
+      "target_placeholder_compose_email": "Correo destinatario (opcional)",
+      "target_placeholder_open_url": "URL https:// o imcodes://",
+      "target_placeholder_copy_clipboard": "Texto a copiar (opcional)",
+      "target_placeholder_android_broadcast": "Nombre de acción broadcast"
+    },
+    "history": {
+      "title": "Acciones inversas recientes",
+      "desc": "Consulta acciones pendientes, en cola, ejecutadas o fallidas, y cancela las activas.",
+      "empty": "Aún no hay acciones inversas.",
+      "cancel_btn": "Cancelar",
+      "load_error": "No se pudo actualizar el historial de acciones.",
+      "cancelled_notice": "Acción cancelada.",
+      "cancel_conflict": "La acción ya terminó o expiró. Historial actualizado.",
+      "cancel_not_found": "La acción ya no existe. Historial actualizado.",
+      "cancel_failed": "No se pudo cancelar la acción. Inténtalo de nuevo."
+    },
+    "allowlist_limit_reached": "Límite de lista alcanzada ({{max}} entradas). No se añadieron las adicionales."
   }
 }

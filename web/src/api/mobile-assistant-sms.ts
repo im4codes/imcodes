@@ -1,6 +1,7 @@
 import {
   MOBILE_ASSISTANT_SMS_API_PATH,
   normalizeSmsAttachmentId,
+  type MobileAssistantEventCategory,
   type MobileAssistantSmsAttachment,
   type MobileAssistantSmsFilterConfig,
   type MobileAssistantSmsFilterReason,
@@ -56,6 +57,7 @@ export interface SmsWebhookTestResult {
 
 export interface ListSmsMessagesParams {
   source?: string;
+  category?: MobileAssistantEventCategory;
   deviceId?: string;
   sender?: string;
   query?: string;
@@ -78,6 +80,9 @@ export interface CreateSmsRuleInput {
   enabled?: boolean;
   deviceId?: string | null;
   webhookId?: string | null;
+  categories?: MobileAssistantEventCategory[] | null;
+  titleContains?: string | null;
+  appContains?: string | null;
   senderContains?: string | null;
   bodyContains?: string | null;
   skipOtp?: boolean;
@@ -91,6 +96,9 @@ export interface UpdateSmsRuleInput {
   enabled?: boolean;
   deviceId?: string | null;
   webhookId?: string | null;
+  categories?: MobileAssistantEventCategory[] | null;
+  titleContains?: string | null;
+  appContains?: string | null;
   senderContains?: string | null;
   bodyContains?: string | null;
   skipOtp?: boolean;
@@ -136,6 +144,8 @@ export function encodeSmsFilterForWire(
     allowKeywords: config.allowKeywords.map(quoteSmsMatchToken),
     denySenders: config.denySenders.map(quoteSmsMatchToken),
     denyKeywords: config.denyKeywords.map(quoteSmsMatchToken),
+    ...(Array.isArray(config.allowApps) ? { allowApps: config.allowApps.map(quoteSmsMatchToken) } : {}),
+    ...(Array.isArray(config.denyApps) ? { denyApps: config.denyApps.map(quoteSmsMatchToken) } : {}),
   };
 }
 
@@ -245,6 +255,7 @@ export async function listSmsMessages(
 ): Promise<ListSmsMessagesResponse> {
   const sp = new URLSearchParams();
   if (params.source) sp.set('source', params.source);
+  if (params.category) sp.set('category', params.category);
   if (params.deviceId) sp.set('deviceId', params.deviceId);
   if (params.sender) sp.set('sender', params.sender);
   if (params.query) sp.set('query', params.query);

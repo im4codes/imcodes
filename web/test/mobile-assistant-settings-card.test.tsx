@@ -104,8 +104,10 @@ describe('MobileAssistantSettingsCard', () => {
     expect(queryByTestId('mobile-assistant-self-check-btn')).toBeNull();
     expect(queryByTestId('mobile-assistant-open-settings-btn')).toBeNull();
     expect(queryByTestId('mobile-assistant-open-alarm-settings-btn')).toBeNull();
-    // Native READ_SMS toggle MUST stay hidden on iOS.
+    // Native READ_SMS and Notification Listener toggles MUST stay hidden on iOS.
     expect(queryByTestId('mobile-assistant-row-sms')).toBeNull();
+    expect(queryByTestId('mobile-assistant-row-appNotifications')).toBeNull();
+    expect(getByTestId('mobile-assistant-row-actions')).toBeTruthy();
 
     // Toggling and renaming work on iOS just like Android.
     fireEvent.click(getByTestId('mobile-assistant-toggle-calendar'));
@@ -152,10 +154,10 @@ describe('MobileAssistantSettingsCard', () => {
     expect(getByTestId('mobile-assistant-row-reminders').querySelector('.la-pill')?.className).toContain('is-warn');
 
     fireEvent.click(getByTestId('mobile-assistant-self-check-btn'));
-    await waitFor(() => expect(getByTestId('mobile-assistant-self-check-result').textContent).toBe('ready:2/5'));
+    await waitFor(() => expect(getByTestId('mobile-assistant-self-check-result').textContent).toBe('ready:2/6'));
   });
 
-  it('renders all 6 capability toggles on Android native (including sms), supports sync, Restricted Settings helper, self-check and system settings', async () => {
+  it('renders all 8 capability toggles on Android native (including sms, appNotifications, actions), supports sync, Restricted Settings helper, self-check and system settings', async () => {
     const setCap = vi.fn(async () => ({ ok: true }));
     const openSettings = vi.fn(async () => ({ ok: true }));
     const syncSmsNow = vi.fn(async () => ({ ok: true, accepted: 3 }));
@@ -204,6 +206,8 @@ describe('MobileAssistantSettingsCard', () => {
       expect(toggle.checked).toBe(false);
     }
     expect((getByTestId('mobile-assistant-toggle-sms') as HTMLInputElement).checked).toBe(true);
+    expect(getByTestId('mobile-assistant-row-appNotifications')).toBeTruthy();
+    expect(getByTestId('mobile-assistant-row-actions')).toBeTruthy();
     expect(getByTestId('mobile-assistant-sms-actions').textContent).toContain('mobile_assistant.sms_restricted_hint');
 
     fireEvent.click(getByTestId('mobile-assistant-sync-sms-btn'));
@@ -217,7 +221,7 @@ describe('MobileAssistantSettingsCard', () => {
     await waitFor(() => expect(setCap).toHaveBeenCalledWith({ capability: 'alarm', enabled: true }));
 
     fireEvent.click(getByTestId('mobile-assistant-self-check-btn'));
-    await waitFor(() => expect(getByTestId('mobile-assistant-self-check-result').textContent).toBe('ready:2/6'));
+    await waitFor(() => expect(getByTestId('mobile-assistant-self-check-result').textContent).toBe('ready:2/8'));
 
     fireEvent.click(getByTestId('mobile-assistant-open-settings-btn'));
     await waitFor(() => expect(openSettings).toHaveBeenCalledWith(undefined));
@@ -226,9 +230,9 @@ describe('MobileAssistantSettingsCard', () => {
     await waitFor(() => expect(openSettings).toHaveBeenCalledWith({ section: 'alarm' }));
   });
 
-  it('ships complete mobile_assistant and mobile_assistant_sms keys across all 7 locales', () => {
+  it('ships complete mobile_assistant, mobile_assistant_sms, and mobile_assistant_actions keys across all 7 locales', () => {
     const locales = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'];
-    const readKeys = (locale: string, ns: 'mobile_assistant' | 'mobile_assistant_sms'): string[] => {
+    const readKeys = (locale: string, ns: 'mobile_assistant' | 'mobile_assistant_sms' | 'mobile_assistant_actions'): string[] => {
       const raw = JSON.parse(readFileSync(resolve(TEST_DIR, '../src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, Record<string, unknown> | undefined>;
       expect(raw[ns], `missing ${ns} in ${locale}`).toBeTruthy();
       const flatten = (obj: Record<string, unknown>, prefix = ''): string[] =>
@@ -241,9 +245,11 @@ describe('MobileAssistantSettingsCard', () => {
     };
     const enMainKeys = readKeys('en', 'mobile_assistant');
     const enSmsKeys = readKeys('en', 'mobile_assistant_sms');
+    const enActionsKeys = readKeys('en', 'mobile_assistant_actions');
     for (const locale of locales.slice(1)) {
       expect(readKeys(locale, 'mobile_assistant'), `locale mismatch for ${locale} mobile_assistant`).toEqual(enMainKeys);
       expect(readKeys(locale, 'mobile_assistant_sms'), `locale mismatch for ${locale} mobile_assistant_sms`).toEqual(enSmsKeys);
+      expect(readKeys(locale, 'mobile_assistant_actions'), `locale mismatch for ${locale} mobile_assistant_actions`).toEqual(enActionsKeys);
     }
   });
 
@@ -456,9 +462,9 @@ describe('MobileAssistantSettingsCard', () => {
       expect(calPill?.textContent).toBe('mobile_assistant.perm.writeOnly');
       expect(calPill?.className).toContain('is-warn');
 
-      // Self-check counts normalized granted permissions accurately (location, bg, reminders = 3/5).
+      // Self-check counts normalized granted permissions accurately (location, bg, reminders = 3/6 on iOS).
       fireEvent.click(getByTestId('mobile-assistant-self-check-btn'));
-      await waitFor(() => expect(getByTestId('mobile-assistant-self-check-result').textContent).toBe('ready:3/5'));
+      await waitFor(() => expect(getByTestId('mobile-assistant-self-check-result').textContent).toBe('ready:3/6'));
 
       // Empty cached location shows placeholder and Refresh button.
       expect(getByTestId('mobile-assistant-current-address').textContent).toBe('mobile_assistant.location_not_yet_acquired');
@@ -628,7 +634,7 @@ describe('MobileAssistantSettingsCard', () => {
       expect(btn.textContent).toBe('mobile_assistant.self_check_btn');
       expect(btn.disabled).toBe(false);
       expect(btn.getAttribute('aria-busy')).toBe('false');
-      expect(getByTestId('mobile-assistant-self-check-result').textContent).toBe('ready:5/5');
+      expect(getByTestId('mobile-assistant-self-check-result').textContent).toBe('ready:5/6');
     });
   });
 });

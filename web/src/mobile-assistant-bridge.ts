@@ -28,6 +28,7 @@ import {
   type MobileAssistantPlatform,
 } from '@shared/mobile-assistant.js';
 import type { MobileAssistantSmsFilterConfig } from '@shared/mobile-assistant-sms.js';
+import type { MobileAssistantActionSettings } from '@shared/mobile-assistant-actions.js';
 import { apiFetch } from './api.js';
 import { isNative } from './native.js';
 import { IMCODES_PRO_PLUGIN_NAME } from './pro-extension.js';
@@ -164,6 +165,11 @@ interface NativePersonalAssistantPluginContract {
     errorCode?: string;
     errorMessage?: string;
   }>;
+  setPersonalAssistantActionOptions?: (args: Partial<MobileAssistantActionSettings>) => Promise<{
+    ok?: boolean;
+    errorCode?: string;
+  }>;
+  openNotificationListenerSettings?: () => Promise<{ ok?: boolean }>;
 }
 
 const MAX_RECENT_COMPLETED_COMMANDS = 128;
@@ -590,6 +596,63 @@ export function hasNativePersonalAssistantSmsSync(): boolean {
   return Boolean(plugin && typeof plugin.syncPersonalAssistantSmsNow === 'function');
 }
 
+export function hasNativePersonalAssistantActionOptions(): boolean {
+  const plugin = getOptionalAssistantPlugin();
+  return Boolean(plugin && typeof plugin.setPersonalAssistantActionOptions === 'function');
+}
+
+export function hasNativeNotificationListenerSettings(): boolean {
+  if (getNativePersonalAssistantPlatform() !== 'android') return false;
+  const plugin = getOptionalAssistantPlugin();
+  return Boolean(
+    plugin
+    && (typeof plugin.openNotificationListenerSettings === 'function'
+      || typeof plugin.openSystemSettings === 'function'),
+  );
+}
+
+export async function setNativePersonalAssistantActionOptions(
+  settings: Partial<MobileAssistantActionSettings>,
+): Promise<{ ok: boolean; errorCode?: string } | null> {
+  const plugin = getOptionalAssistantPlugin();
+  if (!plugin || typeof plugin.setPersonalAssistantActionOptions !== 'function') return null;
+  try {
+    const res = await plugin.setPersonalAssistantActionOptions({
+      ...(settings.enabled !== undefined ? { enabled: settings.enabled } : {}),
+      ...(settings.allowedActionTypes ? { allowedActionTypes: [...settings.allowedActionTypes] } : {}),
+      ...(settings.allowedShortcuts ? { allowedShortcuts: [...settings.allowedShortcuts] } : {}),
+      ...(settings.allowUnlistedShortcuts !== undefined ? { allowUnlistedShortcuts: settings.allowUnlistedShortcuts } : {}),
+      ...(settings.allowedBroadcastActions ? { allowedBroadcastActions: [...settings.allowedBroadcastActions] } : {}),
+      ...(settings.defaultTtlSeconds !== undefined ? { defaultTtlSeconds: settings.defaultTtlSeconds } : {}),
+    });
+    return {
+      ok: res?.ok !== false,
+      ...(typeof res?.errorCode === 'string' && res.errorCode.trim() ? { errorCode: res.errorCode.trim() } : {}),
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function openNativeNotificationListenerSettings(): Promise<boolean> {
+  if (getNativePersonalAssistantPlatform() !== 'android') return false;
+  const plugin = getOptionalAssistantPlugin();
+  if (!plugin) return false;
+  try {
+    if (typeof plugin.openNotificationListenerSettings === 'function') {
+      const res = await plugin.openNotificationListenerSettings();
+      return res?.ok !== false;
+    }
+    if (typeof plugin.openSystemSettings === 'function') {
+      const res = await plugin.openSystemSettings({ section: 'appNotifications' });
+      return res?.ok !== false;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export async function setNativePersonalAssistantSmsOptions(
   filterConfig: MobileAssistantSmsFilterConfig,
 ): Promise<{ ok: boolean; smsFilter?: MobileAssistantSmsFilterConfig; errorCode?: string } | null> {
@@ -606,6 +669,8 @@ export async function setNativePersonalAssistantSmsOptions(
       allowKeywords: [...filterConfig.allowKeywords],
       denySenders: [...filterConfig.denySenders],
       denyKeywords: [...filterConfig.denyKeywords],
+      ...(Array.isArray(filterConfig.allowApps) ? { allowApps: [...filterConfig.allowApps] } : {}),
+      ...(Array.isArray(filterConfig.denyApps) ? { denyApps: [...filterConfig.denyApps] } : {}),
     });
     return {
       ok: res?.ok !== false,

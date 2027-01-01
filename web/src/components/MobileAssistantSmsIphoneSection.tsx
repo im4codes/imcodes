@@ -264,6 +264,49 @@ export function MobileAssistantSmsIphoneSection({
           <li>{t('mobile_assistant_sms.iphone.option_a_step3')}</li>
         </ol>
         <p class="mas-help is-emphasis">{t('mobile_assistant_sms.iphone.option_a_filter_note')}</p>
+
+        {/* All 6 iOS Super-Assistant actions & Pull-to-Run queue guide */}
+        <div class="maa-shortcuts-guide" data-testid="mas-shortcuts-6-guide">
+          <h5 class="maa-subhead">{t('mobile_assistant_sms.iphone.guide_6_title')}</h5>
+          <div class="maa-guide-grid">
+            <div class="maa-guide-item" data-testid="mas-guide-send-message">
+              <strong>{t('mobile_assistant_sms.iphone.guide_1_title')}</strong>
+              <p class="mas-help">{t('mobile_assistant_sms.iphone.guide_1_desc')}</p>
+            </div>
+            <div class="maa-guide-item" data-testid="mas-guide-send-file">
+              <strong>{t('mobile_assistant_sms.iphone.guide_2_title')}</strong>
+              <p class="mas-help">{t('mobile_assistant_sms.iphone.guide_2_desc')}</p>
+            </div>
+            <div class="maa-guide-item" data-testid="mas-guide-voice">
+              <strong>{t('mobile_assistant_sms.iphone.guide_3_title')}</strong>
+              <p class="mas-help">{t('mobile_assistant_sms.iphone.guide_3_desc')}</p>
+            </div>
+            <div class="maa-guide-item" data-testid="mas-guide-multi-event">
+              <strong>{t('mobile_assistant_sms.iphone.guide_4_title')}</strong>
+              <p class="mas-help">{t('mobile_assistant_sms.iphone.guide_4_desc')}</p>
+            </div>
+            <div class="maa-guide-item" data-testid="mas-guide-brief">
+              <strong>{t('mobile_assistant_sms.iphone.guide_5_title')}</strong>
+              <p class="mas-help">{t('mobile_assistant_sms.iphone.guide_5_desc')}</p>
+            </div>
+            <div class="maa-guide-item" data-testid="mas-guide-open-target">
+              <strong>{t('mobile_assistant_sms.iphone.guide_6_item_title')}</strong>
+              <p class="mas-help">{t('mobile_assistant_sms.iphone.guide_6_item_desc')}</p>
+            </div>
+          </div>
+
+          <div class="maa-pull-card" data-testid="mas-shortcuts-pull-guide">
+            <strong class="maa-pull-title">{t('mobile_assistant_sms.iphone.pull_title')}</strong>
+            <ol class="mas-steps">
+              <li>{t('mobile_assistant_sms.iphone.pull_step1')}</li>
+              <li>{t('mobile_assistant_sms.iphone.pull_step2')}</li>
+              <li>{t('mobile_assistant_sms.iphone.pull_step3')}</li>
+            </ol>
+            <p class="maa-tip" data-testid="mas-shortcuts-send-sms-tip">
+              {t('mobile_assistant_sms.iphone.pull_sms_tip')}
+            </p>
+          </div>
+        </div>
       </div>
 
       {/* Option B: Spare iPhone without IM.codes App / Generic Webhook */}

@@ -10,7 +10,7 @@ import {
   type MobileAssistantSmsFilterMode,
 } from '@shared/mobile-assistant-sms.js';
 
-type ListFieldKey = 'allowSenders' | 'allowKeywords' | 'denySenders' | 'denyKeywords';
+type ListFieldKey = 'allowSenders' | 'allowKeywords' | 'denySenders' | 'denyKeywords' | 'allowApps' | 'denyApps';
 
 export interface MobileAssistantSmsFilterSectionProps {
   config: MobileAssistantSmsFilterConfig;
@@ -45,6 +45,8 @@ function filterDraftWithPending(
     allowKeywords: mergeTokens(base.allowKeywords, parseSmsMatchTokens(drafts.allowKeywords)),
     denySenders: mergeTokens(base.denySenders, parseSmsMatchTokens(drafts.denySenders)),
     denyKeywords: mergeTokens(base.denyKeywords, parseSmsMatchTokens(drafts.denyKeywords)),
+    allowApps: mergeTokens(base.allowApps ?? [], parseSmsMatchTokens(drafts.allowApps)),
+    denyApps: mergeTokens(base.denyApps ?? [], parseSmsMatchTokens(drafts.denyApps)),
   };
 }
 
@@ -52,6 +54,7 @@ function reasonLabelKey(reason: string): string {
   if (reason === MOBILE_ASSISTANT_SMS_FILTER_REASON.OTP) return 'mobile_assistant_sms.filter.reason_otp';
   if (reason === MOBILE_ASSISTANT_SMS_FILTER_REASON.DENY_SENDER) return 'mobile_assistant_sms.filter.reason_deny_sender';
   if (reason === MOBILE_ASSISTANT_SMS_FILTER_REASON.DENY_KEYWORD) return 'mobile_assistant_sms.filter.reason_deny_keyword';
+  if (reason === MOBILE_ASSISTANT_SMS_FILTER_REASON.DENY_APP) return 'mobile_assistant_sms.filter.reason_deny_app';
   if (reason === MOBILE_ASSISTANT_SMS_FILTER_REASON.WHITELIST_MISS) return 'mobile_assistant_sms.filter.reason_whitelist_miss';
   return 'mobile_assistant_sms.filter.reason_ok';
 }
@@ -70,9 +73,12 @@ export function MobileAssistantSmsFilterSection({
     allowKeywords: '',
     denySenders: '',
     denyKeywords: '',
+    allowApps: '',
+    denyApps: '',
   });
   const [testSender, setTestSender] = useState('');
   const [testBody, setTestBody] = useState('');
+  const [testApp, setTestApp] = useState('');
 
   // Keep draft aligned when server finishes initial/subsequent load.
   const [syncedSignature, setSyncedSignature] = useState(() => JSON.stringify(config));
@@ -89,12 +95,21 @@ export function MobileAssistantSmsFilterSection({
 
   const isWhitelistEmpty = effectiveDraft.filterMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST
     && effectiveDraft.allowSenders.length === 0
-    && effectiveDraft.allowKeywords.length === 0;
+    && effectiveDraft.allowKeywords.length === 0
+    && (effectiveDraft.allowApps?.length ?? 0) === 0;
 
-  const hasTestInput = Boolean(testSender.trim() || testBody.trim());
+  const hasTestInput = Boolean(testSender.trim() || testBody.trim() || testApp.trim());
   const testResult = useMemo(
-    () => (hasTestInput ? evaluateSmsFilter(effectiveDraft, testSender, testBody) : null),
-    [effectiveDraft, hasTestInput, testSender, testBody],
+    () => (hasTestInput
+      ? evaluateSmsFilter(
+          effectiveDraft,
+          testSender,
+          testBody,
+          undefined,
+          testApp.trim() ? { appName: testApp.trim(), packageName: testApp.trim() } : undefined,
+        )
+      : null),
+    [effectiveDraft, hasTestInput, testSender, testBody, testApp],
   );
 
   const commitTokens = (field: ListFieldKey) => {
@@ -106,7 +121,7 @@ export function MobileAssistantSmsFilterSection({
     }
     setDraft((prev) => ({
       ...prev,
-      [field]: mergeTokens(prev[field], parsed),
+      [field]: mergeTokens(prev[field] ?? [], parsed),
     }));
     setTokenInputs((prev) => ({ ...prev, [field]: '' }));
   };
@@ -114,7 +129,7 @@ export function MobileAssistantSmsFilterSection({
   const removeToken = (field: ListFieldKey, value: string) => {
     setDraft((prev) => ({
       ...prev,
-      [field]: prev[field].filter((item) => item !== value),
+      [field]: (prev[field] ?? []).filter((item) => item !== value),
     }));
   };
 
@@ -138,6 +153,8 @@ export function MobileAssistantSmsFilterSection({
       allowKeywords: '',
       denySenders: '',
       denyKeywords: '',
+      allowApps: '',
+      denyApps: '',
     });
     await onSave(next);
   };
@@ -148,7 +165,7 @@ export function MobileAssistantSmsFilterSection({
     placeholderKey: string,
     testIdPrefix: string,
   ) => {
-    const values = draft[field];
+    const values = draft[field] ?? [];
     return (
       <div class="mas-field" key={field}>
         <label class="mas-label" for={`mas-${field}-input`}>
@@ -339,6 +356,18 @@ export function MobileAssistantSmsFilterSection({
           'mobile_assistant_sms.filter.deny_keywords_placeholder',
           'deny-keywords',
         )}
+        {renderTokenEditor(
+          'allowApps',
+          'mobile_assistant_sms.filter.allow_apps',
+          'mobile_assistant_sms.filter.allow_apps_placeholder',
+          'allow-apps',
+        )}
+        {renderTokenEditor(
+          'denyApps',
+          'mobile_assistant_sms.filter.deny_apps',
+          'mobile_assistant_sms.filter.deny_apps_placeholder',
+          'deny-apps',
+        )}
       </div>
 
       <div class="mas-save-bar">
@@ -378,12 +407,20 @@ export function MobileAssistantSmsFilterSection({
           <input
             type="text"
             class="mas-input"
-            data-testid="mas-test-body-input"
-            placeholder={t('mobile_assistant_sms.filter.tester_body_placeholder')}
-            value={testBody}
-            onInput={(e) => setTestBody((e.currentTarget as HTMLInputElement).value)}
+            data-testid="mas-test-app-input"
+            placeholder={t('mobile_assistant_sms.filter.tester_app_placeholder')}
+            value={testApp}
+            onInput={(e) => setTestApp((e.currentTarget as HTMLInputElement).value)}
           />
         </div>
+        <input
+          type="text"
+          class="mas-input"
+          data-testid="mas-test-body-input"
+          placeholder={t('mobile_assistant_sms.filter.tester_body_placeholder')}
+          value={testBody}
+          onInput={(e) => setTestBody((e.currentTarget as HTMLInputElement).value)}
+        />
         {testResult && (
           <div
             class={`mas-tester-result ${testResult.allow ? 'is-allow' : 'is-block'}`}

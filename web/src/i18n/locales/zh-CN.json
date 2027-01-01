@@ -8869,6 +8869,14 @@
       "sms": {
         "title": "短信读取（只读）",
         "desc": "授权读取短信并按过滤策略同步到收件箱。"
+      },
+      "appNotifications": {
+        "title": "应用通知监听",
+        "desc": "将允许的 Android 应用通知（银行、邮件、消息等）同步到多源事件收件箱。"
+      },
+      "actions": {
+        "title": "手机反向动作",
+        "desc": "允许已授权的 AI 会话向本机下发通知点击执行动作或自动化队列任务。"
       }
     },
     "device_name_label": "设备名称",
@@ -9979,13 +9987,13 @@
       "preset_ads": "拦截广告",
       "preset_ads_tokens": "退订, 回TD, 促销, 优惠券, 满减, 特惠",
       "allow_senders": "白名单号码 / 发件人",
-      "allow_senders_placeholder": "如 95588, 95555 或空格分隔",
+      "allow_senders_placeholder": "如 95588, 95555",
       "allow_keywords": "白名单关键词",
-      "allow_keywords_placeholder": "如 余额 取件码（逗号或空格分隔）",
+      "allow_keywords_placeholder": "如 余额, 取件码",
       "deny_senders": "黑名单号码 / 发件人",
-      "deny_senders_placeholder": "如 106900, 10086（逗号或空格分隔）",
+      "deny_senders_placeholder": "如 106900, 10086",
       "deny_keywords": "黑名单关键词",
-      "deny_keywords_placeholder": "如 退订 促销（逗号或空格分隔）",
+      "deny_keywords_placeholder": "如 退订, 促销",
       "add_btn": "添加",
       "remove_chip": "移除 {{value}}",
       "save_btn": "保存过滤规则",
@@ -10001,7 +10009,13 @@
       "reason_otp": "识别为验证码（OTP），已拦截。",
       "reason_deny_sender": "命中黑名单号码，已拦截。",
       "reason_deny_keyword": "命中黑名单关键词，已拦截。",
-      "reason_whitelist_miss": "白名单模式下未命中任何允许的号码或关键词。"
+      "reason_whitelist_miss": "白名单模式下未命中任何允许的号码或关键词。",
+      "allow_apps": "应用白名单（Android）",
+      "allow_apps_placeholder": "如 微信、支付宝",
+      "deny_apps": "应用黑名单（Android）",
+      "deny_apps_placeholder": "如 某营销应用包名",
+      "reason_deny_app": "命中应用黑名单，已拦截。",
+      "tester_app_placeholder": "示例应用名或包名（可选）"
     },
     "iphone": {
       "title": "2. 纯 iPhone 接入（无需 Mac）",
@@ -10049,7 +10063,25 @@
       "error_delete": "删除 Webhook 失败。",
       "sample_sender": "发件人示例",
       "sample_body": "短信内容示例",
-      "test_sms_sender": "IM.codes 测试"
+      "test_sms_sender": "IM.codes 测试",
+      "guide_6_title": "iOS 超级助理全部 6 个快捷指令动作",
+      "guide_1_title": "1. 发消息给指定会话",
+      "guide_1_desc": "使用「IM.codes：发消息到会话」，随时把口述或文本直接发给任意在线 AI 会话。",
+      "guide_2_title": "2. 发图片 / 文件给指定会话",
+      "guide_2_desc": "在系统分享菜单传入照片、截图、PDF 或文件，直达目标会话。",
+      "guide_3_title": "3. 一键语音对话",
+      "guide_3_desc": "绑定操作按钮或轻点背面，一键直开 IM.codes 实时语音对话。",
+      "guide_4_title": "4. 多源事件转发",
+      "guide_4_desc": "用「IM.codes：转发事件」自动上报短信、邮件、Apple Pay 交易与 NFC 标签（含分类/标题/正文）。",
+      "guide_5_title": "5. 早报与待审批播报",
+      "guide_5_desc": "调用「IM.codes：获取简报」，通过 Siri 朗读活跃任务、待审批与最新报告。",
+      "guide_6_item_title": "6. 打开会话 / 远程桌面",
+      "guide_6_item_desc": "从桌面组件或快捷指令直达指定 AI 会话或远程桌面主机。",
+      "pull_title": "Pull-to-Run 自动化拉取队列模板",
+      "pull_step1": "在「快捷指令 → 自动化」中新建定时 / 专注模式 / CarPlay 自动化，并开启「立即运行」。",
+      "pull_step2": "添加「IM.codes：拉取待执行动作」，遍历返回列表并按 actionType 分发（快捷指令、短信、导航、链接等）。",
+      "pull_step3": "每步完成后调用「IM.codes：回传动作结果」，让本页执行历史实时更新。",
+      "pull_sms_tip": "iOS 实用技巧：在苹果自带「发送信息」动作中关闭「运行时显示」，快捷指令即可免人工确认静默发短信。"
     },
     "rules": {
       "title": "3. 可选自动派发规则",
@@ -10078,7 +10110,15 @@
       "error_name_required": "请填写规则名称。",
       "error_session_required": "请选择目标 AI 会话。",
       "error_prompt_required": "请填写处理提示词。",
-      "error_save": "保存短信规则失败。"
+      "error_save": "保存短信规则失败。",
+      "categories_label": "来源类型（可选，多选）",
+      "categories_hint": "留空表示匹配全部事件类型。",
+      "title_filter": "标题 / 主题关键词（可选）",
+      "title_placeholder": "如 账单, 发票, 预警",
+      "app_filter": "来源应用 / 包名（可选）",
+      "app_placeholder": "如 支付宝, Gmail",
+      "title_chip": "标题：{{value}}",
+      "app_chip": "应用：{{value}}"
     },
     "inbox": {
       "title": "4. 近期短信收件箱",
@@ -10093,7 +10133,20 @@
       "source_webhook": "Webhook",
       "attachment_only": "仅附件",
       "download_attachment": "下载 {{name}}",
-      "attachment_download_failed": "下载附件失败。"
+      "attachment_download_failed": "下载附件失败。",
+      "category_filter_aria": "按事件类型筛选",
+      "source_android_notification": "应用通知",
+      "load_error": "当前分类加载失败，请重试。",
+      "refresh_error": "刷新失败，当前显示上次结果。"
+    },
+    "categories": {
+      "all": "全部",
+      "sms": "短信",
+      "email": "邮件",
+      "transaction": "交易",
+      "app_notification": "应用通知",
+      "shortcut_event": "快捷指令",
+      "webhook": "Webhook"
     }
   },
   "memoryCenter": {
@@ -10287,5 +10340,95 @@
       "reason_decision_note": "项目决策或背景说明",
       "errIdentityChanged": "项目身份已在其他设备更新，请刷新后重新预览。"
     }
+  },
+  "mobile_assistant_actions": {
+    "title": "手机反向动作与安全策略",
+    "desc": "精细控制已授权 AI 会话可向手机下发的通知点击执行动作与自动化队列任务。",
+    "error_load": "无法加载反向动作设置。",
+    "error_server_upgrade_required": "当前服务端版本不支持手机反向动作，请升级服务端。",
+    "enabled_title": "启用手机反向动作",
+    "enabled_desc": "默认关闭；开启后允许已授权的 AI 会话发送可执行通知卡片或自动化队列任务。",
+    "allowed_types_label": "允许的动作类型",
+    "ttl_label": "默认过期时间",
+    "ttl_minutes": "{{count}} 分钟",
+    "ttl_hours": "{{count}} 小时",
+    "ttl_days": "{{count}} 天",
+    "save_btn": "保存动作策略",
+    "saved": "动作策略已保存。",
+    "save_failed": "保存动作策略失败。",
+    "types": {
+      "run_shortcut": "运行快捷指令",
+      "open_navigation": "打开导航",
+      "dial_phone": "拨打电话",
+      "compose_sms": "撰写短信",
+      "compose_email": "撰写邮件",
+      "open_url": "打开链接",
+      "copy_clipboard": "复制剪贴板",
+      "android_broadcast": "Android 广播"
+    },
+    "delivery": {
+      "push_tap": "通知点击",
+      "queue": "拉取队列"
+    },
+    "status": {
+      "pending": "待点击",
+      "queued": "排队中",
+      "claimed": "已领取",
+      "executed": "已执行",
+      "failed": "失败",
+      "cancelled": "已取消",
+      "expired": "已过期"
+    },
+    "shortcuts": {
+      "title": "Apple 快捷指令白名单",
+      "desc": "仅允许远程触发下列精确名称的快捷指令，除非你显式勾选下方放行未列出的指令。",
+      "placeholder": "输入快捷指令精确名称…",
+      "preset_brief": "早报播报",
+      "preset_home": "回家模式",
+      "preset_focus": "专注模式",
+      "allow_unlisted": "允许触发未列出的快捷指令（显式开启，默认关闭）",
+      "exact_hint": "每行一条精确快捷指令名称；名称内的逗号会原样保留。"
+    },
+    "android": {
+      "title": "Android 通知监听与 Tasker 广播",
+      "desc": "在 Android 手机上授予系统通知访问权限，并为 Tasker / MacroDroid 配置广播 Action 白名单。",
+      "open_notification_access": "打开系统通知访问权限",
+      "notification_access_opened": "已打开系统通知访问权限设置。",
+      "notification_access_unavailable": "请在已安装最新版 IM.codes App 的 Android 设备上点击此按钮。",
+      "cross_device_hint": "可在此跨设备预设广播白名单；系统通知访问权限需在 Android 手机端开启。",
+      "broadcast_allowlist_label": "广播 Action 白名单",
+      "broadcast_placeholder": "如 com.example.TASKER_EVENT",
+      "broadcast_case_hint": "区分大小写的精确 Action 名称（可用逗号或换行分隔）。"
+    },
+    "test": {
+      "default_title": "IM.codes 测试动作",
+      "default_body": "来自设置页面的反向动作连通性测试。",
+      "title_placeholder": "测试标题（可选）",
+      "target_placeholder": "快捷指令名、URL、号码或剪贴板文本…",
+      "send_btn": "发送测试动作",
+      "sent": "测试动作已下发。",
+      "failed": "发送测试动作失败。",
+      "target_required": "请先填写当前动作所需的目标。",
+      "target_placeholder_run_shortcut": "快捷指令精确名称",
+      "target_placeholder_open_navigation": "目的地地址或地点",
+      "target_placeholder_dial_phone": "电话号码",
+      "target_placeholder_compose_sms": "收件人号码（可选）",
+      "target_placeholder_compose_email": "收件人邮箱（可选）",
+      "target_placeholder_open_url": "https:// 或 imcodes:// 链接",
+      "target_placeholder_copy_clipboard": "剪贴板文本（可选）",
+      "target_placeholder_android_broadcast": "广播 Action 名称"
+    },
+    "history": {
+      "title": "近期反向动作记录",
+      "desc": "查看待点击、排队中、已执行与失败记录，可一键取消未完成动作。",
+      "empty": "暂无反向动作记录。",
+      "cancel_btn": "取消",
+      "load_error": "刷新反向动作记录失败。",
+      "cancelled_notice": "动作已取消。",
+      "cancel_conflict": "该动作已执行或已过期，已自动刷新记录。",
+      "cancel_not_found": "该动作已不存在，已自动刷新记录。",
+      "cancel_failed": "取消动作失败，请稍后重试。"
+    },
+    "allowlist_limit_reached": "白名单已达上限（{{max}} 条），超出部分未添加。"
   }
 }

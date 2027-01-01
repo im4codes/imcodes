@@ -4,7 +4,9 @@
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  MOBILE_ASSISTANT_EVENT_CATEGORY,
   MOBILE_ASSISTANT_SMS_API_PATH,
+  MOBILE_ASSISTANT_SMS_FILTER_MODE,
   MOBILE_ASSISTANT_SMS_SOURCE,
   type MobileAssistantSmsMessage,
 } from '@shared/mobile-assistant-sms.js';
@@ -12,6 +14,7 @@ import {
 const saveBlobMock = vi.hoisted(() => vi.fn());
 const apiKeyMock = vi.hoisted(() => vi.fn<() => string | null>(() => null));
 const apiBaseUrlMock = vi.hoisted(() => vi.fn(() => 'https://app.example.test'));
+const apiFetchMock = vi.hoisted(() => vi.fn());
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -40,6 +43,7 @@ vi.mock('../src/api.js', async (importOriginal) => {
     ...actual,
     getApiKey: apiKeyMock,
     getApiBaseUrl: apiBaseUrlMock,
+    apiFetch: apiFetchMock,
   };
 });
 
@@ -47,8 +51,11 @@ import {
   downloadMobileAssistantSmsAttachment,
   formatSmsAttachmentSize,
 } from '../src/api/mobile-assistant-sms.js';
+import { MobileAssistantSmsCard } from '../src/components/MobileAssistantSmsCard.js';
+import { MobileAssistantSmsFilterSection } from '../src/components/MobileAssistantSmsFilterSection.js';
 import { MobileAssistantSmsInboxSection } from '../src/components/MobileAssistantSmsInboxSection.js';
 import { MobileAssistantSmsIphoneSection } from '../src/components/MobileAssistantSmsIphoneSection.js';
+import { MobileAssistantSmsRulesSection } from '../src/components/MobileAssistantSmsRulesSection.js';
 
 describe('MobileAssistantSmsCard attachment display & download', () => {
   const origFetch = globalThis.fetch;
@@ -258,5 +265,291 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
     expect(getByTestId('mas-iphone-option-a').textContent).toContain('mobile_assistant_sms.iphone.option_a_step3');
     expect(getByTestId('mas-iphone-option-b').textContent).toContain('mobile_assistant_sms.iphone.option_b_step3');
     expect(getByTestId('mas-iphone-option-b').textContent).toContain('mobile_assistant_sms.iphone.option_b_step4');
+    // All 6 iOS Super-Assistant actions & Pull-to-Run template + "Show When Run" off tip.
+    expect(getByTestId('mas-shortcuts-6-guide')).toBeTruthy();
+    expect(getByTestId('mas-guide-send-message')).toBeTruthy();
+    expect(getByTestId('mas-guide-send-file')).toBeTruthy();
+    expect(getByTestId('mas-guide-voice')).toBeTruthy();
+    expect(getByTestId('mas-guide-multi-event')).toBeTruthy();
+    expect(getByTestId('mas-guide-brief')).toBeTruthy();
+    expect(getByTestId('mas-guide-open-target')).toBeTruthy();
+    expect(getByTestId('mas-shortcuts-pull-guide')).toBeTruthy();
+    expect(getByTestId('mas-shortcuts-send-sms-tip')).toBeTruthy();
+  });
+
+  it('renders multi-source inbox category badges, title, appName, Android notification source, and category filter pills', () => {
+    const onCategoryChange = vi.fn();
+    const { getByTestId } = render(
+      <MobileAssistantSmsInboxSection
+        messages={[{
+          seq: 10,
+          id: 'evt-notif-1',
+          source: MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_NOTIFICATION,
+          category: MOBILE_ASSISTANT_EVENT_CATEGORY.TRANSACTION,
+          title: 'Payment received',
+          appName: 'WeChat Pay',
+          deviceId: 'dev-1',
+          deviceName: 'Pixel 9',
+          webhookId: null,
+          sourceMsgId: null,
+          sender: 'WeChat',
+          body: 'Received ¥128.00',
+          receivedAt: 1_700_000_000_000,
+          createdAt: 1_700_000_000_000,
+        }]}
+        loading={false}
+        searchQuery=""
+        selectedCategory="all"
+        onSearchChange={() => {}}
+        onCategoryChange={onCategoryChange}
+        onRefresh={() => {}}
+        onDelete={async () => {}}
+        onClearAll={async () => {}}
+      />,
+    );
+
+    expect(getByTestId('mas-inbox-cat-badge-evt-notif-1').className).toContain('is-cat-transaction');
+    expect(getByTestId('mas-inbox-app-evt-notif-1').textContent).toBe('WeChat Pay');
+    expect(getByTestId('mas-inbox-title-evt-notif-1').textContent).toBe('Payment received');
+    expect(getByTestId('mas-inbox-row-evt-notif-1').textContent).toContain(
+      'mobile_assistant_sms.inbox.source_android_notification',
+    );
+    fireEvent.click(getByTestId('mas-inbox-cat-transaction'));
+    expect(onCategoryChange).toHaveBeenCalledWith(MOBILE_ASSISTANT_EVENT_CATEGORY.TRANSACTION);
+  });
+
+  it('supports allowApps/denyApps in filter section, suppresses empty whitelist warning when allowApps is set, and tests DENY_APP', async () => {
+    const onSave = vi.fn(async () => {});
+    const { getByTestId, queryByTestId } = render(
+      <MobileAssistantSmsFilterSection
+        config={{
+          filterMode: MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST,
+          blockOtp: true,
+          allowSenders: [],
+          allowKeywords: [],
+          denySenders: [],
+          denyKeywords: [],
+          allowApps: [],
+          denyApps: ['com.spam.ads'],
+        }}
+        saving={false}
+        notice={null}
+        androidSynced={false}
+        onSave={onSave}
+      />,
+    );
+
+    // Initially empty whitelist shows warning.
+    expect(getByTestId('mas-whitelist-empty-warning')).toBeTruthy();
+
+    // Test denyApp in local filter tester.
+    fireEvent.input(getByTestId('mas-test-app-input'), { target: { value: 'com.spam.ads' } });
+    expect(getByTestId('mas-test-result').textContent).toContain('mobile_assistant_sms.filter.reason_deny_app');
+
+    // Adding an allowApp clears the whitelist-empty warning and persists on save.
+    fireEvent.input(getByTestId('mas-allow-apps-input'), { target: { value: 'com.tencent.mm' } });
+    fireEvent.click(getByTestId('mas-allow-apps-add-btn'));
+    expect(queryByTestId('mas-whitelist-empty-warning')).toBeNull();
+
+    fireEvent.click(getByTestId('mas-filter-save-btn'));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(onSave.mock.calls[0]?.[0]).toMatchObject({
+      allowApps: ['com.tencent.mm'],
+      denyApps: ['com.spam.ads'],
+    });
+  });
+
+  it('supports rule categories, titleContains, and appContains while reusing AgentSessionPicker', async () => {
+    const onCreate = vi.fn(async (input) => ({
+      id: 'rule-new',
+      userId: 'u-1',
+      name: input.name,
+      enabled: true,
+      deviceId: null,
+      webhookId: null,
+      categories: input.categories ?? null,
+      titleContains: input.titleContains ?? null,
+      appContains: input.appContains ?? null,
+      senderContains: null,
+      bodyContains: null,
+      skipOtp: true,
+      targetServerId: input.targetServerId,
+      targetSessionName: input.targetSessionName,
+      prompt: input.prompt,
+      triggerCount: 0,
+      lastTriggeredAt: null,
+      createdAt: 1,
+      updatedAt: 1,
+    }));
+
+    const { getByTestId } = render(
+      <MobileAssistantSmsRulesSection
+        rules={[{
+          id: 'r-1',
+          userId: 'u-1',
+          name: 'Pay alert',
+          enabled: true,
+          deviceId: null,
+          webhookId: null,
+          categories: [MOBILE_ASSISTANT_EVENT_CATEGORY.TRANSACTION, MOBILE_ASSISTANT_EVENT_CATEGORY.EMAIL],
+          titleContains: 'Invoice',
+          appContains: 'Alipay',
+          senderContains: null,
+          bodyContains: null,
+          skipOtp: true,
+          targetServerId: 'srv-1',
+          targetSessionName: 'deck_proj_brain',
+          prompt: 'Log payment',
+          triggerCount: 2,
+          lastTriggeredAt: null,
+          createdAt: 1,
+          updatedAt: 1,
+        }]}
+        devices={[]}
+        webhooks={[]}
+        availableSessions={[{
+          serverId: 'srv-1',
+          serverName: 'Main',
+          sessionName: 'deck_proj_brain',
+          sessionLabel: 'Brain',
+          online: true,
+          isSubSession: false,
+          parentSessionName: null,
+        } as never]}
+        onCreate={onCreate}
+        onUpdate={async () => { throw new Error('unused'); }}
+        onDelete={async () => {}}
+      />,
+    );
+
+    const row = getByTestId('mas-rule-row-r-1');
+    expect(row.innerHTML).toContain('is-cat-transaction');
+    expect(row.innerHTML).toContain('is-cat-email');
+    expect(row.textContent).toContain('mobile_assistant_sms.rules.title_chip');
+    expect(row.textContent).toContain('mobile_assistant_sms.rules.app_chip');
+
+    fireEvent.click(getByTestId('mas-rule-add-btn'));
+    expect(getByTestId('mas-rule-modal')).toBeTruthy();
+    // Session selection uses AgentSessionPickerTrigger, never a native <select>.
+    expect(getByTestId('mas-rule-session-trigger')).toBeTruthy();
+
+    fireEvent.input(getByTestId('mas-rule-name-input'), { target: { value: 'Bank notice' } });
+    fireEvent.click(getByTestId('mas-rule-cat-email'));
+    fireEvent.click(getByTestId('mas-rule-cat-transaction'));
+    fireEvent.input(getByTestId('mas-rule-title-input'), { target: { value: 'Statement' } });
+    fireEvent.input(getByTestId('mas-rule-app-input'), { target: { value: 'Mail' } });
+    fireEvent.input(getByTestId('mas-rule-prompt-input'), { target: { value: 'Summarize statement' } });
+
+    fireEvent.click(getByTestId('mas-rule-session-trigger'));
+    await waitFor(() => expect(getByTestId('mas-rule-session-picker-option-srv-1-deck_proj_brain')).toBeTruthy());
+    fireEvent.click(getByTestId('mas-rule-session-picker-option-srv-1-deck_proj_brain'));
+
+    fireEvent.click(getByTestId('mas-rule-save-btn'));
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+    expect(onCreate.mock.calls[0]?.[0]).toMatchObject({
+      name: 'Bank notice',
+      categories: [MOBILE_ASSISTANT_EVENT_CATEGORY.EMAIL, MOBILE_ASSISTANT_EVENT_CATEGORY.TRANSACTION],
+      titleContains: 'Statement',
+      appContains: 'Mail',
+      targetServerId: 'srv-1',
+      targetSessionName: 'deck_proj_brain',
+    });
+  });
+
+  it('hides stale messages and shows retry error when switching category fails, and ignores out-of-order responses', async () => {
+    apiFetchMock.mockReset();
+    let resolveSlowEmail!: (val: unknown) => void;
+    const smsMsg: MobileAssistantSmsMessage = {
+      seq: 1,
+      id: 'm-sms-1',
+      source: MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_PUSH,
+      category: MOBILE_ASSISTANT_EVENT_CATEGORY.SMS,
+      deviceId: 'dev-1',
+      deviceName: 'Pixel 9',
+      webhookId: null,
+      sourceMsgId: null,
+      sender: '95555',
+      body: 'SMS body only',
+      receivedAt: 1_700_000_000_000,
+      createdAt: 1_700_000_000_000,
+    };
+    const txMsg: MobileAssistantSmsMessage = {
+      ...smsMsg,
+      id: 'm-tx-1',
+      category: MOBILE_ASSISTANT_EVENT_CATEGORY.TRANSACTION,
+      sender: 'Apple Pay',
+      body: 'TX body only',
+    };
+    const emailMsg: MobileAssistantSmsMessage = {
+      ...smsMsg,
+      id: 'm-email-1',
+      category: MOBILE_ASSISTANT_EVENT_CATEGORY.EMAIL,
+      sender: 'billing@example.com',
+      body: 'EMAIL body only',
+    };
+
+    let emailFail = true;
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path.includes('/filter')) {
+        return {
+          defaultConfig: {
+            filterMode: MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST,
+            blockOtp: true,
+            allowSenders: [],
+            allowKeywords: [],
+            denySenders: [],
+            denyKeywords: [],
+            allowApps: [],
+            denyApps: [],
+          },
+          deviceConfig: null,
+          effectiveConfig: {
+            filterMode: MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST,
+            blockOtp: true,
+            allowSenders: [],
+            allowKeywords: [],
+            denySenders: [],
+            denyKeywords: [],
+            allowApps: [],
+            denyApps: [],
+          },
+          deviceId: null,
+        };
+      }
+      if (path.includes('/webhooks')) return { webhooks: [] };
+      if (path.includes('/rules')) return { rules: [] };
+      if (path.includes('/devices')) return { devices: [] };
+      if (path.includes('/messages')) {
+        if (path.includes('category=email')) {
+          if (emailFail) throw new Error('Email query failed');
+          return new Promise((resolve) => { resolveSlowEmail = resolve; });
+        }
+        if (path.includes('category=transaction')) {
+          return { messages: [txMsg] };
+        }
+        return { messages: [smsMsg] };
+      }
+      return { sessions: [] };
+    });
+
+    const { getByTestId, queryByTestId } = render(<MobileAssistantSmsCard />);
+    await waitFor(() => expect(getByTestId('mas-inbox-row-m-sms-1')).toBeTruthy());
+
+    // Switch to email -> fails: stale SMS row MUST be hidden and retry banner shown.
+    fireEvent.click(getByTestId('mas-inbox-cat-email'));
+    await waitFor(() => expect(getByTestId('mas-inbox-load-error')).toBeTruthy());
+    expect(queryByTestId('mas-inbox-row-m-sms-1')).toBeNull();
+
+    // Retry email (slow pending), then quickly switch to transaction (fast).
+    emailFail = false;
+    fireEvent.click(getByTestId('mas-inbox-retry-btn'));
+    fireEvent.click(getByTestId('mas-inbox-cat-transaction'));
+    await waitFor(() => expect(getByTestId('mas-inbox-row-m-tx-1')).toBeTruthy());
+
+    // Late email response MUST NOT overwrite transaction view.
+    resolveSlowEmail({ messages: [emailMsg] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(getByTestId('mas-inbox-row-m-tx-1')).toBeTruthy();
+    expect(queryByTestId('mas-inbox-row-m-email-1')).toBeNull();
   });
 });

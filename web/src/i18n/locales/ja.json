@@ -8869,6 +8869,14 @@
       "sms": {
         "title": "SMS 読み取り（読み取り専用）",
         "desc": "許可された SMS を読み取り、フィルタ後の受信箱へ同期します。"
+      },
+      "appNotifications": {
+        "title": "アプリ通知の取得",
+        "desc": "許可された Android アプリ通知（銀行・メール・メッセージ等）をマルチソース受信箱へ転送します。"
+      },
+      "actions": {
+        "title": "スマホ逆方向アクション",
+        "desc": "許可された AI セッションから通知タップ実行や自動化キューのタスクをこの端末へ送れます。"
       }
     },
     "device_name_label": "デバイス名",
@@ -9979,13 +9987,13 @@
       "preset_ads": "広告ブロック",
       "preset_ads_tokens": "配信停止, キャンペーン, クーポン, 割引",
       "allow_senders": "許可する送信元",
-      "allow_senders_placeholder": "例: 95588, 95555（カンマまたはスペース）",
+      "allow_senders_placeholder": "例: 95588, 95555",
       "allow_keywords": "許可するキーワード",
-      "allow_keywords_placeholder": "例: 残高 配達（カンマまたはスペース）",
+      "allow_keywords_placeholder": "例: 残高, 配達",
       "deny_senders": "ブロックする送信元",
-      "deny_senders_placeholder": "例: 106900, 10086（カンマまたはスペース）",
+      "deny_senders_placeholder": "例: 106900, 10086",
       "deny_keywords": "ブロックするキーワード",
-      "deny_keywords_placeholder": "例: 配信停止 割引（カンマまたはスペース）",
+      "deny_keywords_placeholder": "例: 配信停止, 広告",
       "add_btn": "追加",
       "remove_chip": "{{value}} を削除",
       "save_btn": "フィルタを保存",
@@ -10001,7 +10009,13 @@
       "reason_otp": "認証コード（OTP）としてブロックされました。",
       "reason_deny_sender": "拒否送信元に一致しました。",
       "reason_deny_keyword": "拒否キーワードに一致しました。",
-      "reason_whitelist_miss": "ホワイトリストに一致しませんでした。"
+      "reason_whitelist_miss": "ホワイトリストに一致しませんでした。",
+      "allow_apps": "許可アプリ（Android）",
+      "allow_apps_placeholder": "例: Gmail, LINE",
+      "deny_apps": "拒否アプリ（Android）",
+      "deny_apps_placeholder": "例: com.promo.app",
+      "reason_deny_app": "拒否アプリリストによりブロックされました。",
+      "tester_app_placeholder": "アプリ名またはパッケージ（任意）"
     },
     "iphone": {
       "title": "2. iPhone 単体設定（Mac 不要）",
@@ -10049,7 +10063,25 @@
       "error_delete": "削除に失敗しました。",
       "sample_sender": "送信元サンプル",
       "sample_body": "メッセージ本文",
-      "test_sms_sender": "IM.codes テスト"
+      "test_sms_sender": "IM.codes テスト",
+      "guide_6_title": "iOS スーパーアシスタントの全 6 アクション",
+      "guide_1_title": "1. 指定セッションへメッセージ送信",
+      "guide_1_desc": "「IM.codes：セッションへ送信」で音声入力やテキストをオンライン AI セッションへ直送信。",
+      "guide_2_title": "2. 画像・ファイルをセッションへ送信",
+      "guide_2_desc": "共有シートから写真、スクショ、PDF、ファイルをそのまま送信。",
+      "guide_3_title": "3. ワンタップ音声チャット",
+      "guide_3_desc": "アクションボタンや背面タップに割り当てて即座に音声対話を開始。",
+      "guide_4_title": "4. マルチソースイベント転送",
+      "guide_4_desc": "SMS、メール、Apple Pay 決済、NFC タグを分類・タイトル・本文付きで自動転送。",
+      "guide_5_title": "5. 朝のブリーフィングと承認確認",
+      "guide_5_desc": "「IM.codes：ブリーフィング取得」で進行中タスクや承認待ちを Siri が読み上げ。",
+      "guide_6_item_title": "6. セッション / リモートデスクトップを開く",
+      "guide_6_item_desc": "ホーム画面ウィジェットやショートカットから対象画面へダイレクト移動。",
+      "pull_title": "Pull-to-Run 自動化キューテンプレート",
+      "pull_step1": "「ショートカット → オートメーション」で時刻・集中モード・CarPlay 等を「すぐに実行」で作成。",
+      "pull_step2": "「IM.codes：保留アクションを取得」を追加し、actionType ごとに分岐実行。",
+      "pull_step3": "各処理後に「IM.codes：実行結果を報告」を呼び出して履歴を更新。",
+      "pull_sms_tip": "iOS のコツ：標準の「メッセージを送信」アクションで「実行時に表示」をオフにすると、手動確認なしで SMS を自動送信できます。"
     },
     "rules": {
       "title": "3. 任意の自動転送ルール",
@@ -10078,7 +10110,15 @@
       "error_name_required": "ルール名は必須です。",
       "error_session_required": "セッションを選択してください。",
       "error_prompt_required": "プロンプトは必須です。",
-      "error_save": "保存に失敗しました。"
+      "error_save": "保存に失敗しました。",
+      "categories_label": "イベント種別（任意・複数可）",
+      "categories_hint": "未選択の場合は全種別に一致します。",
+      "title_filter": "タイトル / 件名に含む（任意）",
+      "title_placeholder": "例: 領収書, 請求, アラート",
+      "app_filter": "アプリ / パッケージに含む（任意）",
+      "app_placeholder": "例: Gmail, 銀行",
+      "title_chip": "タイトル：{{value}}",
+      "app_chip": "アプリ：{{value}}"
     },
     "inbox": {
       "title": "4. 最近の SMS 受信箱",
@@ -10093,7 +10133,20 @@
       "source_webhook": "Webhook",
       "attachment_only": "添付ファイルのみ",
       "download_attachment": "{{name}} をダウンロード",
-      "attachment_download_failed": "添付ファイルのダウンロードに失敗しました。"
+      "attachment_download_failed": "添付ファイルのダウンロードに失敗しました。",
+      "category_filter_aria": "イベント種別で絞り込み",
+      "source_android_notification": "アプリ通知",
+      "load_error": "このカテゴリの読み込みに失敗しました。再試行してください。",
+      "refresh_error": "更新に失敗しました。前回の結果を表示しています。"
+    },
+    "categories": {
+      "all": "すべて",
+      "sms": "SMS",
+      "email": "メール",
+      "transaction": "決済",
+      "app_notification": "アプリ通知",
+      "shortcut_event": "ショートカット",
+      "webhook": "Webhook"
     }
   },
   "memoryCenter": {
@@ -10287,5 +10340,95 @@
       "reason_decision_note": "プロジェクトの決定事項または補足メモ",
       "errIdentityChanged": "プロジェクトIDが他のデバイスで更新されました。再読み込みしてプレビューし直してください。"
     }
+  },
+  "mobile_assistant_actions": {
+    "title": "スマホ逆方向アクションと安全設定",
+    "desc": "認可された AI セッションが端末へ送信できるアクションと自動化キューを管理します。",
+    "error_load": "アクション設定を読み込めませんでした。",
+    "error_server_upgrade_required": "この機能には新しいサーバーバージョンが必要です。",
+    "enabled_title": "逆方向アクションを有効化",
+    "enabled_desc": "デフォルトは無効です。有効にすると通知タップ実行やキュー送信を許可します。",
+    "allowed_types_label": "許可するアクション種別",
+    "ttl_label": "デフォルト有効期限",
+    "ttl_minutes": "{{count}} 分",
+    "ttl_hours": "{{count}} 時間",
+    "ttl_days": "{{count}} 日",
+    "save_btn": "ポリシーを保存",
+    "saved": "アクションポリシーを保存しました。",
+    "save_failed": "保存に失敗しました。",
+    "types": {
+      "run_shortcut": "ショートカット実行",
+      "open_navigation": "ナビを開く",
+      "dial_phone": "電話を発信",
+      "compose_sms": "SMS 作成",
+      "compose_email": "メール作成",
+      "open_url": "URL を開く",
+      "copy_clipboard": "クリップボードコピー",
+      "android_broadcast": "Android ブロードキャスト"
+    },
+    "delivery": {
+      "push_tap": "通知タップ",
+      "queue": "自動化キュー"
+    },
+    "status": {
+      "pending": "待機中",
+      "queued": "キュー内",
+      "claimed": "取得済み",
+      "executed": "実行済み",
+      "failed": "失敗",
+      "cancelled": "キャンセル",
+      "expired": "期限切れ"
+    },
+    "shortcuts": {
+      "title": "Apple ショートカット許可リスト",
+      "desc": "下の一覧と完全一致するショートカット名のみリモート実行できます。",
+      "placeholder": "ショートカットの正確な名前…",
+      "preset_brief": "朝のブリーフィング",
+      "preset_home": "帰宅モード",
+      "preset_focus": "集中モード",
+      "allow_unlisted": "未登録のショートカットを許可（明示的オプトイン・既定オフ）",
+      "exact_hint": "1行につき1つの正確なショートカット名を入力（名前内のカンマも保持されます）。"
+    },
+    "android": {
+      "title": "Android 通知アクセスと Tasker ブロードキャスト",
+      "desc": "Android 側で通知アクセスを許可し、Tasker / MacroDroid 用 intent を許可リストに登録します。",
+      "open_notification_access": "通知アクセス設定を開く",
+      "notification_access_opened": "システム設定を開きました。",
+      "notification_access_unavailable": "最新版の IM.codes を入れた Android 端末で開いてください。",
+      "cross_device_hint": "許可リストはここで編集できます。通知アクセスは Android 端末で有効化してください。",
+      "broadcast_allowlist_label": "許可ブロードキャスト intent",
+      "broadcast_placeholder": "例: com.example.TASKER_EVENT",
+      "broadcast_case_hint": "大文字・小文字を区別する正確な Action 名（カンマまたは改行区切り）。"
+    },
+    "test": {
+      "default_title": "IM.codes テストアクション",
+      "default_body": "設定画面からのテスト送信です。",
+      "title_placeholder": "テストタイトル（任意）",
+      "target_placeholder": "ショートカット名、URL、番号、テキスト…",
+      "send_btn": "テスト送信",
+      "sent": "テストアクションを送信しました。",
+      "failed": "送信に失敗しました。",
+      "target_required": "選択したアクションの対象を入力してください。",
+      "target_placeholder_run_shortcut": "ショートカットの正確な名前",
+      "target_placeholder_open_navigation": "目的地の住所または施設名",
+      "target_placeholder_dial_phone": "電話番号",
+      "target_placeholder_compose_sms": "宛先番号（任意）",
+      "target_placeholder_compose_email": "宛先メール（任意）",
+      "target_placeholder_open_url": "https:// または imcodes:// URL",
+      "target_placeholder_copy_clipboard": "コピーするテキスト（任意）",
+      "target_placeholder_android_broadcast": "ブロードキャスト Action 名"
+    },
+    "history": {
+      "title": "最近の逆方向アクション",
+      "desc": "待機中・キュー・完了・失敗を確認し、未完了項目をキャンセルできます。",
+      "empty": "履歴はまだありません。",
+      "cancel_btn": "キャンセル",
+      "load_error": "逆方向アクション履歴の更新に失敗しました。",
+      "cancelled_notice": "アクションをキャンセルしました。",
+      "cancel_conflict": "このアクションは完了または期限切れです。履歴を更新しました。",
+      "cancel_not_found": "このアクションは存在しません。履歴を更新しました。",
+      "cancel_failed": "キャンセルに失敗しました。再試行してください。"
+    },
+    "allowlist_limit_reached": "許可リストの上限（{{max}}件）に達したため、超過分は追加されませんでした。"
   }
 }

@@ -1,7 +1,10 @@
 import { useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
+  MOBILE_ASSISTANT_EVENT_CATEGORY,
+  MOBILE_ASSISTANT_EVENT_CATEGORY_LIST,
   MOBILE_ASSISTANT_SMS_SOURCE,
+  type MobileAssistantEventCategory,
   type MobileAssistantSmsAttachment,
   type MobileAssistantSmsMessage,
   type MobileAssistantSmsSource,
@@ -16,8 +19,12 @@ import { extractApiErrorMessage } from '../util/channel-plugins-ui.js';
 export interface MobileAssistantSmsInboxSectionProps {
   messages: MobileAssistantSmsMessage[];
   loading: boolean;
+  loadError?: string | null;
+  categoryMismatch?: boolean;
   searchQuery: string;
+  selectedCategory?: MobileAssistantEventCategory | 'all';
   onSearchChange: (q: string) => void;
+  onCategoryChange?: (category: MobileAssistantEventCategory | 'all') => void;
   onRefresh: () => void;
   onDelete: (id: string) => Promise<void>;
   onClearAll: () => Promise<void>;
@@ -27,10 +34,17 @@ function sourceLabelKey(source: MobileAssistantSmsSource): string {
   if (source === MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_PUSH || source === MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_PULL) {
     return 'mobile_assistant_sms.inbox.source_android';
   }
+  if (source === MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_NOTIFICATION) {
+    return 'mobile_assistant_sms.inbox.source_android_notification';
+  }
   if (source === MOBILE_ASSISTANT_SMS_SOURCE.IOS_SHORTCUT) {
     return 'mobile_assistant_sms.inbox.source_ios_shortcut';
   }
   return 'mobile_assistant_sms.inbox.source_webhook';
+}
+
+function categoryLabelKey(category: MobileAssistantEventCategory): string {
+  return `mobile_assistant_sms.categories.${category}`;
 }
 
 function formatMessageTime(ms: number): string {
@@ -72,8 +86,12 @@ function AttachmentIcon({ mimeType }: { mimeType: string }) {
 export function MobileAssistantSmsInboxSection({
   messages,
   loading,
+  loadError = null,
+  categoryMismatch = false,
   searchQuery,
+  selectedCategory = 'all',
   onSearchChange,
+  onCategoryChange,
   onRefresh,
   onDelete,
   onClearAll,
@@ -167,6 +185,32 @@ export function MobileAssistantSmsInboxSection({
         </div>
       </div>
 
+      {onCategoryChange && (
+        <div class="maa-pill-row" role="group" aria-label={t('mobile_assistant_sms.inbox.category_filter_aria')} data-testid="mas-inbox-category-pills">
+          <button
+            type="button"
+            class={`maa-filter-pill${selectedCategory === 'all' ? ' is-active' : ''}`}
+            data-testid="mas-inbox-cat-all"
+            aria-pressed={selectedCategory === 'all'}
+            onClick={() => onCategoryChange('all')}
+          >
+            {t('mobile_assistant_sms.categories.all')}
+          </button>
+          {MOBILE_ASSISTANT_EVENT_CATEGORY_LIST.map((cat) => (
+            <button
+              key={cat}
+              type="button"
+              class={`maa-filter-pill${selectedCategory === cat ? ' is-active' : ''}`}
+              data-testid={`mas-inbox-cat-${cat}`}
+              aria-pressed={selectedCategory === cat}
+              onClick={() => onCategoryChange(cat)}
+            >
+              {t(categoryLabelKey(cat))}
+            </button>
+          ))}
+        </div>
+      )}
+
       <div class="mas-inbox-search-row">
         <input
           type="search"
@@ -178,25 +222,47 @@ export function MobileAssistantSmsInboxSection({
         />
       </div>
 
+      {loadError && (
+        <div class="mas-banner is-err maa-banner-with-action" role="alert" data-testid="mas-inbox-load-error">
+          <span>{categoryMismatch ? loadError : `${t('mobile_assistant_sms.inbox.refresh_error')} ${loadError}`}</span>
+          <button
+            type="button"
+            class="settings-btn-secondary mas-btn-compact"
+            data-testid="mas-inbox-retry-btn"
+            disabled={loading}
+            onClick={onRefresh}
+          >
+            {t('common.retry')}
+          </button>
+        </div>
+      )}
+
       {downloadError && (
         <div class="mas-banner is-err" role="alert" data-testid="mas-inbox-download-error">
           {downloadError}
         </div>
       )}
 
-      {messages.length === 0 ? (
+      {categoryMismatch ? null : messages.length === 0 ? (
         <p class="mas-muted" data-testid="mas-inbox-empty">{t('mobile_assistant_sms.inbox.empty')}</p>
       ) : (
         <div class="mas-item-list" data-testid="mas-inbox-list">
           {messages.map((msg) => {
             const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
             const hasBody = Boolean(msg.body && msg.body.trim().length > 0);
+            const category = msg.category ?? MOBILE_ASSISTANT_EVENT_CATEGORY.SMS;
             return (
               <div key={msg.id} class="mas-msg-row" data-testid={`mas-inbox-row-${msg.id}`}>
                 <div class="mas-msg-top">
                   <div class="mas-msg-meta-left">
                     <span class="mas-msg-sender">{msg.sender}</span>
+                    <span class={`maa-cat-badge is-cat-${category}`} data-testid={`mas-inbox-cat-badge-${msg.id}`}>
+                      {t(categoryLabelKey(category))}
+                    </span>
                     <span class="mas-badge">{t(sourceLabelKey(msg.source))}</span>
+                    {msg.appName && (
+                      <span class="maa-app-chip" data-testid={`mas-inbox-app-${msg.id}`}>{msg.appName}</span>
+                    )}
                     {msg.deviceName && <span class="mas-msg-device">{msg.deviceName}</span>}
                   </div>
                   <div class="mas-msg-meta-right">
@@ -213,6 +279,9 @@ export function MobileAssistantSmsInboxSection({
                     </button>
                   </div>
                 </div>
+                {msg.title && (
+                  <p class="maa-msg-title" data-testid={`mas-inbox-title-${msg.id}`}>{msg.title}</p>
+                )}
                 {hasBody ? (
                   <p class="mas-msg-body">{msg.body}</p>
                 ) : attachments.length > 0 ? (

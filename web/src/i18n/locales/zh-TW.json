@@ -8869,6 +8869,14 @@
       "sms": {
         "title": "簡訊讀取（唯讀）",
         "desc": "授權讀取簡訊並依過濾策略同步至收件匣。"
+      },
+      "appNotifications": {
+        "title": "應用程式通知監聽",
+        "desc": "將允許的 Android 應用程式通知（銀行、郵件、訊息等）同步到多源事件收件匣。"
+      },
+      "actions": {
+        "title": "手機反向動作",
+        "desc": "允許已授權的 AI 工作階段向本機下發通知點擊執行動作或自動化佇列任務。"
       }
     },
     "device_name_label": "裝置名稱",
@@ -9979,13 +9987,13 @@
       "preset_ads": "攔截廣告",
       "preset_ads_tokens": "退訂, 促銷, 優惠券, 折扣, 行銷",
       "allow_senders": "白名單號碼 / 寄件人",
-      "allow_senders_placeholder": "如 95588, 95555 或空格分隔",
+      "allow_senders_placeholder": "如 95588, 95555",
       "allow_keywords": "白名單關鍵字",
-      "allow_keywords_placeholder": "如 餘額 取件碼（逗號或空格分隔）",
+      "allow_keywords_placeholder": "如 餘額, 取件碼",
       "deny_senders": "黑名單號碼 / 寄件人",
-      "deny_senders_placeholder": "如 106900, 10086（逗號或空格分隔）",
+      "deny_senders_placeholder": "如 106900, 10086",
       "deny_keywords": "黑名單關鍵字",
-      "deny_keywords_placeholder": "如 退訂 促銷（逗號或空格分隔）",
+      "deny_keywords_placeholder": "如 退訂, 促銷",
       "add_btn": "新增",
       "remove_chip": "移除 {{value}}",
       "save_btn": "儲存過濾規則",
@@ -10001,7 +10009,13 @@
       "reason_otp": "辨識為驗證碼（OTP），已攔截。",
       "reason_deny_sender": "命中黑名單號碼，已攔截。",
       "reason_deny_keyword": "命中黑名單關鍵字，已攔截。",
-      "reason_whitelist_miss": "白名單模式下未命中任何允許的號碼或關鍵字。"
+      "reason_whitelist_miss": "白名單模式下未命中任何允許的號碼或關鍵字。",
+      "allow_apps": "應用白名單（Android）",
+      "allow_apps_placeholder": "如 LINE、Gmail",
+      "deny_apps": "應用黑名單（Android）",
+      "deny_apps_placeholder": "例如 廣告應用套件名稱",
+      "reason_deny_app": "命中應用黑名單，已攔截。",
+      "tester_app_placeholder": "範例應用名稱或套件名稱（選填）"
     },
     "iphone": {
       "title": "2. 純 iPhone 接入（免 Mac）",
@@ -10049,7 +10063,25 @@
       "error_delete": "刪除 Webhook 失敗。",
       "sample_sender": "寄件人範例",
       "sample_body": "簡訊內容範例",
-      "test_sms_sender": "IM.codes 測試"
+      "test_sms_sender": "IM.codes 測試",
+      "guide_6_title": "iOS 超級助理全部 6 個捷徑動作",
+      "guide_1_title": "1. 傳訊息給指定工作階段",
+      "guide_1_desc": "使用「IM.codes：傳送至工作階段」，隨時將口述或文字直接傳送給任意線上 AI 工作階段。",
+      "guide_2_title": "2. 傳圖片 / 檔案給指定工作階段",
+      "guide_2_desc": "從系統分享選單傳入照片、截圖、PDF 或檔案，直達目標工作階段。",
+      "guide_3_title": "3. 一鍵語音對話",
+      "guide_3_desc": "綁定動作按鈕或輕點背面，一鍵開啟 IM.codes 即時語音對話。",
+      "guide_4_title": "4. 多源事件轉發",
+      "guide_4_desc": "用「IM.codes：轉發事件」自動回報簡訊、郵件、Apple Pay 交易與 NFC 標籤。",
+      "guide_5_title": "5. 早報與待審批播報",
+      "guide_5_desc": "呼叫「IM.codes：取得簡報」，透過 Siri 朗讀活躍任務、待審批與最新報告。",
+      "guide_6_item_title": "6. 開啟工作階段 / 遠端桌面",
+      "guide_6_item_desc": "從主畫面小工具或捷徑直達指定 AI 工作階段或遠端桌面主機。",
+      "pull_title": "Pull-to-Run 自動化拉取佇列範本",
+      "pull_step1": "在「捷徑 → 自動化」建立排程 / 專注模式 / CarPlay 自動化並開啟「立即執行」。",
+      "pull_step2": "加入「IM.codes：拉取待執行動作」，走訪清單並依 actionType 分派。",
+      "pull_step3": "每步完成後呼叫「IM.codes：回報動作結果」，即時更新執行歷史。",
+      "pull_sms_tip": "iOS 小技巧：在蘋果內建「傳送訊息」動作關閉「執行時顯示」，即可免人工確認直接發送簡訊。"
     },
     "rules": {
       "title": "3. 選填自動派發規則",
@@ -10078,7 +10110,15 @@
       "error_name_required": "請輸入規則名稱。",
       "error_session_required": "請選擇目標 AI 工作階段。",
       "error_prompt_required": "請輸入處理提示詞。",
-      "error_save": "儲存規則失敗。"
+      "error_save": "儲存規則失敗。",
+      "categories_label": "來源類型（選填，多選）",
+      "categories_hint": "留空表示符合所有類型。",
+      "title_filter": "標題 / 主旨關鍵字（選填）",
+      "title_placeholder": "例如 帳單, 發票, 警報",
+      "app_filter": "來源應用 / 套件名稱（選填）",
+      "app_placeholder": "例如 Gmail, 銀行 App",
+      "title_chip": "標題：{{value}}",
+      "app_chip": "應用：{{value}}"
     },
     "inbox": {
       "title": "4. 近期簡訊收件匣",
@@ -10093,7 +10133,20 @@
       "source_webhook": "Webhook",
       "attachment_only": "僅附件",
       "download_attachment": "下載 {{name}}",
-      "attachment_download_failed": "下載附件失敗。"
+      "attachment_download_failed": "下載附件失敗。",
+      "category_filter_aria": "依事件類型篩選",
+      "source_android_notification": "應用通知",
+      "load_error": "目前分類載入失敗，請重試。",
+      "refresh_error": "重新整理失敗，目前顯示上次結果。"
+    },
+    "categories": {
+      "all": "全部",
+      "sms": "簡訊",
+      "email": "郵件",
+      "transaction": "交易",
+      "app_notification": "應用通知",
+      "shortcut_event": "捷徑",
+      "webhook": "Webhook"
     }
   },
   "memoryCenter": {
@@ -10287,5 +10340,95 @@
       "reason_decision_note": "專案決策或背景說明",
       "errIdentityChanged": "專案身分已在其他裝置更新，請重新整理後重新預覽。"
     }
+  },
+  "mobile_assistant_actions": {
+    "title": "手機反向動作與安全策略",
+    "desc": "精細控制已授權 AI 工作階段可向手機下發的通知點擊執行動作與自動化佇列任務。",
+    "error_load": "無法載入反向動作設定。",
+    "error_server_upgrade_required": "目前伺服器版本不支援手機反向動作，請升級伺服器。",
+    "enabled_title": "啟用手機反向動作",
+    "enabled_desc": "預設關閉；開啟後允許已授權 AI 工作階段傳送通知卡片或自動化佇列任務。",
+    "allowed_types_label": "允許的動作類型",
+    "ttl_label": "預設過期時間",
+    "ttl_minutes": "{{count}} 分鐘",
+    "ttl_hours": "{{count}} 小時",
+    "ttl_days": "{{count}} 天",
+    "save_btn": "儲存動作策略",
+    "saved": "動作策略已儲存。",
+    "save_failed": "儲存動作策略失敗。",
+    "types": {
+      "run_shortcut": "執行捷徑",
+      "open_navigation": "開啟導航",
+      "dial_phone": "撥打電話",
+      "compose_sms": "撰寫簡訊",
+      "compose_email": "撰寫郵件",
+      "open_url": "開啟連結",
+      "copy_clipboard": "複製剪貼簿",
+      "android_broadcast": "Android 廣播"
+    },
+    "delivery": {
+      "push_tap": "通知點擊",
+      "queue": "拉取佇列"
+    },
+    "status": {
+      "pending": "待點擊",
+      "queued": "排隊中",
+      "claimed": "已領取",
+      "executed": "已執行",
+      "failed": "失敗",
+      "cancelled": "已取消",
+      "expired": "已過期"
+    },
+    "shortcuts": {
+      "title": "Apple 捷徑白名單",
+      "desc": "僅允許遠端觸發下列精確名稱的捷徑，除非明確勾選下方允許未列出的捷徑。",
+      "placeholder": "輸入捷徑精確名稱…",
+      "preset_brief": "早報播報",
+      "preset_home": "回家模式",
+      "preset_focus": "專注模式",
+      "allow_unlisted": "允許觸發未列出的捷徑（明確開啟，預設關閉）",
+      "exact_hint": "每行一筆精確捷徑名稱；名稱內的逗號會原樣保留。"
+    },
+    "android": {
+      "title": "Android 通知監聽與 Tasker 廣播",
+      "desc": "在 Android 手機授予系統通知存取權限，並為 Tasker / MacroDroid 設定廣播白名單。",
+      "open_notification_access": "開啟系統通知存取權限",
+      "notification_access_opened": "已開啟系統通知存取權限設定。",
+      "notification_access_unavailable": "請在已安裝最新版 IM.codes App 的 Android 裝置點擊此按鈕。",
+      "cross_device_hint": "可在此跨裝置設定廣播白名單；系統通知存取權限需在 Android 手機開啟。",
+      "broadcast_allowlist_label": "廣播 Action 白名單",
+      "broadcast_placeholder": "例如 com.example.TASKER_EVENT",
+      "broadcast_case_hint": "區分大小寫的精確 Action 名稱（可用逗號或換行分隔）。"
+    },
+    "test": {
+      "default_title": "IM.codes 測試動作",
+      "default_body": "來自設定頁面的反向動作測試。",
+      "title_placeholder": "測試標題（選填）",
+      "target_placeholder": "捷徑名稱、URL、號碼或剪貼簿文字…",
+      "send_btn": "傳送測試動作",
+      "sent": "測試動作已下發。",
+      "failed": "傳送測試動作失敗。",
+      "target_required": "請先填寫目前動作所需的目標。",
+      "target_placeholder_run_shortcut": "捷徑精確名稱",
+      "target_placeholder_open_navigation": "目的地地址或地點",
+      "target_placeholder_dial_phone": "電話號碼",
+      "target_placeholder_compose_sms": "收件人號碼（選填）",
+      "target_placeholder_compose_email": "收件人信箱（選填）",
+      "target_placeholder_open_url": "https:// 或 imcodes:// 連結",
+      "target_placeholder_copy_clipboard": "剪貼簿文字（選填）",
+      "target_placeholder_android_broadcast": "廣播 Action 名稱"
+    },
+    "history": {
+      "title": "近期反向動作紀錄",
+      "desc": "檢視待點擊、排隊中、已執行與失敗紀錄，可一鍵取消未完成動作。",
+      "empty": "尚無反向動作紀錄。",
+      "cancel_btn": "取消",
+      "load_error": "重新整理反向動作記錄失敗。",
+      "cancelled_notice": "動作已取消。",
+      "cancel_conflict": "此動作已執行或已過期，已自動重新整理記錄。",
+      "cancel_not_found": "此動作已不存在，已自動重新整理記錄。",
+      "cancel_failed": "取消動作失敗，請稍後再試。"
+    },
+    "allowlist_limit_reached": "白名單已達上限（{{max}} 筆），超出部分未新增。"
   }
 }

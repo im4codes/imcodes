@@ -88,6 +88,7 @@ import { ProximityPresenceSettingsCard } from '../components/ProximityPresenceSe
 import { MobileAssistantSettingsCard } from '../components/MobileAssistantSettingsCard.js';
 import { MobileAssistantGeofencesCard } from '../components/MobileAssistantGeofencesCard.js';
 import { MobileAssistantSmsCard } from '../components/MobileAssistantSmsCard.js';
+import { MobileAssistantActionsCard } from '../components/MobileAssistantActionsCard.js';
 import { PersonalAssistantIcon } from '../components/PersonalAssistantButton.js';
 import { LOCAL_AUTOMATION_OPEN_EVENT } from '@shared/local-automation.js';
 import { getPcAppBridge, getPcAppScreenCaptureBridge } from '../native-platform.js';
@@ -2713,6 +2714,8 @@ export function SettingsPage({
                 activeSessionName={activeSessionName}
                 serverNamesById={serverNamesById}
               />
+
+              <MobileAssistantActionsCard />
             </div>
           )}
 

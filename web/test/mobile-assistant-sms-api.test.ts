@@ -16,9 +16,11 @@ vi.mock('../src/api.js', () => ({
 import {
   createSmsWebhook,
   formatSmsTokensForInput,
+  listSmsMessages,
   saveSmsFilter,
   updateSmsWebhook,
 } from '../src/api/mobile-assistant-sms.js';
+import { MOBILE_ASSISTANT_EVENT_CATEGORY } from '@shared/mobile-assistant-sms.js';
 
 describe('web/src/api/mobile-assistant-sms wire encoding', () => {
   beforeEach(() => {
@@ -41,6 +43,8 @@ describe('web/src/api/mobile-assistant-sms wire encoding', () => {
     allowKeywords: ['credit card', 'a,b', 'foo"bar baz'],
     denySenders: ['spam center'],
     denyKeywords: ['loan offer'],
+    allowApps: [],
+    denyApps: [],
   };
 
   it('reversibly quotes multi-word and separator tokens across saveSmsFilter, createSmsWebhook, and updateSmsWebhook so server normalizeSmsFilterConfig preserves exact phrases', async () => {
@@ -77,5 +81,33 @@ describe('web/src/api/mobile-assistant-sms wire encoding', () => {
 
     // Round-trip helper used by webhook edit form preserves quotes identically.
     expect(formatSmsTokensForInput(['Bank of China', '95555'])).toBe('"Bank of China", 95555');
+  });
+
+  it('round-trips allowApps/denyApps through normalizeSmsFilterConfig and passes category query param in listSmsMessages', async () => {
+    const appConfig: MobileAssistantSmsFilterConfig = {
+      filterMode: MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST,
+      blockOtp: true,
+      allowSenders: [],
+      allowKeywords: [],
+      denySenders: [],
+      denyKeywords: [],
+      allowApps: ['com.tencent.mm', 'Apple Pay'],
+      denyApps: ['com.spam.ads'],
+    };
+    await saveSmsFilter({ filterConfig: appConfig });
+    const body = JSON.parse((apiFetchMock.mock.calls[0]?.[1] as { body: string }).body) as {
+      filterConfig: MobileAssistantSmsFilterConfig;
+    };
+    const normalized = normalizeSmsFilterConfig(body.filterConfig);
+    expect(normalized.ok).toBe(true);
+    if (normalized.ok) {
+      expect(normalized.value.allowApps).toEqual(['com.tencent.mm', 'Apple Pay']);
+      expect(normalized.value.denyApps).toEqual(['com.spam.ads']);
+    }
+
+    apiFetchMock.mockResolvedValueOnce({ messages: [] });
+    await listSmsMessages({ category: MOBILE_ASSISTANT_EVENT_CATEGORY.TRANSACTION, limit: 20 });
+    expect(apiFetchMock.mock.calls[1]?.[0]).toContain('category=transaction');
+    expect(apiFetchMock.mock.calls[1]?.[0]).toContain('limit=20');
   });
 });

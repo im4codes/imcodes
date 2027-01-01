@@ -21,7 +21,9 @@ import {
   hasNativePersonalAssistantOpenSettings,
   hasNativePersonalAssistantSelfCheck,
   hasNativePersonalAssistantSmsSync,
+  hasNativeNotificationListenerSettings,
   notifyMobileAssistantLocationUpdated,
+  openNativeNotificationListenerSettings,
   openNativePersonalAssistantSettings,
   runNativePersonalAssistantSelfCheck,
   setNativePersonalAssistantCapability,
@@ -33,11 +35,13 @@ import {
 
 function getVisibleCapabilities(status: NativePersonalAssistantStatus | null): readonly MobileAssistantCapability[] {
   const platform = status?.platform ?? getNativePersonalAssistantPlatform();
-  // Never show a non-working native READ_SMS toggle on iOS or web.
+  // Never show Android-only toggles (READ_SMS, NotificationListener) on iOS or web.
   if (platform === 'android') {
     return MOBILE_ASSISTANT_CAPABILITY_LIST;
   }
-  return MOBILE_ASSISTANT_CAPABILITY_LIST.filter((cap) => cap !== MOBILE_ASSISTANT_CAPABILITY.SMS);
+  return MOBILE_ASSISTANT_CAPABILITY_LIST.filter(
+    (cap) => cap !== MOBILE_ASSISTANT_CAPABILITY.SMS && cap !== MOBILE_ASSISTANT_CAPABILITY.APP_NOTIFICATIONS,
+  );
 }
 
 function isPermissionReady(cap: MobileAssistantCapability, perm?: string): boolean {
@@ -394,6 +398,7 @@ export function MobileAssistantSettingsCard() {
           const isBusy = busyCap === cap;
           const locationErrorForRow = cap === MOBILE_ASSISTANT_CAPABILITY.LOCATION ? locationRefreshError : null;
           const isSmsRow = cap === MOBILE_ASSISTANT_CAPABILITY.SMS;
+          const isNotifRow = cap === MOBILE_ASSISTANT_CAPABILITY.APP_NOTIFICATIONS;
           const isSyncingSms = busyCap === '__sync_sms__';
           return (
             <div key={cap} class="ma-cap-row" data-testid={`mobile-assistant-row-${cap}`}>
@@ -405,6 +410,21 @@ export function MobileAssistantSettingsCard() {
                   </span>
                 </div>
                 <span class="ma-cap-desc">{t(`mobile_assistant.cap.${cap}.desc`)}</span>
+                {isNotifRow && (canOpenSettings || hasNativeNotificationListenerSettings()) && (
+                  <div class="ma-cap-location-block" data-testid="mobile-assistant-notif-actions">
+                    <div class="ma-cap-location-meta">
+                      <button
+                        type="button"
+                        class="settings-btn-secondary ma-cap-refresh-btn"
+                        data-testid="mobile-assistant-notif-settings-btn"
+                        disabled={busyCap !== null}
+                        onClick={() => void openNativeNotificationListenerSettings()}
+                      >
+                        {t('mobile_assistant_actions.android.open_notification_access')}
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {isSmsRow && (enabled || perm !== 'granted') && (
                   <div class="ma-cap-location-block" data-testid="mobile-assistant-sms-actions">
                     <span class="ma-cap-desc">{t('mobile_assistant.sms_restricted_hint')}</span>

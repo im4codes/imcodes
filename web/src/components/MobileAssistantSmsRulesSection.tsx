@@ -3,8 +3,10 @@ import { useEffect, useMemo, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import type { MobileAssistantDeviceSummary } from '@shared/mobile-assistant.js';
 import {
+  MOBILE_ASSISTANT_EVENT_CATEGORY_LIST,
   MOBILE_ASSISTANT_SMS_LIMITS,
   parseSmsMatchTokens,
+  type MobileAssistantEventCategory,
   type MobileAssistantSmsRule,
   type MobileAssistantSmsWebhook,
 } from '@shared/mobile-assistant-sms.js';
@@ -47,6 +49,9 @@ export function MobileAssistantSmsRulesSection({
   const [editing, setEditing] = useState<MobileAssistantSmsRule | null>(null);
   const [name, setName] = useState('');
   const [sourceScope, setSourceScope] = useState(''); // '' | `dev:<id>` | `wh:<id>`
+  const [selectedCategories, setSelectedCategories] = useState<MobileAssistantEventCategory[]>([]);
+  const [titleContains, setTitleContains] = useState('');
+  const [appContains, setAppContains] = useState('');
   const [senderContains, setSenderContains] = useState('');
   const [bodyContains, setBodyContains] = useState('');
   const [skipOtp, setSkipOtp] = useState(true);
@@ -90,6 +95,9 @@ export function MobileAssistantSmsRulesSection({
     setEditing(null);
     setName('');
     setSourceScope('');
+    setSelectedCategories([]);
+    setTitleContains('');
+    setAppContains('');
     setSenderContains('');
     setBodyContains('');
     setSkipOtp(true);
@@ -104,6 +112,9 @@ export function MobileAssistantSmsRulesSection({
     setEditing(rule);
     setName(rule.name);
     setSourceScope(rule.deviceId ? `dev:${rule.deviceId}` : rule.webhookId ? `wh:${rule.webhookId}` : '');
+    setSelectedCategories(Array.isArray(rule.categories) ? [...rule.categories] : []);
+    setTitleContains(rule.titleContains ?? '');
+    setAppContains(rule.appContains ?? '');
     setSenderContains(rule.senderContains ?? '');
     setBodyContains(rule.bodyContains ?? '');
     setSkipOtp(rule.skipOtp);
@@ -148,6 +159,9 @@ export function MobileAssistantSmsRulesSection({
         enabled,
         deviceId,
         webhookId,
+        categories: selectedCategories.length > 0 ? selectedCategories : null,
+        titleContains: parseSmsMatchTokens(titleContains).length > 0 ? titleContains.trim() : null,
+        appContains: parseSmsMatchTokens(appContains).length > 0 ? appContains.trim() : null,
         senderContains: parsedSenderTokens.length > 0 ? senderContains.trim() : null,
         bodyContains: parsedBodyTokens.length > 0 ? bodyContains.trim() : null,
         skipOtp,
@@ -243,7 +257,62 @@ export function MobileAssistantSmsRulesSection({
             </select>
           </div>
 
+          <div class="mas-field">
+            <span class="mas-label">{t('mobile_assistant_sms.rules.categories_label')}</span>
+            <div class="maa-pill-row" role="group" aria-label={t('mobile_assistant_sms.rules.categories_label')} data-testid="mas-rule-categories">
+              {MOBILE_ASSISTANT_EVENT_CATEGORY_LIST.map((cat) => {
+                const active = selectedCategories.includes(cat);
+                return (
+                  <button
+                    key={cat}
+                    type="button"
+                    class={`maa-filter-pill${active ? ' is-active' : ''}`}
+                    data-testid={`mas-rule-cat-${cat}`}
+                    aria-pressed={active}
+                    onClick={() => {
+                      setSelectedCategories((prev) => (
+                        prev.includes(cat) ? prev.filter((item) => item !== cat) : [...prev, cat]
+                      ));
+                    }}
+                  >
+                    {t(`mobile_assistant_sms.categories.${cat}`)}
+                  </button>
+                );
+              })}
+            </div>
+            <span class="mas-help">{t('mobile_assistant_sms.rules.categories_hint')}</span>
+          </div>
+
           <p class="mas-help">{t('mobile_assistant_sms.filter.separator_hint')}</p>
+
+          <div class="mas-grid-2">
+            <div class="mas-field">
+              <label class="mas-label" for="mas-rule-title-contains">{t('mobile_assistant_sms.rules.title_filter')}</label>
+              <textarea
+                id="mas-rule-title-contains"
+                rows={1}
+                class="mas-input mas-token-textarea"
+                data-testid="mas-rule-title-input"
+                maxLength={MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS}
+                placeholder={t('mobile_assistant_sms.rules.title_placeholder')}
+                value={titleContains}
+                onInput={(e) => setTitleContains((e.currentTarget as HTMLTextAreaElement).value)}
+              />
+            </div>
+            <div class="mas-field">
+              <label class="mas-label" for="mas-rule-app-contains">{t('mobile_assistant_sms.rules.app_filter')}</label>
+              <textarea
+                id="mas-rule-app-contains"
+                rows={1}
+                class="mas-input mas-token-textarea"
+                data-testid="mas-rule-app-input"
+                maxLength={MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS}
+                placeholder={t('mobile_assistant_sms.rules.app_placeholder')}
+                value={appContains}
+                onInput={(e) => setAppContains((e.currentTarget as HTMLTextAreaElement).value)}
+              />
+            </div>
+          </div>
 
           <div class="mas-field">
             <label class="mas-label" for="mas-rule-sender">{t('mobile_assistant_sms.rules.sender_filter')}</label>
@@ -396,6 +465,13 @@ export function MobileAssistantSmsRulesSection({
                   </div>
                   <div class="mas-item-meta">
                     <span>{scopeLabel}</span>
+                    {Array.isArray(rule.categories) && rule.categories.length > 0 && rule.categories.map((cat) => (
+                      <span key={cat} class={`maa-cat-badge is-cat-${cat}`}>
+                        {t(`mobile_assistant_sms.categories.${cat}`)}
+                      </span>
+                    ))}
+                    {rule.titleContains && <span>{t('mobile_assistant_sms.rules.title_chip', { value: rule.titleContains })}</span>}
+                    {rule.appContains && <span>{t('mobile_assistant_sms.rules.app_chip', { value: rule.appContains })}</span>}
                     {rule.senderContains && <span>{t('mobile_assistant_sms.rules.sender_chip', { value: rule.senderContains })}</span>}
                     {rule.bodyContains && <span>{t('mobile_assistant_sms.rules.body_chip', { value: rule.bodyContains })}</span>}
                     <span>→ {targetSessionLabel?.sessionLabel || rule.targetSessionName}</span>

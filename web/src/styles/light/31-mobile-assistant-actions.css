@@ -1,0 +1,117 @@
+/* Light theme overrides for reverse phone actions card & multi-source event UI. */
+
+html[data-theme="light"] .maa-filter-pill {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+  color: #334155;
+}
+
+html[data-theme="light"] .maa-filter-pill:hover {
+  border-color: #3b82f6;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .maa-filter-pill.is-active {
+  background: #dbeafe;
+  border-color: #3b82f6;
+  color: #1d4ed8;
+}
+
+html[data-theme="light"] .maa-cat-badge {
+  background: #eef2ff;
+  color: #3730a3;
+  border-color: #c7d2fe;
+}
+
+html[data-theme="light"] .maa-cat-badge.is-cat-sms {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border-color: #bfdbfe;
+}
+
+html[data-theme="light"] .maa-cat-badge.is-cat-email {
+  background: #f0f9ff;
+  color: #0369a1;
+  border-color: #bae6fd;
+}
+
+html[data-theme="light"] .maa-cat-badge.is-cat-transaction {
+  background: #ecfdf5;
+  color: #047857;
+  border-color: #a7f3d0;
+}
+
+html[data-theme="light"] .maa-cat-badge.is-cat-app_notification {
+  background: #faf5ff;
+  color: #7e22ce;
+  border-color: #e9d5ff;
+}
+
+html[data-theme="light"] .maa-cat-badge.is-cat-shortcut_event {
+  background: #fffbeb;
+  color: #b45309;
+  border-color: #fde68a;
+}
+
+html[data-theme="light"] .maa-cat-badge.is-cat-webhook {
+  background: #f1f5f9;
+  color: #334155;
+  border-color: #cbd5e1;
+}
+
+html[data-theme="light"] .maa-app-chip {
+  background: #f1f5f9;
+  color: #334155;
+}
+
+html[data-theme="light"] .maa-msg-title,
+html[data-theme="light"] .maa-subhead,
+html[data-theme="light"] .maa-guide-item strong,
+html[data-theme="light"] .maa-pull-title {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .maa-guide-item,
+html[data-theme="light"] .maa-type-check {
+  background: #f8fafc;
+  border-color: #e2e8f0;
+  color: #334155;
+}
+
+html[data-theme="light"] .maa-type-check.is-checked {
+  background: #eff6ff;
+  border-color: #3b82f6;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .maa-pull-card {
+  background: #f0f9ff;
+  border-color: #bae6fd;
+}
+
+html[data-theme="light"] .maa-tip {
+  background: #fffbeb;
+  border-color: #fcd34d;
+  color: #92400e;
+}
+
+html[data-theme="light"] .maa-test-form {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+}
+
+html[data-theme="light"] .maa-err-text {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .mas-badge.is-err {
+  background: #fee2e2;
+  color: #991b1b;
+  border-color: #fca5a5;
+}
+
+html[data-theme="light"] .mas-badge.is-warn {
+  background: #fef3c7;
+  color: #92400e;
+  border-color: #fcd34d;
+}

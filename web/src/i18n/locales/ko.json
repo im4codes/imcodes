@@ -8869,6 +8869,14 @@
       "sms": {
         "title": "SMS 읽기 (읽기 전용)",
         "desc": "허용된 SMS를 읽고 필터링된 메시지를 받은편지함에 동기화합니다."
+      },
+      "appNotifications": {
+        "title": "앱 알림 수신",
+        "desc": "허용된 Android 앱 알림(은행, 메일, 메시지 등)을 멀티소스 받은편지함으로 전달합니다."
+      },
+      "actions": {
+        "title": "휴대폰 역방향 동작",
+        "desc": "승인된 AI 세션이 알림 탭 실행 또는 자동화 대기열 작업을 이 기기로 보낼 수 있습니다."
       }
     },
     "device_name_label": "기기 이름",
@@ -9979,13 +9987,13 @@
       "preset_ads": "광고 차단",
       "preset_ads_tokens": "수신거부, 무료, 할인, 쿠폰, 프로모션",
       "allow_senders": "허용 발신자",
-      "allow_senders_placeholder": "예: 95588, 95555 (쉼표 또는 공백)",
+      "allow_senders_placeholder": "예: 95588, 95555",
       "allow_keywords": "허용 키워드",
-      "allow_keywords_placeholder": "예: 잔액 배송 (쉼표 또는 공백)",
+      "allow_keywords_placeholder": "예: 잔액, 택배",
       "deny_senders": "차단 발신자",
-      "deny_senders_placeholder": "예: 106900, 10086 (쉼표 또는 공백)",
+      "deny_senders_placeholder": "예: 106900, 10086",
       "deny_keywords": "차단 키워드",
-      "deny_keywords_placeholder": "예: 수신거부 광고 (쉼표 또는 공백)",
+      "deny_keywords_placeholder": "예: 수신거부, 광고",
       "add_btn": "추가",
       "remove_chip": "{{value}} 삭제",
       "save_btn": "필터 저장",
@@ -10001,7 +10009,13 @@
       "reason_otp": "인증번호(OTP)로 차단되었습니다.",
       "reason_deny_sender": "차단 발신자와 일치합니다.",
       "reason_deny_keyword": "차단 키워드와 일치합니다.",
-      "reason_whitelist_miss": "화이트리스트와 일치하지 않습니다."
+      "reason_whitelist_miss": "화이트리스트와 일치하지 않습니다.",
+      "allow_apps": "허용 앱 (Android)",
+      "allow_apps_placeholder": "예: Gmail, 카카오톡",
+      "deny_apps": "차단 앱 (Android)",
+      "deny_apps_placeholder": "예: com.promo.app",
+      "reason_deny_app": "차단 앱 목록에 의해 차단되었습니다.",
+      "tester_app_placeholder": "예시 앱 또는 패키지명 (선택)"
     },
     "iphone": {
       "title": "2. iPhone 단독 설정 (Mac 불필요)",
@@ -10049,7 +10063,25 @@
       "error_delete": "삭제하지 못했습니다.",
       "sample_sender": "발신자 예시",
       "sample_body": "문자 내용 예시",
-      "test_sms_sender": "IM.codes 테스트"
+      "test_sms_sender": "IM.codes 테스트",
+      "guide_6_title": "iOS 슈퍼 어시스턴트 전체 6개 동작",
+      "guide_1_title": "1. 지정 세션에 메시지 전송",
+      "guide_1_desc": "「IM.codes: 세션에 보내기」로 음성 또는 텍스트를 온라인 AI 세션에 즉시 전송합니다.",
+      "guide_2_title": "2. 이미지 / 파일을 세션에 전송",
+      "guide_2_desc": "공유 시트에서 사진, 스크린샷, PDF, 파일을 원하는 세션으로 바로 보냅니다.",
+      "guide_3_title": "3. 원탭 음성 대화",
+      "guide_3_desc": "동작 버튼이나 뒷면 탭에 연결해 바로 실시간 음성 대화를 시작합니다.",
+      "guide_4_title": "4. 멀티소스 이벤트 전달",
+      "guide_4_desc": "SMS, 메일, Apple Pay 결제, NFC 태그를 분류·제목·본문과 함께 자동 전달합니다.",
+      "guide_5_title": "5. 아침 브리핑 및 승인 확인",
+      "guide_5_desc": "「IM.codes: 브리핑 가져오기」로 진행 작업과 승인 대기를 Siri로 확인합니다.",
+      "guide_6_item_title": "6. 세션 / 원격 데스크톱 열기",
+      "guide_6_item_desc": "위젯이나 단축어에서 대상 세션과 원격 데스크톱으로 바로 이동합니다.",
+      "pull_title": "Pull-to-Run 자동화 대기열 템플릿",
+      "pull_step1": "단축어 → 자동화에서 시간/집중 모드/CarPlay 자동화를 「즉시 실행」으로 만드세요.",
+      "pull_step2": "「IM.codes: 대기 동작 가져오기」를 추가해 actionType별로 분기 실행하세요.",
+      "pull_step3": "각 단계 후 「IM.codes: 동작 결과 보고」를 호출해 기록을 갱신하세요.",
+      "pull_sms_tip": "iOS 팁: 기본 「메시지 보내기」 동작에서 「실행 시 보기」를 끄면 수동 확인 없이 SMS를 자동 발송합니다."
     },
     "rules": {
       "title": "3. 선택형 자동 전달 규칙",
@@ -10078,7 +10110,15 @@
       "error_name_required": "규칙 이름을 입력하세요.",
       "error_session_required": "대상 세션을 선택하세요.",
       "error_prompt_required": "처리 지시를 입력하세요.",
-      "error_save": "규칙 저장에 실패했습니다."
+      "error_save": "규칙 저장에 실패했습니다.",
+      "categories_label": "이벤트 유형 (선택, 복수)",
+      "categories_hint": "비워 두면 모든 유형과 일치합니다.",
+      "title_filter": "제목 포함 (선택)",
+      "title_placeholder": "예: 영수증, 청구서, 알림",
+      "app_filter": "앱 / 패키지 포함 (선택)",
+      "app_placeholder": "예: Gmail, 은행",
+      "title_chip": "제목: {{value}}",
+      "app_chip": "앱: {{value}}"
     },
     "inbox": {
       "title": "4. 최근 SMS 받은편지함",
@@ -10093,7 +10133,20 @@
       "source_webhook": "Webhook",
       "attachment_only": "첨부파일만 있음",
       "download_attachment": "{{name}} 다운로드",
-      "attachment_download_failed": "첨부파일 다운로드에 실패했습니다."
+      "attachment_download_failed": "첨부파일 다운로드에 실패했습니다.",
+      "category_filter_aria": "이벤트 유형별 필터",
+      "source_android_notification": "앱 알림",
+      "load_error": "이 카테고리의 이벤트를 불러오지 못했습니다. 다시 시도하세요.",
+      "refresh_error": "새로 고침에 실패하여 이전 결과를 표시 중입니다."
+    },
+    "categories": {
+      "all": "전체",
+      "sms": "SMS",
+      "email": "이메일",
+      "transaction": "결제",
+      "app_notification": "앱 알림",
+      "shortcut_event": "단축어",
+      "webhook": "Webhook"
     }
   },
   "memoryCenter": {
@@ -10287,5 +10340,95 @@
       "reason_decision_note": "프로젝트 결정 사항 또는 컨텍스트 메모",
       "errIdentityChanged": "프로젝트 정체성이 다른 기기에서 변경되었습니다. 새로고침 후 다시 미리보기하세요."
     }
+  },
+  "mobile_assistant_actions": {
+    "title": "휴대폰 역방향 동작 및 안전 설정",
+    "desc": "승인된 AI 세션이 휴대폰에서 실행할 수 있는 알림 탭 및 자동화 대기열 동작을 제어합니다.",
+    "error_load": "동작 설정을 불러올 수 없습니다.",
+    "error_server_upgrade_required": "역방향 동작을 사용하려면 최신 서버가 필요합니다.",
+    "enabled_title": "역방향 동작 사용",
+    "enabled_desc": "기본적으로 꺼져 있습니다. 켜면 알림 카드나 자동화 대기열 전송을 허용합니다.",
+    "allowed_types_label": "허용된 동작 유형",
+    "ttl_label": "기본 만료 시간",
+    "ttl_minutes": "{{count}}분",
+    "ttl_hours": "{{count}}시간",
+    "ttl_days": "{{count}}일",
+    "save_btn": "동작 정책 저장",
+    "saved": "동작 정책이 저장되었습니다.",
+    "save_failed": "동작 정책 저장에 실패했습니다.",
+    "types": {
+      "run_shortcut": "단축어 실행",
+      "open_navigation": "내비게이션 열기",
+      "dial_phone": "전화 걸기",
+      "compose_sms": "SMS 작성",
+      "compose_email": "이메일 작성",
+      "open_url": "URL 열기",
+      "copy_clipboard": "클립보드 복사",
+      "android_broadcast": "Android 브로드캐스트"
+    },
+    "delivery": {
+      "push_tap": "알림 탭",
+      "queue": "자동화 대기열"
+    },
+    "status": {
+      "pending": "대기",
+      "queued": "대기열",
+      "claimed": "수신됨",
+      "executed": "완료",
+      "failed": "실패",
+      "cancelled": "취소됨",
+      "expired": "만료됨"
+    },
+    "shortcuts": {
+      "title": "Apple 단축어 허용 목록",
+      "desc": "아래에 정확히 등록된 단축어 이름만 원격 실행할 수 있습니다.",
+      "placeholder": "정확한 단축어 이름 입력…",
+      "preset_brief": "아침 브리핑",
+      "preset_home": "귀가 모드",
+      "preset_focus": "집중 모드",
+      "allow_unlisted": "미등록 단축어 허용 (명시적 선택, 기본 꺼짐)",
+      "exact_hint": "한 줄에 정확한 단축어 이름 하나씩 입력 (이름 내 쉼표는 그대로 유지)."
+    },
+    "android": {
+      "title": "Android 알림 접근 및 Tasker 브로드캐스트",
+      "desc": "Android에서 알림 접근 권한을 허용하고 Tasker / MacroDroid용 intent를 등록하세요.",
+      "open_notification_access": "알림 접근 설정 열기",
+      "notification_access_opened": "시스템 설정을 열었습니다.",
+      "notification_access_unavailable": "최신 IM.codes 앱이 설치된 Android 기기에서 눌러주세요.",
+      "cross_device_hint": "허용 목록은 여기서 설정하며, 알림 접근 권한은 Android 기기에서 직접 켜야 합니다.",
+      "broadcast_allowlist_label": "허용 브로드캐스트 intent",
+      "broadcast_placeholder": "예: com.example.TASKER_EVENT",
+      "broadcast_case_hint": "대소문자를 구분하는 정확한 Action 이름(쉼표 또는 줄바꿈 구분)."
+    },
+    "test": {
+      "default_title": "IM.codes 테스트 동작",
+      "default_body": "설정 화면에서 보낸 테스트입니다.",
+      "title_placeholder": "테스트 제목 (선택)",
+      "target_placeholder": "단축어 이름, URL, 전화번호 또는 텍스트…",
+      "send_btn": "테스트 동작 보내기",
+      "sent": "테스트 동작을 전송했습니다.",
+      "failed": "테스트 동작 전송에 실패했습니다.",
+      "target_required": "선택한 동작에 필요한 대상을 입력하세요.",
+      "target_placeholder_run_shortcut": "정확한 단축어 이름",
+      "target_placeholder_open_navigation": "목적지 주소 또는 장소",
+      "target_placeholder_dial_phone": "전화번호",
+      "target_placeholder_compose_sms": "수신 번호(선택)",
+      "target_placeholder_compose_email": "수신 이메일(선택)",
+      "target_placeholder_open_url": "https:// 또는 imcodes:// URL",
+      "target_placeholder_copy_clipboard": "복사할 텍스트(선택)",
+      "target_placeholder_android_broadcast": "브로드캐스트 Action 이름"
+    },
+    "history": {
+      "title": "최근 역방향 동작",
+      "desc": "대기, 실행 완료, 실패 내역을 확인하고 활성 항목을 취소할 수 있습니다.",
+      "empty": "실행된 역방향 동작이 없습니다.",
+      "cancel_btn": "취소",
+      "load_error": "역방향 동작 기록을 새로 고치지 못했습니다.",
+      "cancelled_notice": "동작을 취소했습니다.",
+      "cancel_conflict": "이미 완료되었거나 만료된 동작입니다. 기록을 새로 고쳤습니다.",
+      "cancel_not_found": "더 이상 없는 동작입니다. 기록을 새로 고쳤습니다.",
+      "cancel_failed": "동작 취소에 실패했습니다. 다시 시도하세요."
+    },
+    "allowlist_limit_reached": "허용 목록 한도({{max}}개)에 도달하여 초과 항목은 추가되지 않았습니다."
   }
 }

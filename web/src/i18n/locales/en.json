@@ -8869,6 +8869,14 @@
       "sms": {
         "title": "SMS messages (read-only)",
         "desc": "Read authorized SMS messages and sync filtered updates to your inbox."
+      },
+      "appNotifications": {
+        "title": "App Notifications",
+        "desc": "Forward allowed Android app notifications (banks, mail, messaging) into the multi-source inbox."
+      },
+      "actions": {
+        "title": "Reverse Phone Actions",
+        "desc": "Allow authorized AI sessions to trigger push-tap actions or automation queue tasks on this phone."
       }
     },
     "device_name_label": "Device Name",
@@ -9979,13 +9987,13 @@
       "preset_ads": "Block Ads",
       "preset_ads_tokens": "unsubscribe, promo, discount, coupon, marketing, reply STOP",
       "allow_senders": "Allowed senders",
-      "allow_senders_placeholder": "e.g. 95588, 95555 or space-separated",
+      "allow_senders_placeholder": "e.g. 95588, 95555",
       "allow_keywords": "Allowed keywords",
-      "allow_keywords_placeholder": "e.g. balance, delivery (comma or space)",
+      "allow_keywords_placeholder": "e.g. balance, parcel",
       "deny_senders": "Blocked senders",
-      "deny_senders_placeholder": "e.g. 106900, 10086 (comma or space)",
+      "deny_senders_placeholder": "e.g. 106900, 10086",
       "deny_keywords": "Blocked keywords",
-      "deny_keywords_placeholder": "e.g. unsubscribe, promo (comma or space)",
+      "deny_keywords_placeholder": "e.g. unsubscribe, promo",
       "add_btn": "Add",
       "remove_chip": "Remove {{value}}",
       "save_btn": "Save Filter",
@@ -10001,7 +10009,13 @@
       "reason_otp": "Blocked as a verification code (OTP).",
       "reason_deny_sender": "Blocked by blocked senders list.",
       "reason_deny_keyword": "Blocked by blocked keywords list.",
-      "reason_whitelist_miss": "Blocked because whitelist mode did not match any allowed sender or keyword."
+      "reason_whitelist_miss": "Blocked because whitelist mode did not match any allowed sender or keyword.",
+      "allow_apps": "Allowed apps (Android)",
+      "allow_apps_placeholder": "e.g. Gmail, Alipay",
+      "deny_apps": "Blocked apps (Android)",
+      "deny_apps_placeholder": "e.g. com.promo.app",
+      "reason_deny_app": "Blocked by blocked apps list.",
+      "tester_app_placeholder": "Sample app or package (optional)"
     },
     "iphone": {
       "title": "2. Pure iPhone Setup (No Mac Required)",
@@ -10049,7 +10063,25 @@
       "error_delete": "Failed to delete webhook.",
       "sample_sender": "Shortcut Sender",
       "sample_body": "Shortcut Content",
-      "test_sms_sender": "IM.codes Test"
+      "test_sms_sender": "IM.codes Test",
+      "guide_6_title": "All 6 iOS Super-Assistant Actions",
+      "guide_1_title": "1. Send Message to Session",
+      "guide_1_desc": "Use \"IM.codes: Send to Session\" to dictate or forward text directly to any online AI session.",
+      "guide_2_title": "2. Send Image / File to Session",
+      "guide_2_desc": "Pass photos, screenshots, PDFs, or files from the Share Sheet directly into a chosen session.",
+      "guide_3_title": "3. One-Tap Voice Chat",
+      "guide_3_desc": "Bind Action Button / Back Tap to open IM.codes directly in live voice chat mode.",
+      "guide_4_title": "4. Multi-Source Event Forward",
+      "guide_4_desc": "Automate SMS, Mail, Apple Pay transactions, or NFC tags with \"IM.codes: Forward Event\" (category + title + body).",
+      "guide_5_title": "5. Morning Brief & Approvals",
+      "guide_5_desc": "Call \"IM.codes: Get Brief\" to read active tasks, pending approvals, and recent reports via Siri.",
+      "guide_6_item_title": "6. Open Session / Remote Desktop",
+      "guide_6_item_desc": "Jump straight to a target session or remote desktop host from Home Screen widgets or Shortcuts.",
+      "pull_title": "Pull-to-Run Automation Queue Template",
+      "pull_step1": "Create a Time of Day / Focus / CarPlay automation in Shortcuts with Run Immediately enabled.",
+      "pull_step2": "Add \"IM.codes: Claim Pending Actions\", loop over returned items, and branch on actionType (shortcut, SMS, nav, URL, etc.).",
+      "pull_step3": "Call \"IM.codes: Report Action Result\" after each step so IM.codes updates the history status cleanly.",
+      "pull_sms_tip": "iOS Tip: On Apple's built-in \"Send Message\" action, turn OFF \"Show When Run\" so Shortcuts sends SMS automatically without manual confirmation."
     },
     "rules": {
       "title": "3. Optional Auto-Dispatch Rules",
@@ -10078,7 +10110,15 @@
       "error_name_required": "Rule name is required.",
       "error_session_required": "Please choose a target AI session.",
       "error_prompt_required": "Instruction prompt is required.",
-      "error_save": "Failed to save SMS rule."
+      "error_save": "Failed to save SMS rule.",
+      "categories_label": "Event categories (optional)",
+      "categories_hint": "Leave empty to match all categories.",
+      "title_filter": "Title / Subject contains (optional)",
+      "title_placeholder": "e.g. Receipt, Invoice, Alert",
+      "app_filter": "App / Package contains (optional)",
+      "app_placeholder": "e.g. Gmail, Bank",
+      "title_chip": "Title: {{value}}",
+      "app_chip": "App: {{value}}"
     },
     "inbox": {
       "title": "4. Recent SMS Inbox",
@@ -10093,7 +10133,20 @@
       "source_webhook": "Webhook",
       "attachment_only": "Attachment only",
       "download_attachment": "Download {{name}}",
-      "attachment_download_failed": "Failed to download attachment."
+      "attachment_download_failed": "Failed to download attachment.",
+      "category_filter_aria": "Filter by event category",
+      "source_android_notification": "App Notification",
+      "load_error": "Could not load events for this category. Please retry.",
+      "refresh_error": "Could not refresh events. Showing last loaded results."
+    },
+    "categories": {
+      "all": "All",
+      "sms": "SMS",
+      "email": "Email",
+      "transaction": "Transaction",
+      "app_notification": "App Notification",
+      "shortcut_event": "Shortcut",
+      "webhook": "Webhook"
     }
   },
   "memoryCenter": {
@@ -10287,5 +10340,95 @@
       "reason_decision_note": "Project decision or context note",
       "errIdentityChanged": "Project Identity was updated elsewhere. Please refresh and preview again."
     }
+  },
+  "mobile_assistant_actions": {
+    "title": "Reverse Phone Actions & Automation Safety",
+    "desc": "Control which push-tap or automation-queue actions AI sessions may trigger on your phones.",
+    "error_load": "Could not load reverse action settings.",
+    "error_server_upgrade_required": "Reverse phone actions require a newer server version.",
+    "enabled_title": "Enable reverse phone actions",
+    "enabled_desc": "Off by default. Turn on to allow authorized AI sessions to send action cards or queue tasks.",
+    "allowed_types_label": "Allowed action types",
+    "ttl_label": "Default action expiry",
+    "ttl_minutes": "{{count}} minutes",
+    "ttl_hours": "{{count}} hours",
+    "ttl_days": "{{count}} days",
+    "save_btn": "Save Action Policy",
+    "saved": "Action policy saved.",
+    "save_failed": "Failed to save action policy.",
+    "types": {
+      "run_shortcut": "Run Shortcut",
+      "open_navigation": "Open Navigation",
+      "dial_phone": "Dial Phone",
+      "compose_sms": "Compose SMS",
+      "compose_email": "Compose Email",
+      "open_url": "Open URL",
+      "copy_clipboard": "Copy to Clipboard",
+      "android_broadcast": "Android Broadcast"
+    },
+    "delivery": {
+      "push_tap": "Push Tap",
+      "queue": "Automation Queue"
+    },
+    "status": {
+      "pending": "Pending",
+      "queued": "Queued",
+      "claimed": "Claimed",
+      "executed": "Executed",
+      "failed": "Failed",
+      "cancelled": "Cancelled",
+      "expired": "Expired"
+    },
+    "shortcuts": {
+      "title": "Apple Shortcuts Allowlist",
+      "desc": "Only exact Shortcut names listed below may be triggered remotely unless you opt in below.",
+      "placeholder": "Enter exact Shortcut name…",
+      "preset_brief": "Morning Brief",
+      "preset_home": "Heading Home",
+      "preset_focus": "Focus Mode",
+      "allow_unlisted": "Allow unlisted Shortcuts (explicit opt-in; off by default)",
+      "exact_hint": "One exact Shortcut name per line; commas inside a name are preserved."
+    },
+    "android": {
+      "title": "Android Notification Listener & Tasker Broadcasts",
+      "desc": "Grant Android Notification Access on the device and allowlist trusted broadcast intents for Tasker or MacroDroid.",
+      "open_notification_access": "Open Notification Access",
+      "notification_access_opened": "Opened system Notification Access settings.",
+      "notification_access_unavailable": "Open this button on an Android device with the updated IM.codes app.",
+      "cross_device_hint": "Configure your broadcast allowlist here; grant system Notification Access directly on your Android phone.",
+      "broadcast_allowlist_label": "Allowed broadcast intents",
+      "broadcast_placeholder": "e.g. com.example.TASKER_EVENT",
+      "broadcast_case_hint": "Case-sensitive exact action names (comma or newline separated)."
+    },
+    "test": {
+      "default_title": "IM.codes Test Action",
+      "default_body": "Triggered from Settings test form.",
+      "title_placeholder": "Test title (optional)",
+      "target_placeholder": "Shortcut name, URL, phone, or text…",
+      "send_btn": "Send Test Action",
+      "sent": "Test action queued.",
+      "failed": "Failed to send test action.",
+      "target_required": "Enter a target for the selected action type.",
+      "target_placeholder_run_shortcut": "Exact Shortcut name",
+      "target_placeholder_open_navigation": "Destination address or place",
+      "target_placeholder_dial_phone": "Phone number",
+      "target_placeholder_compose_sms": "Recipient number (optional)",
+      "target_placeholder_compose_email": "Recipient email (optional)",
+      "target_placeholder_open_url": "https:// or imcodes:// URL",
+      "target_placeholder_copy_clipboard": "Text to copy (optional)",
+      "target_placeholder_android_broadcast": "Broadcast action name"
+    },
+    "history": {
+      "title": "Recent Reverse Actions",
+      "desc": "Track pending, queued, executed, and failed actions, or cancel active items.",
+      "empty": "No reverse actions triggered yet.",
+      "cancel_btn": "Cancel",
+      "load_error": "Could not refresh reverse action history.",
+      "cancelled_notice": "Action cancelled.",
+      "cancel_conflict": "This action already finished or expired. History refreshed.",
+      "cancel_not_found": "This action is no longer available. History refreshed.",
+      "cancel_failed": "Could not cancel action. Please try again."
+    },
+    "allowlist_limit_reached": "Allowlist limit reached ({{max}} entries). Extra entries were not added."
   }
 }
