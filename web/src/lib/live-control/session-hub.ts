@@ -36,10 +36,10 @@ const TRANSIENT_MODEL_TOOL_PARSE_ERROR_PATTERNS: readonly RegExp[] = [
   /unexpected\s+tag\s+inside\s+<function>/i,
   /\binside\s+<function>/i,
   /\binside\s+<param>/i,
-  /\binvalid\s+tool[\s_-]*call\b/i,
-  /\bmalformed\s+tool\b/i,
-  /\btool_call[^\n]*parse\b/i,
-  /\bfc_parse\b/i,
+  /(?:^|[^A-Za-z0-9])invalid[\s_-]*tool[\s_-]*call(?:[\s_-]+(?:error|failed|failure|syntax|xml|parse))*(?=$|[^A-Za-z0-9_])/i,
+  /(?:^|[^A-Za-z0-9])malformed[\s_-]*tool(?:[\s_-]+(?:call|xml|args?|arguments?|syntax|parse|error|failed|failure))*(?=$|[^A-Za-z0-9_])/i,
+  /(?:^|[^A-Za-z0-9])tool[\s_-]*call[^\n]*?(?:^|[\s_-])parse(?:[\s_-]+(?:error|failed|failure))*(?=$|[^A-Za-z0-9_])/i,
+  /(?:^|[^A-Za-z0-9])fc[\s_-]*parse(?:[\s_-]+(?:error|failed|failure))*(?=$|[^A-Za-z0-9_])/i,
 ];
 
 /**

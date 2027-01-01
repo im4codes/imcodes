@@ -18,6 +18,7 @@ import {
   AssistantTranscriptStreamSanitizer,
   sanitizeAssistantTranscriptText,
 } from '../src/lib/live-control/providers/transcript-sanitizer.js';
+import { liveControlFleetRegistry } from '../src/lib/live-control/fleet-registry.js';
 
 class FakeWebSocket {
   static OPEN = 1;
@@ -1001,6 +1002,121 @@ describe('Live Control provider registry & drivers', () => {
     // Self-closing tag does not swallow following speech.
     const s8 = new AssistantTranscriptStreamSanitizer();
     expect(s8.pushDelta('开始<param name="x" />结束')).toBe('开始结束');
+
+    // Audit Round 1 P0 counterexamples: internal ID splits, truncated close tags,
+    // whitespace-only stripped output, prose punctuation protection, and cross-tag adjacency.
+    const s9 = new AssistantTranscriptStreamSanitizer();
+    expect(s9.pushDelta('7b45')).toBe('');
+    expect(s9.pushDelta('86da72c6a7</param><param name="include_ui_tree">')).toBe('');
+    expect(s9.finish()).toBe('');
+
+    expect(sanitizeAssistantTranscriptText('好的，</')).toBe('好的，');
+    const s10 = new AssistantTranscriptStreamSanitizer();
+    expect(s10.pushDelta('好的，</')).toBe('好的，');
+    expect(s10.finish()).toBe('');
+
+    const s11 = new AssistantTranscriptStreamSanitizer();
+    expect(s11.pushDelta('7b4586da72c6a7')).toBe('');
+    expect(s11.pushDelta('</par')).toBe('');
+    expect(s11.finish()).toBe('');
+
+    expect(sanitizeAssistantTranscriptText('<tool_call>xx</tool_call>\n')).toBe('');
+    expect(sanitizeAssistantTranscriptText('Done.</function>')).toBe('Done.');
+    expect(sanitizeAssistantTranscriptText('Done.</param>')).toBe('Done.');
+    expect(sanitizeAssistantTranscriptText('Checking now<param>x</param></function>')).toBe('Checking now');
+    expect(sanitizeAssistantTranscriptText('<param name="x" />Hi<param>y</param>')).toBe('Hi');
+    expect(sanitizeAssistantTranscriptText('true</param>')).toBe('');
+    expect(sanitizeAssistantTranscriptText('{"a":1}</param>')).toBe('');
+    expect(sanitizeAssistantTranscriptText('"abc"</param>')).toBe('');
+    expect(sanitizeAssistantTranscriptText('wall_grid</param>')).toBe('');
+
+    const s12 = new AssistantTranscriptStreamSanitizer();
+    expect(s12.pushDelta('Checking now<param>x</param></function>')).toBe('Checking now');
+    const s13 = new AssistantTranscriptStreamSanitizer();
+    expect(s13.pushDelta('<param name="x" />Hi<param>y</param>')).toBe('Hi');
+
+    // Ordinary short English words and short numeric prose remain immediate (no buffering lag).
+    const s14 = new AssistantTranscriptStreamSanitizer();
+    expect(s14.pushDelta('done')).toBe('done');
+    expect(s14.pushDelta(' facade')).toBe(' facade');
+    expect(s14.pushDelta(' 10')).toBe(' 10');
+
+    // Linear-time guard: long continuous ASCII without '<' must never backtrack quadratically.
+    const longAscii = 'a'.repeat(8192);
+    const t0 = performance.now();
+    expect(sanitizeAssistantTranscriptText(longAscii)).toBe(longAscii);
+    expect(performance.now() - t0).toBeLessThan(15);
+  });
+
+  it('preserves full streamed prose in fleetRegistry when end/done frames omit full_text and replaces when authoritative full_text is present', async () => {
+    vi.useFakeTimers();
+    try {
+      liveControlFleetRegistry.resetAccountState();
+      let ws!: FakeWebSocket;
+      const transcriptCalls: Array<[string, string, boolean]> = [];
+      const provider = new MiniCpmOLiveControlProvider({
+        createWebSocket: (url, protocols) => {
+          ws = new FakeWebSocket(url, protocols);
+          queueMicrotask(() => queueMicrotask(() => {
+            ws.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
+          }));
+          return ws as unknown as WebSocket;
+        },
+      });
+      await provider.connect({
+        config: baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'),
+        visionSource: dummyVision,
+        executor: dummyExecutor,
+        tools: buildLiveControlToolSchemas(),
+        events: {
+          onTranscript: (role, text, final) => {
+            transcriptCalls.push([role, text, final]);
+            liveControlFleetRegistry.appendTranscript(role, text, final);
+          },
+        },
+      });
+
+      // 1. response.spoken.end with empty full_text MUST append tail before empty final.
+      ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: 'commit 7b4586da72c6a7' }) });
+      ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.end', full_text: '' }) });
+      expect(liveControlFleetRegistry.getState().transcript).toEqual([
+        expect.objectContaining({ role: 'assistant', text: 'commit 7b4586da72c6a7', final: true }),
+      ]);
+      expect(transcriptCalls.at(-1)).toEqual(['assistant', '', true]);
+
+      // 2. response.spoken.done with omitted text preserves full streamed prose + SHA.
+      liveControlFleetRegistry.resetAccountState();
+      transcriptCalls.length = 0;
+      ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: 'sha 7b4586da72c6a7' }) });
+      ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.done' }) });
+      expect(liveControlFleetRegistry.getState().transcript).toEqual([
+        expect.objectContaining({ role: 'assistant', text: 'sha 7b4586da72c6a7', final: true }),
+      ]);
+      expect(transcriptCalls.at(-1)).toEqual(['assistant', '', true]);
+
+      // 3. response.done with omitted text preserves full streamed prose + SHA.
+      liveControlFleetRegistry.resetAccountState();
+      transcriptCalls.length = 0;
+      ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: 'ref 7b4586da72c6a7' }) });
+      ws.emit('message', { data: JSON.stringify({ type: 'response.done' }) });
+      expect(liveControlFleetRegistry.getState().transcript).toEqual([
+        expect.objectContaining({ role: 'assistant', text: 'ref 7b4586da72c6a7', final: true }),
+      ]);
+      expect(transcriptCalls.at(-1)).toEqual(['assistant', '', true]);
+
+      // 4. Authoritative non-empty full_text replaces the streamed text (does not append).
+      liveControlFleetRegistry.resetAccountState();
+      ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: 'commit 7b4586da72c6a7' }) });
+      ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.end', full_text: 'commit 7b4586da72c6a7 done' }) });
+      expect(liveControlFleetRegistry.getState().transcript).toEqual([
+        expect.objectContaining({ role: 'assistant', text: 'commit 7b4586da72c6a7 done', final: true }),
+      ]);
+
+      await provider.disconnect();
+      liveControlFleetRegistry.resetAccountState();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('wires transcript sanitization through MiniCPM-o deltas, finals, unit.committed, audio completion, and resets cleanly', async () => {

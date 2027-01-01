@@ -1,175 +1,458 @@
 /**
- * Sanitizes leaked raw tool-call XML fragments from streaming and finalized
- * assistant transcripts without altering natural speech, CJK punctuation,
- * brackets, math comparisons, or standalone commit SHAs in prose.
+ * Linear-time sanitizer for leaked raw tool-call XML fragments in streaming and
+ * finalized assistant transcripts. Preserves natural speech, CJK punctuation,
+ * brackets, math comparisons, non-tool tags, and standalone commit SHAs.
  */
 
 type ToolTagName = 'function' | 'tool_call' | 'param';
 
-const COMPLETE_FUNCTION_BLOCK_RE = /<function\b[^>]*>[\s\S]*?<\/function\s*>/gi;
-const COMPLETE_TOOL_CALL_BLOCK_RE = /<tool_call\b[^>]*>[\s\S]*?<\/tool_call\s*>/gi;
-const COMPLETE_PARAM_BLOCK_RE = /<param\b[^>]*>[\s\S]*?<\/param\s*>/gi;
-const SELF_CLOSING_TOOL_TAG_RE = /<(?:function|tool_call|param)(?:\b|=)[^>]*\/>/gi;
-// Printable ASCII excluding `<` (0x3c) and `>` (0x3e) so CJK prose/punctuation
-// and unrelated angle-bracketed text immediately preceding an orphan closing tag stay intact.
-const ORPHAN_CLOSE_TAG_RE = /[\x21-\x3b\x3d\x3f-\x7e]*<\/(?:function|tool_call|param)\s*>/gi;
-const TRAILING_ORPHAN_VALUE_RE = /[\x21-\x3b\x3d\x3f-\x7e]+$/;
-const UNCLOSED_TOOL_BLOCK_RE = /<(?:function|tool_call|param)(?:\b|=)[^>]*>[\s\S]*$/i;
-const TRAILING_PARTIAL_TOOL_OPEN_RE = /<(?:function|tool_call|param)(?:\b|=)[^>]*$/i;
-const TRAILING_PARTIAL_TAG_NAME_RE = /<\/?(?:f(?:u(?:n(?:c(?:t(?:i(?:o(?:n\s*)?)?)?)?)?)?)?|t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l\s*)?)?)?)?)?)?)?)?|p(?:a(?:r(?:a(?:m\s*)?)?)?)?)$/i;
-const TRAILING_TAG_PREFIX_RE = /<\/?$/;
-const TRAILING_STANDALONE_HEX_RE = /(?:^|[^A-Za-z0-9_])([0-9a-f]{8,})$/i;
-const OPEN_OR_CLOSE_TOOL_TAG_RE = /<(\/?)(function|tool_call|param)\b[^>]*>/i;
+type ParsedTag =
+  | { kind: 'open'; tagName: ToolTagName; end: number }
+  | { kind: 'self_close'; tagName: ToolTagName; end: number }
+  | { kind: 'close'; tagName: ToolTagName; end: number }
+  | { kind: 'partial_open' }
+  | { kind: 'partial_open_bare' }
+  | { kind: 'partial_close' };
 
-const CLOSE_TAG_BY_NAME: Record<ToolTagName, RegExp> = {
-  function: /<\/function\s*>/i,
-  tool_call: /<\/tool_call\s*>/i,
-  param: /<\/param\s*>/i,
-};
+const TOOL_TAG_NAMES: readonly ToolTagName[] = ['function', 'tool_call', 'param'];
+const LITERAL_ORPHAN_VALUES = new Set(['true', 'false', 'null', 'undefined']);
 
-function findPartialToolTagStart(text: string): number {
-  const openMatch = TRAILING_PARTIAL_TOOL_OPEN_RE.exec(text);
-  if (openMatch) return openMatch.index;
-  const nameMatch = TRAILING_PARTIAL_TAG_NAME_RE.exec(text);
-  if (nameMatch) return nameMatch.index;
-  const bareMatch = TRAILING_TAG_PREFIX_RE.exec(text);
-  if (bareMatch) return bareMatch.index;
-  return -1;
+function isToolTagName(name: string): name is ToolTagName {
+  return name === 'function' || name === 'tool_call' || name === 'param';
 }
 
-function findTrailingStandaloneHexStart(text: string): number {
-  const match = TRAILING_STANDALONE_HEX_RE.exec(text);
-  if (!match || !match[1]) return -1;
-  return text.length - match[1].length;
+function isPrefixOfToolTag(prefix: string): boolean {
+  if (!prefix) return true;
+  return TOOL_TAG_NAMES.some((tag) => tag.startsWith(prefix));
 }
 
-function findPartialCloseTagStart(text: string, tagName: ToolTagName): number {
-  const target = `</${tagName}`;
-  const lower = text.toLowerCase();
-  const maxCheck = Math.min(text.length, target.length + 16);
-  const startOffset = text.length - maxCheck;
-  for (let i = startOffset; i < text.length; i += 1) {
-    const tail = lower.slice(i);
-    if (tail === '<' || tail === '</') return i;
-    if (target.startsWith(tail)) return i;
-    if (tail.startsWith(target) && /^\s*$/.test(tail.slice(target.length))) return i;
+function isAsciiLetterOrUnderscore(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isHexChar(code: number): boolean {
+  return isAsciiDigit(code) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102);
+}
+
+function isAsciiWordChar(code: number): boolean {
+  return isAsciiLetterOrUnderscore(code) || isAsciiDigit(code);
+}
+
+function isWhitespaceCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11;
+}
+
+function isPrintableAsciiNonAngle(code: number): boolean {
+  return code >= 0x21 && code <= 0x7e && code !== 0x3c && code !== 0x3e;
+}
+
+function isToolTagAttrBoundary(code: number): boolean {
+  return isWhitespaceCode(code) || code === 61 || code === 47; // whitespace, '=', '/'
+}
+
+function isWhitespaceOnly(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i += 1) {
+    if (!isWhitespaceCode(text.charCodeAt(i))) return false;
   }
-  return -1;
+  return true;
 }
 
 /**
- * Strip complete, orphaned, self-closing, and trailing incomplete tool-call XML
- * fragments from a complete or finalized assistant transcript string.
+ * Parse a `<function>`, `<tool_call>`, or `<param>` tag (or prefix thereof)
+ * starting strictly at `pos` where `text[pos] === '<'`. Zero regex backtracking.
+ */
+function parseToolTagAt(text: string, pos: number): ParsedTag | null {
+  const len = text.length;
+  let i = pos + 1;
+  const isClose = i < len && text.charCodeAt(i) === 47; // '/'
+  if (isClose) i += 1;
+
+  if (i >= len) {
+    return isClose ? { kind: 'partial_close' } : { kind: 'partial_open_bare' };
+  }
+
+  const nameStart = i;
+  while (i < len && isAsciiLetterOrUnderscore(text.charCodeAt(i))) {
+    i += 1;
+  }
+  const lowerName = text.slice(nameStart, i).toLowerCase();
+  if (!lowerName) return null;
+
+  const gt = text.indexOf('>', i);
+  if (isClose) {
+    if (gt === -1) {
+      if (isToolTagName(lowerName) && isWhitespaceOnly(text, i, len)) {
+        return { kind: 'partial_close' };
+      }
+      if (i === len && isPrefixOfToolTag(lowerName)) {
+        return { kind: 'partial_close' };
+      }
+      return null;
+    }
+    if (!isToolTagName(lowerName) || !isWhitespaceOnly(text, i, gt)) {
+      return null;
+    }
+    return { kind: 'close', tagName: lowerName, end: gt + 1 };
+  }
+
+  if (gt === -1) {
+    if (i === len && isPrefixOfToolTag(lowerName)) {
+      return { kind: 'partial_open' };
+    }
+    if (isToolTagName(lowerName) && i < len && isToolTagAttrBoundary(text.charCodeAt(i))) {
+      return { kind: 'partial_open' };
+    }
+    return null;
+  }
+
+  if (!isToolTagName(lowerName)) return null;
+  if (i < gt && !isToolTagAttrBoundary(text.charCodeAt(i))) return null;
+
+  let trimEnd = gt;
+  while (trimEnd > i && isWhitespaceCode(text.charCodeAt(trimEnd - 1))) {
+    trimEnd -= 1;
+  }
+  const isSelfClose = trimEnd > i && text.charCodeAt(trimEnd - 1) === 47; // '/'
+  return {
+    kind: isSelfClose ? 'self_close' : 'open',
+    tagName: lowerName,
+    end: gt + 1,
+  };
+}
+
+function isLeakedOrphanValue(token: string): boolean {
+  if (!token) return false;
+  const lower = token.toLowerCase();
+  if (LITERAL_ORPHAN_VALUES.has(lower)) return true;
+
+  const first = token[0]!;
+  const last = token[token.length - 1]!;
+  const isWrapped =
+    (first === '"' && last === '"' && token.length >= 2)
+    || (first === '\'' && last === '\'' && token.length >= 2)
+    || (first === '{' && last === '}' && token.length >= 2)
+    || (first === '[' && last === ']' && token.length >= 2);
+  if (isWrapped) return true;
+
+  // Preserve natural prose ending in sentence punctuation (e.g. "Done.</function>").
+  if (last === '.' || last === '!' || last === '?' || last === ',' || last === ';' || last === ':') {
+    return false;
+  }
+
+  let allHex = true;
+  let hasDigit = false;
+  let hasStruct = false;
+  for (let i = 0; i < token.length; i += 1) {
+    const code = token.charCodeAt(i);
+    if (isAsciiDigit(code)) {
+      hasDigit = true;
+    } else if (!isHexChar(code)) {
+      allHex = false;
+    }
+    if (code === 95 || code === 61 || code === 47 || code === 92) { // '_', '=', '/', '\'
+      hasStruct = true;
+    }
+  }
+  if (hasDigit || hasStruct) return true;
+  if (allHex && token.length >= 8) return true;
+  return false;
+}
+
+/**
+ * Strip an immediately adjacent leaked ASCII scalar/ID/JSON value right before
+ * an orphan closing tool tag in O(token length), preserving prose and punctuation.
+ */
+function stripTrailingOrphanValue(text: string): string {
+  if (!text) return '';
+  let start = text.length;
+  while (start > 0 && isPrintableAsciiNonAngle(text.charCodeAt(start - 1))) {
+    start -= 1;
+  }
+  if (start === text.length) return text;
+  const token = text.slice(start);
+  if (!isLeakedOrphanValue(token)) return text;
+  return text.slice(0, start);
+}
+
+/**
+ * Identify a trailing standalone hex/ID-like prefix that may continue into a
+ * leaked tool parameter ID across deltas, without delaying ordinary words or
+ * short numeric prose (e.g. "3 < 5", "10", "done", "facade").
+ */
+function findTrailingSuspiciousIdStart(text: string): number {
+  let end = text.length;
+  if (end === 0) return -1;
+  let start = end;
+  let hasDigit = false;
+  let hasHexAlpha = false;
+  while (start > 0) {
+    const code = text.charCodeAt(start - 1);
+    if (!isHexChar(code)) break;
+    if (isAsciiDigit(code)) hasDigit = true;
+    else hasHexAlpha = true;
+    start -= 1;
+  }
+  const len = end - start;
+  if (len === 0) return -1;
+  if (start > 0 && isAsciiWordChar(text.charCodeAt(start - 1))) return -1;
+  if ((len >= 2 && hasDigit && hasHexAlpha) || (len >= 4 && hasDigit) || len >= 8) {
+    return start;
+  }
+  return -1;
+}
+
+function findCloseTagIndex(text: string, tagName: ToolTagName, fromPos: number): { start: number; end: number } | null {
+  let pos = text.indexOf('<', fromPos);
+  while (pos !== -1) {
+    const tag = parseToolTagAt(text, pos);
+    if (tag && tag.kind === 'close' && tag.tagName === tagName) {
+      return { start: pos, end: tag.end };
+    }
+    pos = text.indexOf('<', pos + 1);
+  }
+  return null;
+}
+
+function findPartialCloseTagStart(text: string, tagName: ToolTagName): number {
+  let pos = text.lastIndexOf('<');
+  while (pos !== -1) {
+    const tag = parseToolTagAt(text, pos);
+    if (tag && tag.kind === 'partial_close') {
+      const rest = text.slice(pos + 2).toLowerCase();
+      if (!rest || tagName.startsWith(rest) || (rest.startsWith(tagName) && isWhitespaceOnly(rest, tagName.length, rest.length))) {
+        return pos;
+      }
+    } else if (tag && tag.kind === 'partial_open_bare') {
+      return pos;
+    }
+    if (pos === 0) break;
+    pos = text.lastIndexOf('<', pos - 1);
+  }
+  return -1;
+}
+
+function finalizeStrippedText(out: string, trimEdges: boolean): string {
+  if (out.trim().length === 0) return '';
+  const collapsed = out.replace(/[ \t]{2,}/g, ' ');
+  return trimEdges ? collapsed.trim() : collapsed;
+}
+
+/**
+ * Strip complete, self-closing, orphaned, unclosed, and truncated tool-call XML
+ * fragments from a complete or finalized assistant transcript string in O(n).
  */
 export function sanitizeAssistantTranscriptText(raw: string): string {
-  if (!raw) return '';
+  if (!raw || !raw.includes('<')) return raw;
+  let pos = 0;
+  let emitStart = 0;
+  let out = '';
   let didStrip = false;
-  const replace = (input: string, re: RegExp): string => input.replace(re, () => {
+  let lastRemoved = false;
+  let activeTag: ToolTagName | null = null;
+
+  const flushLiteral = (end: number): void => {
+    if (end > emitStart) {
+      out += raw.slice(emitStart, end);
+      lastRemoved = false;
+    }
+  };
+
+  while (pos < raw.length) {
+    const lt = raw.indexOf('<', pos);
+    if (lt === -1) break;
+
+    if (activeTag !== null) {
+      const close = findCloseTagIndex(raw, activeTag, lt);
+      if (!close) {
+        emitStart = raw.length;
+        pos = raw.length;
+        didStrip = true;
+        break;
+      }
+      activeTag = null;
+      pos = close.end;
+      emitStart = close.end;
+      lastRemoved = true;
+      didStrip = true;
+      continue;
+    }
+
+    const tag = parseToolTagAt(raw, lt);
+    if (!tag || tag.kind === 'partial_open_bare') {
+      pos = lt + 1;
+      continue;
+    }
+
+    if (tag.kind === 'open') {
+      flushLiteral(lt);
+      activeTag = tag.tagName;
+      pos = tag.end;
+      emitStart = tag.end;
+      lastRemoved = true;
+      didStrip = true;
+      continue;
+    }
+
+    if (tag.kind === 'self_close') {
+      flushLiteral(lt);
+      pos = tag.end;
+      emitStart = tag.end;
+      lastRemoved = true;
+      didStrip = true;
+      continue;
+    }
+
+    if (tag.kind === 'close' || tag.kind === 'partial_close') {
+      if (lt > emitStart) {
+        out += stripTrailingOrphanValue(raw.slice(emitStart, lt));
+      } else if (!lastRemoved) {
+        out = stripTrailingOrphanValue(out);
+      }
+      const nextPos = tag.kind === 'close' ? tag.end : raw.length;
+      pos = nextPos;
+      emitStart = nextPos;
+      lastRemoved = true;
+      didStrip = true;
+      continue;
+    }
+
+    // partial_open at end of finalized text
+    flushLiteral(lt);
+    pos = raw.length;
+    emitStart = raw.length;
+    lastRemoved = true;
     didStrip = true;
-    return '';
-  });
-
-  let out = replace(raw, COMPLETE_FUNCTION_BLOCK_RE);
-  out = replace(out, COMPLETE_TOOL_CALL_BLOCK_RE);
-  out = replace(out, COMPLETE_PARAM_BLOCK_RE);
-  out = replace(out, SELF_CLOSING_TOOL_TAG_RE);
-  out = replace(out, ORPHAN_CLOSE_TAG_RE);
-  out = replace(out, UNCLOSED_TOOL_BLOCK_RE);
-  out = replace(out, TRAILING_PARTIAL_TOOL_OPEN_RE);
-  out = replace(out, TRAILING_PARTIAL_TAG_NAME_RE);
-
-  if (didStrip) {
-    out = out.replace(/[ \t]{2,}/g, ' ').replace(/^[ \t]+|[ \t]+$/g, '');
+    break;
   }
-  return out;
+
+  if (activeTag === null && emitStart < raw.length) {
+    flushLiteral(raw.length);
+  }
+
+  return didStrip ? finalizeStrippedText(out, true) : raw;
 }
 
 /**
  * Stateful streaming sanitizer that buffers cross-delta split tool tags and
- * trailing standalone hex/ID tokens (for 1 delta) so malformed tool-call XML
- * never flashes in live captions while normal prose streams without delay.
+ * trailing suspicious hex/ID prefixes so malformed tool-call XML never flashes
+ * in live captions while normal prose streams without delay.
  */
 export class AssistantTranscriptStreamSanitizer {
   private activeTag: ToolTagName | null = null;
+  private lastRemoved = false;
   private pending = '';
 
   pushDelta(delta: string): string {
     if (!delta) return '';
-    let buf = this.pending + delta;
+    const buf = this.pending + delta;
     this.pending = '';
+
+    let pos = 0;
+    let emitStart = 0;
     let out = '';
     let didStrip = false;
+    let heldTail = false;
 
-    while (buf.length > 0) {
+    const flushLiteral = (end: number): void => {
+      if (end > emitStart) {
+        out += buf.slice(emitStart, end);
+        this.lastRemoved = false;
+      }
+    };
+
+    while (pos < buf.length) {
       if (this.activeTag !== null) {
-        const closeRe = CLOSE_TAG_BY_NAME[this.activeTag];
-        const closeMatch = closeRe.exec(buf);
-        if (closeMatch) {
-          buf = buf.slice(closeMatch.index + closeMatch[0].length);
+        const close = findCloseTagIndex(buf, this.activeTag, pos);
+        if (close) {
           this.activeTag = null;
+          pos = close.end;
+          emitStart = close.end;
+          this.lastRemoved = true;
           didStrip = true;
           continue;
         }
-        const partialIdx = findPartialCloseTagStart(buf, this.activeTag);
-        this.pending = partialIdx >= 0 ? buf.slice(partialIdx) : '';
+        const partialIdx = findPartialCloseTagStart(buf.slice(pos), this.activeTag);
+        this.pending = partialIdx >= 0 ? buf.slice(pos + partialIdx) : '';
+        emitStart = buf.length;
+        this.lastRemoved = true;
         didStrip = true;
+        heldTail = true;
         break;
       }
 
-      const tagMatch = OPEN_OR_CLOSE_TOOL_TAG_RE.exec(buf);
-      if (tagMatch) {
-        const isClose = tagMatch[1] === '/';
-        const tagName = tagMatch[2]!.toLowerCase() as ToolTagName;
-        const fullTag = tagMatch[0];
-        const before = buf.slice(0, tagMatch.index);
-        const after = buf.slice(tagMatch.index + fullTag.length);
-        didStrip = true;
+      const lt = buf.indexOf('<', pos);
+      if (lt === -1) break;
 
-        if (isClose) {
-          out += before.replace(TRAILING_ORPHAN_VALUE_RE, '');
-        } else {
-          out += before;
-          if (!fullTag.endsWith('/>')) {
-            this.activeTag = tagName;
-          }
-        }
-        buf = after;
+      const tag = parseToolTagAt(buf, lt);
+      if (!tag) {
+        pos = lt + 1;
         continue;
       }
 
-      const partialIdx = findPartialToolTagStart(buf);
-      if (partialIdx >= 0) {
-        const partial = buf.slice(partialIdx);
-        let holdStart = partialIdx;
-        // Keep an immediately preceding hex/ID token buffered alongside a potential closing tag
-        // so splits like "7b4586da72c6a7" + "</pa" + "ram>" are swallowed completely.
-        if (partial.startsWith('</') || partial === '<') {
-          const hexStart = findTrailingStandaloneHexStart(buf.slice(0, partialIdx));
-          if (hexStart >= 0) {
-            holdStart = hexStart;
-          }
+      if (tag.kind === 'open') {
+        flushLiteral(lt);
+        this.activeTag = tag.tagName;
+        pos = tag.end;
+        emitStart = tag.end;
+        this.lastRemoved = true;
+        didStrip = true;
+        continue;
+      }
+
+      if (tag.kind === 'self_close') {
+        flushLiteral(lt);
+        pos = tag.end;
+        emitStart = tag.end;
+        this.lastRemoved = true;
+        didStrip = true;
+        continue;
+      }
+
+      if (tag.kind === 'close') {
+        if (lt > emitStart) {
+          out += stripTrailingOrphanValue(buf.slice(emitStart, lt));
+        } else if (!this.lastRemoved) {
+          out = stripTrailingOrphanValue(out);
         }
-        out += buf.slice(0, holdStart);
-        this.pending = buf.slice(holdStart);
-        break;
+        pos = tag.end;
+        emitStart = tag.end;
+        this.lastRemoved = true;
+        didStrip = true;
+        continue;
       }
 
-      const hexStart = findTrailingStandaloneHexStart(buf);
-      if (hexStart >= 0) {
-        out += buf.slice(0, hexStart);
-        this.pending = buf.slice(hexStart);
-        break;
+      // partial_open, partial_open_bare, or partial_close at end of chunk.
+      let holdStart = lt;
+      if (tag.kind === 'partial_close' || tag.kind === 'partial_open_bare') {
+        const prefix = buf.slice(emitStart, lt);
+        const idStart = findTrailingSuspiciousIdStart(prefix);
+        if (idStart >= 0) {
+          holdStart = emitStart + idStart;
+        }
       }
-
-      out += buf;
-      buf = '';
+      flushLiteral(holdStart);
+      this.pending = buf.slice(holdStart);
+      emitStart = buf.length;
+      heldTail = true;
+      break;
     }
 
-    if (didStrip) {
-      out = out.replace(/[ \t]{2,}/g, ' ');
-      if (out.trim().length === 0) return '';
+    if (!heldTail && this.activeTag === null && emitStart < buf.length) {
+      const tail = buf.slice(emitStart);
+      const idStart = findTrailingSuspiciousIdStart(tail);
+      if (idStart >= 0) {
+        flushLiteral(emitStart + idStart);
+        this.pending = tail.slice(idStart);
+      } else {
+        flushLiteral(buf.length);
+      }
     }
-    return out;
+
+    return didStrip ? finalizeStrippedText(out, false) : out;
   }
 
   finish(fullText?: string): string {
@@ -186,6 +469,7 @@ export class AssistantTranscriptStreamSanitizer {
 
   reset(): void {
     this.activeTag = null;
+    this.lastRemoved = false;
     this.pending = '';
   }
 }

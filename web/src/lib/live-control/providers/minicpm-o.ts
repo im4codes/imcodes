@@ -597,9 +597,21 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       }
       const wasSpeaking = this.assistantSpeaking;
       this.assistantSpeaking = false;
-      const cleanFinal = this.transcriptSanitizer.finish(rawText);
-      if (type === 'response.spoken.end' || type === 'response.spoken.done' || cleanFinal.length > 0 || wasSpeaking) {
-        this.events?.onTranscript?.('assistant', cleanFinal, true);
+      if (rawText.length > 0) {
+        const cleanFinal = this.transcriptSanitizer.finish(rawText);
+        if (type === 'response.spoken.end' || type === 'response.spoken.done' || cleanFinal.length > 0 || wasSpeaking) {
+          this.events?.onTranscript?.('assistant', cleanFinal, true);
+        }
+      } else {
+        // Append any buffered safe tail as a delta before sending empty final so
+        // fleet-registry.appendTranscript does not overwrite earlier turn text.
+        const tail = this.transcriptSanitizer.finish();
+        if (tail.length > 0) {
+          this.events?.onTranscript?.('assistant', tail, false);
+        }
+        if (type === 'response.spoken.end' || type === 'response.spoken.done' || tail.length > 0 || wasSpeaking) {
+          this.events?.onTranscript?.('assistant', '', true);
+        }
       }
       this.maybeTriggerRollingReconnect();
       return;

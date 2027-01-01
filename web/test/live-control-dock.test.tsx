@@ -343,11 +343,21 @@ describe('LiveControlDock & LiveControlSettingsModal', () => {
     expect(isTransientModelToolParseError('invalid tool call payload')).toBe(true);
     expect(isTransientModelToolParseError('malformed tool xml')).toBe(true);
     expect(isTransientModelToolParseError('tool_call JSON parse error')).toBe(true);
+    expect(isTransientModelToolParseError('tool_call_parse_error')).toBe(true);
+    expect(isTransientModelToolParseError('tool_call_parse_error: truncated')).toBe(true);
+    expect(isTransientModelToolParseError('tool-call-parse-error')).toBe(true);
+    expect(isTransientModelToolParseError('tool_call_json_parse_error')).toBe(true);
     expect(isTransientModelToolParseError('fc_parse: bad syntax')).toBe(true);
+    expect(isTransientModelToolParseError('fc_parse_error')).toBe(true);
+    expect(isTransientModelToolParseError('fc-parse-failed: truncated')).toBe(true);
+    expect(isTransientModelToolParseError('invalid_tool_call')).toBe(true);
+    expect(isTransientModelToolParseError('invalid_tool_call_error')).toBe(true);
+    expect(isTransientModelToolParseError('malformed_tool_call_error')).toBe(true);
     expect(isTransientModelToolParseError('live_control_ws_error')).toBe(false);
     expect(isTransientModelToolParseError('connection_failed')).toBe(false);
     expect(isTransientModelToolParseError('api_key_required_for_endpoint')).toBe(false);
     expect(isTransientModelToolParseError('tool_execution_failed')).toBe(false);
+    expect(isTransientModelToolParseError('auth_error')).toBe(false);
     expect(isTransientModelToolParseError('')).toBe(false);
 
     // 2. Wire a fake provider into SessionHub to verify live Dock banner + recovery semantics.
@@ -407,6 +417,15 @@ describe('LiveControlDock & LiveControlSettingsModal', () => {
     // Genuine non-parser error appears in the Dock banner.
     act(() => {
       activeEvents!.onError!(new Error('temporary_glitch'));
+    });
+    expect(liveControlFleetRegistry.getState().lastError).toBe('temporary_glitch');
+    expect(screen.getByRole('status').textContent).toContain('temporary_glitch');
+
+    // Coded transient parser errors MUST warn only and never overwrite an existing genuine lastError.
+    act(() => {
+      activeEvents!.onError!(new Error('tool_call_parse_error: truncated'));
+      activeEvents!.onError!(new Error('fc_parse_error: truncated'));
+      activeEvents!.onError!(new Error('invalid_tool_call: truncated'));
     });
     expect(liveControlFleetRegistry.getState().lastError).toBe('temporary_glitch');
     expect(screen.getByRole('status').textContent).toContain('temporary_glitch');
