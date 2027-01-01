@@ -38,6 +38,7 @@ import { ServerLink, setServerLinkDisconnectSecurityHandler, setServerLinkReconn
 import { DaemonRemoteDesktop } from './remote-desktop-daemon.js';
 import { closeDaemonRemoteDesktop, refreshDaemonRemoteDesktop, setDaemonRemoteDesktop } from './remote-desktop-registry.js';
 import { handleWebCommand, handoffSessionConversation, getSessionHandoffStopGeneration, isSessionResetTokenCurrent, closeDaemonPortForwards, pushSessionModelProjection, setRouterContext, refreshCodexQuotaMetadata, refreshClaudeSdkSubQuotaMetadata, refreshAgyQuotaMetadataForSessions, refreshGrokQuotaMetadataForSessions, refreshMuseQuotaMetadataForSessions, type WatchdogHandoffOutcome } from './command-handler.js';
+import { buildAgyWatchdogHandoffNote } from './agy-watchdog-handoff-hint.js';
 import { getActiveServerLink } from './active-server-link.js';
 import { COLLAB_WS_MSG } from '../../shared/cross-server-collab.js';
 import { QUICK_COLLAB_WS_MSG } from '../../shared/quick-collab-agents.js';
@@ -3340,6 +3341,13 @@ async function reconcileDurableTransportQueues(): Promise<void> {
     pruneTransportRestoreBackoff((name) => !!getSession(name));
     const store = getTransportQueueStore();
     const stale = store.expireStaleDelegationEntries();
+    const pruned = store.pruneExpiredTerminalEntries();
+    if (pruned.prunedCount > 0) {
+      logger.info(
+        { prunedCount: pruned.prunedCount, sessions: pruned.sessions },
+        'transport queue expired terminal rows pruned',
+      );
+    }
     if (stale.length > 0) {
       const bySender = new Map<string, Array<{ sessionName: string; createdAt: number; firstLine: string }>>();
       for (const entry of stale) {
@@ -3776,6 +3784,8 @@ export async function recoverAgyStalledSession(
 
   const streamTimeoutCount = diagnostic.streamTimeoutCount ?? 0;
   const streamTimeoutAt = diagnostic.lastStreamTimeoutAt ?? null;
+  const retryableErrorCount = diagnostic.retryableErrorCount ?? 0;
+  const retryableErrorAt = diagnostic.lastRetryableErrorAt ?? null;
 
   // Running tools and active background work protect against both the normal 12m
   // silence threshold and unacknowledged active appends up to the bounded 20m
@@ -3856,12 +3866,18 @@ export async function recoverAgyStalledSession(
           staleMs,
           activeWorkCeilingMs,
           ...(streamTimeoutCount > 0 ? { streamTimeoutCount, streamTimeoutAt } : {}),
+          ...(retryableErrorCount > 0 ? { retryableErrorCount, retryableErrorAt } : {}),
           unackedCount,
           unackedAgeMs,
           diagnostic,
         },
         'agy watchdog handing off stalled active turn to a fresh session with forced auto-continuation',
       );
+      const handoffNote = buildAgyWatchdogHandoffNote({
+        minutes,
+        streamTimeoutCount,
+        retryableErrorCount,
+      });
       let handoffOutcome: WatchdogHandoffOutcome | undefined;
       try {
         await handoffSessionConversation(
@@ -3875,6 +3891,7 @@ export async function recoverAgyStalledSession(
             noticeCode: DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_HANDOFF_RECOVERED,
             noticeParams: { minutes },
             noticeFallbackText: `⚠️ Antigravity watchdog stopped a stalled turn after ${minutes} minute(s) without output, handed off to a fresh conversation, and resumed automatically.`,
+            handoffNote,
             onOutcome: (outcome) => { handoffOutcome = outcome; },
           },
         );

@@ -50,6 +50,8 @@ function defaultDbPath(): string {
 }
 export const MAX_QUEUE_HANDOFF_ATTEMPTS = 3;
 const QUEUE_CANCELLATION_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
+/** How long terminal failed/expired/capacity_evicted/cancelled queue entries are retained. */
+export const FAILED_QUEUE_ENTRY_RETENTION_MS = 24 * 60 * 60 * 1000;
 /** How long an accepted session.send commandId is remembered across restarts. */
 export const SESSION_COMMAND_LEDGER_TTL_MS = 24 * 60 * 60 * 1000;
 const SESSION_COMMAND_LEDGER_PRUNE_INTERVAL_MS = 10 * 60 * 1000;
@@ -2399,6 +2401,52 @@ export class TransportQueueStore {
       const version = this.bumpVersion(sessionName, now);
       this.db.exec('COMMIT');
       return this.readSnapshot(sessionName, 'dismiss_failed', version);
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /**
+   * Prune terminal failed/expired/capacity_evicted/cancelled rows older than
+   * `retentionMs` (plus any orphaned private material rows) and bump
+   * `pending_message_version` for each affected session.
+   */
+  pruneExpiredTerminalEntries(
+    now = Date.now(),
+    retentionMs = FAILED_QUEUE_ENTRY_RETENTION_MS,
+  ): { prunedCount: number; sessions: string[] } {
+    const safeRetentionMs = Math.max(0, Number.isFinite(retentionMs) ? retentionMs : FAILED_QUEUE_ENTRY_RETENTION_MS);
+    const cutoff = now - safeRetentionMs;
+    const statuses = [...FAILED_QUEUE_ENTRY_STATUSES];
+    const placeholders = statuses.map(() => '?').join(', ');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const affected = this.db.prepare(`
+        SELECT DISTINCT session_name AS sessionName
+        FROM queue_entries
+        WHERE status IN (${placeholders}) AND updated_at <= ?
+      `).all(...statuses, cutoff) as unknown as Array<{ sessionName: string }>;
+      const sessions = affected.map((row) => row.sessionName);
+      if (sessions.length === 0) {
+        this.db.exec('COMMIT');
+        return { prunedCount: 0, sessions: [] };
+      }
+      const deleted = this.db.prepare(`
+        DELETE FROM queue_entries
+        WHERE status IN (${placeholders}) AND updated_at <= ?
+      `).run(...statuses, cutoff);
+      for (const sessionName of sessions) {
+        this.db.prepare(`
+          DELETE FROM queue_private_material
+          WHERE session_name = ? AND client_message_id NOT IN (
+            SELECT client_message_id FROM queue_entries WHERE session_name = ?
+          )
+        `).run(sessionName, sessionName);
+        this.bumpVersion(sessionName, now);
+      }
+      this.db.exec('COMMIT');
+      return { prunedCount: Number(deleted.changes ?? 0), sessions };
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;

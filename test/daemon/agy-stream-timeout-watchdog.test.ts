@@ -570,7 +570,7 @@ describe('AgyAcpProvider ERROR_MESSAGE handling', () => {
     expect(kimiSnap?.lastStreamTimeoutAt).toBeUndefined();
   });
 
-  it('emits only fixed allowlisted error summaries and validated ISO createdAt in both warn and debug ERROR_MESSAGE logs', () => {
+  it('emits only fixed allowlisted error summaries and validated ISO createdAt in warn ERROR_MESSAGE logs', () => {
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => logger);
     const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => logger);
     const provider = new AgyAcpProvider('agy');
@@ -604,13 +604,15 @@ describe('AgyAcpProvider ERROR_MESSAGE handling', () => {
       error_code: 14,
       created_at: 'secret-token-under-64-chars',
     });
-    expect(debugSpy).toHaveBeenCalledTimes(1);
-    const debugMeta = debugSpy.mock.calls[0]?.[0] as Record<string, unknown>;
-    expect(debugMeta.error).toBeUndefined();
-    expect(debugMeta.errorKind).toBe('retryable_error');
-    expect(debugMeta.errorCode).toBe(14);
-    expect(debugMeta.createdAt).toBeUndefined();
-    expect(debugMeta.errorSummary).toBe('connection reset by peer');
+    expect(debugSpy).not.toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalledTimes(2);
+    const retryableMeta = warnSpy.mock.calls[1]?.[0] as Record<string, unknown>;
+    expect(retryableMeta.error).toBeUndefined();
+    expect(retryableMeta.errorKind).toBe('retryable_error');
+    expect(retryableMeta.errorCode).toBe(14);
+    expect(retryableMeta.retryableErrorCount).toBe(1);
+    expect(retryableMeta.createdAt).toBeUndefined();
+    expect(retryableMeta.errorSummary).toBe('connection reset by peer');
 
     // Valid ISO timestamp is preserved; impossible calendar ISO timestamp is omitted.
     (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, {
@@ -628,12 +630,14 @@ describe('AgyAcpProvider ERROR_MESSAGE handling', () => {
       error: 'unexpected EOF',
       created_at: '2026-99-99T99:99:99Z',
     });
-    const validMeta = debugSpy.mock.calls[1]?.[0] as Record<string, unknown>;
+    const validMeta = warnSpy.mock.calls[2]?.[0] as Record<string, unknown>;
     expect(validMeta.createdAt).toBe('2026-12-30T06:00:00Z');
     expect(validMeta.errorSummary).toBe('retryable error');
-    const invalidDateMeta = debugSpy.mock.calls[2]?.[0] as Record<string, unknown>;
+    expect(validMeta.retryableErrorCount).toBe(2);
+    const invalidDateMeta = warnSpy.mock.calls[3]?.[0] as Record<string, unknown>;
     expect(invalidDateMeta.createdAt).toBeUndefined();
     expect(invalidDateMeta.errorSummary).toBe('unexpected EOF');
+    expect(invalidDateMeta.retryableErrorCount).toBe(3);
   });
 
   it('clears stream timeout in handleSessionUpdate authoritative native branch on live parent text without emitting duplicate deltas', () => {

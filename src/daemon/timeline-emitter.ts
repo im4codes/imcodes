@@ -543,6 +543,22 @@ export class TimelineEmitter {
   }
 
   /**
+   * Return the newest in-memory `usage.update` event for `sessionId` matching
+   * the current daemon epoch (including streaming deltas not persisted to SQLite).
+   */
+  getLatestLiveUsageEvent(sessionId: string): TimelineEvent | null {
+    const buf = this.buffer.get(sessionId);
+    if (!buf || buf.length === 0) return null;
+    for (let i = buf.length - 1; i >= 0; i -= 1) {
+      const event = buf[i];
+      if (event && event.type === 'usage.update' && event.epoch === this.epoch) {
+        return event;
+      }
+    }
+    return null;
+  }
+
+  /**
    * Drop all in-memory state for a session that has been permanently removed
    * (stopped/closed). Without this the per-session ring buffer + seq/state/
    * dedup maps are retained for EVERY session that ever emitted — an unbounded

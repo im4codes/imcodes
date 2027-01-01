@@ -133,6 +133,16 @@ export interface ProviderActiveWorkSnapshot {
    * the current in-flight turn without subsequent progress (omitted when 0/none).
    */
   streamTimeoutCount?: number;
+  /**
+   * Epoch-ms timestamp of the latest non-timeout retryable AGY transcript
+   * `ERROR_MESSAGE` observed during the current in-flight turn (omitted when 0/none).
+   */
+  lastRetryableErrorAt?: number;
+  /**
+   * Consecutive non-timeout retryable AGY transcript `ERROR_MESSAGE` count
+   * observed during the current in-flight turn without subsequent progress (omitted when 0/none).
+   */
+  retryableErrorCount?: number;
   activeToolCount: number;
   busyReasons: SessionActivityBusyReason[];
   /** Runtime-minted generation. Required for a clear snapshot to prove clean idle. */

@@ -757,6 +757,8 @@ export interface TransportRuntimeDiagnosticSnapshot {
   lastThinkingAt?: number | null;
   lastStreamTimeoutAt?: number | null;
   streamTimeoutCount?: number;
+  lastRetryableErrorAt?: number | null;
+  retryableErrorCount?: number;
   activeToolCount: number;
   busyReasons: SessionActivityBusyReason[];
   /** Present for the whole episode (from the first capacity failure until the turn goes through, STOP, or a permanent error). */
@@ -2838,6 +2840,12 @@ export class TransportSessionRuntime implements SessionRuntime {
             streamTimeoutCount: activitySnapshot.streamTimeoutCount,
           }
         : {}),
+      ...(activitySnapshot.retryableErrorCount > 0 && activitySnapshot.lastRetryableErrorAt !== null
+        ? {
+            lastRetryableErrorAt: activitySnapshot.lastRetryableErrorAt,
+            retryableErrorCount: activitySnapshot.retryableErrorCount,
+          }
+        : {}),
       activeToolCount: activitySnapshot.activeToolCount,
       busyReasons: activitySnapshot.busyReasons,
       ...(this._capacityRetryStartedAt > 0
@@ -4253,6 +4261,8 @@ export class TransportSessionRuntime implements SessionRuntime {
     lastThinkingAt: number | null;
     lastStreamTimeoutAt: number | null;
     streamTimeoutCount: number;
+    lastRetryableErrorAt: number | null;
+    retryableErrorCount: number;
     activeToolCount: number;
     busyReasons: SessionActivityBusyReason[];
     providerSnapshot: ProviderActiveWorkSnapshot | null;
@@ -4265,6 +4275,8 @@ export class TransportSessionRuntime implements SessionRuntime {
     let lastThinkingAt: number | null = null;
     let lastStreamTimeoutAt: number | null = null;
     let streamTimeoutCount = 0;
+    let lastRetryableErrorAt: number | null = null;
+    let retryableErrorCount = 0;
     const add = (reason: SessionActivityBusyReason, count = 1) => {
       if (count <= 0) return;
       blockingWorkCount += count;
@@ -4319,6 +4331,16 @@ export class TransportSessionRuntime implements SessionRuntime {
             streamTimeoutCount = Math.trunc(providerSnapshot.streamTimeoutCount);
             lastStreamTimeoutAt = providerSnapshot.lastStreamTimeoutAt;
           }
+          if (
+            typeof providerSnapshot.retryableErrorCount === 'number'
+            && Number.isFinite(providerSnapshot.retryableErrorCount)
+            && providerSnapshot.retryableErrorCount > 0
+            && typeof providerSnapshot.lastRetryableErrorAt === 'number'
+            && Number.isFinite(providerSnapshot.lastRetryableErrorAt)
+          ) {
+            retryableErrorCount = Math.trunc(providerSnapshot.retryableErrorCount);
+            lastRetryableErrorAt = providerSnapshot.lastRetryableErrorAt;
+          }
           const turnWork = providerWork.turnWorkCount;
           if (turnWork > 0 || providerWork.reportedBackgroundWorkCount === 0) {
             add(evaluation.reason, Math.max(1, turnWork || providerSnapshot.activeToolCount || 0));
@@ -4340,6 +4362,8 @@ export class TransportSessionRuntime implements SessionRuntime {
       lastThinkingAt,
       lastStreamTimeoutAt,
       streamTimeoutCount,
+      lastRetryableErrorAt,
+      retryableErrorCount,
       activeToolCount: Math.max(openToolCount, Math.max(0, providerSnapshot?.activeToolCount ?? 0)),
       busyReasons,
       providerSnapshot,

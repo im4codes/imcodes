@@ -162,6 +162,68 @@ export async function resolveLatestUsageFallbackEvent(options: {
 }
 
 /**
+ * Choose an in-memory live `usage.update` event over persisted history rows when
+ * serving the latest unfiltered window for the current daemon epoch.
+ */
+export function resolvePreferredLiveUsageEvent(options: {
+  preserveTextFloor: boolean;
+  afterTs: number | undefined;
+  afterSeq: number | undefined;
+  beforeTs: number | undefined;
+  requestedEpoch: number | undefined;
+  currentEpoch: number;
+  stateTypes: readonly TimelineEventType[];
+  existingEvents: readonly TimelineEvent[];
+  liveUsageEvent: TimelineEvent | null | undefined;
+}): TimelineEvent | undefined {
+  const {
+    preserveTextFloor,
+    afterTs,
+    afterSeq,
+    beforeTs,
+    requestedEpoch,
+    currentEpoch,
+    stateTypes,
+    existingEvents,
+    liveUsageEvent,
+  } = options;
+  if (!preserveTextFloor || beforeTs !== undefined) return undefined;
+  if (!stateTypes.includes('usage.update')) return undefined;
+  if (requestedEpoch !== undefined && requestedEpoch !== currentEpoch) return undefined;
+  if (!liveUsageEvent || liveUsageEvent.type !== 'usage.update' || liveUsageEvent.epoch !== currentEpoch) {
+    return undefined;
+  }
+  if (afterTs !== undefined && liveUsageEvent.ts <= afterTs) return undefined;
+  if (afterSeq !== undefined && liveUsageEvent.seq <= afterSeq) return undefined;
+
+  let latestExisting: TimelineEvent | undefined;
+  for (const event of existingEvents) {
+    if (event.type !== 'usage.update') continue;
+    if (!latestExisting || compareTimelineEventsForHistory(event, latestExisting) > 0) {
+      latestExisting = event;
+    }
+  }
+  if (!latestExisting || compareTimelineEventsForHistory(liveUsageEvent, latestExisting) > 0) {
+    return liveUsageEvent;
+  }
+  return undefined;
+}
+
+/**
+ * Insert or replace a preferred live `usage.update` event while preserving
+ * deterministic chronological replay order.
+ */
+export function mergeLiveUsageIntoHistoryEvents(
+  events: readonly TimelineEvent[],
+  liveUsageEvent: TimelineEvent,
+): TimelineEvent[] {
+  const merged = events.filter((event) => event.eventId !== liveUsageEvent.eventId);
+  merged.push(liveUsageEvent);
+  merged.sort(compareTimelineEventsForHistory);
+  return merged;
+}
+
+/**
  * Interleave relevant `stateEvents` into `substantive` while keeping total
  * page count bounded at `maxTotalEvents` without ever evicting substantive rows
  * or explicitly pinned fallback state events.

@@ -202,6 +202,7 @@ import { getLiveSessionTerminalBackend, resolvePreferredShellBackend, rustPtyHos
 import { extractSessionSupervisionSnapshot } from '../../shared/supervision-config.js';
 import { beginCrossVendorHandoffState, isCrossVendorHandoffLaunchCurrent, normalizeCrossVendorHandoffConfig, type CrossVendorHandoffCutoff } from '../../shared/cross-vendor-handoff.js';
 import { buildCrossVendorHandoffPack, resolveCrossVendorHandoffPack, shouldCreateCrossVendorHandoff } from '../daemon/cross-vendor-handoff.js';
+import { appendHandoffNoteToPack } from '../daemon/agy-watchdog-handoff-hint.js';
 import { SESSION_ERROR_WORKING_DIRECTORY_NOT_FOUND } from '../../shared/session-errors.js';
 import { isKnownTestSessionLike } from '../../shared/test-session-guard.js';
 import * as identityResolver from '../daemon/session-identity-resolver.js';
@@ -1872,6 +1873,7 @@ async function teardownSessionRuntime(
     cancelOrigin?: ProviderCancelOrigin;
     preserveLiveQueueAtTeardown?: boolean;
     preserveQueueTracker?: HandoffQueueTracker;
+    handoffNote?: string;
   },
 ): Promise<void> {
   stopStructuredWatchers(record.name);
@@ -2032,6 +2034,7 @@ export async function relaunchSessionWithSettings(
     cancelOrigin?: ProviderCancelOrigin;
     preserveLiveQueueAtTeardown?: boolean;
     preserveQueueTracker?: HandoffQueueTracker;
+    handoffNote?: string;
   },
 ): Promise<void> {
   assertBeforeRestartDeadline(options?.deadlineAt);
@@ -2156,7 +2159,15 @@ export async function relaunchSessionWithSettings(
       // uses the authoritative timeline and the target runtime receives it once.
       ...(priorCutoff ? { recentTurns: effectiveHandoffConfig.recentTurns } : {}),
     }, priorCutoff);
-    handoffPromise = resolveCrossVendorHandoffPack(build, effectiveHandoffConfig.timeoutMs);
+    const baseHandoffPromise = resolveCrossVendorHandoffPack(build, effectiveHandoffConfig.timeoutMs);
+    const handoffNote = options?.handoffNote?.trim();
+    handoffPromise = handoffNote
+      ? baseHandoffPromise.then((pack) => appendHandoffNoteToPack(pack, handoffNote, {
+          sourceAgentType: record.agentType,
+          sourceRuntimeType: record.runtimeType ?? 'process',
+          cutoff,
+        }))
+      : baseHandoffPromise;
   }
   const preserveTransportBinding = record.runtimeType === RUNTIME_TYPES.TRANSPORT
     && record.agentType === targetAgentType

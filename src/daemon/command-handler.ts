@@ -165,8 +165,10 @@ import {
 } from './latency-tracer.js';
 import { getDefaultTimelineHistoryWorkerPool, shouldUseTimelineHistoryWorkerPool, TimelineHistoryPoolError } from './timeline-history-pool.js';
 import {
+  mergeLiveUsageIntoHistoryEvents,
   mergeSubstantiveAndStateEvents,
   resolveLatestUsageFallbackEvent,
+  resolvePreferredLiveUsageEvent,
   selectSubstantiveWithTextFloor,
 } from './timeline-history-selection.js';
 import { TimelineProjectionBusyError } from './timeline-projection.js';
@@ -1901,6 +1903,7 @@ async function dispatchHandoffAutoContinuation(opts: {
   serverLink?: ServerLink;
   forceContinueOnEmptyPack?: boolean;
   suppressIfLiveWork?: boolean;
+  handoffNote?: string;
   queueTracker?: { capturedCount: number; drainedCount: number; tornDown: boolean };
 }): Promise<WatchdogHandoffOutcome> {
   const {
@@ -1911,6 +1914,7 @@ async function dispatchHandoffAutoContinuation(opts: {
     serverLink,
     forceContinueOnEmptyPack = false,
     suppressIfLiveWork = false,
+    handoffNote,
     queueTracker,
   } = opts;
   const isStillValid = (): boolean => {
@@ -1979,7 +1983,11 @@ async function dispatchHandoffAutoContinuation(opts: {
     if (hasSuppressedLiveWork()) {
       return { status: 'completed' };
     }
-    const continuePrompt = packMissing ? HANDOFF_FALLBACK_AUTO_CONTINUE_PROMPT : HANDOFF_AUTO_CONTINUE_PROMPT;
+    const trimmedHandoffNote = handoffNote?.trim();
+    const baseContinuePrompt = packMissing ? HANDOFF_FALLBACK_AUTO_CONTINUE_PROMPT : HANDOFF_AUTO_CONTINUE_PROMPT;
+    const continuePrompt = packMissing && trimmedHandoffNote
+      ? `${baseContinuePrompt}\n\n${trimmedHandoffNote}`
+      : baseContinuePrompt;
     if (isTransport) {
       const runtime = getTransportRuntime(sessionName);
       if (!runtime) {
@@ -2168,6 +2176,8 @@ export interface HandoffSessionConversationOptions {
   noticeCode?: DaemonUserNoticeCode;
   noticeParams?: DaemonUserNoticeParams;
   noticeFallbackText?: string;
+  /** Optional redacted recovery note appended to watchdog-triggered handoff packs. */
+  handoffNote?: string;
   /** Optional structured outcome callback for watchdog callers. When supplied, failures are reported here instead of thrown. */
   onOutcome?: (outcome: WatchdogHandoffOutcome) => void;
 }
@@ -2232,7 +2242,8 @@ export async function handoffSessionConversation(
       } else {
         clearResend(sessionName);
       }
-      const relaunchOptions = (preservePendingMessages || options?.cancelOrigin)
+      const trimmedHandoffNote = options?.handoffNote?.trim();
+      const relaunchOptions = (preservePendingMessages || options?.cancelOrigin || trimmedHandoffNote)
         ? {
             ...(preservePendingMessages
               ? {
@@ -2242,6 +2253,7 @@ export async function handoffSessionConversation(
                 }
               : {}),
             ...(options?.cancelOrigin ? { cancelOrigin: options.cancelOrigin } : {}),
+            ...(trimmedHandoffNote ? { handoffNote: trimmedHandoffNote } : {}),
           }
         : undefined;
       const runWithDeferred = getSessionManagerOptional('runWithDeferredProcessHandoffDelivery');
@@ -2322,6 +2334,7 @@ export async function handoffSessionConversation(
     serverLink,
     ...(forceAutoContinue ? { forceContinueOnEmptyPack: true } : {}),
     ...(preservePendingMessages ? { suppressIfLiveWork: true, queueTracker } : {}),
+    ...(options?.handoffNote?.trim() ? { handoffNote: options.handoffNote.trim() } : {}),
   });
   options?.onOutcome?.(continuationOutcome);
 }
@@ -10336,6 +10349,21 @@ async function buildTimelineHistoryOnMain(params: TimelineHistoryRequestParams):
     },
   });
   if (usageFallbackError) return usageFallbackError;
+  const liveUsageEvent = (!isIncognitoSessionName(params.sessionName) && !isIncognitoSession(getSession(params.sessionName)))
+    ? timelineEmitter.getLatestLiveUsageEvent(params.sessionName)
+    : null;
+  const preferredLiveUsage = resolvePreferredLiveUsageEvent({
+    preserveTextFloor,
+    afterTs: params.afterTs,
+    afterSeq: params.afterSeq,
+    beforeTs: params.beforeTs,
+    requestedEpoch: params.epoch,
+    currentEpoch: timelineEmitter.epoch,
+    stateTypes: historyTypes.stateTypes,
+    existingEvents: usageFallback.event ? [usageFallback.event, ...stateEvents] : stateEvents,
+    liveUsageEvent,
+  });
+  const pinnedUsageEvent = preferredLiveUsage ?? usageFallback.event;
   const eventsReadCount = substantive.length + selection.extraTextEventsRead + stateEvents.length + usageFallback.readCount;
   readMs = Date.now() - tRead0;
 
@@ -10344,7 +10372,7 @@ async function buildTimelineHistoryOnMain(params: TimelineHistoryRequestParams):
   const merged = mergeSubstantiveAndStateEvents({
     substantive: selection.selectedSubstantive,
     stateEvents,
-    ...(usageFallback.event ? { pinnedStateEvents: [usageFallback.event] } : {}),
+    ...(pinnedUsageEvent ? { pinnedStateEvents: [pinnedUsageEvent] } : {}),
     contentTypes: historyTypes.contentTypes,
     stateCutoffTs,
   });
@@ -10455,7 +10483,25 @@ async function buildTimelineHistoryWithWorker(params: TimelineHistoryRequestPara
   // the small set of returned task cards on the main thread, then re-apply the
   // response budget because a legacy concise title may gain a bounded 4 KiB
   // objective here.
-  const refreshed = shapeTimelineEventsForTransport(result.events, {
+  const historyTypes = timelineHistoryTypesForFilter(params.contentFilter);
+  const liveUsageEvent = (!isIncognitoSessionName(params.sessionName) && !isIncognitoSession(getSession(params.sessionName)))
+    ? timelineEmitter.getLatestLiveUsageEvent(params.sessionName)
+    : null;
+  const preferredLiveUsage = resolvePreferredLiveUsageEvent({
+    preserveTextFloor,
+    afterTs: params.afterTs,
+    afterSeq: params.afterSeq,
+    beforeTs: params.beforeTs,
+    requestedEpoch: params.epoch,
+    currentEpoch: timelineEmitter.epoch,
+    stateTypes: historyTypes.stateTypes,
+    existingEvents: result.events,
+    liveUsageEvent,
+  });
+  const eventsForShape = preferredLiveUsage
+    ? mergeLiveUsageIntoHistoryEvents(result.events, preferredLiveUsage)
+    : result.events;
+  const refreshed = shapeTimelineEventsForTransport(eventsForShape, {
     maxResponseBytes: params.maxResponseBytes,
     detailSink: getDefaultTimelineDetailStore(),
     minTextFloor: preserveTextFloor ? TIMELINE_HISTORY_MIN_TEXT_FLOOR : 0,
