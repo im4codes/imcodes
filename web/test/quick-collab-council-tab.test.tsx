@@ -8,7 +8,9 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const apiMocks = vi.hoisted(() => ({
+  listQuickCollabAgentsWithMeta: vi.fn(),
   listQuickCollabCandidates: vi.fn(),
+  syncOrgUnitQuickCollab: vi.fn(),
   fetchAdvisoryCouncilConfig: vi.fn(),
   fetchAdoptableSubSessions: vi.fn(),
   adoptAdvisoryCouncilSubSession: vi.fn(),
@@ -17,7 +19,9 @@ const apiMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../src/api/quick-collab.js', () => ({
+  listQuickCollabAgentsWithMeta: apiMocks.listQuickCollabAgentsWithMeta,
   listQuickCollabCandidates: apiMocks.listQuickCollabCandidates,
+  syncOrgUnitQuickCollab: apiMocks.syncOrgUnitQuickCollab,
 }));
 
 vi.mock('../src/api/advisory-council.js', () => ({
@@ -56,6 +60,11 @@ describe('QuickCollabAgentsModal top-level Advisory Council tab', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetAdvisoryCouncilStore();
+    apiMocks.listQuickCollabAgentsWithMeta.mockResolvedValue({
+      agents: [],
+      syncableSubDeptCount: 0,
+    });
+    apiMocks.syncOrgUnitQuickCollab.mockResolvedValue({ ok: true, addedCount: 0 });
     apiMocks.listQuickCollabCandidates.mockResolvedValue({
       currentSubs: [
         { serverId: 'srv_1', sessionKey: 'deck_sub_idle', kind: 'sub', label: 'Idle Sub', online: true, alreadyAdded: false },
@@ -318,5 +327,117 @@ describe('QuickCollabAgentsModal top-level Advisory Council tab', () => {
       'Focus on rollout/rollback safety, retries, timeouts, idempotency, and production blast radius.',
     )).toBe(true);
     expect(shared.isDefaultAdvisorRoleGuidance('reliability_ops', 'Custom company SLO rules')).toBe(false);
+  });
+
+  it('uses authoritative server syncableSubDeptCount and formats @部门名 effectiveAlias when customAlias is null', async () => {
+    const { formatAgentDisplayAlias } = await import('../src/util/agent-session-picker.js');
+    expect(formatAgentDisplayAlias({
+      id: 'qa_1',
+      hostServerId: 'srv_1',
+      hostSessionKey: 'deck_chair_brain',
+      targetServerId: 'srv_1',
+      targetSessionKey: 'deck_tech_brain',
+      targetSessionId: 's_1',
+      targetKind: 'main',
+      customAlias: null,
+      defaultName: 'tech (MainNode)',
+      effectiveAlias: '技术与工具对接部',
+      serverName: 'MainNode',
+      online: true,
+      sessionLabel: null,
+      projectName: 'tech',
+      subLabel: null,
+      parentSession: null,
+      state: 'idle',
+      agentType: 'claude-code',
+      missing: false,
+      isSubordinateOrgUnit: true,
+      orgUnitName: '技术与工具对接部',
+      sortOrder: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+    })).toBe('技术与工具对接部');
+
+    // syncableSubDeptCount = 0 hides the sync button (dismissed departments do not trigger it).
+    apiMocks.listQuickCollabAgentsWithMeta.mockResolvedValueOnce({ agents: [], syncableSubDeptCount: 0 });
+    const firstRender = render(h(QuickCollabAgentsModal, {
+      open: true,
+      hostServerId: 'srv_1',
+      hostSessionKey: 'deck_app_brain',
+      isMainSession: true,
+      agents: [],
+      onClose: vi.fn(),
+      onAdd: vi.fn(),
+      onUpdate: vi.fn(),
+      onRemove: vi.fn(),
+    }));
+    await waitFor(() => {
+      expect(apiMocks.listQuickCollabAgentsWithMeta).toHaveBeenCalledTimes(1);
+    });
+    expect(firstRender.queryByTestId('quick-collab-sync-depts-btn')).toBeNull();
+    firstRender.unmount();
+
+    // syncableSubDeptCount > 0 shows the sync button.
+    apiMocks.listQuickCollabAgentsWithMeta.mockResolvedValueOnce({ agents: [], syncableSubDeptCount: 2 });
+    const secondRender = render(h(QuickCollabAgentsModal, {
+      open: true,
+      hostServerId: 'srv_1',
+      hostSessionKey: 'deck_app_brain',
+      isMainSession: true,
+      agents: [],
+      onClose: vi.fn(),
+      onAdd: vi.fn(),
+      onUpdate: vi.fn(),
+      onRemove: vi.fn(),
+    }));
+    await waitFor(() => {
+      expect(secondRender.getByTestId('quick-collab-sync-depts-btn')).toBeTruthy();
+    });
+  });
+
+  it('does not refetch council config in a loop or wipe errorMsg when parent passes an inline onCouncilConfigUpdated callback', async () => {
+    const { ApiError } = await import('../src/api.js');
+    apiMocks.fetchAdvisoryCouncilConfig.mockResolvedValue({
+      serverId: 'srv_1',
+      sessionName: 'deck_app_brain',
+      maxAdvisors: 5,
+      config: { templateId: 'ops_infra_2', slots: [], updatedAt: 1000 },
+    });
+    apiMocks.applyAdvisoryCouncilConfig.mockRejectedValueOnce(
+      new ApiError(502, JSON.stringify({ error: 'advisory_council_internal_error', message: 'Boom' })),
+    );
+
+    const makeProps = () => ({
+      open: true,
+      hostServerId: 'srv_1',
+      hostSessionKey: 'deck_app_brain',
+      isMainSession: true,
+      agents: [],
+      councilConfig: { templateId: 'ops_infra_2', slots: [], updatedAt: 1000 },
+      councilMembers: [],
+      onClose: () => {},
+      onAdd: async () => null,
+      onUpdate: async () => null,
+      onRemove: async () => true,
+      onCouncilConfigUpdated: () => {},
+    });
+
+    const view = render(h(QuickCollabAgentsModal, makeProps()));
+    fireEvent.click(view.getByTestId('quick-collab-top-tab-council'));
+    await waitFor(() => {
+      expect(apiMocks.fetchAdvisoryCouncilConfig).toHaveBeenCalledTimes(1);
+    });
+    // Simulate parent re-render with a fresh inline callback reference.
+    view.rerender(h(QuickCollabAgentsModal, makeProps()));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(apiMocks.fetchAdvisoryCouncilConfig).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(view.getByTestId('council-modal-template-general_3'));
+    await waitFor(() => {
+      expect(view.getByTestId('council-modal-error')).toBeTruthy();
+    });
+    // Re-rendering with another fresh inline callback must NOT clear the error alert.
+    view.rerender(h(QuickCollabAgentsModal, makeProps()));
+    expect(view.getByTestId('council-modal-error').textContent).toContain('advisoryCouncil.errors.advisory_council_internal_error');
   });
 });

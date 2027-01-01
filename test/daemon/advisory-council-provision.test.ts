@@ -809,4 +809,86 @@ describe('daemon/advisory-council-provision', () => {
       spy.mockRestore();
     }
   });
+
+  it('never falls back to opencode-sdk when Brain itself is opencode-sdk and aborts before stopping live seats', async () => {
+    const h = makeHarness();
+    h.sessions.set('deck_app_brain', makeBrainSession({
+      agentType: 'opencode-sdk',
+      requestedModel: 'opencode/big-pickle',
+    }));
+
+    // First seed one live explicit advisor slot so we can prove pre-stop abort preserves it.
+    const seeded = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      { slots: [{ slotId: 'live_1', roleKey: 'architect', roleLabel: 'Live Adv', agentType: 'claude-code-sdk', model: 'claude-ok' }] },
+      {
+        ...h.deps,
+        listAvailableModels: async () => [],
+      },
+    );
+    expect(seeded.ok).toBe(true);
+    h.stopped.length = 0;
+
+    // Case A: Brain is opencode-sdk and availableModels has NO eligible models (empty or only opencode-sdk).
+    // Must abort BEFORE stopping live_1 and never spawn opencode-sdk.
+    const triedA: string[] = [];
+    const noEligibleRes = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      { templateId: 'ops_infra_2' },
+      {
+        ...h.deps,
+        listAvailableModels: async () => [
+          { agentType: 'opencode-sdk', providerFamily: 'opencode', model: 'opencode/big-pickle' },
+        ],
+        createSubSession: async (input, createDeps) => {
+          triedA.push(`${input.agentType}:${input.model ?? ''}`);
+          return h.deps.createSubSession(input, createDeps);
+        },
+      },
+    );
+    expect(noEligibleRes.ok).toBe(false);
+    if (!noEligibleRes.ok) expect(noEligibleRes.error).toBe(ADVISORY_COUNCIL_ERRORS.INVALID_REQUEST);
+    expect(h.stopped).toEqual([]);
+    expect(triedA).toEqual([]);
+    expect(getAdvisoryCouncilConfig('deck_app_brain', h.deps)).toMatchObject({
+      ok: true,
+      config: { slots: [expect.objectContaining({ slotId: 'live_1' })] },
+    });
+
+    // Case B: Brain is opencode-sdk and only eligible model (codex-sdk) fails to spawn -> must NOT fall back to opencode-sdk.
+    const triedB: string[] = [];
+    const brokenOnlyRes = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      { templateId: 'lightweight_1' },
+      {
+        ...h.deps,
+        listAvailableModels: async () => [
+          { agentType: 'opencode-sdk', providerFamily: 'opencode', model: 'opencode/big-pickle' },
+          { agentType: 'codex-sdk', providerFamily: 'openai', model: 'gpt-broken' },
+        ],
+        createSubSession: async (input) => {
+          triedB.push(`${input.agentType}:${input.model ?? ''}`);
+          return { ok: false, error: 'provider_unavailable', message: 'codex down' };
+        },
+      },
+    );
+    expect(brokenOnlyRes.ok).toBe(false);
+    expect(triedB).toEqual(['codex-sdk:gpt-broken']);
+    expect(triedB.some((t) => t.startsWith('opencode-sdk:'))).toBe(false);
+
+    // Case C: Explicit slot.agentType='opencode-sdk' STILL works when explicitly requested.
+    const explicitOc = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      { slots: [{ slotId: 'explicit_oc', roleKey: 'custom', roleLabel: 'Explicit OC', agentType: 'opencode-sdk', model: 'opencode/big-pickle' }] },
+      {
+        ...h.deps,
+        listAvailableModels: async () => [],
+      },
+    );
+    expect(explicitOc.ok).toBe(true);
+    if (explicitOc.ok) {
+      expect(explicitOc.config?.slots[0]?.agentType).toBe('opencode-sdk');
+      expect(explicitOc.config?.slots[0]?.model).toBe('opencode/big-pickle');
+    }
+  });
 });

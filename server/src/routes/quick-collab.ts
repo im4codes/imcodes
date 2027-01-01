@@ -47,6 +47,7 @@ import {
   removeQuickCollabAgentWithDismissal,
 } from './quick-collab-auto-sync.js';
 import {
+  countSyncableSubordinateOrgUnitsForHost,
   getSubordinateOrgUnitNamesMap,
   syncSubordinateOrgUnitsForHost,
 } from '../services/org-unit-quick-collab-sync.js';
@@ -1147,6 +1148,7 @@ async function enrichQuickCollabAgents(
     const orgUnitName = subordinateOrgUnitNames.get(
       `${row.host_server_id}\0${row.host_session_key}\0${row.target_server_id}\0${row.target_session_key}`,
     ) ?? null;
+    const deptAlias = orgUnitName ? sanitizeQuickCollabAlias(orgUnitName) : null;
     results.push({
       id: row.id,
       hostServerId: row.host_server_id,
@@ -1157,7 +1159,7 @@ async function enrichQuickCollabAgents(
       targetKind: row.target_kind,
       customAlias,
       defaultName,
-      effectiveAlias: customAlias || defaultName,
+      effectiveAlias: customAlias || deptAlias || defaultName,
       serverName,
       online,
       sessionLabel,
@@ -2704,6 +2706,10 @@ quickCollabRoutes.get('/agents', requireAuth(), async (c) => {
       await broadcastQuickCollabAgentsUpdated(c.env.DB, userId, hostServerId, hostSessionKey);
     },
   });
+  const resolveSubTarget = async (db: Database, uid: string, tSrvId: string, tSessKey: string, ts: number) => {
+    const auth = await authorizeQuickCollabSession(db, uid, tSrvId, tSessKey, ts);
+    return auth.ok ? { ok: true as const, sessionId: auth.info.sessionId } : { ok: false as const };
+  };
   await syncSubordinateOrgUnitsForHost(c.env.DB, {
     userId,
     hostServerId,
@@ -2712,10 +2718,7 @@ quickCollabRoutes.get('/agents', requireAuth(), async (c) => {
     onAdded: async () => {
       await broadcastQuickCollabAgentsUpdated(c.env.DB, userId, hostServerId, hostSessionKey);
     },
-    resolveTarget: async (db, uid, tSrvId, tSessKey, ts) => {
-      const auth = await authorizeQuickCollabSession(db, uid, tSrvId, tSessKey, ts);
-      return auth.ok ? { ok: true, sessionId: auth.info.sessionId } : { ok: false };
-    },
+    resolveTarget: resolveSubTarget,
   });
 
   const rows = await c.env.DB.query<QuickCollabAgentRow>(
@@ -2729,7 +2732,19 @@ quickCollabRoutes.get('/agents', requireAuth(), async (c) => {
   );
   const nonAdvisorRows = await filterOutHostAdvisorRows(c.env.DB, hostServerId, hostSessionKey, rows);
   const agents = await enrichQuickCollabAgents(c.env.DB, userId, nonAdvisorRows, now);
-  return c.json({ agents });
+  let syncableSubDeptCount = 0;
+  try {
+    syncableSubDeptCount = await countSyncableSubordinateOrgUnitsForHost(c.env.DB, {
+      userId,
+      hostServerId,
+      hostSessionKey,
+      now,
+      resolveTarget: resolveSubTarget,
+    });
+  } catch {
+    // Non-fatal metadata count.
+  }
+  return c.json({ agents, syncableSubDeptCount });
 });
 
 // 2. List authorized selectable candidates in 3 buckets: currentSubs / sameServer / remoteServers.

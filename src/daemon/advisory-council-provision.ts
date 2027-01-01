@@ -257,7 +257,7 @@ async function defaultListAvailableModels(brain: SessionRecord): Promise<Advisor
   } catch (err) {
     logger.warn({ err, brain: brain.name }, 'advisory-council: failed to probe logged-in SDK model catalog');
   }
-  if (candidates.length === 0 && brain.agentType) {
+  if (candidates.length === 0 && brain.agentType && isAutoAdvisorEligibleProvider(brain.agentType)) {
     const knownModel = brain.requestedModel?.trim() || undefined;
     if (knownModel) {
       candidates.push({
@@ -714,17 +714,28 @@ async function applyAdvisoryCouncilConfigUnlocked(
     }
   }
   const autoEligibleModels = availableModels.filter((c) => isAutoAdvisorEligibleProvider(c.agentType));
+  const brainEligible = isAutoAdvisorEligibleProvider(brain.agentType ?? '');
   const autoSlotsNeeded = missingSlots.filter((s) => !s.agentType).length;
+  // Abort BEFORE stopping any live advisor seats when zero eligible auto-selection candidates exist.
+  if (autoSlotsNeeded > 0 && autoEligibleModels.length === 0 && !brainEligible) {
+    return {
+      ok: false,
+      error: ADVISORY_COUNCIL_ERRORS.INVALID_REQUEST,
+      message: 'No eligible advisor models available for automatic selection; specify slot.agentType explicitly.',
+    };
+  }
   const autoModels = autoSlotsNeeded > 0
     ? selectHeterogeneousAdvisorModels(
         autoSlotsNeeded,
         autoEligibleModels,
         {
-          agentType: brain.agentType ?? 'claude-code',
-          providerFamily: inferProviderFamily(brain.agentType ?? 'claude-code'),
-          model: brain.requestedModel ?? undefined,
+          agentType: brainEligible ? (brain.agentType ?? 'claude-code') : (autoEligibleModels[0]?.agentType ?? ''),
+          providerFamily: inferProviderFamily(
+            brainEligible ? (brain.agentType ?? 'claude-code') : (autoEligibleModels[0]?.agentType ?? ''),
+          ),
+          model: brainEligible ? (brain.requestedModel ?? undefined) : undefined,
         },
-      )
+      ).filter((c) => isAutoAdvisorEligibleProvider(c.agentType))
     : [];
 
   const removedSlots: string[] = [];
@@ -988,25 +999,24 @@ async function applyAdvisoryCouncilConfigUnlocked(
       const explicitModel = slot.model ?? availableModels.find((c) => c.agentType === slot.agentType)?.model;
       candidateAttempts = [{ agentType: slot.agentType, ...(explicitModel ? { model: explicitModel } : {}) }];
     } else {
-      const chosen = autoModels[autoModelIdx] ?? {
-        agentType: brain.agentType ?? 'claude-code',
-        model: brain.requestedModel?.trim() || undefined,
-      };
+      const chosen = autoModels[autoModelIdx];
       autoModelIdx += 1;
       const seenAttempt = new Set<string>();
       candidateAttempts = [];
       const pushAttempt = (agentType: string, model: string | undefined) => {
-        if (!agentType) return;
+        if (!agentType || !isAutoAdvisorEligibleProvider(agentType)) return;
         const key = `${agentType}\0${model ?? ''}`;
         if (seenAttempt.has(key)) return;
         seenAttempt.add(key);
         candidateAttempts.push({ agentType, ...(model ? { model } : {}) });
       };
-      pushAttempt(chosen.agentType, slot.model ?? chosen.model);
+      if (chosen) {
+        pushAttempt(chosen.agentType, slot.model ?? chosen.model);
+      }
       for (const alt of autoEligibleModels) {
         pushAttempt(alt.agentType, slot.model ?? alt.model);
       }
-      if (brain.agentType) {
+      if (brain.agentType && isAutoAdvisorEligibleProvider(brain.agentType)) {
         pushAttempt(brain.agentType, slot.model ?? (brain.requestedModel?.trim() || undefined));
       }
     }

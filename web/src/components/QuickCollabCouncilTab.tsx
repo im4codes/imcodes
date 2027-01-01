@@ -168,6 +168,8 @@ export function QuickCollabCouncilTab({
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const reqSeqRef = useRef(0);
   const configSeqRef = useRef(0);
+  const onConfigUpdatedRef = useRef(onConfigUpdated);
+  onConfigUpdatedRef.current = onConfigUpdated;
 
   const loadAdoptable = useCallback(async (opts?: { silent?: boolean }) => {
     if (!hostServerId || !hostSessionKey) return;
@@ -199,12 +201,12 @@ export function QuickCollabCouncilTab({
       .then((res) => {
         if (configSeqRef.current !== seq) return;
         if (res?.slotIdentities) setSlotIdentities(res.slotIdentities);
-        if (res?.config) onConfigUpdated(res.config);
+        if (res?.config) onConfigUpdatedRef.current(res.config);
       })
       .catch(() => {
         // Keep current cached config on transient failure.
       });
-  }, [hostServerId, hostSessionKey, loadAdoptable, onConfigUpdated, relayOrigin]);
+  }, [hostServerId, hostSessionKey, loadAdoptable, relayOrigin]);
 
   const slots = config?.slots ?? [];
   const activeCount = slots.length;

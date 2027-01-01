@@ -23,7 +23,6 @@ import {
   isQuickCollabSubSessionKey,
   sanitizeQuickCollabAlias,
 } from '../../../shared/quick-collab-agents.js';
-import { isNavigableMainSession } from '../../../shared/session-scope.js';
 
 export interface SubordinateOrgUnitLink {
   parentUnit: OrgUnitRecord;
@@ -53,12 +52,13 @@ interface DismissalKeyRow {
   target_session_key: string;
 }
 
-interface AuthorizedTargetRow {
-  id: string;
-  server_id: string;
-  name: string;
-  role: string | null;
-}
+export type QuickCollabTargetResolver = (
+  db: Database,
+  userId: string,
+  targetServerId: string,
+  targetSessionKey: string,
+  now: number,
+) => Promise<{ ok: true; sessionId: string | null } | { ok: false }>;
 
 function hasValidHeadPair(unit: OrgUnitRecord): unit is OrgUnitRecord & {
   headServerId: string;
@@ -176,14 +176,8 @@ export async function syncOrgUnitChildrenToParentQuickCollab(
     hostSessionKey?: string;
     parentUnitIds?: ReadonlySet<string>;
     now: number;
-    /** Optional per-target authorization override (defaults to user-owned server session check). */
-    resolveTarget?: (
-      db: Database,
-      userId: string,
-      targetServerId: string,
-      targetSessionKey: string,
-      now: number,
-    ) => Promise<{ ok: true; sessionId: string | null } | { ok: false }>;
+    /** Authoritative target session resolver (reuse `authorizeQuickCollabSession`). */
+    resolveTarget: QuickCollabTargetResolver;
     /** Optional post-commit callback invoked once per host window that gained >= 1 row. */
     onHostUpdated?: (hostServerId: string, hostSessionKey: string, addedCount: number) => Promise<void>;
   },
@@ -220,41 +214,15 @@ export async function syncOrgUnitChildrenToParentQuickCollab(
   const affectedHosts: Array<{ hostServerId: string; hostSessionKey: string; addedCount: number }> = [];
 
   for (const group of byHost.values()) {
-    // Resolve valid target session IDs before taking the roster lock.
+    // Resolve valid target session IDs via the authoritative resolver before taking the roster lock.
     const verifiedLinks: Array<SubordinateOrgUnitLink & { targetSessionId: string | null }> = [];
     for (const link of group.links) {
-      if (input.resolveTarget) {
-        const res = await input.resolveTarget(db, userId, link.targetServerId, link.targetSessionKey, now);
-        if (!res.ok) {
-          totalSkippedMissing += 1;
-          continue;
-        }
-        verifiedLinks.push({ ...link, targetSessionId: res.sessionId });
-        continue;
-      }
-      const row = await db.queryOne<AuthorizedTargetRow>(
-        `SELECT s.id, s.server_id, s.name, s.role
-           FROM sessions s
-           JOIN servers srv ON srv.id = s.server_id
-          WHERE s.server_id = $1
-            AND s.name = $2
-            AND srv.revoked_at IS NULL
-            AND (
-              srv.user_id = $3
-              OR EXISTS (
-                SELECT 1
-                  FROM server_members sm
-                 WHERE sm.server_id = srv.id AND sm.user_id = $3
-              )
-            )
-          LIMIT 1`,
-        [link.targetServerId, link.targetSessionKey, userId],
-      );
-      if (!row || !isNavigableMainSession({ name: row.name, role: row.role })) {
+      const res = await input.resolveTarget(db, userId, link.targetServerId, link.targetSessionKey, now);
+      if (!res.ok) {
         totalSkippedMissing += 1;
         continue;
       }
-      verifiedLinks.push({ ...link, targetSessionId: row.id });
+      verifiedLinks.push({ ...link, targetSessionId: res.sessionId });
     }
 
     if (verifiedLinks.length === 0) continue;
@@ -381,13 +349,7 @@ export async function syncSubordinateOrgUnitsForHost(
     hostSessionKey: string;
     now: number;
     onAdded?: (addedCount: number) => Promise<void>;
-    resolveTarget?: (
-      db: Database,
-      userId: string,
-      targetServerId: string,
-      targetSessionKey: string,
-      now: number,
-    ) => Promise<{ ok: true; sessionId: string | null } | { ok: false }>;
+    resolveTarget: QuickCollabTargetResolver;
   },
 ): Promise<{ addedCount: number }> {
   const res = await syncOrgUnitChildrenToParentQuickCollab(db, {
@@ -395,7 +357,7 @@ export async function syncSubordinateOrgUnitsForHost(
     hostServerId: input.hostServerId,
     hostSessionKey: input.hostSessionKey,
     now: input.now,
-    ...(input.resolveTarget ? { resolveTarget: input.resolveTarget } : {}),
+    resolveTarget: input.resolveTarget,
     ...(input.onAdded
       ? {
           onHostUpdated: async (_s, _k, added) => {
@@ -405,4 +367,56 @@ export async function syncSubordinateOrgUnitsForHost(
       : {}),
   });
   return { addedCount: res.addedCount };
+}
+
+/**
+ * Count subordinate org-unit heads eligible for Quick-Collab sync on a host window,
+ * strictly excluding already-added rows and dismissed rows.
+ */
+export async function countSyncableSubordinateOrgUnitsForHost(
+  db: Database,
+  input: {
+    userId: string;
+    hostServerId: string;
+    hostSessionKey: string;
+    now: number;
+    resolveTarget: QuickCollabTargetResolver;
+    snapshot?: OrgUnitTreeSnapshot;
+  },
+): Promise<number> {
+  const { userId, hostServerId, hostSessionKey, now, resolveTarget } = input;
+  if (!userId || !hostServerId || !hostSessionKey) return 0;
+  const snapshot = input.snapshot ?? await getOrgUnitTreeSnapshot(db, userId);
+  const links = collectSubordinateOrgUnitLinks(snapshot, { hostServerId, hostSessionKey });
+  if (links.length === 0) return 0;
+
+  const existingRows = await db.query<ExistingAgentKeyRow>(
+    `SELECT target_server_id, target_session_key
+       FROM quick_collab_agents
+      WHERE user_id = $1
+        AND host_server_id = $2
+        AND host_session_key = $3`,
+    [userId, hostServerId, hostSessionKey],
+  );
+  const existingSet = new Set(existingRows.map((r) => `${r.target_server_id}\0${r.target_session_key}`));
+  if (existingRows.length >= QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW) return 0;
+
+  const dismissedRows = await db.query<DismissalKeyRow>(
+    `SELECT target_server_id, target_session_key
+       FROM quick_collab_agent_dismissals
+      WHERE user_id = $1
+        AND host_server_id = $2
+        AND host_session_key = $3`,
+    [userId, hostServerId, hostSessionKey],
+  );
+  const dismissedSet = new Set(dismissedRows.map((r) => `${r.target_server_id}\0${r.target_session_key}`));
+
+  let count = 0;
+  for (const link of links) {
+    const key = `${link.targetServerId}\0${link.targetSessionKey}`;
+    if (existingSet.has(key) || dismissedSet.has(key)) continue;
+    const auth = await resolveTarget(db, userId, link.targetServerId, link.targetSessionKey, now);
+    if (auth.ok) count += 1;
+  }
+  return count;
 }

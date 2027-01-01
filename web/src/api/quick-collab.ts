@@ -60,18 +60,32 @@ export async function closeQuickCollabThread(
   );
 }
 
+export async function listQuickCollabAgentsWithMeta(
+  hostServerId: string,
+  hostSessionKey: string,
+  opts?: QuickCollabRequestOptions,
+): Promise<{ agents: QuickCollabAgentDto[]; syncableSubDeptCount: number }> {
+  const params = new URLSearchParams({ hostServerId, hostSessionKey });
+  const res = await relayApiFetch<{ agents?: QuickCollabAgentDto[]; syncableSubDeptCount?: number }>(
+    opts?.relayOrigin,
+    `${QUICK_COLLAB_API_PATH}/agents?${params.toString()}`,
+    buildRequestInit(undefined, opts),
+  );
+  return {
+    agents: Array.isArray(res?.agents) ? res.agents : [],
+    syncableSubDeptCount: typeof res?.syncableSubDeptCount === 'number' && Number.isFinite(res.syncableSubDeptCount)
+      ? Math.max(0, Math.floor(res.syncableSubDeptCount))
+      : 0,
+  };
+}
+
 export async function listQuickCollabAgents(
   hostServerId: string,
   hostSessionKey: string,
   opts?: QuickCollabRequestOptions,
 ): Promise<QuickCollabAgentDto[]> {
-  const params = new URLSearchParams({ hostServerId, hostSessionKey });
-  const res = await relayApiFetch<{ agents?: QuickCollabAgentDto[] }>(
-    opts?.relayOrigin,
-    `${QUICK_COLLAB_API_PATH}/agents?${params.toString()}`,
-    buildRequestInit(undefined, opts),
-  );
-  return Array.isArray(res?.agents) ? res.agents : [];
+  const res = await listQuickCollabAgentsWithMeta(hostServerId, hostSessionKey, opts);
+  return res.agents;
 }
 
 export async function listQuickCollabCandidates(

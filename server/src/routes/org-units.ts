@@ -25,8 +25,22 @@ import {
   resolveEffectiveOrgUnitTreeSnapshot,
 } from '../ws/org-units-notify.js';
 import { syncOrgUnitChildrenToParentQuickCollab } from '../services/org-unit-quick-collab-sync.js';
-import { broadcastQuickCollabAgentsUpdated } from './quick-collab.js';
+import {
+  authorizeQuickCollabSession,
+  broadcastQuickCollabAgentsUpdated,
+} from './quick-collab.js';
 import logger from '../util/logger.js';
+
+async function resolveOrgUnitQuickCollabTarget(
+  db: Database,
+  userId: string,
+  targetServerId: string,
+  targetSessionKey: string,
+  now: number,
+): Promise<{ ok: true; sessionId: string | null } | { ok: false }> {
+  const auth = await authorizeQuickCollabSession(db, userId, targetServerId, targetSessionKey, now);
+  return auth.ok ? { ok: true, sessionId: auth.info.sessionId } : { ok: false };
+}
 
 async function syncParentQuickCollabBestEffort(
   db: Database,
@@ -38,6 +52,7 @@ async function syncParentQuickCollabBestEffort(
       userId,
       snapshot,
       now: Date.now(),
+      resolveTarget: resolveOrgUnitQuickCollabTarget,
       onHostUpdated: async (hostServerId, hostSessionKey) => {
         await broadcastQuickCollabAgentsUpdated(db, userId, hostServerId, hostSessionKey);
       },
@@ -204,6 +219,7 @@ orgUnitsRoutes.post(ORG_UNIT_SYNC_QUICK_COLLAB_SUBPATH, async (c) => {
     ...(hostServerId ? { hostServerId } : {}),
     ...(hostSessionKey ? { hostSessionKey } : {}),
     now: Date.now(),
+    resolveTarget: resolveOrgUnitQuickCollabTarget,
     onHostUpdated: async (srvId, sessKey) => {
       await broadcastQuickCollabAgentsUpdated(c.env.DB, actor.userId, srvId, sessKey);
     },

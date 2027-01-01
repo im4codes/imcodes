@@ -309,6 +309,9 @@ export function formatAgentDefaultDisplayName(a: QuickCollabAgentDto): string {
 
 export function formatAgentDisplayAlias(a: QuickCollabAgentDto): string {
   if (a.customAlias?.trim()) return a.effectiveAlias;
+  if (a.isSubordinateOrgUnit && a.orgUnitName?.trim() && a.effectiveAlias?.trim()) {
+    return a.effectiveAlias;
+  }
   return formatDisplayDefaultName({
     defaultName: a.effectiveAlias || a.defaultName,
     serverName: a.serverName,
