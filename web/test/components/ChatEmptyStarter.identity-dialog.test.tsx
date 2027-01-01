@@ -566,19 +566,21 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
     expect(multiItems[0]?.daemonNoticeCode).toBe(DAEMON_USER_NOTICE_CODE.WELCOME_OPENCODE_FREE_MODEL);
     expect(isViewItemsEligibleForChatStarter(multiItems)).toBe(true);
 
-    // Normal assistant reply AFTER welcome notice -> merged block drops daemonNoticeCode.
+    // Normal assistant reply AFTER welcome notice -> daemon notice stays standalone and starter is ineligible.
     const noticeThenReply = __buildViewItemsForTests([welcome1, realReply], false);
-    expect(noticeThenReply).toHaveLength(1);
-    expect(noticeThenReply[0]?.daemonNoticeCode).toBeUndefined();
+    expect(noticeThenReply).toHaveLength(2);
+    expect(noticeThenReply[0]?.daemonNoticeCode).toBe(DAEMON_USER_NOTICE_CODE.WELCOME_OPENCODE_FREE_MODEL);
+    expect(noticeThenReply[1]?.daemonNoticeCode).toBeUndefined();
     expect(isViewItemsEligibleForChatStarter(noticeThenReply)).toBe(false);
 
-    // Normal assistant reply BEFORE welcome notice -> merged block drops daemonNoticeCode.
+    // Normal assistant reply BEFORE welcome notice -> daemon notice stays standalone and starter is ineligible.
     const replyThenNotice = __buildViewItemsForTests([realReply, welcome1], false);
-    expect(replyThenNotice).toHaveLength(1);
+    expect(replyThenNotice).toHaveLength(2);
     expect(replyThenNotice[0]?.daemonNoticeCode).toBeUndefined();
+    expect(replyThenNotice[1]?.daemonNoticeCode).toBe(DAEMON_USER_NOTICE_CODE.WELCOME_OPENCODE_FREE_MODEL);
     expect(isViewItemsEligibleForChatStarter(replyThenNotice)).toBe(false);
 
-    // Mixed with other daemon notice codes -> ineligible.
+    // Mixed with other daemon notice codes -> distinct daemon notices stay standalone and starter is ineligible.
     for (const code of [
       DAEMON_USER_NOTICE_CODE.SESSION_INLINE_ERROR,
       DAEMON_USER_NOTICE_CODE.MESSAGE_SEND_FAILED,
@@ -588,7 +590,9 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
       expect(isViewItemsEligibleForChatStarter(otherOnly), code).toBe(false);
 
       const mixed = __buildViewItemsForTests([welcome1, makeDaemonOtherNotice(`mix-${code}`, code)], false);
-      expect(mixed[0]?.daemonNoticeCode, code).toBeUndefined();
+      expect(mixed, code).toHaveLength(2);
+      expect(mixed[0]?.daemonNoticeCode, code).toBe(DAEMON_USER_NOTICE_CODE.WELCOME_OPENCODE_FREE_MODEL);
+      expect(mixed[1]?.daemonNoticeCode, code).toBe(code);
       expect(isViewItemsEligibleForChatStarter(mixed), code).toBe(false);
     }
 
