@@ -90,14 +90,38 @@ struct ForwardSmsAppIntentTests {
            let obj = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any],
            let messages = obj["messages"] as? [[String: Any]],
            let msg = messages.first {
-            expect(obj["deviceId"] as? String == id1, "payload deviceId matches stable ID")
-            expect(obj["deviceName"] as? String == "Work Phone", "payload deviceName trimmed")
+            expect(obj["deviceId"] == nil, "unregistered deviceId must be omitted on JSON path")
+            expect(obj["deviceName"] == nil, "deviceName belongs inside messages[0], not top level")
             expect(obj["source"] as? String == "ios_shortcut", "payload source is ios_shortcut")
             expect(msg["sender"] as? String == "10086", "sender trimmed")
             expect(msg["body"] as? String == "Test billing alert", "body trimmed")
+            expect(msg["deviceName"] as? String == "Work Phone", "messages[0].deviceName trimmed")
             expect((msg["receivedAtMs"] as? NSNumber)?.int64Value == 1700000000123, "receivedAtMs encoded")
         } else {
             expect(false, "encoded JSON payload must contain messages[0]")
+        }
+
+        // 2b. Explicit registeredDeviceId IS forwarded when provided.
+        let regCaptured = LockedBox<URLRequest?>(nil)
+        let regRes = await ImcodesSmsForwarder.forward(
+            sender: "10086",
+            body: "Registered phone",
+            deviceName: "Office iPhone",
+            registeredDeviceId: "dev_reg_001",
+            loadCredentials: { creds },
+            transport: { req in
+                regCaptured.set(req)
+                return (Data(#"{"ok":true,"accepted":1,"duplicates":0,"filteredOtp":0,"filteredByFilter":0}"#.utf8), 200)
+            },
+            defaults: defaults,
+            nowMs: { 1700000000124 }
+        )
+        expect(regRes.ok && regRes.outcome == .forwarded, "registeredDeviceId request succeeds")
+        if let regData = regCaptured.get()?.httpBody,
+           let obj = try? JSONSerialization.jsonObject(with: regData) as? [String: Any] {
+            expect(obj["deviceId"] as? String == "dev_reg_001", "explicit registeredDeviceId is sent")
+        } else {
+            expect(false, "registeredDeviceId JSON decode failed")
         }
 
         // 3. Empty/whitespace body rejected without HTTP call.
@@ -147,9 +171,9 @@ struct ForwardSmsAppIntentTests {
                let obj = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any],
                let messages = obj["messages"] as? [[String: Any]],
                let msg = messages.first {
-                expect((msg["sender"] as? String)?.count == 128, "sender clamped to 128 chars")
-                expect((msg["body"] as? String)?.count == 2_000, "body clamped to 2000 chars")
-                expect(obj["deviceName"] as? String == "iPhone", "blank deviceName falls back cleanly")
+                expect((msg["sender"] as? String)?.utf16.count == 128, "sender clamped to 128 UTF-16 units")
+                expect((msg["body"] as? String)?.utf16.count == 2_000, "body clamped to 2000 UTF-16 units")
+                expect(msg["deviceName"] as? String == "iPhone", "blank deviceName falls back cleanly inside messages[0]")
             } else {
                 expect(false, "clamped request JSON decode failed")
             }
@@ -349,6 +373,8 @@ struct ForwardSmsAppIntentTests {
             expect(mpText.contains("Content-Type: application/json; charset=utf-8\r\n\r\n"), "payload part JSON content-type present")
             expect(mpText.contains("\"body\":\"Receipt attached\""), "payload JSON body matches")
             expect(mpText.contains("\"source\":\"ios_shortcut\""), "payload JSON source matches")
+            expect(!mpText.contains("\"deviceId\""), "unregistered deviceId omitted on multipart path")
+            expect(mpText.contains("\"deviceName\":\"iPhone 17\""), "multipart messages[0].deviceName preserved")
             expect(mpText.contains("Content-Disposition: form-data; name=\"attachments\"; filename=\""), "attachments part present")
             expect(!mpText.contains("\r\nX-Bad:"), "header injection blocked in filename")
             expect(!mpText.contains("\r\nX-Evil:"), "header injection blocked in mimeType")
@@ -503,6 +529,85 @@ struct ForwardSmsAppIntentTests {
             secretApiKey: secretToken
         )
         expect(dupAttRes.ok && dupAttRes.outcome == .duplicate && dupAttRes.attachmentsAccepted == 0, "duplicate response with attachmentsAccepted=0")
+
+        // 19. UTF-16 clamping boundaries (matching JS String.length without splitting surrogate pairs/emoji clusters).
+        let exactBody2000 = String(repeating: "a", count: 1_998) + "📷"
+        let overBody2001 = String(repeating: "a", count: 1_999) + "📷"
+        let exactSender128 = String(repeating: "a", count: 126) + "📷"
+        let overSender129 = String(repeating: "a", count: 127) + "📷"
+        let exactDev80 = String(repeating: "a", count: 78) + "📷"
+        let overDev81 = String(repeating: "a", count: 79) + "📷"
+        let emojiFile = String(repeating: "x", count: 176) + "📷.pdf"
+
+        expect(ImcodesSmsForwarder.normalizeBody(exactBody2000) == exactBody2000, "1998 'a' + camera emoji (2000 UTF-16) kept intact")
+        let clampedOverBody = ImcodesSmsForwarder.normalizeBody(overBody2001) ?? ""
+        expect(clampedOverBody.utf16.count == 1_999 && !clampedOverBody.contains("📷"), "1999 'a' + camera emoji clamped to 1999 UTF-16 without splitting surrogate pair")
+        expect(ImcodesSmsForwarder.normalizeSender(exactSender128) == exactSender128, "126 'a' + camera emoji (128 UTF-16) kept intact")
+        let clampedOverSender = ImcodesSmsForwarder.normalizeSender(overSender129)
+        expect(clampedOverSender.utf16.count == 127 && !clampedOverSender.contains("📷"), "127 'a' + camera emoji clamped to 127 UTF-16 without splitting surrogate pair")
+        expect(ImcodesSmsForwarder.normalizeDeviceName(exactDev80) == exactDev80, "78 'a' + camera emoji (80 UTF-16) kept intact")
+        let clampedOverDev = ImcodesSmsForwarder.normalizeDeviceName(overDev81)
+        expect(clampedOverDev.utf16.count == 79 && !clampedOverDev.contains("📷"), "79 'a' + camera emoji clamped to 79 UTF-16 without splitting surrogate pair")
+        let clampedEmojiFile = ImcodesSmsForwarder.sanitizeAttachmentFilename(emojiFile)
+        expect(clampedEmojiFile.utf16.count <= 180 && clampedEmojiFile.hasSuffix(".pdf") && !clampedEmojiFile.contains("📷"), "emoji filename clamped by UTF-16 preserving extension")
+
+        // Verify multipart & JSON wire payloads with boundary emoji values omit deviceId and stay <= server UTF-16 limits.
+        let emojiMpReq = ImcodesSmsForwarder.buildRequest(
+            credentials: creds,
+            sender: overSender129,
+            body: overBody2001,
+            attachments: [ImcodesSmsAttachmentPayload(filename: "receipt.pdf", mimeType: "application/pdf", data: pdfBytes)],
+            deviceId: nil,
+            deviceName: overDev81,
+            receivedAtMs: 1700000000999,
+            boundary: "Boundary-Test-123"
+        )
+        switch emojiMpReq {
+        case .success(let built):
+            if let mpData = built.httpBody,
+               let mpStr = String(data: mpData, encoding: .utf8),
+               let startRange = mpStr.range(of: "Content-Type: application/json; charset=utf-8\r\n\r\n"),
+               let endRange = mpStr.range(of: "\r\n--Boundary-Test-123\r\nContent-Disposition: form-data; name=\"attachments\"") {
+                let jsonStr = String(mpStr[startRange.upperBound..<endRange.lowerBound])
+                if let jsonObj = try? JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any],
+                   let msgs = jsonObj["messages"] as? [[String: Any]],
+                   let m0 = msgs.first {
+                    expect(jsonObj["deviceId"] == nil, "multipart emoji payload omits unregistered deviceId")
+                    expect((m0["sender"] as? String)?.utf16.count == 127, "multipart sender <= 128 UTF-16")
+                    expect((m0["body"] as? String)?.utf16.count == 1_999, "multipart body <= 2000 UTF-16")
+                    expect((m0["deviceName"] as? String)?.utf16.count == 79, "multipart deviceName <= 80 UTF-16")
+                } else {
+                    expect(false, "failed to decode multipart payload JSON")
+                }
+            } else {
+                expect(false, "failed to locate multipart payload JSON part")
+            }
+        case .failure:
+            expect(false, "emoji multipart buildRequest should succeed")
+        }
+
+        // Optional fixture dump for cross-language Node/server contract test (when SMS_FIXTURE_OUT is set).
+        if let fixturePath = ProcessInfo.processInfo.environment["SMS_FIXTURE_OUT"], !fixturePath.isEmpty {
+            func extractJsonString(_ reqRes: ImcodesSmsBuildRequestResult, boundary: String? = nil) -> String {
+                guard case .success(let r) = reqRes, let d = r.httpBody else { return "" }
+                if let b = boundary,
+                   let s = String(data: d, encoding: .utf8),
+                   let sr = s.range(of: "Content-Type: application/json; charset=utf-8\r\n\r\n"),
+                   let er = s.range(of: "\r\n--\(b)\r\nContent-Disposition: form-data; name=\"attachments\"") {
+                    return String(s[sr.upperBound..<er.lowerBound])
+                }
+                return String(data: d, encoding: .utf8) ?? ""
+            }
+            let b = "Boundary-Fixture"
+            let fixtures: [String: String] = [
+                "textOnly": extractJsonString(ImcodesSmsForwarder.buildRequest(credentials: creds, sender: overSender129, body: overBody2001, deviceName: overDev81, receivedAtMs: 1700000001000)),
+                "textAndPdf": extractJsonString(ImcodesSmsForwarder.buildRequest(credentials: creds, sender: exactSender128, body: exactBody2000, attachments: [ImcodesSmsAttachmentPayload(filename: "r.pdf", mimeType: "application/pdf", data: pdfBytes)], deviceName: exactDev80, receivedAtMs: 1700000002000, boundary: b), boundary: b),
+                "emptyBodyAndPdf": extractJsonString(ImcodesSmsForwarder.buildRequest(credentials: creds, sender: "Bank", body: nil, attachments: [ImcodesSmsAttachmentPayload(filename: "r.pdf", mimeType: "application/pdf", data: pdfBytes)], deviceName: "My iPhone", receivedAtMs: 1700000003000, boundary: b), boundary: b),
+            ]
+            if let out = try? JSONSerialization.data(withJSONObject: fixtures, options: [.sortedKeys]) {
+                try? out.write(to: URL(fileURLWithPath: fixturePath))
+            }
+        }
 
         let passedCount = passed.get()
         let failureCount = failures.get()

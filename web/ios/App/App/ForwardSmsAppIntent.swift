@@ -26,11 +26,11 @@ struct ImcodesSmsIngestMessage: Encodable, Equatable, Sendable {
     let sender: String
     let body: String
     let receivedAtMs: Int64
+    let deviceName: String?
 }
 
 struct ImcodesSmsIngestRequest: Encodable, Equatable, Sendable {
-    let deviceId: String
-    let deviceName: String
+    let deviceId: String?
     let source: String
     let messages: [ImcodesSmsIngestMessage]
 }
@@ -117,10 +117,24 @@ enum ImcodesSmsForwarder {
     typealias CredentialsLoader = @Sendable () -> ImcodesSmsCredentials?
     typealias Transport = @Sendable (URLRequest) async throws -> (Data, Int)
 
+    /// Truncate by UTF-16 code units (matching JavaScript `String.length`) without
+    /// splitting surrogate pairs or extended grapheme clusters.
+    static func clampUtf16(_ raw: String, maxUnits: Int) -> String {
+        guard maxUnits > 0 else { return "" }
+        if raw.utf16.count <= maxUnits { return raw }
+        var out = ""
+        var usedUnits = 0
+        for ch in raw {
+            let units = ch.utf16.count
+            if usedUnits + units > maxUnits { break }
+            out.append(ch)
+            usedUnits += units
+        }
+        return out
+    }
+
     static func clamp(_ raw: String, maxChars: Int) -> String {
-        guard maxChars > 0 else { return "" }
-        if raw.count <= maxChars { return raw }
-        return String(raw.prefix(maxChars))
+        return clampUtf16(raw, maxUnits: maxChars)
     }
 
     static func normalizeSender(_ raw: String?) -> String {
@@ -165,17 +179,17 @@ enum ImcodesSmsForwarder {
         if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
             return "attachment"
         }
-        if cleaned.count <= maxAttachmentFilenameChars {
+        if cleaned.utf16.count <= maxAttachmentFilenameChars {
             return cleaned
         }
         if let dotIdx = cleaned.lastIndex(of: "."), dotIdx > cleaned.startIndex {
             let ext = String(cleaned[dotIdx...])
-            if ext.count <= 32 && ext.count < maxAttachmentFilenameChars - 1 {
-                let stemLimit = max(1, maxAttachmentFilenameChars - ext.count)
-                return String(cleaned[..<dotIdx].prefix(stemLimit)) + ext
+            if ext.utf16.count <= 32 && ext.utf16.count < maxAttachmentFilenameChars - 1 {
+                let stemLimit = max(1, maxAttachmentFilenameChars - ext.utf16.count)
+                return clampUtf16(String(cleaned[..<dotIdx]), maxUnits: stemLimit) + ext
             }
         }
-        cleaned = clamp(cleaned, maxChars: maxAttachmentFilenameChars)
+        cleaned = clampUtf16(cleaned, maxUnits: maxAttachmentFilenameChars)
         return cleaned.isEmpty ? "attachment" : cleaned
     }
 
@@ -351,7 +365,7 @@ enum ImcodesSmsForwarder {
         sender: String?,
         body: String?,
         attachments: [ImcodesSmsAttachmentPayload] = [],
-        deviceId: String,
+        deviceId: String? = nil,
         deviceName: String?,
         fallbackDeviceName: String = "iPhone",
         receivedAtMs: Int64,
@@ -393,15 +407,17 @@ enum ImcodesSmsForwarder {
             ))
         }
 
+        let trimmedDeviceId = deviceId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveDeviceId = (trimmedDeviceId?.isEmpty == false) ? trimmedDeviceId : nil
         let payload = ImcodesSmsIngestRequest(
-            deviceId: deviceId,
-            deviceName: normalizeDeviceName(deviceName, fallback: fallbackDeviceName),
+            deviceId: effectiveDeviceId,
             source: sourceName,
             messages: [
                 ImcodesSmsIngestMessage(
                     sender: normalizeSender(sender),
                     body: normalizedBody ?? "",
-                    receivedAtMs: receivedAtMs
+                    receivedAtMs: receivedAtMs,
+                    deviceName: normalizeDeviceName(deviceName, fallback: fallbackDeviceName)
                 ),
             ]
         )
@@ -608,6 +624,7 @@ enum ImcodesSmsForwarder {
         attachments: [ImcodesSmsAttachmentPayload] = [],
         deviceName: String?,
         fallbackDeviceName: String = "iPhone",
+        registeredDeviceId: String? = nil,
         loadCredentials: CredentialsLoader,
         transport: Transport = defaultTransport,
         defaults: UserDefaults = .standard,
@@ -624,13 +641,14 @@ enum ImcodesSmsForwarder {
             )
         }
 
-        let deviceId = stableDeviceId(defaults: defaults)
+        // Only send `deviceId` when the caller has a real server-registered mobile-assistant device ID;
+        // unregistered local UUIDs cause HTTP 404 on `/api/mobile-assistant/sms/ingest`.
         let requestResult = buildRequest(
             credentials: credentials,
             sender: sender,
             body: body,
             attachments: attachments,
-            deviceId: deviceId,
+            deviceId: registeredDeviceId,
             deviceName: deviceName,
             fallbackDeviceName: fallbackDeviceName,
             receivedAtMs: nowMs()
