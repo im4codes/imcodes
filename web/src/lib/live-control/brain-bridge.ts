@@ -493,14 +493,19 @@ export class LiveControlBrainBridge {
   private pinnedChatRunning = false;
   private pinnedChatLastText = '';
   private chatConnectingCallEpoch: number | null = null;
-  private pendingPinnedChatReport: string | null = null;
-  private pendingPinnedChatTerminal = false;
+  private pendingPinnedChatReports: string[] = [];
+  private pendingPinnedChatLastEvent: 'running' | 'idle' | 'error' | null = null;
   private sentVoiceSummaryCallIds = new Set<string>();
   private pendingVoiceSummaries: PendingVoiceSummaryEntry[] = [];
   private pinnedChatDispatchCount = 0;
 
   registerHost(adapter: BrainHostAdapter | null): void {
     this.host = adapter;
+  }
+
+  private isPinnedChatTarget(sessionName: string, scope: BrainEventScope): boolean {
+    if (!this.pinnedChat || sessionName !== this.pinnedChat.sessionName) return false;
+    return scopesMatch({ scope: this.pinnedChat.scope } as TrackedBrainTask, scope);
   }
 
   private clearSessionState(opts?: { preservePinnedChatState?: boolean }): void {
@@ -514,30 +519,24 @@ export class LiveControlBrainBridge {
       this.pinnedChatRunning = false;
       this.pinnedChatLastText = '';
       this.chatConnectingCallEpoch = null;
-      this.pendingPinnedChatReport = null;
-      this.pendingPinnedChatTerminal = false;
+      this.pendingPinnedChatReports = [];
+      this.pendingPinnedChatLastEvent = null;
     }
     this.bridgeEpoch += 1;
   }
 
   /** Keep passive pinned-chat terminal listening active while the provider handshake is in flight. */
   beginChatConnectWatch(callEpoch: number): void {
-    if (!this.pinnedChat) {
-      this.chatConnectingCallEpoch = null;
-      this.pendingPinnedChatReport = null;
-      this.pendingPinnedChatTerminal = false;
-      return;
-    }
-    this.chatConnectingCallEpoch = callEpoch;
-    this.pendingPinnedChatReport = null;
-    this.pendingPinnedChatTerminal = false;
+    this.chatConnectingCallEpoch = this.pinnedChat ? callEpoch : null;
+    this.pendingPinnedChatReports = [];
+    this.pendingPinnedChatLastEvent = null;
   }
 
   cancelChatConnectWatch(callEpoch?: number): void {
     if (callEpoch !== undefined && this.chatConnectingCallEpoch !== callEpoch) return;
     this.chatConnectingCallEpoch = null;
-    this.pendingPinnedChatReport = null;
-    this.pendingPinnedChatTerminal = false;
+    this.pendingPinnedChatReports = [];
+    this.pendingPinnedChatLastEvent = null;
   }
 
   pinChatSession(sessionName: string, label?: string, explicitScope?: BrainTargetScope | null): PinnedChatSessionState | null {
@@ -563,8 +562,8 @@ export class LiveControlBrainBridge {
     };
     this.pinnedChatRunning = busy;
     this.pinnedChatLastText = '';
-    this.pendingPinnedChatReport = null;
-    this.pendingPinnedChatTerminal = false;
+    this.pendingPinnedChatReports = [];
+    this.pendingPinnedChatLastEvent = null;
     this.pinnedChatDispatchCount = 0;
     liveControlFleetRegistry.patchState({
       boundChatSession: {
@@ -594,8 +593,8 @@ export class LiveControlBrainBridge {
     this.pinnedChatRunning = false;
     this.pinnedChatLastText = '';
     this.chatConnectingCallEpoch = null;
-    this.pendingPinnedChatReport = null;
-    this.pendingPinnedChatTerminal = false;
+    this.pendingPinnedChatReports = [];
+    this.pendingPinnedChatLastEvent = null;
     this.pinnedChatDispatchCount = 0;
     liveControlFleetRegistry.patchState({
       boundChatSession: null,
@@ -607,8 +606,8 @@ export class LiveControlBrainBridge {
     this.pendingVoiceSummaries = [];
     this.sentVoiceSummaryCallIds.clear();
     this.chatConnectingCallEpoch = null;
-    this.pendingPinnedChatReport = null;
-    this.pendingPinnedChatTerminal = false;
+    this.pendingPinnedChatReports = [];
+    this.pendingPinnedChatLastEvent = null;
   }
 
   getPendingVoiceSummaryCount(): number {
@@ -758,36 +757,44 @@ export class LiveControlBrainBridge {
   }
 
   bindLiveSession(binding: LiveBrainBinding, opts?: { preservePinnedChatState?: boolean }): void {
-    const preservedReport = opts?.preservePinnedChatState ? this.pendingPinnedChatReport : null;
-    const preservedTerminal = opts?.preservePinnedChatState ? this.pendingPinnedChatTerminal : false;
+    const preservedReports = opts?.preservePinnedChatState ? [...this.pendingPinnedChatReports] : [];
+    const preservedLastEvent = opts?.preservePinnedChatState ? this.pendingPinnedChatLastEvent : null;
     const wasRunningBeforeBind = opts?.preservePinnedChatState ? this.pinnedChatRunning : false;
     const lastTextBeforeBind = opts?.preservePinnedChatState ? this.pinnedChatLastText : '';
     this.clearSessionState({ preservePinnedChatState: opts?.preservePinnedChatState });
     this.chatConnectingCallEpoch = null;
-    this.pendingPinnedChatReport = null;
-    this.pendingPinnedChatTerminal = false;
+    this.pendingPinnedChatReports = [];
+    this.pendingPinnedChatLastEvent = null;
     this.binding = binding;
     if (opts?.preservePinnedChatState && this.pinnedChat) {
-      const hostSession = this.host?.getSessions(this.pinnedChat.scope)
-        .find((s) => s.name === this.pinnedChat!.sessionName);
-      const isLiveRunning = hostSession?.state === 'running' || hostSession?.state === 'streaming';
-      if (isLiveRunning) {
+      if (preservedLastEvent === 'running') {
         this.pinnedChatRunning = true;
-        liveControlFleetRegistry.patchState({ chatBoundSessionBusy: true });
-      } else if (preservedReport) {
+      } else if (preservedLastEvent === 'idle' || preservedLastEvent === 'error') {
         this.pinnedChatRunning = false;
-        this.pinnedChatLastText = '';
-        liveControlFleetRegistry.patchState({ chatBoundSessionBusy: false });
-        this.enqueueSpokenReport(preservedReport);
-      } else if (wasRunningBeforeBind && !preservedTerminal) {
-        const summary = truncateBrainSummary(lastTextBeforeBind || 'Task completed', BRAIN_SUMMARY_MAX_CHARS);
-        this.pinnedChatRunning = false;
-        this.pinnedChatLastText = '';
-        liveControlFleetRegistry.patchState({ chatBoundSessionBusy: false });
-        this.enqueueSpokenReport(formatTerminalSpokenReport(this.pinnedChat.sessionName, 'done', summary));
       } else {
-        this.pinnedChatRunning = false;
-        liveControlFleetRegistry.patchState({ chatBoundSessionBusy: false });
+        const curScope = this.readCurrentScope();
+        const sameScope = Boolean(curScope && this.isPinnedChatTarget(this.pinnedChat.sessionName, curScope));
+        const hostSession = sameScope
+          ? this.host?.getSessions(this.pinnedChat.scope).find((s) => s.name === this.pinnedChat!.sessionName)
+          : undefined;
+        if (hostSession?.state === 'running' || hostSession?.state === 'streaming') {
+          this.pinnedChatRunning = true;
+        } else if (hostSession && (hostSession.state === 'idle' || hostSession.state === 'error' || hostSession.state === 'stopped')) {
+          this.pinnedChatRunning = false;
+          if (wasRunningBeforeBind) {
+            const outcome = hostSession.state === 'error' ? 'failed' : 'done';
+            const fallback = outcome === 'failed' ? 'Task failed' : 'Task completed';
+            const summary = truncateBrainSummary(lastTextBeforeBind || fallback, BRAIN_SUMMARY_MAX_CHARS);
+            this.pinnedChatLastText = '';
+            this.enqueueSpokenReport(formatTerminalSpokenReport(this.pinnedChat.sessionName, outcome, summary));
+          }
+        } else {
+          this.pinnedChatRunning = wasRunningBeforeBind;
+        }
+      }
+      liveControlFleetRegistry.patchState({ chatBoundSessionBusy: this.pinnedChatRunning });
+      for (const report of preservedReports) {
+        this.enqueueSpokenReport(report);
       }
     }
     this.flushPendingVoiceSummaries();
@@ -997,7 +1004,7 @@ export class LiveControlBrainBridge {
     }
 
     let outboundInstruction = instruction;
-    if (this.pinnedChat && target.name === this.pinnedChat.sessionName) {
+    if (this.isPinnedChatTarget(target.name, currentScope)) {
       const voiceCtx = buildVoiceDiscussionContext(
         liveControlFleetRegistry.getState().transcript,
         instruction,
@@ -1037,7 +1044,7 @@ export class LiveControlBrainBridge {
     };
     this.tasksByRef.set(taskRef, task);
     this.activeRefByScopeSession.set(key, taskRef);
-    if (this.pinnedChat && target.name === this.pinnedChat.sessionName) {
+    if (this.isPinnedChatTarget(target.name, currentScope)) {
       this.pinnedChatDispatchCount += 1;
       this.pinnedChatRunning = true;
       liveControlFleetRegistry.patchState({ chatBoundSessionBusy: true });
@@ -1179,7 +1186,7 @@ export class LiveControlBrainBridge {
     task.updatedAt = Date.now();
     task.announcedTerminalStatus = 'stopped';
     this.activeRefByScopeSession.delete(key);
-    if (this.pinnedChat && task.sessionName === this.pinnedChat.sessionName && scopesMatch(task, this.pinnedChat.scope)) {
+    if (this.isPinnedChatTarget(task.sessionName, task.scope)) {
       this.pinnedChatRunning = false;
       liveControlFleetRegistry.patchState({ chatBoundSessionBusy: false });
     }
@@ -1263,28 +1270,21 @@ export class LiveControlBrainBridge {
       // finishing during connect handshake, or typed manually).
       const pinned = this.pinnedChat;
       const canPassiveWatch = this.binding !== null || this.chatConnectingCallEpoch !== null;
-      if (
-        pinned
-        && canPassiveWatch
-        && event.sessionName === pinned.sessionName
-        && scopesMatch({ scope: pinned.scope } as TrackedBrainTask, {
-          serverId: event.serverId,
-          externalRelayOrigin: event.externalRelayOrigin,
-          accountUserId: event.accountUserId,
-          accountScope: event.accountScope,
-          shareTargetKey: event.shareTargetKey,
-        })
-      ) {
+      if (pinned && canPassiveWatch && this.isPinnedChatTarget(event.sessionName, event)) {
         if (event.type === 'running') {
           this.pinnedChatRunning = true;
-          this.pendingPinnedChatReport = null;
-          this.pendingPinnedChatTerminal = false;
+          if (!this.binding && this.chatConnectingCallEpoch !== null) {
+            this.pendingPinnedChatLastEvent = 'running';
+          }
           liveControlFleetRegistry.patchState({ chatBoundSessionBusy: true });
         } else if (event.type === 'text' && typeof event.text === 'string' && event.text.trim()) {
           this.pinnedChatLastText = truncateBrainSummary(event.text, BRAIN_SUMMARY_MAX_CHARS);
         } else if (event.type === 'idle' || event.type === 'error') {
           const wasRunning = this.pinnedChatRunning;
           this.pinnedChatRunning = false;
+          if (!this.binding && this.chatConnectingCallEpoch !== null) {
+            this.pendingPinnedChatLastEvent = event.type;
+          }
           liveControlFleetRegistry.patchState({ chatBoundSessionBusy: false });
           if (wasRunning) {
             const summary = truncateBrainSummary(
@@ -1296,8 +1296,8 @@ export class LiveControlBrainBridge {
             if (this.binding) {
               this.enqueueSpokenReport(report);
             } else {
-              this.pendingPinnedChatReport = report;
-              this.pendingPinnedChatTerminal = true;
+              this.pendingPinnedChatReports.push(report);
+              while (this.pendingPinnedChatReports.length > 4) this.pendingPinnedChatReports.shift();
             }
           }
         }
@@ -1334,7 +1334,7 @@ export class LiveControlBrainBridge {
       task.lastSummary = summary;
       task.updatedAt = now;
       this.activeRefByScopeSession.delete(key);
-      if (this.pinnedChat && task.sessionName === this.pinnedChat.sessionName) {
+      if (this.isPinnedChatTarget(task.sessionName, task.scope)) {
         this.pinnedChatRunning = false;
         liveControlFleetRegistry.patchState({ chatBoundSessionBusy: false });
       }
@@ -1353,7 +1353,7 @@ export class LiveControlBrainBridge {
       task.lastSummary = summary;
       task.updatedAt = now;
       this.activeRefByScopeSession.delete(key);
-      if (this.pinnedChat && task.sessionName === this.pinnedChat.sessionName) {
+      if (this.isPinnedChatTarget(task.sessionName, task.scope)) {
         this.pinnedChatRunning = false;
         liveControlFleetRegistry.patchState({ chatBoundSessionBusy: false });
       }
