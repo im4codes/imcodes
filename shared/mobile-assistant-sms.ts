@@ -314,34 +314,90 @@ export function normalizeSmsSenderForMatch(sender: string): string {
   return compact;
 }
 
+/**
+ * Parse multi-value SMS match tokens from a string or string array.
+ *
+ * Unquoted text splits on ALL of: ASCII comma `,`, Chinese comma `，`,
+ * ASCII/Chinese semicolon `;` / `；`, newlines `\r`/`\n`, and whitespace.
+ * Paired single or double quotes (`"verification code"`, `'bank alert'`)
+ * preserve internal whitespace as a single phrase with outer quotes stripped.
+ * Returns trimmed, case-insensitively deduplicated non-empty tokens.
+ */
+export function parseSmsMatchTokens(
+  input: string | readonly string[] | null | undefined,
+): string[] {
+  if (input === null || input === undefined) return [];
+  const rawList = typeof input === 'string' ? [input] : Array.isArray(input) ? input : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+
+  const pushToken = (rawToken: string) => {
+    const trimmed = rawToken.trim();
+    if (!trimmed) return;
+    const dedupKey = trimmed.toLowerCase();
+    if (seen.has(dedupKey)) return;
+    seen.add(dedupKey);
+    out.push(trimmed);
+  };
+
+  for (const entry of rawList) {
+    if (typeof entry !== 'string') continue;
+    let i = 0;
+    const len = entry.length;
+    while (i < len) {
+      // Skip separators and whitespace between tokens.
+      while (i < len && /[,，;；\s]/.test(entry[i]!)) {
+        i += 1;
+      }
+      if (i >= len) break;
+
+      const ch = entry[i]!;
+      if (ch === '"' || ch === "'") {
+        const quote = ch;
+        const closeIdx = entry.indexOf(quote, i + 1);
+        if (closeIdx !== -1) {
+          pushToken(entry.slice(i + 1, closeIdx));
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+
+      const start = i;
+      while (i < len && !/[,，;；\s]/.test(entry[i]!)) {
+        i += 1;
+      }
+      pushToken(entry.slice(start, i));
+    }
+  }
+
+  return out;
+}
+
 function normalizeFilterEntryList(
   raw: unknown,
   fieldName: string,
 ): { ok: true; value: string[] } | { ok: false; error: string } {
   if (raw === undefined || raw === null) return { ok: true, value: [] };
-  if (!Array.isArray(raw)) {
-    return { ok: false, error: `${fieldName} must be an array of strings` };
+  if (typeof raw !== 'string' && !Array.isArray(raw)) {
+    return { ok: false, error: `${fieldName} must be a string or array of strings` };
   }
-  if (raw.length > MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_ENTRIES) {
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item !== 'string') {
+        return { ok: false, error: `${fieldName} entries must be strings` };
+      }
+    }
+  }
+  const tokens = parseSmsMatchTokens(raw as string | readonly string[]);
+  if (tokens.length > MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_ENTRIES) {
     return { ok: false, error: `${fieldName} exceeds max ${MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_ENTRIES} entries` };
   }
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== 'string') {
-      return { ok: false, error: `${fieldName} entries must be strings` };
-    }
-    const trimmed = item.trim();
-    if (!trimmed) continue;
-    if (trimmed.length > MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_ENTRY_CHARS) {
+  for (const token of tokens) {
+    if (token.length > MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_ENTRY_CHARS) {
       return { ok: false, error: `${fieldName} entry exceeds max ${MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_ENTRY_CHARS} chars` };
     }
-    const dedupKey = trimmed.toLowerCase();
-    if (seen.has(dedupKey)) continue;
-    seen.add(dedupKey);
-    out.push(trimmed);
   }
-  return { ok: true, value: out };
+  return { ok: true, value: tokens };
 }
 
 export function normalizeSmsFilterConfig(
@@ -665,15 +721,11 @@ export function normalizeSmsBatchItem(
 }
 
 /**
- * Split a rule filter field by English/Chinese commas or newlines into
- * trimmed non-empty match tokens (OR semantics within a single field).
+ * Split a rule filter field into trimmed, deduplicated match tokens
+ * (OR semantics within a single field). Delegates to `parseSmsMatchTokens`.
  */
 export function splitSmsRulePatterns(raw: string | null | undefined): string[] {
-  if (typeof raw !== 'string') return [];
-  return raw
-    .split(/[,，\r\n]+/)
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
+  return parseSmsMatchTokens(raw);
 }
 
 export function matchesSmsRuleFilter(
@@ -682,16 +734,39 @@ export function matchesSmsRuleFilter(
 ): boolean {
   if (rule.deviceId && rule.deviceId !== msg.deviceId) return false;
   if (rule.webhookId && rule.webhookId !== msg.webhookId) return false;
-  const senderPatterns = splitSmsRulePatterns(rule.senderContains);
+  const senderPatterns = parseSmsMatchTokens(rule.senderContains);
   if (senderPatterns.length > 0 && !matchesAnySender(msg.sender, senderPatterns)) {
     return false;
   }
-  const bodyPatterns = splitSmsRulePatterns(rule.bodyContains);
+  const bodyPatterns = parseSmsMatchTokens(rule.bodyContains);
   if (bodyPatterns.length > 0 && !matchesAnyKeyword(msg.body, bodyPatterns)) {
     return false;
   }
   if (rule.skipOtp && isLikelyOtpSms(msg.sender, msg.body)) return false;
   return true;
+}
+
+/**
+ * Filter a list of dispatch rules to those matching an ingested SMS message.
+ * Uses `parseSmsMatchTokens` for both `senderContains` and `bodyContains`
+ * (OR within each field, AND across fields when both are non-empty).
+ */
+export function matchSmsDispatchRules<
+  T extends Pick<MobileAssistantSmsRule, 'enabled' | 'deviceId' | 'webhookId' | 'senderContains' | 'bodyContains' | 'skipOtp'>,
+>(
+  rules: readonly T[],
+  msg: Pick<MobileAssistantSmsMessage, 'deviceId' | 'webhookId' | 'sender' | 'body'>,
+  options?: { enforceSkipOtp?: boolean },
+): T[] {
+  const enforceSkipOtp = options?.enforceSkipOtp !== false;
+  return rules.filter(
+    (rule) =>
+      rule.enabled
+      && matchesSmsRuleFilter(
+        enforceSkipOtp ? rule : { ...rule, skipOtp: false },
+        msg,
+      ),
+  );
 }
 
 export interface SmsRuleTriggerMessageInput {

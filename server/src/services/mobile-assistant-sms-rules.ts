@@ -8,7 +8,7 @@ import {
   MOBILE_ASSISTANT_SMS_RULE_STATUS,
   buildBoundedSmsRuleDaemonPayload,
   isLikelyOtpSms,
-  matchesSmsRuleFilter,
+  matchSmsDispatchRules,
   normalizeSmsOptionalDeviceId,
   normalizeSmsOptionalText,
   normalizeSmsRequiredText,
@@ -156,8 +156,8 @@ export async function dispatchMatchingSmsRules(
 
   for (const row of ruleRows) {
     const rule = toSmsRule(row);
-    const matching = messages.filter((msg) =>
-      matchesSmsRuleFilter({ ...rule, skipOtp: false }, msg),
+    const matching = messages.filter(
+      (msg) => matchSmsDispatchRules([rule], msg, { enforceSkipOtp: false }).length > 0,
     );
     if (matching.length === 0) continue;
 

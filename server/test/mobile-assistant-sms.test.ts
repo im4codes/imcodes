@@ -900,8 +900,8 @@ describe('mobile-assistant SMS routes & service', () => {
       headers: { ...alice, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         name: 'Bank Cashflow',
-        senderContains: '95555,95588',
-        bodyContains: '入账，支出\n转入,转出,余额',
+        senderContains: '95555 95588',
+        bodyContains: '入账 支出，转入\n转出,余额',
         targetServerId: 'srv-1',
         targetSessionName: 'deck_finance_brain',
         prompt: 'Log this inflow',

@@ -10,10 +10,12 @@ import {
   defaultMobileAssistantSmsFilterConfig,
   evaluateSmsFilter,
   isLikelyOtpSms,
+  matchSmsDispatchRules,
   matchesSmsRuleFilter,
   normalizeSmsFilterConfig,
   normalizeSmsSenderForMatch,
   normalizeSmsWebhookPayload,
+  parseSmsMatchTokens,
   splitSmsRulePatterns,
 } from '../../shared/mobile-assistant-sms.js';
 
@@ -196,13 +198,47 @@ describe('shared/mobile-assistant-sms contract', () => {
     expect(bounded.envelopeBytes).toBeLessThanOrEqual(MOBILE_ASSISTANT_SMS_CLUSTER_MAX_ENVELOPE_BYTES);
     expect(bounded.text).toContain('Record cashflow entry');
 
-    // Multi-value rule matching: EN/CN comma or newline -> OR within field, AND across fields, empty matches all.
+    // Multi-value token parsing: spaces, EN/CN commas, EN/CN semicolons, newlines, mixed, and quoted phrases.
+    expect(parseSmsMatchTokens('入账 支出 转入 转出 余额')).toEqual(['入账', '支出', '转入', '转出', '余额']);
+    expect(parseSmsMatchTokens('入账,支出,转入,转出,余额')).toEqual(['入账', '支出', '转入', '转出', '余额']);
+    expect(parseSmsMatchTokens('入账，支出，转入')).toEqual(['入账', '支出', '转入']);
+    expect(parseSmsMatchTokens('95555 95588')).toEqual(['95555', '95588']);
+    expect(parseSmsMatchTokens('95555, 95588')).toEqual(['95555', '95588']);
+    expect(parseSmsMatchTokens('95555;95588；95533\r\n95566\t95555')).toEqual(['95555', '95588', '95533', '95566']);
+    expect(parseSmsMatchTokens('"verification code" \'bank alert\', 入账 支出，CMB;cmb')).toEqual([
+      'verification code',
+      'bank alert',
+      '入账',
+      '支出',
+      'CMB',
+    ]);
+    expect(parseSmsMatchTokens(['95555 95588', '95588,95533'])).toEqual(['95555', '95588', '95533']);
     expect(splitSmsRulePatterns('95555, 95588，95533\n95566')).toEqual(['95555', '95588', '95533', '95566']);
+
+    // String filter whitelist/blacklist normalization reuses parseSmsMatchTokens.
+    const strCfg = normalizeSmsFilterConfig({
+      filterMode: 'whitelist',
+      blockOtp: true,
+      allowSenders: '95555 95588',
+      allowKeywords: '入账，支出 "bank alert"',
+      denySenders: '10690000;10691111',
+      denyKeywords: '广告 营销',
+    });
+    expect(strCfg.ok).toBe(true);
+    if (strCfg.ok) {
+      expect(strCfg.value.allowSenders).toEqual(['95555', '95588']);
+      expect(strCfg.value.allowKeywords).toEqual(['入账', '支出', 'bank alert']);
+      expect(strCfg.value.denySenders).toEqual(['10690000', '10691111']);
+      expect(strCfg.value.denyKeywords).toEqual(['广告', '营销']);
+    }
+
+    // Space/comma/mixed rule matching: OR within field, AND across fields, empty matches all.
     const bankRule = {
+      enabled: true,
       deviceId: null,
       webhookId: null,
-      senderContains: '95555,95588',
-      bodyContains: '入账，支出\n转入,转出,余额',
+      senderContains: '95555 95588',
+      bodyContains: '入账 支出，转入\n转出,余额 "bank alert"',
       skipOtp: true,
     };
     expect(matchesSmsRuleFilter(bankRule, {
@@ -210,6 +246,12 @@ describe('shared/mobile-assistant-sms contract', () => {
       webhookId: 'w1',
       sender: '+86 95588',
       body: '您尾号1234账户转出1000元',
+    })).toBe(true);
+    expect(matchesSmsRuleFilter(bankRule, {
+      deviceId: null,
+      webhookId: 'w1',
+      sender: '95555',
+      body: 'Your bank alert: inflow received',
     })).toBe(true);
     expect(matchesSmsRuleFilter(bankRule, {
       deviceId: null,
@@ -223,6 +265,12 @@ describe('shared/mobile-assistant-sms contract', () => {
       sender: '10086',
       body: '账户余额50元',
     })).toBe(false);
+    expect(matchSmsDispatchRules([bankRule, { ...bankRule, enabled: false }], {
+      deviceId: null,
+      webhookId: 'w1',
+      sender: '95588',
+      body: '账户入账10元',
+    })).toHaveLength(1);
     expect(matchesSmsRuleFilter({
       deviceId: null,
       webhookId: null,
