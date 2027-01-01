@@ -366,6 +366,59 @@ function buildInitialModelState(
   };
 }
 
+function shouldForceTransportModelsFetch(agentType: string | undefined | null): boolean {
+  return agentType === 'grok-sdk'
+    || agentType === HERMES_AGENT_PROVIDER_ID
+    || agentType === AGY_SDK_PROVIDER_ID
+    || agentType === 'opencode-sdk';
+}
+
+function dispatchTransportModelsRequest(
+  ws: WsClient,
+  request: {
+    agentType: string;
+    sessionName?: string;
+    ccPreset?: string;
+    force?: boolean;
+  },
+): string {
+  // Component hosts and embedded clients may expose the narrower legacy
+  // WsClient surface while they are upgraded independently. Keep model
+  // discovery functional there, while the current WsClient owns the
+  // production single-flight/rate-limit path.
+  if (typeof ws.requestTransportModels === 'function') {
+    return ws.requestTransportModels(request);
+  }
+  const requestId = `models-${request.agentType}-${Math.random().toString(36).slice(2)}-${Date.now()}`;
+  ws.send({
+    type: TRANSPORT_MSG.LIST_MODELS,
+    requestId,
+    ...request,
+  });
+  return requestId;
+}
+
+function matchesTransportModelsResponse(
+  raw: Record<string, unknown>,
+  expected: {
+    agentType: string;
+    sessionName: string;
+    ccPreset: string;
+    latestRequestId?: string | null;
+  },
+): boolean {
+  if (raw.type !== TRANSPORT_MSG.MODELS_RESPONSE) return false;
+  if (raw.agentType !== expected.agentType) return false;
+  if (typeof raw.sessionName === 'string' && raw.sessionName.trim() !== expected.sessionName) return false;
+  const replyPreset = typeof raw.ccPreset === 'string' ? raw.ccPreset.trim().toLowerCase() : '';
+  if (replyPreset !== expected.ccPreset) return false;
+  // Accept matching single-cast responses and legacy broadcasts that omit requestId,
+  // while rejecting replies carrying a superseded or foreign requestId.
+  const replyId = typeof raw.requestId === 'string' ? raw.requestId.trim() : '';
+  if (replyId && expected.latestRequestId && replyId !== expected.latestRequestId) return false;
+  return true;
+}
+
 export function resolveTransportModelCatalogKey(
   ws: WsClient | null | undefined,
   agentType: string | undefined | null,
@@ -467,20 +520,7 @@ export function useTransportModels(
           ...(ccPreset?.trim() ? { ccPreset: ccPreset.trim() } : {}),
           ...(force ? { force: true } : {}),
         };
-        // Component hosts and embedded clients may expose the narrower legacy
-        // WsClient surface while they are upgraded independently. Keep model
-        // discovery functional there, while the current WsClient owns the
-        // production single-flight/rate-limit path.
-        if (typeof ws.requestTransportModels === 'function') {
-          requestId = ws.requestTransportModels(request);
-        } else {
-          requestId = `models-${Math.random().toString(36).slice(2)}-${Date.now()}`;
-          ws.send({
-            type: TRANSPORT_MSG.LIST_MODELS,
-            requestId,
-            ...request,
-          });
-        }
+        requestId = dispatchTransportModelsRequest(ws, request);
       } catch (err) {
         retainCatalog(false, err instanceof Error ? err.message : String(err));
         return;
@@ -513,17 +553,14 @@ export function useTransportModels(
             fetchModels(false);
             return;
           }
-          if (raw.type !== TRANSPORT_MSG.MODELS_RESPONSE) return;
-          if (typeof raw.sessionName === 'string' && raw.sessionName !== (sessionName?.trim() ?? '')) return;
-          const replyAgent = raw.agentType;
-          if (replyAgent !== agentType) return;
-          const replyPreset = typeof raw.ccPreset === 'string'
-            ? raw.ccPreset.trim().toLowerCase()
-            : '';
-          if (replyPreset !== (ccPreset?.trim().toLowerCase() ?? '')) return;
-          // Accept both single-cast (requestId-matched) and broadcast replies.
-          const replyId = typeof raw.requestId === 'string' ? raw.requestId : undefined;
-          if (replyId && latestRequestId.current && replyId !== latestRequestId.current) return;
+          if (!matchesTransportModelsResponse(raw, {
+            agentType,
+            sessionName: sessionName?.trim() ?? '',
+            ccPreset: ccPreset?.trim().toLowerCase() ?? '',
+            latestRequestId: latestRequestId.current,
+          })) {
+            return;
+          }
           acceptedReplySequence.current += 1;
           const responseError = typeof raw.error === 'string' && raw.error.length > 0
             ? raw.error
@@ -570,12 +607,7 @@ export function useTransportModels(
     // provider routes and model ids from its own `~/.dsh` config, so the
     // daemon's catalog is a constant empty list and a forced probe would only
     // spend a round trip to re-learn that. Its picker is free text, like Kimi.
-    fetchModels(
-      agentType === 'grok-sdk'
-      || agentType === HERMES_AGENT_PROVIDER_ID
-      || agentType === AGY_SDK_PROVIDER_ID
-      || agentType === 'opencode-sdk',
-    );
+    fetchModels(shouldForceTransportModelsFetch(agentType));
     const onAuthRefresh = agentType
       ? (authedAgent: string) => {
           if (authedAgent === agentType) fetchModels(true);
@@ -632,34 +664,44 @@ export function useTransportModelsForAgents(
 
     const startCatalogGen = catalogCacheGeneration;
     const validSet = new Set(types);
+    const latestRequestIds = new Map<string, string>();
+    const dispatchForAgent = (agentType: string) => {
+      latestRequestIds.delete(agentType);
+      const force = shouldForceTransportModelsFetch(agentType);
+      try {
+        const requestId = dispatchTransportModelsRequest(ws, {
+          agentType,
+          ...(force ? { force: true } : {}),
+        });
+        if (requestId) {
+          latestRequestIds.set(agentType, requestId);
+        }
+      } catch {
+        // Ignore transient send errors; cached/fallback entries remain usable.
+      }
+    };
+
     const unsub = typeof ws.onMessage === 'function'
       ? ws.onMessage((msg) => {
           if (catalogCacheGeneration !== startCatalogGen) return;
           const raw = msg as unknown as Record<string, unknown>;
           if (raw.type === DAEMON_MSG.RECONNECTED) {
             for (const agentType of types) {
-              const force = agentType === 'grok-sdk'
-                || agentType === HERMES_AGENT_PROVIDER_ID
-                || agentType === AGY_SDK_PROVIDER_ID
-                || agentType === 'opencode-sdk';
-              if (typeof ws.requestTransportModels === 'function') {
-                ws.requestTransportModels({ agentType, ...(force ? { force: true } : {}) });
-              } else {
-                ws.send({
-                  type: TRANSPORT_MSG.LIST_MODELS,
-                  requestId: `models-${agentType}-${Date.now()}`,
-                  agentType,
-                  ...(force ? { force: true } : {}),
-                });
-              }
+              dispatchForAgent(agentType);
             }
             return;
           }
           if (raw.type !== TRANSPORT_MSG.MODELS_RESPONSE) return;
           const replyAgent = typeof raw.agentType === 'string' ? raw.agentType : '';
           if (!validSet.has(replyAgent)) return;
-          const replyPreset = typeof raw.ccPreset === 'string' ? raw.ccPreset.trim() : '';
-          if (replyPreset) return;
+          if (!matchesTransportModelsResponse(raw, {
+            agentType: replyAgent,
+            sessionName: '',
+            ccPreset: '',
+            latestRequestId: latestRequestIds.get(replyAgent) ?? null,
+          })) {
+            return;
+          }
           if (typeof raw.error === 'string' && raw.error.length > 0) return;
           const catalog = normalizeCatalog({
             models: validTransportModels(raw.models),
@@ -676,24 +718,7 @@ export function useTransportModelsForAgents(
       : undefined;
 
     for (const agentType of types) {
-      const force = agentType === 'grok-sdk'
-        || agentType === HERMES_AGENT_PROVIDER_ID
-        || agentType === AGY_SDK_PROVIDER_ID
-        || agentType === 'opencode-sdk';
-      try {
-        if (typeof ws.requestTransportModels === 'function') {
-          ws.requestTransportModels({ agentType, ...(force ? { force: true } : {}) });
-        } else {
-          ws.send({
-            type: TRANSPORT_MSG.LIST_MODELS,
-            requestId: `models-${agentType}-${Math.random().toString(36).slice(2)}-${Date.now()}`,
-            agentType,
-            ...(force ? { force: true } : {}),
-          });
-        }
-      } catch {
-        // Ignore transient send errors; cached/fallback entries remain usable.
-      }
+      dispatchForAgent(agentType);
     }
 
     return () => {

@@ -64,7 +64,9 @@ vi.mock('react-i18next', () => ({
 import { probeAgentAvailability } from '../src/hooks/useAgentAvailability.js';
 import {
   clearTransportModelCache,
+  readCachedTransportModels,
   resolveTransportModelCatalogKey,
+  useTransportModelsForAgents,
   writeCachedTransportModels,
 } from '../src/hooks/useTransportModels.js';
 import { buildDepartmentCouncilContext } from '../src/components/opc/opc-council-models.js';
@@ -424,6 +426,184 @@ describe('OPC 2.0 Round 3 counterexample tests (real availability & dynamic cata
       expect(queryByTestId('opc-council-activate-btn')).toBeNull();
       expect(getByTestId('advisory-council-settings')).toBeTruthy();
       expect(getByTestId('opc-dept-primary-btn-u_new').textContent).toBe('opcHub.actions.openDepartmentChat');
+    });
+  });
+
+  it('ignores late responses from other sessions and superseded requestIds across initial load, reconnect, and legacy send fallback', async () => {
+    const fakeB = createFakeWs({ serverId: 'srv-2', accountUserId: 'u1' });
+    const { scope, catalogIdentity } = resolveTransportModelCatalogKey(fakeB.ws, 'opencode-sdk', {
+      targetScope: 'srv-2',
+    });
+    const unitOnB = makeUnit('u_sales', 'u_hq', 'Sales Dept', 'srv-2', 'deck_sales_brain');
+
+    function BatchHarness() {
+      const catalogs = useTransportModelsForAgents(fakeB.ws, ['opencode-sdk'], 'srv-2');
+      const ctx = buildDepartmentCouncilContext({
+        unit: unitOnB,
+        serverSessions: [{ name: 'deck_sales_brain', state: 'idle', agentType: 'codex-sdk', activeModel: 'gpt-5.4' }],
+        availability: { 'opencode-sdk': { installed: true, loggedIn: true } },
+        hasHostConnection: true,
+        targetWs: fakeB.ws,
+        targetServerId: 'srv-2',
+        dynamicCatalogs: catalogs,
+      });
+      return <div data-testid="models-out">{ctx.availableModels.map((m) => m.model).join(',')}</div>;
+    }
+
+    const { getByTestId } = render(<BatchHarness />);
+    expect(fakeB.modelRequests).toHaveLength(1);
+    const initialReqId = 'req-1';
+
+    // 1. Matching response arrives -> updates UI and shared cache.
+    act(() => {
+      fakeB.emit({
+        type: TRANSPORT_MSG.MODELS_RESPONSE,
+        requestId: initialReqId,
+        agentType: 'opencode-sdk',
+        models: [{ id: 'real-model-1', label: 'Real 1' }],
+        isAuthenticated: true,
+      });
+    });
+    await waitFor(() => {
+      expect(getByTestId('models-out').textContent).toContain('real-model-1');
+    });
+
+    // 2. Late response from another session / earlier requestId / preset MUST be ignored.
+    act(() => {
+      fakeB.emit({
+        type: TRANSPORT_MSG.MODELS_RESPONSE,
+        requestId: 'earlier-req',
+        sessionName: 'other-session',
+        agentType: 'opencode-sdk',
+        models: [{ id: 'stale-other-session', label: 'Stale' }],
+        isAuthenticated: true,
+      });
+      fakeB.emit({
+        type: TRANSPORT_MSG.MODELS_RESPONSE,
+        requestId: 'earlier-no-session',
+        agentType: 'opencode-sdk',
+        models: [{ id: 'stale-wrong-id', label: 'Stale ID' }],
+        isAuthenticated: true,
+      });
+      fakeB.emit({
+        type: TRANSPORT_MSG.MODELS_RESPONSE,
+        sessionName: 'other-session-no-id',
+        agentType: 'opencode-sdk',
+        models: [{ id: 'stale-session-no-id', label: 'Stale Session' }],
+        isAuthenticated: true,
+      });
+      fakeB.emit({
+        type: TRANSPORT_MSG.MODELS_RESPONSE,
+        ccPreset: 'custom-preset',
+        agentType: 'opencode-sdk',
+        models: [{ id: 'stale-preset', label: 'Stale Preset' }],
+        isAuthenticated: true,
+      });
+    });
+    expect(getByTestId('models-out').textContent).toContain('real-model-1');
+    expect(getByTestId('models-out').textContent).not.toContain('stale-');
+    expect(readCachedTransportModels(catalogIdentity, 'opencode-sdk', scope)?.models.map((m) => m.id)).toEqual(['real-model-1']);
+
+    // 3. Reconnect dispatches req-2; late req-1 MUST be ignored; req-2 updates UI & cache.
+    act(() => {
+      fakeB.emit({ type: 'daemon.reconnected' });
+    });
+    expect(fakeB.modelRequests).toHaveLength(2);
+    act(() => {
+      fakeB.emit({
+        type: TRANSPORT_MSG.MODELS_RESPONSE,
+        requestId: initialReqId,
+        agentType: 'opencode-sdk',
+        models: [{ id: 'stale-pre-reconnect', label: 'Stale Pre-Reconnect' }],
+        isAuthenticated: true,
+      });
+    });
+    expect(getByTestId('models-out').textContent).toContain('real-model-1');
+    expect(getByTestId('models-out').textContent).not.toContain('stale-pre-reconnect');
+    act(() => {
+      fakeB.emit({
+        type: TRANSPORT_MSG.MODELS_RESPONSE,
+        requestId: 'req-2',
+        agentType: 'opencode-sdk',
+        models: [{ id: 'real-model-2', label: 'Real 2' }],
+        isAuthenticated: true,
+      });
+    });
+    await waitFor(() => {
+      expect(getByTestId('models-out').textContent).toContain('real-model-2');
+    });
+    expect(readCachedTransportModels(catalogIdentity, 'opencode-sdk', scope)?.models.map((m) => m.id)).toEqual(['real-model-2']);
+
+    // 4. Legacy ws.send fallback (no requestTransportModels) also tracks requestId strictly.
+    cleanup();
+    clearTransportModelCache();
+    const listeners = new Set<(msg: unknown) => void>();
+    const sentRequests: Array<{ requestId: string }> = [];
+    const legacyWs = {
+      connected: true,
+      targetsServer: (sid: string) => sid === 'srv-2',
+      getServerId: () => 'srv-2',
+      getExternalRelayOrigin: () => null,
+      getExplicitAccountUserId: () => 'u1',
+      onMessage: (cb: (msg: unknown) => void) => { listeners.add(cb); return () => { listeners.delete(cb); }; },
+      send: (msg: Record<string, unknown>) => {
+        if (msg.type === TRANSPORT_MSG.LIST_MODELS) {
+          sentRequests.push({ requestId: String(msg.requestId) });
+        }
+      },
+    } as unknown as WsClient;
+    const emitLegacy = (msg: Record<string, unknown>) => {
+      for (const cb of [...listeners]) cb(msg);
+    };
+
+    function LegacyHarness() {
+      const catalogs = useTransportModelsForAgents(legacyWs, ['opencode-sdk'], 'srv-2');
+      const ctx = buildDepartmentCouncilContext({
+        unit: unitOnB,
+        serverSessions: [{ name: 'deck_sales_brain', state: 'idle', agentType: 'codex-sdk', activeModel: 'gpt-5.4' }],
+        availability: { 'opencode-sdk': { installed: true, loggedIn: true } },
+        hasHostConnection: true,
+        targetWs: legacyWs,
+        targetServerId: 'srv-2',
+        dynamicCatalogs: catalogs,
+      });
+      return <div data-testid="legacy-models-out">{ctx.availableModels.map((m) => m.model).join(',')}</div>;
+    }
+
+    const legacyView = render(<LegacyHarness />);
+    expect(sentRequests).toHaveLength(1);
+    act(() => {
+      emitLegacy({
+        type: TRANSPORT_MSG.MODELS_RESPONSE,
+        requestId: 'wrong-legacy-id',
+        agentType: 'opencode-sdk',
+        models: [{ id: 'stale-legacy', label: 'Stale Legacy' }],
+        isAuthenticated: true,
+      });
+      emitLegacy({
+        type: TRANSPORT_MSG.MODELS_RESPONSE,
+        requestId: sentRequests[0]!.requestId,
+        agentType: 'opencode-sdk',
+        models: [{ id: 'legacy-real', label: 'Legacy Real' }],
+        isAuthenticated: true,
+      });
+    });
+    await waitFor(() => {
+      expect(legacyView.getByTestId('legacy-models-out').textContent).toContain('legacy-real');
+      expect(legacyView.getByTestId('legacy-models-out').textContent).not.toContain('stale-legacy');
+    });
+
+    // 5. Legacy broadcast with NO requestId, NO sessionName, and NO ccPreset remains accepted.
+    act(() => {
+      emitLegacy({
+        type: TRANSPORT_MSG.MODELS_RESPONSE,
+        agentType: 'opencode-sdk',
+        models: [{ id: 'legacy-broadcast', label: 'Legacy Broadcast' }],
+        isAuthenticated: true,
+      });
+    });
+    await waitFor(() => {
+      expect(legacyView.getByTestId('legacy-models-out').textContent).toContain('legacy-broadcast');
     });
   });
 });
