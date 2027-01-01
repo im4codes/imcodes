@@ -205,6 +205,116 @@ function scopesMatch(task: TrackedBrainTask, eventScope: BrainEventScope): boole
   return true;
 }
 
+export interface BrainAvailableSessionSummary {
+  name: string;
+  label: string | null;
+  project: string | null;
+}
+
+type ResolveTargetResult =
+  | {
+      ok: true;
+      name: string;
+      project: string;
+      isSub: boolean;
+      runtimeType: 'process' | 'transport' | null;
+      agentType: string | null;
+    }
+  | {
+      ok: false;
+      error: string;
+      activeSession?: string | null;
+      availableSessions?: BrainAvailableSessionSummary[];
+      ambiguous?: boolean;
+    };
+
+const MAX_AVAILABLE_SESSION_DIAGNOSTICS = 12;
+
+function escapeRegexLiteral(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function containsWordBoundary(haystack: string, needle: string): boolean {
+  if (needle.length < 2) return false;
+  const escaped = escapeRegexLiteral(needle);
+  return new RegExp(`(?:^|[^a-z0-9_])${escaped}(?:$|[^a-z0-9_])`, 'i').test(haystack);
+}
+
+function sessionMatchFields(session: BrainSessionDescriptor): string[] {
+  const fields: string[] = [];
+  for (const raw of [session.name, session.project, session.label]) {
+    const normalized = raw?.trim().toLowerCase();
+    if (normalized) fields.push(normalized);
+  }
+  return fields;
+}
+
+function buildNotFoundDiagnostics(
+  sessions: BrainSessionDescriptor[],
+  activeSessionName: string,
+  ambiguous = false,
+): {
+  ok: false;
+  error: 'target_session_not_found';
+  activeSession: string | null;
+  availableSessions: BrainAvailableSessionSummary[];
+  ambiguous?: true;
+} {
+  return {
+    ok: false,
+    error: 'target_session_not_found',
+    activeSession: activeSessionName || null,
+    availableSessions: sessions.slice(0, MAX_AVAILABLE_SESSION_DIAGNOSTICS).map((s) => ({
+      name: s.name,
+      label: s.label ?? null,
+      project: s.project ?? null,
+    })),
+    ...(ambiguous ? { ambiguous: true } : {}),
+  };
+}
+
+function pickSingleSessionMatch(
+  matches: BrainSessionDescriptor[],
+  activeSessionName: string,
+): { status: 'matched'; session: BrainSessionDescriptor } | { status: 'ambiguous' } | { status: 'none' } {
+  if (matches.length === 0) return { status: 'none' };
+  if (matches.length === 1) return { status: 'matched', session: matches[0]! };
+  if (activeSessionName) {
+    const activeMatch = matches.find((s) => s.name === activeSessionName);
+    if (activeMatch) return { status: 'matched', session: activeMatch };
+  }
+  return { status: 'ambiguous' };
+}
+
+function toResolvedTarget(session: BrainSessionDescriptor, fallbackProject = ''): ResolveTargetResult {
+  return {
+    ok: true,
+    name: session.name,
+    project: session.project ?? fallbackProject,
+    isSub: session.isSub ?? session.name.startsWith('deck_sub_'),
+    runtimeType: session.runtimeType ?? null,
+    agentType: session.agentType ?? null,
+  };
+}
+
+function matchByAlias(
+  candidates: BrainSessionDescriptor[],
+  queryLower: string,
+  activeSessionName: string,
+): { status: 'matched'; session: BrainSessionDescriptor } | { status: 'ambiguous' } | { status: 'none' } {
+  // 2a: Case-insensitive exact match on name, project, or label.
+  const exactCi = candidates.filter((s) => sessionMatchFields(s).some((f) => f === queryLower));
+  const exactPick = pickSingleSessionMatch(exactCi, activeSessionName);
+  if (exactPick.status !== 'none') return exactPick;
+
+  // 2b: Case-insensitive substring or word-boundary match (handles "Project Welcome" -> deck_welcome_brain).
+  if (queryLower.length < 2) return { status: 'none' };
+  const fuzzy = candidates.filter((s) => sessionMatchFields(s).some(
+    (f) => f.includes(queryLower) || containsWordBoundary(queryLower, f),
+  ));
+  return pickSingleSessionMatch(fuzzy, activeSessionName);
+}
+
 /** Collapse whitespace and truncate strictly to `maxChars` Unicode code points. */
 export function truncateBrainSummary(raw: string, maxChars = BRAIN_SUMMARY_MAX_CHARS): string {
   const normalized = raw.replace(/\s+/g, ' ').trim();
@@ -277,58 +387,79 @@ export class LiveControlBrainBridge {
     return normalizeScope({ serverId });
   }
 
+  private resolveExplicitSession(
+    sessions: BrainSessionDescriptor[],
+    activeSessionName: string,
+    explicitSession: string,
+    explicitProjectLower: string,
+  ): ResolveTargetResult {
+    // 1. Exact canonical session name match.
+    const exact = sessions.find((s) => s.name === explicitSession);
+    if (exact) {
+      if (
+        explicitProjectLower
+        && exact.project
+        && exact.project.trim().toLowerCase() !== explicitProjectLower
+      ) {
+        return { ok: false, error: 'target_project_mismatch' };
+      }
+      return toResolvedTarget(exact, explicitProjectLower ? explicitProjectLower : '');
+    }
+
+    const queryLower = explicitSession.trim().toLowerCase().replace(/\s+/g, ' ');
+    const candidates = explicitProjectLower
+      ? sessions.filter((s) => (s.project ?? '').trim().toLowerCase() === explicitProjectLower)
+      : sessions;
+
+    if (candidates.length > 0) {
+      const picked = matchByAlias(candidates, queryLower, activeSessionName);
+      if (picked.status === 'matched') {
+        return toResolvedTarget(picked.session, explicitProjectLower ? explicitProjectLower : '');
+      }
+      if (picked.status === 'ambiguous') {
+        return buildNotFoundDiagnostics(sessions, activeSessionName, true);
+      }
+    }
+
+    // If a project filter prevented matching a session that exists elsewhere, report project mismatch.
+    if (explicitProjectLower) {
+      const unfiltered = matchByAlias(sessions, queryLower, activeSessionName);
+      if (unfiltered.status !== 'none') {
+        return { ok: false, error: 'target_project_mismatch' };
+      }
+    }
+
+    // Never fall back to accepting an unknown raw string into the whitelist.
+    return buildNotFoundDiagnostics(sessions, activeSessionName);
+  }
+
   private resolveTargetSession(
     scope: BrainTargetScope,
     args: Record<string, unknown>,
-  ): {
-    ok: true;
-    name: string;
-    project: string;
-    isSub: boolean;
-    runtimeType: 'process' | 'transport' | null;
-    agentType: string | null;
-  } | { ok: false; error: string } {
+  ): ResolveTargetResult {
     if (!this.host) return { ok: false, error: 'brain_host_unavailable' };
     const sessions = this.host.getSessions(scope);
+    const active = this.host.getActiveSessionName()?.trim() ?? '';
     const explicitSession = typeof args.session_name === 'string' ? args.session_name.trim() : '';
     const explicitProject = typeof args.project === 'string' ? args.project.trim() : '';
     const explicitProjectLower = explicitProject.toLowerCase();
 
     if (explicitSession) {
-      const matched = sessions.find((s) => s.name === explicitSession);
-      if (
-        explicitProjectLower
-        && matched?.project
-        && matched.project.trim().toLowerCase() !== explicitProjectLower
-      ) {
-        return { ok: false, error: 'target_project_mismatch' };
+      const resolved = this.resolveExplicitSession(sessions, active, explicitSession, explicitProjectLower);
+      if (resolved.ok && !resolved.project && explicitProject) {
+        return { ...resolved, project: explicitProject };
       }
-      return {
-        ok: true,
-        name: explicitSession,
-        project: matched?.project ?? explicitProject,
-        isSub: matched?.isSub ?? explicitSession.startsWith('deck_sub_'),
-        runtimeType: matched?.runtimeType ?? null,
-        agentType: matched?.agentType ?? null,
-      };
+      return resolved;
     }
 
     if (explicitProjectLower) {
       const matched = sessions.find((s) => (s.project ?? '').trim().toLowerCase() === explicitProjectLower)
         ?? sessions.find((s) => s.name.toLowerCase().includes(explicitProjectLower) || (s.label ?? '').toLowerCase().includes(explicitProjectLower));
-      if (!matched) return { ok: false, error: 'target_session_not_found' };
-      return {
-        ok: true,
-        name: matched.name,
-        project: matched.project ?? explicitProject,
-        isSub: matched.isSub ?? matched.name.startsWith('deck_sub_'),
-        runtimeType: matched.runtimeType ?? null,
-        agentType: matched.agentType ?? null,
-      };
+      if (!matched) return buildNotFoundDiagnostics(sessions, active);
+      return toResolvedTarget(matched, explicitProject);
     }
 
-    const active = this.host.getActiveSessionName()?.trim();
-    if (!active) return { ok: false, error: 'target_session_not_found' };
+    if (!active) return buildNotFoundDiagnostics(sessions, '');
     const matched = sessions.find((s) => s.name === active);
     return {
       ok: true,
@@ -362,7 +493,13 @@ export class LiveControlBrainBridge {
 
     const target = this.resolveTargetSession(currentScope, args);
     if (!target.ok) {
-      return { ok: false, error: target.error };
+      return {
+        ok: false,
+        error: target.error,
+        ...(target.activeSession !== undefined ? { activeSession: target.activeSession } : {}),
+        ...(target.availableSessions ? { availableSessions: target.availableSessions } : {}),
+        ...(target.ambiguous ? { ambiguous: true } : {}),
+      };
     }
 
     const key = scopeSessionKey(currentScope, target.name);
@@ -420,6 +557,26 @@ export class LiveControlBrainBridge {
     };
   }
 
+  private findTaskByCanonicalSession(
+    currentScope: BrainTargetScope,
+    sessionName: string,
+    mode: 'query' | 'stop',
+  ): TrackedBrainTask | null {
+    const key = scopeSessionKey(currentScope, sessionName);
+    const activeRef = this.activeRefByScopeSession.get(key);
+    if (activeRef) return this.tasksByRef.get(activeRef) ?? null;
+    if (mode === 'query') {
+      const all = [...this.tasksByRef.values()];
+      for (let i = all.length - 1; i >= 0; i -= 1) {
+        const item = all[i]!;
+        if (item.sessionName === sessionName && scopesMatch(item, currentScope)) {
+          return item;
+        }
+      }
+    }
+    return null;
+  }
+
   private lookupTask(args: Record<string, unknown>, mode: 'query' | 'stop'): TrackedBrainTask | null {
     const currentScope = this.readCurrentScope();
     const taskRef = typeof args.task_ref === 'string' ? args.task_ref.trim() : '';
@@ -433,19 +590,30 @@ export class LiveControlBrainBridge {
     const sessionName = typeof args.session_name === 'string' ? args.session_name.trim() : '';
     if (sessionName) {
       if (!currentScope) return null;
-      const key = scopeSessionKey(currentScope, sessionName);
-      const activeRef = this.activeRefByScopeSession.get(key);
-      if (activeRef) return this.tasksByRef.get(activeRef) ?? null;
-      if (mode === 'query') {
-        const all = [...this.tasksByRef.values()];
-        for (let i = all.length - 1; i >= 0; i -= 1) {
-          const item = all[i]!;
-          if (item.sessionName === sessionName && scopesMatch(item, currentScope)) {
-            return item;
-          }
-        }
+      const direct = this.findTaskByCanonicalSession(currentScope, sessionName, mode);
+      if (direct) return direct;
+
+      // Fall back to canonical alias resolution strictly inside currentScope.
+      const hostSessions = this.host?.getSessions(currentScope) ?? [];
+      const seenNames = new Set(hostSessions.map((s) => s.name));
+      const candidates = [...hostSessions];
+      for (const item of this.tasksByRef.values()) {
+        if (!scopesMatch(item, currentScope)) continue;
+        if (mode === 'stop' && isTerminalStatus(item.status)) continue;
+        if (seenNames.has(item.sessionName)) continue;
+        seenNames.add(item.sessionName);
+        candidates.push({
+          name: item.sessionName,
+          project: item.project,
+          isSub: item.isSub,
+          runtimeType: item.runtimeType,
+          agentType: item.agentType,
+        });
       }
-      return null;
+      const active = this.host?.getActiveSessionName()?.trim() ?? '';
+      const resolved = this.resolveExplicitSession(candidates, active, sessionName, '');
+      if (!resolved.ok) return null;
+      return this.findTaskByCanonicalSession(currentScope, resolved.name, mode);
     }
 
     const all = [...this.tasksByRef.values()];

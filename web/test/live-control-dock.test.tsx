@@ -232,4 +232,85 @@ describe('LiveControlDock & LiveControlSettingsModal', () => {
     }
     expect(baseKeys.length).toBeGreaterThanOrEqual(135);
   });
+
+  it('auto-scrolls transcript and action log on expand, append, and streaming growth while respecting manual scroll-up > 48px', () => {
+    const { container } = render(<LiveControlHost />);
+    act(() => {
+      liveControlSessionHub.openDock('single');
+      liveControlFleetRegistry.appendTranscript('assistant', 'Line 1', false);
+      liveControlFleetRegistry.appendActionLog({
+        tool: 'switch_view',
+        ok: true,
+        summaryKey: 'live_control.log_switch_view',
+        summaryParams: { mode: 'single' },
+      });
+    });
+
+    const configureMetrics = (el: HTMLElement, scrollHeight: number, clientHeight: number) => {
+      Object.defineProperty(el, 'scrollHeight', { configurable: true, get: () => scrollHeight });
+      Object.defineProperty(el, 'clientHeight', { configurable: true, get: () => clientHeight });
+    };
+
+    fireEvent.click(screen.getByRole('button', { name: 'Log' }));
+    const scrollBoxes = Array.from(container.querySelectorAll('.live-control-scroll')) as HTMLDivElement[];
+    expect(scrollBoxes).toHaveLength(2);
+    const [transcriptEl, actionEl] = scrollBoxes as [HTMLDivElement, HTMLDivElement];
+
+    configureMetrics(transcriptEl, 500, 120);
+    configureMetrics(actionEl, 400, 120);
+
+    // Append new transcript entry + streaming growth -> auto-scrolls to bottom while pinned.
+    act(() => {
+      liveControlFleetRegistry.appendTranscript('assistant', ' more streaming text', false);
+    });
+    expect(transcriptEl.scrollTop).toBe(500);
+
+    // Append new action log entry -> auto-scrolls to bottom while pinned.
+    act(() => {
+      liveControlFleetRegistry.appendActionLog({
+        tool: 'stop_actions',
+        ok: true,
+        summaryKey: 'live_control.log_stop_all',
+      });
+    });
+    expect(actionEl.scrollTop).toBe(400);
+
+    // User scrolls up > 48px from bottom -> must NOT yank back down on subsequent updates.
+    transcriptEl.scrollTop = 100; // distance = 500 - 100 - 120 = 280 > 48
+    fireEvent.scroll(transcriptEl);
+    configureMetrics(transcriptEl, 620, 120);
+    act(() => {
+      liveControlFleetRegistry.appendTranscript('assistant', ' even more text', false);
+    });
+    expect(transcriptEl.scrollTop).toBe(100);
+
+    actionEl.scrollTop = 50; // distance = 400 - 50 - 120 = 230 > 48
+    fireEvent.scroll(actionEl);
+    configureMetrics(actionEl, 520, 120);
+    act(() => {
+      liveControlFleetRegistry.appendActionLog({
+        tool: 'stop_actions',
+        ok: true,
+        summaryKey: 'live_control.log_stop_all',
+      });
+    });
+    expect(actionEl.scrollTop).toBe(50);
+
+    // Collapse and re-expand drawer -> resets pinning and scrolls both containers to bottom.
+    fireEvent.click(screen.getByRole('button', { name: 'Log' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Log' }));
+    const reopenedBoxes = Array.from(container.querySelectorAll('.live-control-scroll')) as HTMLDivElement[];
+    configureMetrics(reopenedBoxes[0]!, 700, 120);
+    configureMetrics(reopenedBoxes[1]!, 600, 120);
+    act(() => {
+      liveControlFleetRegistry.appendTranscript('user', 'Follow-up', true);
+      liveControlFleetRegistry.appendActionLog({
+        tool: 'stop_actions',
+        ok: true,
+        summaryKey: 'live_control.log_stop_all',
+      });
+    });
+    expect(reopenedBoxes[0]!.scrollTop).toBe(700);
+    expect(reopenedBoxes[1]!.scrollTop).toBe(600);
+  });
 });

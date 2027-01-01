@@ -198,4 +198,101 @@ describe('LiveControlBrainBridge', () => {
     expect(bridge.hasTrackedSessions()).toBe(false);
     expect(bridge.queryTaskStatus({ task_ref: dispatched.taskRef })).toEqual({ ok: false, error: 'live_session_inactive' });
   });
+
+  it('resolves case-insensitive aliases and word-boundary phrases, rejects placeholders and ambiguity without polluting whitelist, and keeps alias lookups scoped', () => {
+    let activeName = 'deck_other_brain';
+    let hostSessions = [
+      { name: 'deck_welcome_brain', project: 'welcome', state: 'idle', isSub: false, label: 'Welcome', runtimeType: 'transport' as const, agentType: 'agy-sdk' },
+      { name: 'deck_app_brain', project: 'app', state: 'idle', isSub: false, label: 'Brain', runtimeType: 'transport' as const, agentType: 'agy-sdk' },
+      { name: 'deck_sub_worker1', project: 'app', state: 'running', isSub: true, label: 'W1', runtimeType: 'transport' as const, agentType: 'codex-sdk' },
+      { name: 'deck_other_brain', project: 'other', state: 'running', isSub: false, label: 'Other', runtimeType: 'transport' as const, agentType: 'claude-code-sdk' },
+    ];
+    bridge.registerHost({
+      getCurrentScope: () => currentScope,
+      getSessions: () => hostSessions,
+      getActiveSessionName: () => activeName,
+      getCurrentServerId: () => currentScope?.serverId ?? null,
+      sendMessage: sendMessage as never,
+      stopSession: stopSession as never,
+    });
+
+    // Placeholder / hallucinated names MUST fail closed with diagnostics and never pollute activeRefByScopeSession.
+    for (const badName of ['terminal-session', 'assistant', 'default']) {
+      const res = bridge.dispatchToBrain({ session_name: badName, instruction: 'hi' });
+      expect(res).toMatchObject({
+        ok: false,
+        error: 'target_session_not_found',
+        activeSession: 'deck_other_brain',
+      });
+      expect(Array.isArray(res.availableSessions)).toBe(true);
+      expect((res.availableSessions as Array<{ name: string }>).map((s) => s.name)).toContain('deck_welcome_brain');
+    }
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(bridge.hasTrackedSessions()).toBe(false);
+
+    // Multi-candidate ambiguity when neither match is active MUST fail closed (never guess).
+    const ambig = bridge.dispatchToBrain({ session_name: 'app', instruction: 'hi' });
+    expect(ambig).toMatchObject({
+      ok: false,
+      error: 'target_session_not_found',
+      ambiguous: true,
+      activeSession: 'deck_other_brain',
+    });
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(bridge.hasTrackedSessions()).toBe(false);
+
+    // When one matching candidate IS the active session, disambiguate cleanly to it.
+    activeName = 'deck_app_brain';
+    const disambig = bridge.dispatchToBrain({ session_name: 'app', instruction: 'run check' });
+    expect(disambig).toMatchObject({ ok: true, sessionName: 'deck_app_brain', project: 'app' });
+    expect(sendMessage).toHaveBeenLastCalledWith('deck_app_brain', 'run check', currentScope);
+
+    // Alias matching with wrong explicit project MUST return target_project_mismatch.
+    expect(bridge.dispatchToBrain({ session_name: 'Project Welcome', project: 'other', instruction: 'nope' })).toEqual({
+      ok: false,
+      error: 'target_project_mismatch',
+    });
+
+    // Word-boundary phrase "Project Welcome" resolves to deck_welcome_brain.
+    const welcomed = bridge.dispatchToBrain({ session_name: 'Project Welcome', instruction: 'say hi' });
+    expect(welcomed).toMatchObject({ ok: true, sessionName: 'deck_welcome_brain', project: 'welcome' });
+    expect(sendMessage).toHaveBeenLastCalledWith('deck_welcome_brain', 'say hi', currentScope);
+
+    // query_task_status and stop_task accept friendly alias strictly inside currentScope.
+    expect(bridge.queryTaskStatus({ session_name: 'Welcome' })).toMatchObject({
+      ok: true,
+      taskRef: welcomed.taskRef,
+      sessionName: 'deck_welcome_brain',
+      status: 'dispatched',
+    });
+
+    // Switching server scope prevents alias lookup from hitting srv-1's task.
+    currentScope = { accountScope: 'acct-a', serverId: 'srv-2', externalRelayOrigin: null, accountUserId: 'user-a' };
+    expect(bridge.queryTaskStatus({ session_name: 'Welcome' })).toEqual({ ok: false, error: 'task_not_tracked' });
+    expect(bridge.stopTask({ session_name: 'Welcome' })).toEqual({ ok: false, error: 'task_not_tracked' });
+
+    // Switch back to srv-1: stop_task via friendly alias stops canonical deck_welcome_brain.
+    currentScope = { accountScope: 'acct-a', serverId: 'srv-1', externalRelayOrigin: null, accountUserId: 'user-a' };
+    expect(bridge.stopTask({ session_name: 'Project Welcome' })).toMatchObject({
+      ok: true,
+      taskRef: welcomed.taskRef,
+      sessionName: 'deck_welcome_brain',
+      status: 'stopped',
+    });
+    expect(stopSession).toHaveBeenCalledWith(
+      'deck_welcome_brain',
+      false,
+      expect.objectContaining({ serverId: 'srv-1' }),
+      expect.objectContaining({ sessionName: 'deck_welcome_brain' }),
+    );
+
+    // Historical read-only lookup still works via alias even after host stops listing the session.
+    hostSessions = hostSessions.filter((s) => s.name !== 'deck_welcome_brain');
+    expect(bridge.queryTaskStatus({ session_name: 'welcome' })).toMatchObject({
+      ok: true,
+      taskRef: welcomed.taskRef,
+      sessionName: 'deck_welcome_brain',
+      status: 'stopped',
+    });
+  });
 });

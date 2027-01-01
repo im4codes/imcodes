@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { LIVE_CONTROL_VIEW_MODES, type LiveControlViewMode } from '@shared/live-control.js';
 import { getPcAppBridge } from '../native-platform.js';
@@ -40,11 +40,59 @@ function formatStructuredParams(
   return next;
 }
 
+const AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 48;
+
+function isScrollNearBottom(el: HTMLDivElement): boolean {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= AUTO_SCROLL_BOTTOM_THRESHOLD_PX;
+}
+
 export function LiveControlDock() {
   const { t } = useTranslation();
   const state = useLiveControlState();
   const targets = useLiveControlTargets();
   const [logExpanded, setLogExpanded] = useState(false);
+  const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
+  const actionScrollRef = useRef<HTMLDivElement | null>(null);
+  const transcriptPinnedRef = useRef(true);
+  const actionPinnedRef = useRef(true);
+  const wasDrawerVisibleRef = useRef(false);
+
+  const drawerVisible = state.open && logExpanded;
+  const lastTranscript = state.transcript.length > 0
+    ? state.transcript[state.transcript.length - 1]
+    : null;
+  const lastTranscriptId = lastTranscript?.id ?? '';
+  const lastTranscriptTextLen = lastTranscript?.text.length ?? 0;
+  const lastAction = state.actionLog.length > 0
+    ? state.actionLog[state.actionLog.length - 1]
+    : null;
+  const lastActionId = lastAction?.id ?? '';
+
+  useEffect(() => {
+    if (drawerVisible && !wasDrawerVisibleRef.current) {
+      transcriptPinnedRef.current = true;
+      actionPinnedRef.current = true;
+      if (transcriptScrollRef.current) {
+        transcriptScrollRef.current.scrollTop = transcriptScrollRef.current.scrollHeight;
+      }
+      if (actionScrollRef.current) {
+        actionScrollRef.current.scrollTop = actionScrollRef.current.scrollHeight;
+      }
+    }
+    wasDrawerVisibleRef.current = drawerVisible;
+  }, [drawerVisible]);
+
+  useEffect(() => {
+    if (!drawerVisible || !transcriptPinnedRef.current) return;
+    const el = transcriptScrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [drawerVisible, state.transcript.length, lastTranscriptId, lastTranscriptTextLen]);
+
+  useEffect(() => {
+    if (!drawerVisible || !actionPinnedRef.current) return;
+    const el = actionScrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [drawerVisible, state.actionLog.length, lastActionId]);
 
   if (!state.open) return null;
 
@@ -295,7 +343,14 @@ export function LiveControlDock() {
         <div class="live-control-drawer">
           <div class="live-control-drawer-col">
             <div class="live-control-drawer-title">{t('live_control.transcript')}</div>
-            <div class="live-control-scroll">
+            <div
+              ref={transcriptScrollRef}
+              class="live-control-scroll"
+              onScroll={() => {
+                const el = transcriptScrollRef.current;
+                if (el) transcriptPinnedRef.current = isScrollNearBottom(el);
+              }}
+            >
               {state.transcript.length === 0 ? (
                 <p class="live-control-muted">{t('live_control.empty_transcript')}</p>
               ) : (
@@ -310,7 +365,14 @@ export function LiveControlDock() {
           </div>
           <div class="live-control-drawer-col">
             <div class="live-control-drawer-title">{t('live_control.action_log')}</div>
-            <div class="live-control-scroll">
+            <div
+              ref={actionScrollRef}
+              class="live-control-scroll"
+              onScroll={() => {
+                const el = actionScrollRef.current;
+                if (el) actionPinnedRef.current = isScrollNearBottom(el);
+              }}
+            >
               {state.actionLog.length === 0 ? (
                 <p class="live-control-muted">{t('live_control.empty_actions')}</p>
               ) : (

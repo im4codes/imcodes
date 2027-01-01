@@ -275,7 +275,7 @@ export function buildLiveControlToolSchemas(): LiveControlToolSchema[] {
           },
           session_name: {
             type: 'string',
-            description: 'Optional target session name (defaults to the active session).',
+            description: 'Optional canonical session name (e.g. "deck_myapp_brain"). Omit this field when targeting the active session; never invent placeholder names like "terminal-session".',
           },
           project: {
             type: 'string',
