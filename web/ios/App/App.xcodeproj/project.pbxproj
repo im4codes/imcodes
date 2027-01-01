@@ -45,6 +45,9 @@
 		BA0100020000000000000001 /* BackgroundAssetsExtension.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = BA0100040000000000000004 /* BackgroundAssetsExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		AA1000011FED79650016851F /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = AA1000021FED79650016851F /* InfoPlist.strings */; };
 		AB1000011FED79650016851F /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = AB1000021FED79650016851F /* InfoPlist.strings */; };
+		AC0000011FED79650016851F /* ForwardSmsAppIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000001FED79650016851F /* ForwardSmsAppIntent.swift */; };
+		AD1000011FED79650016851F /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = AD1000021FED79650016851F /* Localizable.strings */; };
+		AE1000011FED79650016851F /* AppShortcuts.strings in Resources */ = {isa = PBXBuildFile; fileRef = AE1000021FED79650016851F /* AppShortcuts.strings */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -164,6 +167,13 @@
 		AB1000031FED79650016851F /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		AB1000041FED79650016851F /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
 		AB1000051FED79650016851F /* zh-Hant */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+		AC0000001FED79650016851F /* ForwardSmsAppIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForwardSmsAppIntent.swift; sourceTree = "<group>"; };
+		AD1000031FED79650016851F /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
+		AD1000041FED79650016851F /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		AD1000051FED79650016851F /* zh-Hant */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		AE1000031FED79650016851F /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/AppShortcuts.strings; sourceTree = "<group>"; };
+		AE1000041FED79650016851F /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/AppShortcuts.strings"; sourceTree = "<group>"; };
+		AE1000051FED79650016851F /* zh-Hant */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/AppShortcuts.strings"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -267,6 +277,7 @@
 				E20000001FED79650016851F /* LocalTcpTunnelPlugin.swift */,
 				F30000001FED79650016851F /* NativeQrScannerPlugin.swift */,
 				F40000001FED79650016851F /* ProximityPresencePlugin.swift */,
+				AC0000001FED79650016851F /* ForwardSmsAppIntent.swift */,
 				504EC30B1FED79650016851F /* Main.storyboard */,
 				504EC30E1FED79650016851F /* Assets.xcassets */,
 				504EC3101FED79650016851F /* LaunchScreen.storyboard */,
@@ -277,6 +288,8 @@
 				CC0000001FED79650016851F /* App.entitlements */,
 				CC0000011FED79650016851F /* App.Debug.entitlements */,
 				AA1000021FED79650016851F /* InfoPlist.strings */,
+				AD1000021FED79650016851F /* Localizable.strings */,
+				AE1000021FED79650016851F /* AppShortcuts.strings */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -452,6 +465,8 @@
 				2FAD9763203C412B000D30F8 /* config.xml in Resources */,
 				BB0000011FED79650016851F /* PrivacyInfo.xcprivacy in Resources */,
 				AA1000011FED79650016851F /* InfoPlist.strings in Resources */,
+				AD1000011FED79650016851F /* Localizable.strings in Resources */,
+				AE1000011FED79650016851F /* AppShortcuts.strings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -496,6 +511,7 @@
 				E20000011FED79650016851F /* LocalTcpTunnelPlugin.swift in Sources */,
 				F30000011FED79650016851F /* NativeQrScannerPlugin.swift in Sources */,
 				F40000011FED79650016851F /* ProximityPresencePlugin.swift in Sources */,
+				AC0000011FED79650016851F /* ForwardSmsAppIntent.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -605,6 +621,26 @@
 				AB1000051FED79650016851F /* zh-Hant */,
 			);
 			name = InfoPlist.strings;
+			sourceTree = "<group>";
+		};
+		AD1000021FED79650016851F /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				AD1000031FED79650016851F /* en */,
+				AD1000041FED79650016851F /* zh-Hans */,
+				AD1000051FED79650016851F /* zh-Hant */,
+			);
+			name = Localizable.strings;
+			sourceTree = "<group>";
+		};
+		AE1000021FED79650016851F /* AppShortcuts.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				AE1000031FED79650016851F /* en */,
+				AE1000041FED79650016851F /* zh-Hans */,
+				AE1000051FED79650016851F /* zh-Hant */,
+			);
+			name = AppShortcuts.strings;
 			sourceTree = "<group>";
 		};
 /* End PBXVariantGroup section */
