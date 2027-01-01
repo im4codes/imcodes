@@ -288,18 +288,15 @@ describe('handleWebCommand transport queue behavior (sessions, replay & models)'
       ccPreset: 'preset-a',
       ccSessionId: 'cc-old',
     });
-    getTransportRuntimeMock.mockReturnValue({
-      providerSessionId: 'route-transport',
-      cancel: vi.fn(),
-      send: vi.fn(() => 'queued'),
-      pendingCount: 2,
-      pendingMessages: ['a', 'b'],
-    });
+    const oldRuntime = { providerSessionId: 'route-transport', cancel: vi.fn(), send: vi.fn(() => 'queued'), pendingCount: 2, pendingMessages: ['a', 'b'] };
+    getTransportRuntimeMock.mockReturnValue(oldRuntime);
+    stopTransportRuntimeSessionMock.mockImplementationOnce(async () => { getTransportRuntimeMock.mockReturnValue(undefined); });
 
     handleWebCommand({ type: 'session.send', session: 'deck_transport_brain', text: '/clear', commandId: 'cmd-clear-cc' }, serverLink as any);
     await flushAsync();
 
-    expect(stopTransportRuntimeSessionMock).toHaveBeenCalledWith('deck_transport_brain');
+    expect(oldRuntime.send).not.toHaveBeenCalled();
+    expect(stopTransportRuntimeSessionMock).toHaveBeenCalledWith('deck_transport_brain', { preserveTransportQueue: true, preserveLiveQueueAtTeardown: true });
     expect(launchTransportSessionMock).toHaveBeenCalledWith(expect.objectContaining({
       name: 'deck_transport_brain',
       agentType: 'claude-code-sdk',
@@ -601,7 +598,7 @@ describe('handleWebCommand transport queue behavior (sessions, replay & models)'
     handleWebCommand({ type: 'session.send', session: 'deck_transport_brain', text: '/clear', commandId: 'cmd-clear-grok' }, serverLink as any);
     await flushAsync();
 
-    expect(stopTransportRuntimeSessionMock).toHaveBeenCalledWith('deck_transport_brain');
+    expect(stopTransportRuntimeSessionMock).toHaveBeenCalledWith('deck_transport_brain', { preserveTransportQueue: true, preserveLiveQueueAtTeardown: true });
     expect(launchTransportSessionMock).toHaveBeenCalledWith(expect.objectContaining({
       name: 'deck_transport_brain',
       agentType: 'grok-sdk',
@@ -655,7 +652,7 @@ describe('handleWebCommand transport queue behavior (sessions, replay & models)'
     handleWebCommand({ type: 'session.send', session: 'deck_transport_brain', text: '/clear', commandId: 'cmd-clear-agy' }, serverLink as any);
     await flushAsync();
 
-    expect(stopTransportRuntimeSessionMock).toHaveBeenCalledWith('deck_transport_brain');
+    expect(stopTransportRuntimeSessionMock).toHaveBeenCalledWith('deck_transport_brain', { preserveTransportQueue: true, preserveLiveQueueAtTeardown: true });
     expect(launchTransportSessionMock).toHaveBeenCalledWith(expect.objectContaining({
       name: 'deck_transport_brain',
       agentType: AGY_SDK_PROVIDER_ID,
@@ -691,7 +688,7 @@ describe('handleWebCommand transport queue behavior (sessions, replay & models)'
     handleWebCommand({ type: 'session.send', session: 'deck_transport_brain', text: '/clear', commandId: 'cmd-clear-codebuddy' }, serverLink as any);
     await flushAsync();
 
-    expect(stopTransportRuntimeSessionMock).toHaveBeenCalledWith('deck_transport_brain');
+    expect(stopTransportRuntimeSessionMock).toHaveBeenCalledWith('deck_transport_brain', { preserveTransportQueue: true, preserveLiveQueueAtTeardown: true });
     expect(launchTransportSessionMock).toHaveBeenCalledWith(expect.objectContaining({
       name: 'deck_transport_brain',
       agentType: 'codebuddy-cn',
@@ -727,7 +724,7 @@ describe('handleWebCommand transport queue behavior (sessions, replay & models)'
     handleWebCommand({ type: 'session.send', session: 'deck_transport_brain', text: '/clear', commandId: 'cmd-clear-oc' }, serverLink as any);
     await flushAsync();
 
-    expect(stopTransportRuntimeSessionMock).toHaveBeenCalledWith('deck_transport_brain');
+    expect(stopTransportRuntimeSessionMock).toHaveBeenCalledWith('deck_transport_brain', { preserveTransportQueue: true, preserveLiveQueueAtTeardown: true });
     expect(launchTransportSessionMock).toHaveBeenCalledWith(expect.objectContaining({
       name: 'deck_transport_brain',
       agentType: 'openclaw',
@@ -764,7 +761,7 @@ describe('handleWebCommand transport queue behavior (sessions, replay & models)'
     handleWebCommand({ type: 'session.send', session: 'deck_transport_brain', text: '/clear', commandId: 'cmd-clear-qwen' }, serverLink as any);
     await flushAsync();
 
-    expect(stopTransportRuntimeSessionMock).toHaveBeenCalledWith('deck_transport_brain');
+    expect(stopTransportRuntimeSessionMock).toHaveBeenCalledWith('deck_transport_brain', { preserveTransportQueue: true, preserveLiveQueueAtTeardown: true });
     expect(launchTransportSessionMock).toHaveBeenCalledWith(expect.objectContaining({
       name: 'deck_transport_brain',
       agentType: 'qwen',
@@ -801,7 +798,7 @@ describe('handleWebCommand transport queue behavior (sessions, replay & models)'
     handleWebCommand({ type: 'session.send', session: 'deck_transport_brain', text: '/clear', commandId: 'cmd-clear-codex' }, serverLink as any);
     await flushAsync();
 
-    expect(stopTransportRuntimeSessionMock).toHaveBeenCalledWith('deck_transport_brain');
+    expect(stopTransportRuntimeSessionMock).toHaveBeenCalledWith('deck_transport_brain', { preserveTransportQueue: true, preserveLiveQueueAtTeardown: true });
     expect(launchTransportSessionMock).toHaveBeenCalledWith(expect.objectContaining({
       name: 'deck_transport_brain',
       agentType: 'codex-sdk',

@@ -83,7 +83,7 @@ describe('command-handler module initialization / TDZ invariants', () => {
 
       await expect(commandHandler.clearTransportConversation(storedRecord)).resolves.toBeUndefined();
       await expect(commandHandler.handoffSessionConversation(storedRecord)).resolves.toBeUndefined();
-      expect(stopTransportRuntimeSession).toHaveBeenCalledWith(record.name);
+      expect(stopTransportRuntimeSession).toHaveBeenCalledWith(record.name, { preserveTransportQueue: true, preserveLiveQueueAtTeardown: true });
       expect(launchTransportSession).toHaveBeenCalledTimes(1);
       expect(relaunchSessionWithSettings).toHaveBeenCalledWith(storedRecord, { fresh: true, handoff: true });
     } finally {
