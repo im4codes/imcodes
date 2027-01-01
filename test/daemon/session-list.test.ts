@@ -208,6 +208,88 @@ describe('buildSessionList', () => {
     expect(item?.quotaMeta).toBeUndefined();
   });
 
+  it('binds quotaPruned strictly to the selected snapshot across live overrides and repeated cold Codex reads', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const active5h = nowSec + 3 * 3600;
+    const active7d = nowSec + 5 * 86_400;
+    const expired5h = nowSec - 120;
+
+    // Claude: persisted fallback has expired 5h + active 7d, but complete live snapshot overrides it -> quotaPruned MUST NOT leak.
+    peekClaudeUsageQuotaCachedMock.mockReturnValue({
+      quotaLabel: '5h 12% 3h00m · 7d 34% 5d00h',
+      quotaMeta: {
+        primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: active5h },
+        secondary: { usedPercent: 34, windowDurationMins: 10_080, resetsAt: active7d },
+      },
+      fetchedAt: Date.now(),
+    });
+    const store = await import('../../src/store/session-store.js');
+    store.upsertSession({
+      name: 'deck_claude_override_clean',
+      projectName: 'demo',
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      runtimeType: 'transport',
+      state: 'idle',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      projectDir: '/tmp/demo',
+      quotaLabel: '5h 90% 0m · 7d 20% 5d00h',
+      quotaMeta: {
+        primary: { usedPercent: 90, windowDurationMins: 300, resetsAt: expired5h },
+        secondary: { usedPercent: 20, windowDurationMins: 10_080, resetsAt: active7d },
+      },
+    });
+    // Codex: persisted record has expired 5h + active 7d, no runtime -> BOTH cold reads must keep quotaPruned: true.
+    store.upsertSession({
+      name: 'deck_codex_pruned_twice',
+      projectName: 'demo',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      runtimeType: 'transport',
+      state: 'idle',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      projectDir: '/tmp/demo',
+      quotaLabel: '5h 80% 0m · 7d 28% 5d00h',
+      quotaMeta: {
+        primary: { usedPercent: 80, windowDurationMins: 300, resetsAt: expired5h },
+        secondary: { usedPercent: 28, windowDurationMins: 10_080, resetsAt: active7d },
+      },
+    });
+    getCodexRuntimeConfigMock.mockResolvedValue({});
+
+    const { buildSessionList } = await import('../../src/daemon/session-list.js');
+    const first = await buildSessionList();
+    expect(first.find((s) => s.name === 'deck_claude_override_clean')?.quotaPruned).toBeUndefined();
+    expect(first.find((s) => s.name === 'deck_codex_pruned_twice')?.quotaPruned).toBe(true);
+    expect(first.find((s) => s.name === 'deck_codex_pruned_twice')?.quotaMeta?.primary).toBeUndefined();
+    expect(first.find((s) => s.name === 'deck_codex_pruned_twice')?.quotaMeta?.secondary?.usedPercent).toBe(28);
+
+    // Second cold read after writeback MUST still report quotaPruned: true.
+    const second = await buildSessionList();
+    expect(second.find((s) => s.name === 'deck_codex_pruned_twice')?.quotaPruned).toBe(true);
+
+    // Fresh complete Codex runtime overrides the pruned record and clears quotaPruned.
+    getCodexRuntimeConfigMock.mockResolvedValue({
+      quotaLabel: '5h 15% 3h00m · 7d 40% 5d00h',
+      quotaMeta: {
+        primary: { usedPercent: 15, windowDurationMins: 300, resetsAt: active5h },
+        secondary: { usedPercent: 40, windowDurationMins: 10_080, resetsAt: active7d },
+      },
+    });
+    const third = await buildSessionList();
+    const codexFresh = third.find((s) => s.name === 'deck_codex_pruned_twice');
+    expect(codexFresh?.quotaPruned).toBeUndefined();
+    expect(codexFresh?.quotaMeta?.primary?.usedPercent).toBe(15);
+    expect(codexFresh?.quotaMeta?.secondary?.usedPercent).toBe(40);
+    expect(store.getSession('deck_codex_pruned_twice')?.quotaPruned).toBeUndefined();
+  });
+
   it('projects persisted error reasons in session_list items', async () => {
     const store = await import('../../src/store/session-store.js');
     store.upsertSession({

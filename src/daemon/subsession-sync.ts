@@ -25,7 +25,6 @@ import { isIncognitoSession } from '../../shared/session-incognito-types.js';
 import { isIncognitoSessionName } from '../../shared/session-incognito-context.js';
 import { peekSessionLabelVersion } from './session-rename.js';
 import {
-  pruneExpiredProviderQuotaMeta,
   pruneExpiredSessionQuotaFields,
   pruneLiveQuotaCandidate,
 } from '../../shared/provider-quota.js';
@@ -149,7 +148,7 @@ export async function buildSubSessionSyncPayload(
     ? (cache.grokRuntimeConfig ??= getGrokSdkRuntimeConfig().catch(() => ({})))
     : getGrokSdkRuntimeConfig().catch(() => ({})));
 
-  const freshDisplay: Partial<Pick<SessionRecord, 'modelDisplay' | 'codexAvailableModels' | 'planLabel' | 'quotaLabel' | 'quotaUsageLabel' | 'quotaMeta' | 'codexCreditsBalance' | 'codexCreditsHasCredits' | 'codexCreditsUnlimited'>> = isQwenSession(r.agentType)
+  const freshDisplay: Partial<Pick<SessionRecord, 'modelDisplay' | 'codexAvailableModels' | 'planLabel' | 'quotaLabel' | 'quotaUsageLabel' | 'quotaMeta' | 'quotaPruned' | 'codexCreditsBalance' | 'codexCreditsHasCredits' | 'codexCreditsUnlimited'>> = isQwenSession(r.agentType)
     ? getQwenDisplayMetadata({
         model: r.qwenModel,
         authType: r.qwenAuthType,
@@ -285,12 +284,14 @@ export async function buildSubSessionSyncPayload(
   }
 
   const nowMs = Date.now();
-  const rHadExpired = pruneExpiredProviderQuotaMeta(r.quotaMeta, nowMs).hadExpiredWindows;
   const fallbackQuota = pruneExpiredSessionQuotaFields({
     quotaLabel: freshDisplay.quotaLabel ?? r.quotaLabel ?? null,
     quotaUsageLabel: freshDisplay.quotaUsageLabel ?? r.quotaUsageLabel ?? null,
     quotaMeta: freshDisplay.quotaMeta ?? r.quotaMeta ?? null,
   }, nowMs);
+  const fallbackSourcePruned = freshDisplay.quotaMeta != null
+    ? freshDisplay.quotaPruned === true
+    : r.quotaPruned === true;
   const liveQuota = pruneLiveQuotaCandidate(
     usageQuota ?? agyUsageQuota ?? grokUsageQuota ?? museUsageQuota ?? null,
     nowMs,
@@ -313,7 +314,7 @@ export async function buildSubSessionSyncPayload(
           quotaLabel: fallbackQuota.quotaLabel,
           quotaUsageLabel: fallbackQuota.quotaUsageLabel,
           quotaMeta: fallbackQuota.quotaMeta,
-          ...((fallbackQuota.hadExpiredWindows || rHadExpired) ? { quotaPruned: true } : {}),
+          ...((fallbackQuota.hadExpiredWindows || fallbackSourcePruned) ? { quotaPruned: true } : {}),
         };
 
   return {

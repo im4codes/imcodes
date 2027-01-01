@@ -596,4 +596,71 @@ describe('subsession-sync transport queue projection', () => {
     expect(brokenPayload?.state).toBe('error');
     expect(resumablePayload?.state).toBe('idle');
   });
+
+  it('binds subsession quotaPruned strictly to the selected snapshot (persisted fallback vs fresh complete runtime)', async () => {
+    const codexRuntimeMod = await import('../../src/agent/codex-runtime-config.js');
+    const nowSec = Math.floor(Date.now() / 1000);
+    const active5h = nowSec + 3 * 3600;
+    const active7d = nowSec + 5 * 86_400;
+    const expired5h = nowSec - 120;
+
+    upsertSession({
+      name: 'deck_sub_codex_pruned',
+      projectName: 'demo',
+      role: 'w1',
+      agentType: 'codex-sdk',
+      runtimeType: 'transport',
+      providerId: 'codex-sdk',
+      parentSession: 'deck_demo_brain',
+      state: 'idle',
+      quotaLabel: '7d 28% 5d00h',
+      quotaMeta: {
+        secondary: { usedPercent: 28, windowDurationMins: 10_080, resetsAt: active7d },
+      },
+      quotaPruned: true,
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    upsertSession({
+      name: 'deck_sub_codex_override',
+      projectName: 'demo',
+      role: 'w2',
+      agentType: 'codex-sdk',
+      runtimeType: 'transport',
+      providerId: 'codex-sdk',
+      parentSession: 'deck_demo_brain',
+      state: 'idle',
+      quotaLabel: '5h 80% 0m · 7d 28% 5d00h',
+      quotaMeta: {
+        primary: { usedPercent: 80, windowDurationMins: 300, resetsAt: expired5h },
+        secondary: { usedPercent: 28, windowDurationMins: 10_080, resetsAt: active7d },
+      },
+      quotaPruned: true,
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    const spy = vi.spyOn(codexRuntimeMod, 'getCodexRuntimeConfig').mockResolvedValue({});
+    try {
+      const fallbackPayload = await buildSubSessionSyncPayload('codex_pruned');
+      expect((fallbackPayload as Record<string, unknown>)?.quotaPruned).toBe(true);
+
+      spy.mockResolvedValue({
+        quotaLabel: '5h 10% 3h00m · 7d 35% 5d00h',
+        quotaMeta: {
+          primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: active5h },
+          secondary: { usedPercent: 35, windowDurationMins: 10_080, resetsAt: active7d },
+        },
+      });
+      const freshPayload = await buildSubSessionSyncPayload('codex_override');
+      expect((freshPayload as Record<string, unknown>)?.quotaPruned).toBeUndefined();
+      expect((freshPayload as Record<string, unknown>)?.quotaLabel).toContain('7d 35%');
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

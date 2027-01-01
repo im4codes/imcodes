@@ -17,6 +17,7 @@ function codexDisplayChanged(next: Partial<SessionRecord>, current: SessionRecor
     || next.quotaLabel !== current.quotaLabel
     || next.quotaUsageLabel !== current.quotaUsageLabel
     || !providerQuotaMetaEquals(next.quotaMeta, current.quotaMeta)
+    || Boolean(next.quotaPruned) !== Boolean(current.quotaPruned)
     || !stringArraysEqual(next.codexAvailableModels, current.codexAvailableModels)
     || next.codexCreditsBalance !== current.codexCreditsBalance
     || next.codexCreditsHasCredits !== current.codexCreditsHasCredits

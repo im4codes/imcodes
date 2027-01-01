@@ -8,7 +8,7 @@ import type { CodexRuntimeConfig } from './codex-runtime-config.js';
 
 export type CodexDisplayFields = Pick<
   SessionRecord,
-  | 'codexAvailableModels' | 'planLabel' | 'quotaLabel' | 'quotaUsageLabel' | 'quotaMeta'
+  | 'codexAvailableModels' | 'planLabel' | 'quotaLabel' | 'quotaUsageLabel' | 'quotaMeta' | 'quotaPruned'
   | 'codexCreditsBalance' | 'codexCreditsHasCredits' | 'codexCreditsUnlimited'
 >;
 
@@ -75,10 +75,12 @@ export function mergeCodexDisplayMetadata(
   let quotaLabel: string | undefined;
   let quotaMeta: ProviderQuotaMeta | undefined;
   let quotaUsageLabel: string | undefined;
+  let quotaPruned: boolean | undefined;
   if (runtimeHasActiveMeta) {
     quotaMeta = runtimePruned!.quotaMeta!;
     quotaLabel = runtimePruned!.quotaLabel ?? formatProviderQuotaLabel(quotaMeta, nowMs);
     quotaUsageLabel = runtimeQuotaUsageLabel ?? nonEmpty(existing?.quotaUsageLabel);
+    quotaPruned = runtimePruned!.hadExpiredWindows ? true : undefined;
   } else {
     const prunedExisting = pruneExpiredSessionQuotaFields({
       quotaLabel: existing?.quotaLabel ?? null,
@@ -88,6 +90,7 @@ export function mergeCodexDisplayMetadata(
     quotaMeta = prunedExisting.quotaMeta ?? undefined;
     quotaLabel = (!runtimePruned?.allExpired ? runtimeQuotaLabel : undefined) ?? (prunedExisting.quotaLabel ?? undefined);
     quotaUsageLabel = runtimeQuotaUsageLabel ?? (prunedExisting.quotaUsageLabel ?? undefined);
+    quotaPruned = quotaMeta && (prunedExisting.hadExpiredWindows || existing?.quotaPruned === true) ? true : undefined;
   }
 
   const credits = creditsOrExisting(runtime, existing);
@@ -97,6 +100,7 @@ export function mergeCodexDisplayMetadata(
     ...(quotaLabel ? { quotaLabel } : {}),
     ...(quotaUsageLabel ? { quotaUsageLabel } : {}),
     ...(quotaMeta ? { quotaMeta } : {}),
+    quotaPruned,
     ...(credits ?? {}),
   };
 }

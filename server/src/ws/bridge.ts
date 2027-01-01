@@ -587,7 +587,19 @@ import { resolveStandardServerTunnelAccess } from '../routes/share-http-auth.js'
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { mapWithConcurrency } from '../util/concurrency.js';
 import { getSessionRuntimeType } from '../../../shared/agent-types.js';
-import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, updateSessionLabel, updateSessionsQuotaBatch, updateSubSessionsQuotaBatch, updateEntityQuotaUsageLabelOnlyBatch, updateSessionStatesBatch, getDbSessionStatesByNames, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment, type CommittedSubSessionTransport, type SessionQuotaPersistItem } from '../db/queries.js';
+import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, updateSessionLabel, updateSessionStatesBatch, getDbSessionStatesByNames, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment, type CommittedSubSessionTransport } from '../db/queries.js';
+import {
+  buildRawSessionQuotaInput,
+  createSessionQuotaSyncState,
+  deleteMainSessionQuotaState,
+  deleteSubSessionQuotaState,
+  flushMainSessionsQuotaBatch,
+  flushSubSessionsQuotaBatch,
+  normalizeQuotaAgentType,
+  observeSessionQuotaInputs,
+  resetSessionQuotaSyncState,
+  type RawSessionQuotaInput,
+} from './session-quota-sync.js';
 import {
   SUBSESSION_CREATED_BATCH_MSG,
   SUBSESSION_SYNC_BATCH_MAX_ITEMS,
@@ -899,8 +911,6 @@ import {
   coerceProviderQuotaMeta,
   projectSessionQuotaForBroadcast,
   pruneExpiredSessionQuotaFields,
-  sanitizeProviderQuotaText,
-  type ProviderQuotaMeta,
 } from '../../../shared/provider-quota.js';
 import { TIMELINE_PAYLOAD_BUDGET_BYTES } from '../../../shared/timeline-payload-budget.js';
 import {
@@ -1880,218 +1890,6 @@ type TimelineDataPlaneJob = {
 
 const WATCH_RECENT_TEXT_CAP = 5;
 const WATCH_RECENT_TEXT_MAX_CHARS = 160;
-const SESSION_QUOTA_PERSIST_REFRESH_MS = 5 * 60_000;
-const SESSION_QUOTA_EMPTY_SIGNATURE = '||';
-
-interface CachedSessionQuotaState {
-  signature: string;
-  updatedAt: number;
-  agentType: string | null;
-}
-
-interface ObservedSessionQuotaState {
-  key: string;
-  agentType: string | null;
-  hasExplicitQuotaFields: boolean;
-  quotaLabel: string | null;
-  quotaUsageLabel: string | null;
-  quotaMeta: ProviderQuotaMeta | null;
-  signature: string;
-  observedAt: number;
-  observedSeq: number;
-  staleAgentTypeToClear: string | null;
-  usageLabelOnly: boolean;
-  partialExpiredGuard: boolean;
-}
-
-interface RawSessionQuotaInput {
-  key: string;
-  agentType?: string | null;
-  hasExplicitQuotaFields: boolean;
-  hasExplicitWindowFields?: boolean;
-  hasExplicitUsageLabelField?: boolean;
-  rawQuotaLabel: unknown;
-  rawQuotaUsageLabel: unknown;
-  rawQuotaMeta: unknown;
-  rawQuotaPruned?: boolean;
-}
-
-interface PendingUsageLabelEntry {
-  agentType: string | null;
-  value: string | null;
-  seq: number;
-}
-
-function normalizeQuotaAgentType(value: unknown): string | null {
-  return typeof value === 'string' && value.trim() ? value.trim() : null;
-}
-
-function observeSessionQuotaInputs(
-  inputs: readonly RawSessionQuotaInput[],
-  latestMap: Map<string, ObservedSessionQuotaState>,
-  persistedMap: ReadonlyMap<string, CachedSessionQuotaState>,
-  nowMs: number,
-  nextSeq: () => number,
-  trackOldProviderClear = false,
-  pendingUsageLabelMap?: Map<string, PendingUsageLabelEntry>,
-): string[] {
-  const dirtyKeys: string[] = [];
-  for (const input of inputs) {
-    if (!input.key) continue;
-    const prevObserved = latestMap.get(input.key);
-    const prevPersisted = persistedMap.get(input.key);
-    const nextAgentType = normalizeQuotaAgentType(input.agentType);
-    const knownPrevAgentType = prevObserved?.agentType ?? prevPersisted?.agentType ?? null;
-    const agentTypeChanged = Boolean(knownPrevAgentType && nextAgentType && knownPrevAgentType !== nextAgentType);
-
-    if (!input.hasExplicitQuotaFields && !agentTypeChanged) {
-      // Partial / legacy message omitting all quota fields and keeping the same provider:
-      // never clear existing DB quota or clobber previously observed quota state.
-      continue;
-    }
-
-    const rawQuotaLabel = input.hasExplicitQuotaFields ? (sanitizeProviderQuotaText(input.rawQuotaLabel) ?? null) : null;
-    const rawQuotaUsageLabel = input.hasExplicitQuotaFields ? (sanitizeProviderQuotaText(input.rawQuotaUsageLabel) ?? null) : null;
-    const rawQuotaMeta = input.hasExplicitQuotaFields ? (coerceProviderQuotaMeta(input.rawQuotaMeta) ?? null) : null;
-    const pruned = input.hasExplicitQuotaFields
-      ? pruneExpiredSessionQuotaFields({ quotaLabel: rawQuotaLabel, quotaUsageLabel: rawQuotaUsageLabel, quotaMeta: rawQuotaMeta }, nowMs)
-      : null;
-    if (pruned?.allExpired && !pruned.quotaUsageLabel && !agentTypeChanged) {
-      // Never stamp NOW onto an expired snapshot or overwrite a fresher active DB row.
-      continue;
-    }
-    const hasWindowFields = input.hasExplicitWindowFields ?? input.hasExplicitQuotaFields;
-    const hasUsageLabelOnlyShape = Boolean(input.hasExplicitUsageLabelField && !hasWindowFields);
-    const usageLabelOnly = Boolean(
-      !agentTypeChanged
-      && (
-        (pruned?.allExpired && pruned.quotaUsageLabel)
-        || hasUsageLabelOnlyShape
-      ),
-    );
-    const partialExpiredGuard = Boolean(pruned && !pruned.allExpired && (pruned.hadExpiredWindows || input.rawQuotaPruned === true) && !agentTypeChanged);
-    if (usageLabelOnly && pendingUsageLabelMap) {
-      // Queue independent usage-label updates separately so they never clobber
-      // a valid window observation waiting to flush in `latestMap`.
-      pendingUsageLabelMap.set(input.key, {
-        agentType: nextAgentType ?? knownPrevAgentType,
-        value: pruned ? pruned.quotaUsageLabel : rawQuotaUsageLabel,
-        seq: nextSeq(),
-      });
-      dirtyKeys.push(input.key);
-      continue;
-    }
-    if (pendingUsageLabelMap && (agentTypeChanged || input.hasExplicitUsageLabelField)) {
-      // A provider switch or newer frame carrying an explicit usage label supersedes any older queued usage-label-only update.
-      pendingUsageLabelMap.delete(input.key);
-    }
-    const quotaLabel = pruned ? pruned.quotaLabel : null;
-    const quotaUsageLabel = pruned ? pruned.quotaUsageLabel : null;
-    const quotaMeta = pruned ? pruned.quotaMeta : null;
-    const signature = `${usageLabelOnly ? 'u:' : partialExpiredGuard ? 'p:' : ''}${quotaLabel ?? ''}|${quotaUsageLabel ?? ''}|${quotaMeta ? JSON.stringify(quotaMeta) : ''}`;
-    const staleAgentTypeToClear = !trackOldProviderClear
-      ? null
-      : (agentTypeChanged
-          ? knownPrevAgentType
-          : (prevObserved?.staleAgentTypeToClear && prevObserved.staleAgentTypeToClear !== (nextAgentType ?? knownPrevAgentType)
-              ? prevObserved.staleAgentTypeToClear
-              : null));
-
-    const sameAsObserved = prevObserved
-      && !agentTypeChanged
-      && prevObserved.signature === signature
-      && prevObserved.hasExplicitQuotaFields === input.hasExplicitQuotaFields
-      && (
-        signature === SESSION_QUOTA_EMPTY_SIGNATURE
-        || (nowMs - prevObserved.observedAt) < SESSION_QUOTA_PERSIST_REFRESH_MS
-      );
-    const alreadyPersisted = prevPersisted
-      && !agentTypeChanged
-      && (!nextAgentType || !prevPersisted.agentType || prevPersisted.agentType === nextAgentType)
-      && prevPersisted.signature === signature
-      && (
-        signature === SESSION_QUOTA_EMPTY_SIGNATURE
-        || (nowMs - prevPersisted.updatedAt) < SESSION_QUOTA_PERSIST_REFRESH_MS
-      );
-
-    if (sameAsObserved && alreadyPersisted) continue;
-
-    if (!sameAsObserved || !prevObserved || !alreadyPersisted) {
-      const observedAt = Math.max(
-        nowMs,
-        (prevObserved?.observedAt ?? 0) + 1,
-        (prevPersisted?.updatedAt ?? 0) + 1,
-      );
-      latestMap.set(input.key, {
-        key: input.key,
-        agentType: nextAgentType ?? knownPrevAgentType,
-        hasExplicitQuotaFields: true,
-        quotaLabel,
-        quotaUsageLabel,
-        quotaMeta,
-        signature,
-        observedAt,
-        observedSeq: nextSeq(),
-        staleAgentTypeToClear,
-        usageLabelOnly,
-        partialExpiredGuard,
-      });
-    }
-    dirtyKeys.push(input.key);
-  }
-  return dirtyKeys;
-}
-
-interface PendingSessionQuotaWrite extends SessionQuotaPersistItem {
-  signature: string;
-  observedSeq: number;
-  agentType: string | null;
-  staleAgentTypeToClear: string | null;
-}
-
-function collectPendingSessionQuotaWrites(
-  keys: readonly string[],
-  latestMap: ReadonlyMap<string, ObservedSessionQuotaState>,
-  persistedMap: ReadonlyMap<string, CachedSessionQuotaState>,
-): PendingSessionQuotaWrite[] {
-  const pending: PendingSessionQuotaWrite[] = [];
-  const seen = new Set<string>();
-  for (const key of keys) {
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    const latest = latestMap.get(key);
-    if (!latest) continue;
-    const prevPersisted = persistedMap.get(key);
-    const agentTypeChanged = Boolean(prevPersisted?.agentType && latest.agentType && prevPersisted.agentType !== latest.agentType);
-    if (
-      prevPersisted
-      && !agentTypeChanged
-      && !latest.staleAgentTypeToClear
-      && prevPersisted.signature === latest.signature
-      && (latest.signature === SESSION_QUOTA_EMPTY_SIGNATURE || (latest.observedAt - prevPersisted.updatedAt) < SESSION_QUOTA_PERSIST_REFRESH_MS)
-    ) {
-      continue;
-    }
-    pending.push({
-      key,
-      quotaLabel: latest.quotaLabel,
-      quotaUsageLabel: latest.quotaUsageLabel,
-      quotaMeta: latest.quotaMeta,
-      quotaUpdatedAt: latest.usageLabelOnly
-        ? (prevPersisted?.updatedAt ?? 0)
-        : Math.max(latest.observedAt, (prevPersisted?.updatedAt ?? 0) + 1),
-      expectedAgentType: latest.agentType,
-      expectedSwitchVersion: null,
-      usageLabelOnly: latest.usageLabelOnly,
-      partialExpiredGuard: latest.partialExpiredGuard,
-      signature: latest.signature,
-      observedSeq: latest.observedSeq,
-      agentType: latest.agentType,
-      staleAgentTypeToClear: latest.staleAgentTypeToClear,
-    });
-  }
-  return pending;
-}
 let idlePushSettleMs = process.env.NODE_ENV === 'test' ? 0 : 300;
 // Human-facing heartbeat for no-subscriber drops. The counter records each one;
 // this keeps the log readable when a whole app-background window is discarded.
@@ -3210,14 +3008,7 @@ export class WsBridge {
   private lastHeartbeatDbStatus: 'online' | 'offline' | null = null;
   private controlledNodeRuntimeArch: string | null = null;
   private heartbeatDbStateSeq = 0;
-  private sessionQuotaObserveSeq = 0;
-  private persistedMainSessionQuota = new Map<string, CachedSessionQuotaState>();
-  private latestMainSessionQuota = new Map<string, ObservedSessionQuotaState>();
-  private persistedSubSessionQuota = new Map<string, CachedSessionQuotaState>();
-  private latestSubSessionQuota = new Map<string, ObservedSessionQuotaState>();
-  private pendingMainUsageLabel = new Map<string, PendingUsageLabelEntry>();
-  private pendingSubUsageLabel = new Map<string, PendingUsageLabelEntry>();
-  private pendingSubSessionSwitchVersionByKey = new Map<string, { agentType: string; switchVersion: number }>();
+  private sessionQuotaSync = createSessionQuotaSyncState();
   private lastPresenceLeaseSuccessAt = 0;
   private presenceLeaseOwnerSeq = 0;
   private presenceLeaseInFlight = false;
@@ -3237,11 +3028,7 @@ export class WsBridge {
     this.lastHeartbeatDbCapabilitiesGeneration = null;
     this.lastHeartbeatDbStatus = status;
     this.heartbeatDbStateSeq += 1;
-    this.persistedMainSessionQuota.clear();
-    this.latestMainSessionQuota.clear();
-    this.persistedSubSessionQuota.clear();
-    this.latestSubSessionQuota.clear();
-    this.pendingSubSessionSwitchVersionByKey.clear();
+    resetSessionQuotaSyncState(this.sessionQuotaSync);
     if (status === 'offline' || status === null) {
       this.lastHeartbeatReceivedAt = 0;
       this.lastPresenceLeaseSuccessAt = 0;
@@ -15284,8 +15071,7 @@ export class WsBridge {
         const hadPendingQuestion = this.clearPendingLiveActivityQuestionState(msg.session);
         if (msg.event === 'deleted' || msg.event === 'removed') {
           this.knownAskQuestionsBySession.delete(msg.session);
-          this.persistedMainSessionQuota.delete(msg.session);
-          this.latestMainSessionQuota.delete(msg.session);
+          deleteMainSessionQuotaState(this.sessionQuotaSync, msg.session);
           this.activeMainSessions.delete(msg.session);
           this.persistedMainSessionStates.delete(msg.session);
           this.confirmedDbSessionRows.delete(msg.session);
@@ -15904,33 +15690,24 @@ export class WsBridge {
         const id = String(item.id).trim();
         const cachedType = this.resolveCachedSessionAgentType(sessionName);
         const fallbackType = cachedType.hit ? cachedType.agentType : null;
-        nonSupersededInputs.push({
-          key: id,
-          agentType: normalizeQuotaAgentType(item.sessionType) ?? fallbackType,
-          hasExplicitQuotaFields: 'quotaLabel' in item || 'quotaUsageLabel' in item || 'quotaMeta' in item,
-          hasExplicitWindowFields: 'quotaLabel' in item || 'quotaMeta' in item,
-          hasExplicitUsageLabelField: 'quotaUsageLabel' in item,
-          rawQuotaLabel: item.quotaLabel,
-          rawQuotaUsageLabel: item.quotaUsageLabel,
-          rawQuotaMeta: item.quotaMeta,
-          rawQuotaPruned: item.quotaPruned === true,
-        });
+        nonSupersededInputs.push(buildRawSessionQuotaInput(
+          id,
+          normalizeQuotaAgentType(item.sessionType) ?? fallbackType,
+          item,
+        ));
       }
       if (nonSupersededInputs.length > 0) {
         observeSessionQuotaInputs(
           nonSupersededInputs,
-          this.latestSubSessionQuota,
-          this.persistedSubSessionQuota,
+          this.sessionQuotaSync.latestSub,
+          this.sessionQuotaSync.persistedSub,
           arrivalNow,
-          () => {
-            this.sessionQuotaObserveSeq += 1;
-            return this.sessionQuotaObserveSeq;
-          },
+          () => ++this.sessionQuotaSync.observeSeq,
           false,
-          this.pendingSubUsageLabel,
+          this.sessionQuotaSync.pendingSubUsageLabel,
         );
         for (const input of nonSupersededInputs) {
-          const obs = this.latestSubSessionQuota.get(input.key);
+          const obs = this.sessionQuotaSync.latestSub.get(input.key);
           if (obs) capturedSubSyncSeq.set(input.key, obs.observedSeq);
         }
       }
@@ -16041,12 +15818,12 @@ export class WsBridge {
             ) {
               this.lastSessionLabelState.set(single.sessionName, { version: incomingLabelVersion, label: incomingLabel });
             }
-            const prevSubQuota = this.persistedSubSessionQuota.get(resolved.row.id);
+            const prevSubQuota = this.sessionQuotaSync.persistedSub.get(resolved.row.id);
             if (prevSubQuota?.agentType && resolved.row.type && prevSubQuota.agentType !== resolved.row.type) {
-              this.persistedSubSessionQuota.delete(resolved.row.id);
+              this.sessionQuotaSync.persistedSub.delete(resolved.row.id);
             }
             const capturedSeq = capturedSubSyncSeq.get(resolved.row.id) ?? 0;
-            const latestObs = this.latestSubSessionQuota.get(resolved.row.id);
+            const latestObs = this.sessionQuotaSync.latestSub.get(resolved.row.id);
             if (latestObs && latestObs.observedSeq === capturedSeq && !latestObs.agentType && resolved.row.type) {
               latestObs.agentType = resolved.row.type;
             }
@@ -16179,12 +15956,12 @@ export class WsBridge {
                 this.lastObservedSubSessionRuntimeEpoch.set(entry.sessionName, entry.item.runtimeEpoch);
               }
               this.setCachedSessionAgentType(entry.sessionName, entry.resolved.row.type);
-              const prevSubQuota = this.persistedSubSessionQuota.get(entry.resolved.row.id);
+              const prevSubQuota = this.sessionQuotaSync.persistedSub.get(entry.resolved.row.id);
               if (prevSubQuota?.agentType && entry.resolved.row.type && prevSubQuota.agentType !== entry.resolved.row.type) {
-                this.persistedSubSessionQuota.delete(entry.resolved.row.id);
+                this.sessionQuotaSync.persistedSub.delete(entry.resolved.row.id);
               }
               const capturedSeq = capturedSubSyncSeq.get(entry.resolved.row.id) ?? 0;
-              const latestObs = this.latestSubSessionQuota.get(entry.resolved.row.id);
+              const latestObs = this.sessionQuotaSync.latestSub.get(entry.resolved.row.id);
               if (latestObs && latestObs.observedSeq === capturedSeq && !latestObs.agentType && entry.resolved.row.type) {
                 latestObs.agentType = entry.resolved.row.type;
               }
@@ -16264,9 +16041,7 @@ export class WsBridge {
     if (type === 'subsession.close' && this.db) {
       if (typeof msg.id === 'string' && this.incognitoSessions.has(`deck_sub_${msg.id}`)) return;
       if (typeof msg.id === 'string' && msg.id) {
-        this.persistedSubSessionQuota.delete(msg.id);
-        this.latestSubSessionQuota.delete(msg.id);
-        this.pendingSubSessionSwitchVersionByKey.delete(msg.id);
+        deleteSubSessionQuotaState(this.sessionQuotaSync, msg.id);
         const sessionName = `deck_sub_${msg.id}`;
         this.suppressedInternalPermissionSessions.delete(sessionName);
         const hadActive = this.activeSubSessions.delete(sessionName);
@@ -16356,9 +16131,7 @@ export class WsBridge {
         return;
       }
       if (id) {
-        this.persistedSubSessionQuota.delete(id);
-        this.latestSubSessionQuota.delete(id);
-        this.pendingSubSessionSwitchVersionByKey.delete(id);
+        deleteSubSessionQuotaState(this.sessionQuotaSync, id);
         const sessionName = `deck_sub_${id}`;
         this.recentTextBySession.delete(sessionName);
         this.suppressedInternalPermissionSessions.delete(sessionName);
@@ -17088,114 +16861,29 @@ export class WsBridge {
       activeNames.add(name);
       const rawAgentType = normalizeQuotaAgentType(row.agentType);
       const confirmedAgentType = rawAgentType ?? priorAgentTypeSnapshot?.get(name) ?? null;
-      inputs.push({
-        key: name,
-        agentType: confirmedAgentType,
-        hasExplicitQuotaFields: 'quotaLabel' in row || 'quotaUsageLabel' in row || 'quotaMeta' in row,
-        hasExplicitWindowFields: 'quotaLabel' in row || 'quotaMeta' in row,
-        hasExplicitUsageLabelField: 'quotaUsageLabel' in row,
-        rawQuotaLabel: row.quotaLabel,
-        rawQuotaUsageLabel: row.quotaUsageLabel,
-        rawQuotaMeta: row.quotaMeta,
-        rawQuotaPruned: row.quotaPruned === true,
-      });
+      inputs.push(buildRawSessionQuotaInput(name, confirmedAgentType, row));
     }
-    for (const cachedName of this.persistedMainSessionQuota.keys()) {
+    for (const cachedName of this.sessionQuotaSync.persistedMain.keys()) {
       if (!activeNames.has(cachedName)) {
-        this.persistedMainSessionQuota.delete(cachedName);
-        this.latestMainSessionQuota.delete(cachedName);
-        this.pendingMainUsageLabel.delete(cachedName);
+        deleteMainSessionQuotaState(this.sessionQuotaSync, cachedName);
       }
     }
 
     const nowMs = Date.now();
     const initialDirtyKeys = observeSessionQuotaInputs(
       inputs,
-      this.latestMainSessionQuota,
-      this.persistedMainSessionQuota,
+      this.sessionQuotaSync.latestMain,
+      this.sessionQuotaSync.persistedMain,
       nowMs,
-      () => {
-        this.sessionQuotaObserveSeq += 1;
-        return this.sessionQuotaObserveSeq;
-      },
+      () => ++this.sessionQuotaSync.observeSeq,
       true,
-      this.pendingMainUsageLabel,
+      this.sessionQuotaSync.pendingMainUsageLabel,
     );
     if (initialDirtyKeys.length === 0) return;
 
     void this.runSerializedMultiSessionDbMutation(
       initialDirtyKeys,
-      async () => {
-        const toPersist = collectPendingSessionQuotaWrites(
-          initialDirtyKeys,
-          this.latestMainSessionQuota,
-          this.persistedMainSessionQuota,
-        );
-        if (toPersist.length > 0) {
-          // If any session switched provider on session_list before sessions.agent_type updated in PG,
-          // first clear stale quota strictly scoped to the OLD provider so new quota never lands under old type.
-          const oldProviderClears: SessionQuotaPersistItem[] = [];
-          for (const item of toPersist) {
-            if (item.staleAgentTypeToClear) {
-              oldProviderClears.push({
-                key: item.key,
-                quotaLabel: null,
-                quotaUsageLabel: null,
-                quotaMeta: null,
-                quotaUpdatedAt: item.quotaUpdatedAt,
-                expectedAgentType: item.staleAgentTypeToClear,
-              });
-            }
-          }
-          if (oldProviderClears.length > 0) {
-            await updateSessionsQuotaBatch(db, this.serverId, oldProviderClears);
-            for (const clr of oldProviderClears) {
-              this.persistedMainSessionQuota.delete(clr.key);
-              const latest = this.latestMainSessionQuota.get(clr.key);
-              if (latest && latest.staleAgentTypeToClear === clr.expectedAgentType) {
-                latest.staleAgentTypeToClear = null;
-              }
-            }
-          }
-
-          const committedWatermarks = new Map<string, number>();
-          const committed = await updateSessionsQuotaBatch(db, this.serverId, toPersist, committedWatermarks);
-          for (const item of toPersist) {
-            if (item.usageLabelOnly) continue;
-            if (committed === null || committed.has(item.key)) {
-              this.persistedMainSessionQuota.set(item.key, {
-                signature: item.signature,
-                updatedAt: committedWatermarks.get(item.key) ?? item.quotaUpdatedAt,
-                agentType: item.agentType,
-              });
-            }
-          }
-        }
-        const usageItems: SessionQuotaPersistItem[] = [];
-        const flushedUsageSeqs = new Map<string, number>();
-        for (const key of initialDirtyKeys) {
-          const pending = this.pendingMainUsageLabel.get(key);
-          if (!pending) continue;
-          flushedUsageSeqs.set(key, pending.seq);
-          usageItems.push({
-            key,
-            quotaLabel: null,
-            quotaUsageLabel: pending.value,
-            quotaMeta: null,
-            quotaUpdatedAt: 0,
-            expectedAgentType: pending.agentType,
-            usageLabelOnly: true,
-          });
-        }
-        if (usageItems.length > 0) {
-          await updateEntityQuotaUsageLabelOnlyBatch(db, 'sessions', this.serverId, usageItems);
-          for (const [key, seq] of flushedUsageSeqs) {
-            if (this.pendingMainUsageLabel.get(key)?.seq === seq) {
-              this.pendingMainUsageLabel.delete(key);
-            }
-          }
-        }
-      },
+      () => flushMainSessionsQuotaBatch(db, this.serverId, this.sessionQuotaSync, initialDirtyKeys),
     ).catch((err) => {
       logger.warn({ err, serverId: this.serverId }, 'Failed to persist main session quota metadata');
     });
@@ -17207,90 +16895,14 @@ export class WsBridge {
     resolvedTypesByKey?: ReadonlyMap<string, string>,
     confirmedByKey?: ReadonlyMap<string, CommittedSubSessionTransport>,
   ): Promise<void> {
-    // Record any newly committed provider-switch/reopen epoch watermark before checking
-    // pending writes so overlapping same-generation frames arriving earlier in the queue
-    // can still complete under this switch epoch.
-    if (confirmedByKey) {
-      for (const [key, confirmed] of confirmedByKey) {
-        if (confirmed.switchedOrReopened && confirmed.quotaEmpty && confirmed.quotaUpdatedAt != null) {
-          const epochType = resolvedTypesByKey?.get(key) ?? this.latestSubSessionQuota.get(key)?.agentType ?? null;
-          if (epochType) {
-            this.pendingSubSessionSwitchVersionByKey.set(key, {
-              agentType: epochType,
-              switchVersion: confirmed.quotaUpdatedAt,
-            });
-          }
-        }
-      }
-    }
-    if (dirtyKeys.length === 0) return;
-    const toPersist = collectPendingSessionQuotaWrites(
+    await flushSubSessionsQuotaBatch(
+      db,
+      this.serverId,
+      this.sessionQuotaSync,
       dirtyKeys,
-      this.latestSubSessionQuota,
-      this.persistedSubSessionQuota,
+      resolvedTypesByKey,
+      confirmedByKey,
     );
-    const sqlItems: PendingSessionQuotaWrite[] = [];
-    for (const item of toPersist) {
-      const resolvedType = resolvedTypesByKey?.get(item.key);
-      if (resolvedType) {
-        item.expectedAgentType = resolvedType;
-        item.agentType = resolvedType;
-      }
-      const pendingSwitch = this.pendingSubSessionSwitchVersionByKey.get(item.key);
-      if (pendingSwitch) {
-        if (item.agentType && pendingSwitch.agentType !== item.agentType) {
-          this.pendingSubSessionSwitchVersionByKey.delete(item.key);
-        } else {
-          item.expectedSwitchVersion = pendingSwitch.switchVersion;
-        }
-      }
-      sqlItems.push(item);
-    }
-    if (sqlItems.length > 0) {
-      const committedWatermarks = new Map<string, number>();
-      const committed = await updateSubSessionsQuotaBatch(db, this.serverId, sqlItems, committedWatermarks);
-      for (const item of sqlItems) {
-        if (item.usageLabelOnly) continue;
-        if (committed === null || committed.has(item.key)) {
-          const fallbackUpdatedAt = item.expectedSwitchVersion != null
-            ? Math.max(item.quotaUpdatedAt, item.expectedSwitchVersion + 1)
-            : item.quotaUpdatedAt;
-          this.persistedSubSessionQuota.set(item.key, {
-            signature: item.signature,
-            updatedAt: committedWatermarks.get(item.key) ?? fallbackUpdatedAt,
-            agentType: item.agentType,
-          });
-          this.pendingSubSessionSwitchVersionByKey.delete(item.key);
-        } else if (item.expectedSwitchVersion != null) {
-          // PG rejected switchVersion (e.g. another pod already wrote a newer value/type).
-          this.pendingSubSessionSwitchVersionByKey.delete(item.key);
-        }
-      }
-    }
-    const usageItems: SessionQuotaPersistItem[] = [];
-    const flushedUsageSeqs = new Map<string, number>();
-    for (const key of dirtyKeys) {
-      const pending = this.pendingSubUsageLabel.get(key);
-      if (!pending) continue;
-      flushedUsageSeqs.set(key, pending.seq);
-      usageItems.push({
-        key,
-        quotaLabel: null,
-        quotaUsageLabel: pending.value,
-        quotaMeta: null,
-        quotaUpdatedAt: 0,
-        expectedAgentType: resolvedTypesByKey?.get(key) ?? pending.agentType,
-        usageLabelOnly: true,
-      });
-    }
-    if (usageItems.length > 0) {
-      await updateEntityQuotaUsageLabelOnlyBatch(db, 'sub_sessions', this.serverId, usageItems);
-      for (const [key, seq] of flushedUsageSeqs) {
-        if (this.pendingSubUsageLabel.get(key)?.seq === seq) {
-          this.pendingSubUsageLabel.delete(key);
-        }
-      }
-    }
   }
 
   private pruneMainSessionRecentText(rawSessions: unknown): void {

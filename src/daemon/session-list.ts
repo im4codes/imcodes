@@ -16,9 +16,9 @@ import { getGrokUsageQuota, peekGrokUsageQuotaCached } from '../agent/grok-usage
 import { getMuseUsageQuota, peekMuseUsageQuotaCached } from '../agent/muse-usage-quota.js';
 import {
   providerQuotaMetaEquals,
-  pruneExpiredProviderQuotaMeta,
   pruneExpiredSessionQuotaFields,
   pruneLiveQuotaCandidate,
+  type ProviderQuotaMeta,
 } from '../../shared/provider-quota.js';
 import { QWEN_AUTH_TYPES } from '../../shared/qwen-auth.js';
 import { getTransportRuntime } from '../agent/session-manager.js';
@@ -171,6 +171,20 @@ export function resolveAuthoritativeSessionListState(record: SessionRecord, proj
     : runtimeState;
 }
 
+function applySelectedQuota<T extends SessionListItem>(
+  item: T,
+  selected: { quotaLabel?: string; quotaMeta?: ProviderQuotaMeta; quotaPruned?: boolean },
+): T {
+  const next: T = { ...item };
+  if (selected.quotaLabel !== undefined) next.quotaLabel = selected.quotaLabel;
+  else delete next.quotaLabel;
+  if (selected.quotaMeta !== undefined) next.quotaMeta = selected.quotaMeta;
+  else delete next.quotaMeta;
+  if (selected.quotaPruned === true) next.quotaPruned = true;
+  else delete next.quotaPruned;
+  return next;
+}
+
 function baseItem(s: SessionRecord, nowMs = Date.now()): SessionListItem {
   const prunedQuota = pruneExpiredSessionQuotaFields({
     quotaLabel: s.quotaLabel ?? null,
@@ -226,7 +240,7 @@ function baseItem(s: SessionRecord, nowMs = Date.now()): SessionListItem {
     quotaLabel: prunedQuota.quotaLabel ?? undefined,
     quotaUsageLabel: prunedQuota.quotaUsageLabel ?? undefined,
     quotaMeta: prunedQuota.quotaMeta ?? undefined,
-    ...(prunedQuota.hadExpiredWindows && !prunedQuota.allExpired ? { quotaPruned: true } : {}),
+    ...((prunedQuota.hadExpiredWindows || s.quotaPruned === true) && !prunedQuota.allExpired ? { quotaPruned: true } : {}),
     codexCreditsBalance: s.codexCreditsBalance,
     codexCreditsHasCredits: s.codexCreditsHasCredits,
     codexCreditsUnlimited: s.codexCreditsUnlimited,
@@ -380,21 +394,20 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
       // Override with the proactive /api/oauth/usage quota when available
       // (display-only; the rate_limit_event quota on the record stays the
       // fallback when B is unreachable, e.g. a headless macOS Keychain).
-      const quotaOverride = prunedClaudeUsageQuota
-        ? {
-            quotaLabel: prunedClaudeUsageQuota.quotaLabel,
-            quotaMeta: prunedClaudeUsageQuota.quotaMeta,
-            ...(prunedClaudeUsageQuota.hadExpiredWindows ? { quotaPruned: true } : {}),
-          }
-        : {};
-      return { ...baseItem(s, nowMs), ...hydrated, ...quotaOverride };
+      const base = { ...baseItem(s, nowMs), ...hydrated };
+      if (!prunedClaudeUsageQuota) return base;
+      return applySelectedQuota(base, {
+        quotaLabel: prunedClaudeUsageQuota.quotaLabel,
+        quotaMeta: prunedClaudeUsageQuota.quotaMeta,
+        quotaPruned: prunedClaudeUsageQuota.hadExpiredWindows,
+      });
     }
     if (s.agentType === 'agy-sdk') {
       const quotaOverride = prunedAgyUsageQuota
         ? {
             quotaLabel: prunedAgyUsageQuota.quotaLabel,
             quotaMeta: prunedAgyUsageQuota.quotaMeta,
-            ...(prunedAgyUsageQuota.hadExpiredWindows ? { quotaPruned: true } : {}),
+            quotaPruned: prunedAgyUsageQuota.hadExpiredWindows ? true : undefined,
           }
         : {};
       const hydrated: Partial<SessionRecord> = {
@@ -406,18 +419,16 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
         || (prunedAgyUsageQuota && (
           hydrated.quotaLabel !== s.quotaLabel
           || !providerQuotaMetaEquals(hydrated.quotaMeta, s.quotaMeta)
+          || Boolean(hydrated.quotaPruned) !== Boolean(s.quotaPruned)
         ))
       ) {
         upsertSession({ ...s, ...hydrated, updatedAt: Date.now() });
       }
-      return { ...baseItem(s, nowMs), ...hydrated };
+      const base = { ...baseItem(s, nowMs), ...hydrated };
+      return prunedAgyUsageQuota ? applySelectedQuota(base, quotaOverride) : base;
     }
     if (s.agentType === 'codex' || s.agentType === 'codex-sdk') {
       const presetInfo = presetModelBySession.get(s.name);
-      const codexHadExpired = Boolean(
-        pruneExpiredProviderQuotaMeta(codexRuntime?.quotaMeta, nowMs).hadExpiredWindows
-        || pruneExpiredProviderQuotaMeta(s.quotaMeta, nowMs).hadExpiredWindows,
-      );
       const hydrated: Partial<SessionRecord> = {
         ...mergeCodexDisplayMetadata(codexRuntime, s, nowMs),
         permissionLabel: getPermissionLabel(s.agentType),
@@ -430,14 +441,11 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
         || hydrated.quotaLabel !== s.quotaLabel
         || hydrated.quotaUsageLabel != s.quotaUsageLabel
         || !providerQuotaMetaEquals(hydrated.quotaMeta, s.quotaMeta)
+        || Boolean(hydrated.quotaPruned) !== Boolean(s.quotaPruned)
       ) {
         upsertSession({ ...s, ...hydrated, updatedAt: Date.now() });
       }
-      return {
-        ...baseItem(s, nowMs),
-        ...hydrated,
-        ...(codexHadExpired && hydrated.quotaMeta ? { quotaPruned: true } : {}),
-      };
+      return applySelectedQuota({ ...baseItem(s, nowMs), ...hydrated }, hydrated);
     }
     if (s.agentType === 'copilot-sdk') {
       const available = copilotRuntime?.availableModels?.length
@@ -468,7 +476,7 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
         ? {
             quotaLabel: prunedGrokUsageQuota.quotaLabel,
             quotaMeta: prunedGrokUsageQuota.quotaMeta,
-            ...(prunedGrokUsageQuota.hadExpiredWindows ? { quotaPruned: true } : {}),
+            quotaPruned: prunedGrokUsageQuota.hadExpiredWindows ? true : undefined,
           }
         : {};
       const hydrated: Partial<SessionRecord> = {
@@ -478,18 +486,22 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
       if (
         (hydrated.planLabel && hydrated.planLabel !== s.planLabel)
         || (hydrated.quotaLabel && hydrated.quotaLabel !== s.quotaLabel)
-        || !providerQuotaMetaEquals(hydrated.quotaMeta, s.quotaMeta)
+        || (prunedGrokUsageQuota && (
+          !providerQuotaMetaEquals(hydrated.quotaMeta, s.quotaMeta)
+          || Boolean(hydrated.quotaPruned) !== Boolean(s.quotaPruned)
+        ))
       ) {
         upsertSession({ ...s, ...hydrated, updatedAt: Date.now() });
       }
-      return { ...baseItem(s, nowMs), ...hydrated };
+      const base = { ...baseItem(s, nowMs), ...hydrated };
+      return prunedGrokUsageQuota ? applySelectedQuota(base, quotaOverride) : base;
     }
     if (s.agentType === 'muse-code-sdk') {
       const quotaOverride = prunedMuseUsageQuota
         ? {
             quotaLabel: prunedMuseUsageQuota.quotaLabel,
             quotaMeta: prunedMuseUsageQuota.quotaMeta,
-            ...(prunedMuseUsageQuota.hadExpiredWindows ? { quotaPruned: true } : {}),
+            quotaPruned: prunedMuseUsageQuota.hadExpiredWindows ? true : undefined,
           }
         : {};
       const hydrated: Partial<SessionRecord> = {
@@ -497,11 +509,15 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
       };
       if (
         (hydrated.quotaLabel && hydrated.quotaLabel !== s.quotaLabel)
-        || !providerQuotaMetaEquals(hydrated.quotaMeta, s.quotaMeta)
+        || (prunedMuseUsageQuota && (
+          !providerQuotaMetaEquals(hydrated.quotaMeta, s.quotaMeta)
+          || Boolean(hydrated.quotaPruned) !== Boolean(s.quotaPruned)
+        ))
       ) {
         upsertSession({ ...s, ...hydrated, updatedAt: Date.now() });
       }
-      return { ...baseItem(s, nowMs), ...hydrated };
+      const base = { ...baseItem(s, nowMs), ...hydrated };
+      return prunedMuseUsageQuota ? applySelectedQuota(base, quotaOverride) : base;
     }
     if (s.agentType !== 'qwen') return baseItem(s, nowMs);
 

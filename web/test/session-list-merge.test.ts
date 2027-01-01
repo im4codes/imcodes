@@ -799,4 +799,28 @@ describe('mergeSessionListEntry — supervision heartbeat projection', () => {
     expect(partialAfterOmit.quotaLabel).not.toContain('5h');
     expect(partialAfterOmit.quotaLabel).toContain('7d 33%');
   });
+
+  it('preserves explicit reset-less quota labels for all providers and pure existing labels when omitted for same provider', () => {
+    const qwenMerged = mergeSessionListEntry({
+      ...BASE_INCOMING,
+      agentType: 'qwen',
+      quotaLabel: '1,000/day',
+      quotaUsageLabel: 'today 5/1000',
+    }, undefined);
+    expect(qwenMerged.quotaLabel).toBe('1,000/day');
+    expect(qwenMerged.quotaUsageLabel).toBe('today 5/1000');
+
+    const codexPureExisting = mergeSessionListEntry({
+      ...BASE_INCOMING,
+      agentType: 'codex-sdk',
+      quotaLabel: 'custom unlimited',
+      quotaUsageLabel: '1/10',
+    }, undefined);
+    const codexAfterOmit = mergeSessionListEntry({
+      ...BASE_INCOMING,
+      agentType: 'codex-sdk',
+    }, codexPureExisting);
+    expect(codexAfterOmit.quotaLabel).toBe('custom unlimited');
+    expect(codexAfterOmit.quotaUsageLabel).toBe('1/10');
+  });
 });

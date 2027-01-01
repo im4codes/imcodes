@@ -87,23 +87,30 @@ export function resolveMergedSessionQuotaFields(
     patch.quotaUsageLabel = existing.quotaUsageLabel ?? null;
   }
 
-  const incomingMetaProvided = incoming.quotaMeta != null || (!preserveQuota && incoming.quotaMeta === null);
-  const incomingLabelProvided = incoming.quotaLabel != null || (!preserveQuota && incoming.quotaLabel === null);
+  // Always accept explicitly provided incoming quota fields for every provider
+  // (e.g. qwen's reset-less `1,000/day`); `preserveQuota` governs only fallback
+  // to `existing` when incoming fields are omitted.
+  const incomingMetaProvided = incoming.quotaMeta !== undefined && incoming.quotaMeta !== null;
+  const incomingMetaExplicitNull = !preserveQuota && incoming.quotaMeta === null;
+  const incomingLabelProvided = incoming.quotaLabel !== undefined && incoming.quotaLabel !== null;
+  const incomingLabelExplicitNull = !preserveQuota && incoming.quotaLabel === null;
 
   if (incomingMetaProvided) {
-    if (incoming.quotaMeta != null) {
-      const prunedIncoming = pruneExpiredSessionQuotaFields({
-        quotaLabel: incoming.quotaLabel ?? null,
-        quotaMeta: incoming.quotaMeta,
-      }, nowMs);
-      patch.quotaMeta = prunedIncoming.quotaMeta;
-      patch.quotaLabel = incomingLabelProvided
-        ? (prunedIncoming.hadExpiredWindows ? prunedIncoming.quotaLabel : incoming.quotaLabel)
-        : prunedIncoming.quotaLabel;
-    } else {
-      patch.quotaMeta = incoming.quotaMeta;
-      if (incomingLabelProvided) patch.quotaLabel = incoming.quotaLabel;
-    }
+    const prunedIncoming = pruneExpiredSessionQuotaFields({
+      quotaLabel: incomingLabelProvided ? incoming.quotaLabel! : null,
+      quotaMeta: incoming.quotaMeta!,
+    }, nowMs);
+    patch.quotaMeta = prunedIncoming.quotaMeta;
+    patch.quotaLabel = incomingLabelProvided
+      ? (prunedIncoming.hadExpiredWindows ? prunedIncoming.quotaLabel : incoming.quotaLabel)
+      : prunedIncoming.quotaLabel;
+    return patch;
+  }
+
+  if (incomingMetaExplicitNull) {
+    patch.quotaMeta = null;
+    if (incomingLabelProvided) patch.quotaLabel = incoming.quotaLabel;
+    else if (incomingLabelExplicitNull) patch.quotaLabel = null;
     return patch;
   }
 
@@ -117,6 +124,14 @@ export function resolveMergedSessionQuotaFields(
     return patch;
   }
 
+  if (incomingLabelExplicitNull) {
+    patch.quotaLabel = null;
+    if (options?.nullWhenMissing && preserveQuota && existing) {
+      patch.quotaMeta = existing.quotaMeta ?? null;
+    }
+    return patch;
+  }
+
   if (preserveQuota && existing) {
     if (existing.quotaMeta != null) {
       const prunedExisting = pruneExpiredSessionQuotaFields({
@@ -125,9 +140,13 @@ export function resolveMergedSessionQuotaFields(
       }, nowMs);
       patch.quotaMeta = prunedExisting.quotaMeta;
       patch.quotaLabel = prunedExisting.quotaLabel;
+    } else if (existing.quotaLabel !== undefined) {
+      // Pure reset-less quota label (no structured expiry metadata) remains valid.
+      patch.quotaLabel = existing.quotaLabel;
+      if (options?.nullWhenMissing) patch.quotaMeta = existing.quotaMeta ?? null;
     } else if (options?.nullWhenMissing) {
       patch.quotaMeta = existing.quotaMeta ?? null;
-      patch.quotaLabel = existing.quotaLabel ?? null;
+      patch.quotaLabel = null;
     }
   }
   return patch;
@@ -265,15 +284,9 @@ export function mergeSessionListEntry(
     }, incoming as unknown as Record<string, unknown>, incoming.name)
     : {};
   const hasPendingSyncPatch = Object.keys(pendingSyncPatch).length > 0;
-  const mergedQuota = preservesProviderQuota
-    ? resolveMergedSessionQuotaFields(incoming, existing, true)
-    : {};
-  const resolvedQuotaMeta = incoming.quotaMeta !== undefined && incoming.quotaMeta !== null
-    ? mergedQuota.quotaMeta ?? undefined
-    : (preservesProviderQuota ? (mergedQuota.quotaMeta ?? undefined) : undefined);
-  const resolvedQuotaLabel = incoming.quotaLabel !== undefined && incoming.quotaLabel !== null
-    ? (mergedQuota.quotaLabel ?? undefined)
-    : (preservesProviderQuota ? (mergedQuota.quotaLabel ?? undefined) : undefined);
+  const mergedQuota = resolveMergedSessionQuotaFields(incoming, existing, preservesProviderQuota);
+  const resolvedQuotaMeta = mergedQuota.quotaMeta ?? undefined;
+  const resolvedQuotaLabel = mergedQuota.quotaLabel ?? undefined;
   const nextPendingMessages = hasPendingSyncPatch
     ? pendingSyncPatch.transportPendingMessages ?? []
     : existing?.transportPendingMessages ?? [];

@@ -227,6 +227,8 @@ export interface SessionRecord extends SessionContextBootstrapState, SessionInco
   quotaUsageLabel?: string;
   /** Structured quota metadata for client-side countdown rendering. */
   quotaMeta?: ProviderQuotaMeta;
+  /** True when the currently stored quotaMeta was produced by pruning expired windows. */
+  quotaPruned?: boolean;
   /**
    * Codex pay-as-you-go usage credit balance (bought once the plan's
    * included 5h/weekly quota runs out) — decimal string, e.g. "12.50".

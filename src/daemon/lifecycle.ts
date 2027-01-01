@@ -1656,7 +1656,7 @@ export async function startup(): Promise<DaemonContext> {
                   quotaLabel: pq.quotaLabel,
                   quotaUsageLabel: pq.quotaUsageLabel,
                   quotaMeta: pq.quotaMeta,
-                  ...(pq.hadExpiredWindows ? { quotaPruned: true } : {}),
+                  ...((pq.hadExpiredWindows || session.quotaPruned === true) ? { quotaPruned: true } : {}),
                 };
               })(),
               codexCreditsBalance: session.codexCreditsBalance ?? null,
