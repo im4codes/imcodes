@@ -3,14 +3,92 @@ import { isExecutionClone } from '../../shared/execution-clone.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
 import { resolveEffectiveProjectName, type SessionScopeRecord } from '../../shared/session-scope.js';
 
-const MAIN_ROLE_PATTERN = /^(brain|w\d+)$/;
+export const CRON_MAIN_ROLE_PATTERN = /^(brain|w\d+)$/;
 const MAIN_SESSION_PATTERN = /^deck_(.+)_(brain|w\d+)$/;
-const SUB_SESSION_PATTERN = /^deck_sub_[a-zA-Z0-9_-]+$/;
+export const CRON_SUB_SESSION_PATTERN = /^deck_sub_[a-zA-Z0-9_-]+$/;
 
 export interface CronTargetSessionRecord extends SessionScopeRecord {
   role?: string;
   agentType?: string;
   executionCloneMetadata?: { kind?: unknown } | null;
+}
+
+/**
+ * Determine a main session record's role (`brain` / `w<number>`), or `null` if it
+ * represents a sub-session. Checks `deck_<effectiveProject>_<role>` first, keeps
+ * orphaned/legacy `deck_sub_*` records (without `parentSession`) classified as
+ * sub-sessions, and falls back to explicit `role` or `MAIN_SESSION_PATTERN` for
+ * sanitized/custom main-session prefixes (e.g. hyphenated or non-ASCII projects).
+ */
+export function getCronMainSessionRole(
+  session: CronTargetSessionRecord,
+  sessions: readonly CronTargetSessionRecord[],
+): string | null {
+  if (session.parentSession) return null;
+  const effProj = resolveEffectiveProjectName(session, sessions);
+  const prefix = `deck_${effProj}_`;
+  if (session.name.startsWith(prefix)) {
+    const suffix = session.name.slice(prefix.length);
+    if (CRON_MAIN_ROLE_PATTERN.test(suffix)) return suffix;
+  }
+  if (CRON_SUB_SESSION_PATTERN.test(session.name)) return null;
+  const explicitRole = session.role?.trim();
+  if (explicitRole && CRON_MAIN_ROLE_PATTERN.test(explicitRole)) return explicitRole;
+  const parsed = MAIN_SESSION_PATTERN.exec(session.name);
+  return parsed?.[2] && CRON_MAIN_ROLE_PATTERN.test(parsed[2]) ? parsed[2] : null;
+}
+
+/**
+ * Check whether a session belongs to `projectName`. When its parent record is
+ * present in `sessions`, trust `resolveEffectiveProjectName` (supports parents
+ * with sanitized/custom prefixes); otherwise fall back to canonical prefix check.
+ */
+export function cronSessionBelongsToProject(
+  session: CronTargetSessionRecord,
+  projectName: string,
+  sessions: readonly CronTargetSessionRecord[],
+): boolean {
+  if (!session.parentSession) {
+    return resolveEffectiveProjectName(session, sessions) === projectName;
+  }
+  const parent = sessions.find((candidate) => candidate.name === session.parentSession);
+  if (parent) {
+    return resolveEffectiveProjectName(session, sessions) === projectName;
+  }
+  return session.parentSession.startsWith(`deck_${projectName}_`);
+}
+
+export type CronMainSessionLookupResult<T extends CronTargetSessionRecord> =
+  | { ok: true; session: T | null }
+  | { ok: false; reason: 'ambiguous'; matches: string[] };
+
+/**
+ * Locate the unique main session for `(projectName, targetRole)`.
+ * Uses the canonical `deck_<project>_<role>` fast path first; when absent,
+ * scans `sessions` for same-effective-project non-clone main sessions with that
+ * role and fails closed when multiple records match.
+ */
+export function findCronMainSession<T extends CronTargetSessionRecord>(
+  projectName: string,
+  targetRole: string,
+  sessions: readonly T[],
+  fastLookup?: (canonicalName: string) => T | undefined,
+): CronMainSessionLookupResult<T> {
+  const canonicalName = `deck_${projectName}_${targetRole}`;
+  const fast = fastLookup ? fastLookup(canonicalName) : sessions.find((candidate) => candidate.name === canonicalName);
+  if (fast) {
+    return { ok: true, session: fast };
+  }
+  const matches = sessions.filter((candidate) => (
+    !candidate.parentSession
+    && !isExecutionClone(candidate)
+    && resolveEffectiveProjectName(candidate, sessions) === projectName
+    && getCronMainSessionRole(candidate, sessions) === targetRole
+  ));
+  if (matches.length > 1) {
+    return { ok: false, reason: 'ambiguous', matches: matches.map((candidate) => candidate.name) };
+  }
+  return { ok: true, session: matches[0] ?? null };
 }
 
 export interface ResolveCronTargetInput {
@@ -89,7 +167,7 @@ export function resolveCronTargetForProject(input: ResolveCronTargetInput): Reso
     };
   }
 
-  if (targetRole !== undefined && !MAIN_ROLE_PATTERN.test(targetRole)) {
+  if (targetRole !== undefined && !CRON_MAIN_ROLE_PATTERN.test(targetRole)) {
     return {
       ok: false,
       reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
@@ -123,25 +201,10 @@ export function resolveCronTargetForProject(input: ResolveCronTargetInput): Reso
         const prefix = `deck_${projectName}_`;
         if (!trimmed.startsWith(prefix)) return null;
         const suffix = trimmed.slice(prefix.length);
-        return MAIN_ROLE_PATTERN.test(suffix) ? suffix : null;
+        return CRON_MAIN_ROLE_PATTERN.test(suffix) ? suffix : null;
       })();
-      const isSubName = SUB_SESSION_PATTERN.test(trimmed);
-      const mainRoleFromRecord = (() => {
-        if (!knownSession || knownSession.parentSession) return null;
-        const effProj = resolveEffectiveProjectName(knownSession, sessions);
-        const prefix = `deck_${effProj}_`;
-        if (knownSession.name.startsWith(prefix)) {
-          const suffix = knownSession.name.slice(prefix.length);
-          if (MAIN_ROLE_PATTERN.test(suffix)) return suffix;
-        }
-        // Keep orphaned/legacy deck_sub_* records (without parentSession) classified as
-        // sub-sessions unless their name matches deck_<effectiveProject>_<role> above.
-        if (isSubName) return null;
-        const explicitRole = knownSession.role?.trim();
-        if (explicitRole && MAIN_ROLE_PATTERN.test(explicitRole)) return explicitRole;
-        const parsed = MAIN_SESSION_PATTERN.exec(knownSession.name);
-        return parsed?.[2] && MAIN_ROLE_PATTERN.test(parsed[2]) ? parsed[2] : null;
-      })();
+      const isSubName = CRON_SUB_SESSION_PATTERN.test(trimmed);
+      const mainRoleFromRecord = knownSession ? getCronMainSessionRole(knownSession, sessions) : null;
       const isMainFromRecord = Boolean(mainRoleFromRecord);
       const treatAsMain = knownSession
         ? isMainFromRecord
@@ -172,6 +235,21 @@ export function resolveCronTargetForProject(input: ResolveCronTargetInput): Reso
         if (knownSession) {
           const check = validateResolvedSession(knownSession, sessions, projectName, actionType);
           if (!check.ok) return check;
+          const dispatchLookup = findCronMainSession(projectName, matchedRole, sessions);
+          if (!dispatchLookup.ok) {
+            return {
+              ok: false,
+              reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+              message: `targetRole "${matchedRole}" is ambiguous across multiple main sessions in project "${projectName}": ${dispatchLookup.matches.join(', ')}`,
+            };
+          }
+          if (dispatchLookup.session && dispatchLookup.session.name !== knownSession.name) {
+            return {
+              ok: false,
+              reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+              message: `Main session "${knownSession.name}" cannot be normalized because "${projectName}/${matchedRole}" resolves to "${dispatchLookup.session.name}"`,
+            };
+          }
         }
         normalizedRole = matchedRole;
         normalizedSessionName = null;
@@ -240,10 +318,16 @@ export function resolveCronTargetForProject(input: ResolveCronTargetInput): Reso
         };
       }
     } else {
-      const mainSessionName = `deck_${projectName}_${effectiveRole}`;
-      const mainSession = sessions.find((candidate) => candidate.name === mainSessionName);
-      if (mainSession) {
-        const check = validateResolvedSession(mainSession, sessions, projectName, 'command');
+      const lookup = findCronMainSession(projectName, effectiveRole, sessions);
+      if (!lookup.ok) {
+        return {
+          ok: false,
+          reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+          message: `targetRole "${effectiveRole}" is ambiguous across multiple main sessions in project "${projectName}": ${lookup.matches.join(', ')}`,
+        };
+      }
+      if (lookup.session) {
+        const check = validateResolvedSession(lookup.session, sessions, projectName, 'command');
         if (!check.ok) return check;
       }
     }

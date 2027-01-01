@@ -288,6 +288,48 @@ describe('resolveCronTargetForProject', () => {
       sessions: [],
       isCreate: true,
     })).toEqual({ ok: true, targetRole: 'w3', targetSessionName: null });
+
+    // Ambiguous custom-prefix main sessions sharing (projectName, role) fail closed.
+    const ambiguousSessions: CronTargetSessionRecord[] = [
+      makeSession({ name: 'deck_e2emcp_a_w1', projectName: 'e2e-mcp-project', role: 'w1', agentType: 'codex-sdk' }),
+      makeSession({ name: 'deck_e2emcp_b_w1', projectName: 'e2e-mcp-project', role: 'w1', agentType: 'codex-sdk' }),
+    ];
+    expect(resolveCronTargetForProject({
+      projectName: 'e2e-mcp-project',
+      hasTargetSessionName: true,
+      targetSessionName: 'deck_e2emcp_a_w1',
+      actionType: 'command',
+      sessions: ambiguousSessions,
+      isCreate: true,
+    })).toMatchObject({ ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+
+    // Non-canonical main session shadowed by canonical deck_<project>_<role> fails closed instead of misrouting.
+    const shadowedSessions: CronTargetSessionRecord[] = [
+      makeSession({ name: 'deck_myproj_w1', projectName: 'myproj', role: 'w1', agentType: 'codex-sdk' }),
+      makeSession({ name: 'deck_myproj_alt_w1', projectName: 'myproj', role: 'w1', agentType: 'codex-sdk' }),
+    ];
+    expect(resolveCronTargetForProject({
+      projectName: 'myproj',
+      hasTargetSessionName: true,
+      targetSessionName: 'deck_myproj_alt_w1',
+      actionType: 'command',
+      sessions: shadowedSessions,
+      isCreate: true,
+    })).toMatchObject({ ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+
+    // Role-only command targeting a custom-prefix shell main session fails closed.
+    const shellCustomSessions: CronTargetSessionRecord[] = [
+      makeSession({ name: 'deck_e2emcp_abc_w1', projectName: 'e2e-mcp-project', role: 'w1', agentType: 'shell' }),
+    ];
+    expect(resolveCronTargetForProject({
+      projectName: 'e2e-mcp-project',
+      targetRole: 'w1',
+      hasTargetSessionName: true,
+      targetSessionName: null,
+      actionType: 'command',
+      sessions: shellCustomSessions,
+      isCreate: true,
+    })).toMatchObject({ ok: false, reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN });
   });
 });
 

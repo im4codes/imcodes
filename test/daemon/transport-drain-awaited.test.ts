@@ -114,7 +114,15 @@ describe('drainResend awaited contract (audit cae1de69-826 / R-Drain)', () => {
       const handoffBranch = handoffBranchStart >= 0 && elseBranchStart > handoffBranchStart
         ? sources.runtime.slice(handoffBranchStart, elseBranchStart)
         : '';
-      const versionBumpIndex = elseBranchStart >= 0 ? sources.runtime.indexOf('this._pendingVersion++;', elseBranchStart) : -1;
+      const enqueueTailStart = elseBranchStart >= 0
+        ? sources.runtime.indexOf('this._queuedViaRuntimeIds.add(entry.clientMessageId);', elseBranchStart)
+        : -1;
+      const enqueueTailEnd = enqueueTailStart >= 0
+        ? sources.runtime.indexOf('if (!deferForPendingAskQuestion && !this._pendingThreadRotation', enqueueTailStart)
+        : -1;
+      const enqueueTail = enqueueTailStart >= 0 && enqueueTailEnd > enqueueTailStart
+        ? sources.runtime.slice(enqueueTailStart, enqueueTailEnd)
+        : '';
       return drainStart >= 0
         && policyIndex > drainStart
         && dispatchIndex > policyIndex
@@ -125,7 +133,7 @@ describe('drainResend awaited contract (audit cae1de69-826 / R-Drain)', () => {
         && handoffBranchStart >= 0
         && elseBranchStart > handoffBranchStart
         && !handoffBranch.includes('enqueueEntryDurably(')
-        && versionBumpIndex > elseBranchStart
+        && enqueueTail.includes('this._pendingVersion++;')
         && sources.runtime.includes('if (entry.queueHandoff) addReservation(entry.queueHandoff.handoffId, entry.clientMessageId)');
     };
     const sources = { resend, manager, delivery, runtime };
@@ -170,6 +178,13 @@ describe('drainResend awaited contract (audit cae1de69-826 / R-Drain)', () => {
         'this.enqueueEntryDurably(entry, "normal");',
       ),
     }), 'handoff enqueueEntryDurably mutant').toBe(false);
+    expect(preservesExactlyOnceTransfer({
+      ...sources,
+      runtime: runtime.replace(
+        "      this._pendingVersion++;\n      if (!deferForPendingAskQuestion && !this._pendingThreadRotation",
+        "      if (!deferForPendingAskQuestion && !this._pendingThreadRotation",
+      ),
+    }), 'common-tail pendingVersion drop mutant').toBe(false);
     expect(preservesExactlyOnceTransfer({
       ...sources,
       runtime: runtime.replace(

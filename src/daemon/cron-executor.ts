@@ -71,6 +71,11 @@ import {
 } from './delegation-admission.js';
 import { isExecutionClone } from '../../shared/execution-clone.js';
 import { resolveEffectiveProjectName } from '../../shared/session-scope.js';
+import {
+  CRON_MAIN_ROLE_PATTERN,
+  cronSessionBelongsToProject,
+  findCronMainSession,
+} from './cron-target-resolver.js';
 import { createSendDispatchId, createSendMessageId } from '../../shared/send-message-id.js';
 import { normalizeCronSendActionForInterval } from '../../shared/cron-types.js';
 import { getTransportQueueStore } from './transport-queue-store.js';
@@ -1040,17 +1045,9 @@ function validateManagedCronCommandTarget(
     return { ok: false, reason: 'managed_command_clone_target_forbidden' };
   }
   if (projectName) {
-    if (session.parentSession) {
-      const allSessions = listSessions();
-      const parent = allSessions.find((candidate) => candidate.name === session.parentSession);
-      if (parent) {
-        if (resolveEffectiveProjectName(session, allSessions) !== projectName) {
-          return { ok: false, reason: 'managed_command_cross_project_target_forbidden' };
-        }
-      } else if (!session.parentSession.startsWith(`deck_${projectName}_`)) {
-        return { ok: false, reason: 'managed_command_cross_project_target_forbidden' };
-      }
-    } else if (session.projectName !== projectName) {
+    const allSessions = listSessions();
+    const candidateSessions = allSessions.length > 0 ? allSessions : [session];
+    if (!cronSessionBelongsToProject(session, projectName, candidateSessions)) {
       return { ok: false, reason: 'managed_command_cross_project_target_forbidden' };
     }
   }
@@ -1905,20 +1902,42 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
   }
   const action = normalizeCronSendActionForInterval(msg.action);
 
-  // Resolve target session: prefer direct session name, fall back to role-based construction
+  // Resolve target session: prefer direct session name, fall back to canonical role lookup
+  // with unique same-effective-project main-session fallback for sanitized/custom prefixes.
   let name: string;
+  let session: SessionRecord | undefined;
+  let lookupSessions: readonly SessionRecord[] = [];
   if (targetSessionName) {
     name = targetSessionName;
+    session = getSession(name);
+    if (session && session.parentSession) {
+      lookupSessions = listSessions();
+    }
   } else {
-    if (!/^(brain|w\d+)$/.test(targetRole)) {
+    if (!CRON_MAIN_ROLE_PATTERN.test(targetRole)) {
       logger.warn({ jobId, targetRole }, 'Cron: invalid target role');
       reportCronFailure(serverLink, jobId, executionId, `Cron target role is invalid: ${targetRole}`);
       return;
     }
-    name = sessionName(projectName, targetRole as 'brain' | `w${number}`);
+    const canonicalName = sessionName(projectName, targetRole as 'brain' | `w${number}`);
+    const fast = getSession(canonicalName);
+    const allSessions = listSessions();
+    lookupSessions = allSessions.length > 0 ? allSessions : (fast ? [fast] : []);
+    const lookup = findCronMainSession(
+      projectName,
+      targetRole,
+      lookupSessions,
+      (candidateName) => (candidateName === canonicalName ? fast : getSession(candidateName)),
+    );
+    if (!lookup.ok) {
+      logger.warn({ jobId, projectName, targetRole, matches: lookup.matches }, 'Cron: ambiguous main target session, skipping');
+      reportCronFailure(serverLink, jobId, executionId, `Cron target session is ambiguous for ${projectName}/${targetRole}: ${lookup.matches.join(', ')}`);
+      return;
+    }
+    session = lookup.session ?? undefined;
+    name = session?.name ?? canonicalName;
   }
 
-  const session = getSession(name);
   if (!session) {
     logger.warn({ jobId, sessionName: name }, 'Cron: target session not found, skipping');
     reportCronFailure(serverLink, jobId, executionId, `Cron target session not found: ${name}`);
@@ -1927,8 +1946,8 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
 
   // Cross-project guard: verify sub-session belongs to the expected project
   if (targetSessionName && session.parentSession) {
-    const expectedPrefix = `deck_${projectName}_`;
-    if (!session.parentSession.startsWith(expectedPrefix)) {
+    const candidateSessions = lookupSessions.length > 0 ? lookupSessions : [session];
+    if (!cronSessionBelongsToProject(session, projectName, candidateSessions)) {
       logger.warn({ jobId, targetSessionName, projectName, parentSession: session.parentSession }, 'Cron: cross-project sub-session targeting blocked');
       reportCronFailure(serverLink, jobId, executionId, `Cron target session ${targetSessionName} does not belong to project ${projectName}`);
       return;
@@ -2069,12 +2088,9 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
       }
       const exactRecipient = getSession(exactTarget);
       const allSessions = listSessions();
-      const recipientProject = exactRecipient
-        ? (allSessions.length > 0 ? resolveEffectiveProjectName(exactRecipient, allSessions) : (exactRecipient.projectName ?? ''))
-        : '';
+      const candidateSessions = allSessions.length > 0 ? allSessions : (exactRecipient ? [exactRecipient] : []);
       const belongsToProject = !!exactRecipient
-        && recipientProject === projectName
-        && (!exactRecipient.parentSession || exactRecipient.parentSession.startsWith(`deck_${projectName}_`));
+        && cronSessionBelongsToProject(exactRecipient, projectName, candidateSessions);
       if (!exactRecipient || exactRecipient.state === 'stopped' || isExecutionClone(exactRecipient) || !belongsToProject) {
         reportCronFailure(serverLink, jobId, executionId, `Cron structured send exact target unavailable: ${exactTarget}`);
         return;

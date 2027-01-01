@@ -54,7 +54,8 @@ import {
   __setCronSendDispatcherForTests,
   executeCronJob,
 } from '../../src/daemon/cron-executor.js';
-import { getSession } from '../../src/store/session-store.js';
+import { getSession, listSessions } from '../../src/store/session-store.js';
+import { resolveCronTargetForProject } from '../../src/daemon/cron-target-resolver.js';
 import {
   ensureTransportRuntimeAvailable,
   getTransportRuntime,
@@ -2491,6 +2492,172 @@ describe('executeCronJob', () => {
         status: 'error',
         detail: expect.stringContaining(tc.reason),
       }));
+    }
+  });
+
+  it('dispatches resolved custom-prefix main sessions (hyphenated and non-ASCII) end-to-end and rejects ambiguous or cross-project records', async () => {
+    const hyphenSession = makeSession({
+      name: 'deck_e2emcp_abc_w1',
+      projectName: 'e2e-memory-mcp',
+      role: 'w1',
+      runtimeType: 'process',
+      agentType: 'claude-code',
+    });
+    const nonAsciiSession = makeSession({
+      name: 'deck_u9879_u76ee_brain',
+      projectName: '项目',
+      role: 'brain',
+      runtimeType: 'process',
+      agentType: 'claude-code',
+    });
+    const subOfCustom = makeSession({
+      name: 'deck_sub_custom_child',
+      projectName: 'e2e-memory-mcp',
+      parentSession: hyphenSession.name,
+      role: 'w2',
+      runtimeType: 'process',
+      agentType: 'claude-code',
+    });
+
+    const resolvedHyphen = resolveCronTargetForProject({
+      projectName: 'e2e-memory-mcp',
+      hasTargetSessionName: true,
+      targetSessionName: hyphenSession.name,
+      actionType: 'command',
+      sessions: [hyphenSession],
+      isCreate: true,
+    });
+    expect(resolvedHyphen).toEqual({ ok: true, targetRole: 'w1', targetSessionName: null });
+
+    const resolvedNonAscii = resolveCronTargetForProject({
+      projectName: '项目',
+      hasTargetSessionName: true,
+      targetSessionName: nonAsciiSession.name,
+      actionType: 'command',
+      sessions: [nonAsciiSession],
+      isCreate: true,
+    });
+    expect(resolvedNonAscii).toEqual({ ok: true, targetRole: 'brain', targetSessionName: null });
+
+    const allFixtures = [hyphenSession, nonAsciiSession, subOfCustom];
+    const mockedGetSession = vi.mocked(getSession);
+    const mockedListSessions = vi.mocked(listSessions);
+    const prevGetImpl = mockedGetSession.getMockImplementation();
+    const prevListImpl = mockedListSessions.getMockImplementation();
+    mockedGetSession.mockImplementation((name: string) => allFixtures.find((s) => s.name === name) ?? null);
+    mockedListSessions.mockImplementation(() => allFixtures);
+    try {
+      // 1. Hyphenated project custom-prefix main session delivers command to the actual record.
+      mockServerLink.send.mockClear();
+      cronProcessSendMock.mockClear();
+      await executeCronJob(makeMsg({
+        jobId: 'job-custom-hyphen',
+        executionId: 'exec-custom-hyphen',
+        projectName: 'e2e-memory-mcp',
+        targetRole: resolvedHyphen.ok ? resolvedHyphen.targetRole! : 'w1',
+        targetSessionName: resolvedHyphen.ok ? (resolvedHyphen.targetSessionName ?? undefined) : undefined,
+        action: { ...selfManagedAction('job-custom-hyphen', 'Ping hyphenated main'), onlyWhenIdle: false },
+      }), mockServerLink);
+      expect(cronProcessSendMock).toHaveBeenCalledWith(hyphenSession.name, expect.stringContaining('Ping hyphenated main'), expect.anything());
+      expect(mockServerLink.send).not.toHaveBeenCalledWith(expect.objectContaining({
+        type: CRON_MSG.COMMAND_RESULT,
+        executionId: 'exec-custom-hyphen',
+        status: 'error',
+      }));
+
+      // 2. Non-ASCII project custom-prefix main session delivers command to the actual record.
+      mockServerLink.send.mockClear();
+      cronProcessSendMock.mockClear();
+      await executeCronJob(makeMsg({
+        jobId: 'job-custom-nonascii',
+        executionId: 'exec-custom-nonascii',
+        projectName: '项目',
+        targetRole: resolvedNonAscii.ok ? resolvedNonAscii.targetRole! : 'brain',
+        targetSessionName: resolvedNonAscii.ok ? (resolvedNonAscii.targetSessionName ?? undefined) : undefined,
+        action: { ...selfManagedAction('job-custom-nonascii', 'Ping non-ASCII main'), onlyWhenIdle: false },
+      }), mockServerLink);
+      expect(cronProcessSendMock).toHaveBeenCalledWith(nonAsciiSession.name, expect.stringContaining('Ping non-ASCII main'), expect.anything());
+      expect(mockServerLink.send).not.toHaveBeenCalledWith(expect.objectContaining({
+        type: CRON_MSG.COMMAND_RESULT,
+        executionId: 'exec-custom-nonascii',
+        status: 'error',
+      }));
+
+      // 3. Sub-session whose parent uses a custom-prefix name passes same-project guard and rejects wrong project.
+      mockServerLink.send.mockClear();
+      cronProcessSendMock.mockClear();
+      await executeCronJob(makeMsg({
+        jobId: 'job-custom-sub-ok',
+        executionId: 'exec-custom-sub-ok',
+        projectName: 'e2e-memory-mcp',
+        targetRole: 'brain',
+        targetSessionName: subOfCustom.name,
+        action: { ...selfManagedAction('job-custom-sub-ok', 'Ping custom sub'), onlyWhenIdle: false },
+      }), mockServerLink);
+      expect(cronProcessSendMock).toHaveBeenCalledWith(subOfCustom.name, expect.stringContaining('Ping custom sub'), expect.anything());
+
+      mockServerLink.send.mockClear();
+      cronProcessSendMock.mockClear();
+      await executeCronJob(makeMsg({
+        jobId: 'job-custom-sub-wrong',
+        executionId: 'exec-custom-sub-wrong',
+        projectName: 'other-project',
+        targetRole: 'brain',
+        targetSessionName: subOfCustom.name,
+        action: { ...selfManagedAction('job-custom-sub-wrong', 'Should fail'), onlyWhenIdle: false },
+      }), mockServerLink);
+      expect(cronProcessSendMock).not.toHaveBeenCalled();
+      expect(mockServerLink.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: CRON_MSG.COMMAND_RESULT,
+        executionId: 'exec-custom-sub-wrong',
+        status: 'error',
+        detail: expect.stringContaining('does not belong to project other-project'),
+      }));
+
+      // 4. Cross-project record with custom prefix is never matched.
+      mockServerLink.send.mockClear();
+      cronProcessSendMock.mockClear();
+      await executeCronJob(makeMsg({
+        jobId: 'job-custom-cross',
+        executionId: 'exec-custom-cross',
+        projectName: 'other-project',
+        targetRole: 'w1',
+        action: { ...selfManagedAction('job-custom-cross', 'Should fail'), onlyWhenIdle: false },
+      }), mockServerLink);
+      expect(cronProcessSendMock).not.toHaveBeenCalled();
+      expect(mockServerLink.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: CRON_MSG.COMMAND_RESULT,
+        executionId: 'exec-custom-cross',
+        status: 'error',
+        detail: expect.stringContaining('Cron target session not found'),
+      }));
+
+      // 5. Multiple non-clone main sessions sharing (projectName, role) fail closed as ambiguous.
+      const dupA = makeSession({ name: 'deck_e2emcp_a_w3', projectName: 'e2e-memory-mcp', role: 'w3', agentType: 'claude-code' });
+      const dupB = makeSession({ name: 'deck_e2emcp_b_w3', projectName: 'e2e-memory-mcp', role: 'w3', agentType: 'claude-code' });
+      mockedListSessions.mockImplementation(() => [dupA, dupB]);
+      mockedGetSession.mockImplementation((name: string) => [dupA, dupB].find((s) => s.name === name) ?? null);
+      mockServerLink.send.mockClear();
+      cronProcessSendMock.mockClear();
+      await executeCronJob(makeMsg({
+        jobId: 'job-custom-ambig',
+        executionId: 'exec-custom-ambig',
+        projectName: 'e2e-memory-mcp',
+        targetRole: 'w3',
+        action: { ...selfManagedAction('job-custom-ambig', 'Should fail ambiguous'), onlyWhenIdle: false },
+      }), mockServerLink);
+      expect(cronProcessSendMock).not.toHaveBeenCalled();
+      expect(mockServerLink.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: CRON_MSG.COMMAND_RESULT,
+        executionId: 'exec-custom-ambig',
+        status: 'error',
+        detail: expect.stringContaining('ambiguous'),
+      }));
+    } finally {
+      mockedGetSession.mockReset();
+      if (prevGetImpl) mockedGetSession.mockImplementation(prevGetImpl);
+      mockedListSessions.mockReset();
+      mockedListSessions.mockImplementation(prevListImpl ?? (() => []));
     }
   });
 });
