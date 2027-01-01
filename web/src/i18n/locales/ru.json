@@ -8755,6 +8755,7 @@
     "on": "Вкл",
     "off": "Выкл",
     "self_check_btn": "Проверить разрешения",
+    "self_check_running": "Проверка разрешений...",
     "self_check_result": "Готово {{ready}} из {{total}} разрешений",
     "open_system_settings": "Открыть системные настройки",
     "open_alarm_settings": "Разрешить точные будильники",

@@ -8755,6 +8755,7 @@
     "on": "已开启",
     "off": "已关闭",
     "self_check_btn": "自检权限",
+    "self_check_running": "正在自检...",
     "self_check_result": "已就绪 {{ready}}/{{total}} 项权限",
     "open_system_settings": "打开系统设置",
     "open_alarm_settings": "开启精确闹钟",

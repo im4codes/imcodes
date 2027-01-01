@@ -194,6 +194,7 @@ export function MobileAssistantSettingsCard() {
 
   const handleSelfCheck = async () => {
     setBusyCap('__self_check__');
+    setSelfCheckMsg(null);
     try {
       const checked = await runNativePersonalAssistantSelfCheck();
       if (checked) {
@@ -273,6 +274,7 @@ export function MobileAssistantSettingsCard() {
     ?? (cachedLocation ? formatLocationCoords(cachedLocation) : null);
   const cachedLocationTime = formatLocationUpdatedTime(cachedLocation?.timestampMs);
   const isRefreshingLocation = busyCap === '__refresh_location__';
+  const isSelfChecking = busyCap === '__self_check__';
 
   return (
     <div class="settings-card ma-settings-card" data-testid="mobile-assistant-settings-card">
@@ -426,10 +428,11 @@ export function MobileAssistantSettingsCard() {
               type="button"
               class="settings-btn-primary"
               disabled={busyCap !== null}
+              aria-busy={isSelfChecking ? 'true' : 'false'}
               data-testid="mobile-assistant-self-check-btn"
               onClick={() => void handleSelfCheck()}
             >
-              {t('mobile_assistant.self_check_btn')}
+              {isSelfChecking ? t('mobile_assistant.self_check_running') : t('mobile_assistant.self_check_btn')}
             </button>
           )}
           {canOpenSettings && (

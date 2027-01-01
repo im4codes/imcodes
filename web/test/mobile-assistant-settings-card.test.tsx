@@ -562,4 +562,56 @@ describe('MobileAssistantSettingsCard', () => {
     await waitFor(() => expect((plugin.getPersonalAssistantStatus as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThanOrEqual(4));
     expect(getByTestId('mobile-assistant-current-address').textContent).toBe('mobile_assistant.location_not_yet_acquired');
   });
+
+  it('shows in-flight loading feedback on self-check button while permission self-check runs', async () => {
+    const statusPayload = {
+      supported: true,
+      deviceId: 'ios-self-check-1',
+      platform: 'ios',
+      deviceName: 'iPhone',
+      permissions: {
+        location: { enabled: true, permission: 'authorizedAlways' },
+        backgroundLocation: { enabled: true, permission: 'authorizedAlways' },
+        alarm: { enabled: true, permission: 'authorized' },
+        calendar: { enabled: true, permission: 'authorized' },
+        reminders: { enabled: true, permission: 'authorized' },
+      },
+    };
+    let resolveSelfCheck!: (value: typeof statusPayload) => void;
+    const selfCheckPromise = new Promise<typeof statusPayload>((resolve) => {
+      resolveSelfCheck = resolve;
+    });
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        MobileAssistant: {
+          getPersonalAssistantStatus: vi.fn(async () => statusPayload),
+          runPermissionSelfCheck: vi.fn(() => selfCheckPromise),
+        },
+      },
+    };
+
+    const { getByTestId } = render(<MobileAssistantSettingsCard />);
+    await waitFor(() => expect(getByTestId('mobile-assistant-self-check-btn')).toBeTruthy());
+
+    const btn = getByTestId('mobile-assistant-self-check-btn') as HTMLButtonElement;
+    expect(btn.textContent).toBe('mobile_assistant.self_check_btn');
+    expect(btn.getAttribute('aria-busy')).toBe('false');
+
+    fireEvent.click(btn);
+    await waitFor(() => {
+      expect(btn.textContent).toBe('mobile_assistant.self_check_running');
+      expect(btn.disabled).toBe(true);
+      expect(btn.getAttribute('aria-busy')).toBe('true');
+    });
+
+    resolveSelfCheck(statusPayload);
+    await waitFor(() => {
+      expect(btn.textContent).toBe('mobile_assistant.self_check_btn');
+      expect(btn.disabled).toBe(false);
+      expect(btn.getAttribute('aria-busy')).toBe('false');
+      expect(getByTestId('mobile-assistant-self-check-result').textContent).toBe('ready:5/5');
+    });
+  });
 });

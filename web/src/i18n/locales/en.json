@@ -8755,6 +8755,7 @@
     "on": "On",
     "off": "Off",
     "self_check_btn": "Self-check permissions",
+    "self_check_running": "Checking permissions...",
     "self_check_result": "{{ready}}/{{total}} permissions ready",
     "open_system_settings": "Open System Settings",
     "open_alarm_settings": "Allow Exact Alarms",

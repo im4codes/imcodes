@@ -8755,6 +8755,7 @@
     "on": "켜짐",
     "off": "꺼짐",
     "self_check_btn": "권한 확인",
+    "self_check_running": "권한 확인 중...",
     "self_check_result": "{{ready}}/{{total}}개 권한 준비됨",
     "open_system_settings": "시스템 설정 열기",
     "open_alarm_settings": "정확한 알람 허용",

@@ -8755,6 +8755,7 @@
     "on": "已開啟",
     "off": "已關閉",
     "self_check_btn": "自檢權限",
+    "self_check_running": "正在自檢...",
     "self_check_result": "已就緒 {{ready}}/{{total}} 項權限",
     "open_system_settings": "開啟系統設定",
     "open_alarm_settings": "允許精確鬧鐘",

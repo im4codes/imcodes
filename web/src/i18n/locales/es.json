@@ -8755,6 +8755,7 @@
     "on": "Activado",
     "off": "Desactivado",
     "self_check_btn": "Comprobar permisos",
+    "self_check_running": "Comprobando permisos...",
     "self_check_result": "{{ready}}/{{total}} permisos listos",
     "open_system_settings": "Abrir ajustes del sistema",
     "open_alarm_settings": "Permitir alarmas exactas",
