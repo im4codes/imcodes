@@ -179,6 +179,16 @@
   justify-content: center;
 }
 
+.live-control-btn-icon {
+  display: none;
+  align-items: center;
+  justify-content: center;
+}
+
+.live-control-btn-label {
+  display: inline;
+}
+
 .live-control-mobile-more-btn.is-active {
   background: rgba(56, 189, 248, 0.22);
   border-color: rgba(56, 189, 248, 0.55);
@@ -315,6 +325,15 @@
   gap: 6px;
   line-height: 1.4;
   overflow-wrap: anywhere;
+}
+
+.live-control-transcript-item strong {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.live-control-transcript-item span {
+  min-width: 0;
 }
 
 .live-control-action-item.is-error {
@@ -719,8 +738,19 @@
     overflow: hidden;
   }
   .live-control-brand {
-    flex: 0 0 auto;
+    flex: 0 1 auto;
+    min-width: 0;
     font-size: 12px;
+  }
+  .live-control-brand strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .live-control-dock.has-host-badge .live-control-brand {
+    flex: 0 0 auto;
+  }
+  .live-control-dock.has-host-badge .live-control-brand strong {
+    display: none;
   }
   .live-control-status-text {
     display: none;
@@ -753,6 +783,26 @@
     height: 26px;
     padding: 0 7px;
     font-size: 11px;
+  }
+  .live-control-btn.live-control-mobile-icon-btn {
+    width: 26px;
+    height: 26px;
+    flex: 0 0 26px;
+    padding: 0;
+  }
+  .live-control-mobile-icon-btn .live-control-btn-icon {
+    display: inline-flex;
+  }
+  .live-control-mobile-icon-btn .live-control-btn-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
   }
   .live-control-icon-btn {
     width: 26px;

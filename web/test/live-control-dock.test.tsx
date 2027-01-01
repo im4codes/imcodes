@@ -932,7 +932,16 @@ describe('LiveControlDock & LiveControlSettingsModal', () => {
       expect(container.querySelector('.live-control-dock')?.classList.contains('is-mobile-menu-open')).toBe(true);
       fireEvent.click(screen.getByRole('button', { name: 'Log' }));
       expect(container.querySelector('.live-control-dock')?.classList.contains('is-mobile-menu-open')).toBe(false);
+      expect(container.querySelector('.live-control-live-strip')).toBeNull();
+
+      // Reopening overflow menu WHILE log drawer is expanded must stay open so user can collapse Log, open Settings, or Interrupt.
+      fireEvent.click(moreBtn);
+      expect(moreBtn.getAttribute('aria-expanded')).toBe('true');
+      expect(container.querySelector('.live-control-dock')?.classList.contains('is-mobile-menu-open')).toBe(true);
       fireEvent.click(screen.getByRole('button', { name: 'Log' }));
+      expect(container.querySelector('.live-control-live-strip')).toBeTruthy();
+      expect(container.querySelector('.live-control-dock')?.classList.contains('is-mobile-menu-open')).toBe(false);
+      expect(moreBtn.getAttribute('aria-expanded')).toBe('false');
       act(() => {
         liveControlFleetRegistry.resetAccountState();
       });

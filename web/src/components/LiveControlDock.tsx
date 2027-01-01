@@ -123,10 +123,10 @@ export function LiveControlDock() {
   }, [state.open, canShowLog, logExpanded]);
 
   useEffect(() => {
-    if ((!state.open || effectiveLogExpanded) && mobileMenuOpen) {
+    if (!state.open || effectiveLogExpanded) {
       setMobileMenuOpen(false);
     }
-  }, [state.open, effectiveLogExpanded, mobileMenuOpen]);
+  }, [state.open, effectiveLogExpanded]);
 
   useEffect(() => {
     if (drawerVisible && !wasDrawerVisibleRef.current) {
@@ -188,6 +188,8 @@ export function LiveControlDock() {
             : focusedTarget.name)
         : null);
 
+  const showHostBadge = (isSingleRemoteContext || isLocalContext) && Boolean(focusedHostLabel);
+
   const statusLabel = (() => {
     switch (state.connectionState) {
       case 'connecting':
@@ -211,7 +213,7 @@ export function LiveControlDock() {
 
   return (
     <aside
-      class={`live-control-dock${mobileMenuOpen && hasSecondaryControls ? ' is-mobile-menu-open' : ''}`}
+      class={`live-control-dock${mobileMenuOpen && hasSecondaryControls ? ' is-mobile-menu-open' : ''}${showHostBadge ? ' has-host-badge' : ''}`}
       data-state={state.connectionState}
       data-view-mode={state.viewMode}
       data-entry-context={state.entryContext}
@@ -225,7 +227,7 @@ export function LiveControlDock() {
             <span class="live-control-status-text">{statusLabel}</span>
           </div>
 
-          {(isSingleRemoteContext || isLocalContext) && focusedHostLabel && (
+          {showHostBadge && focusedHostLabel && (
             <span class="live-control-host-badge" title={focusedHostLabel}>
               {focusedHostLabel}
             </span>
@@ -332,34 +334,70 @@ export function LiveControlDock() {
               <>
                 <button
                   type="button"
-                  class={`live-control-btn live-control-order-primary${state.muted ? ' is-active' : ''}`}
+                  class={`live-control-btn live-control-order-primary live-control-mobile-icon-btn${state.muted ? ' is-active' : ''}`}
                   disabled={!connected}
                   aria-pressed={state.muted}
+                  aria-label={t(state.muted ? 'live_control.unmute' : 'live_control.mute')}
+                  title={t(state.muted ? 'live_control.unmute' : 'live_control.mute')}
                   onClick={() => liveControlSessionHub.toggleMute()}
                 >
-                  {t(state.muted ? 'live_control.unmute' : 'live_control.mute')}
+                  <span class="live-control-btn-icon" aria-hidden="true">
+                    {state.muted ? (
+                      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M2 2l12 12" />
+                        <path d="M10.5 7.5V4a2.5 2.5 0 0 0-4.3-1.7" />
+                        <path d="M5.5 5.6V8a2.5 2.5 0 0 0 3.7 2.2" />
+                        <path d="M12.2 8a4.2 4.2 0 0 1-.8 2.4" />
+                        <path d="M3.8 8a4.2 4.2 0 0 0 6.2 3.7" />
+                        <path d="M8 12.2V14.5M5.5 14.5h5" />
+                      </svg>
+                    ) : (
+                      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="5.5" y="1.5" width="5" height="8" rx="2.5" />
+                        <path d="M3.5 8a4.5 4.5 0 0 0 9 0" />
+                        <path d="M8 12.5V14.5M5.5 14.5h5" />
+                      </svg>
+                    )}
+                  </span>
+                  <span class="live-control-btn-label">{t(state.muted ? 'live_control.unmute' : 'live_control.mute')}</span>
                 </button>
 
                 <button
                   type="button"
-                  class="live-control-btn is-danger live-control-order-primary"
+                  class="live-control-btn is-danger live-control-order-primary live-control-mobile-icon-btn"
+                  aria-label={t('live_control.stop')}
+                  title={t('live_control.stop')}
                   onClick={() => {
                     setMobileMenuOpen(false);
                     void liveControlSessionHub.emergencyStop();
                   }}
                 >
-                  {t('live_control.stop')}
+                  <span class="live-control-btn-icon" aria-hidden="true">
+                    <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
+                      <rect x="3" y="3" width="10" height="10" rx="2" />
+                    </svg>
+                  </span>
+                  <span class="live-control-btn-label">{t('live_control.stop')}</span>
                 </button>
 
                 <button
                   type="button"
-                  class="live-control-btn live-control-order-primary"
+                  class="live-control-btn live-control-order-primary live-control-mobile-icon-btn"
+                  aria-label={t('live_control.disconnect')}
+                  title={t('live_control.disconnect')}
                   onClick={() => {
                     setMobileMenuOpen(false);
                     void liveControlSessionHub.disconnect();
                   }}
                 >
-                  {t('live_control.disconnect')}
+                  <span class="live-control-btn-icon" aria-hidden="true">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M1.8 9.8c3.6-3.1 8.8-3.1 12.4 0" />
+                      <path d="M1.8 9.8l1.2 1.8c.3.4.9.5 1.3.2l1.2-.9a.8.8 0 0 0 .3-.7V9" />
+                      <path d="M14.2 9.8L13 11.6c-.3.4-.9.5-1.3.2l-1.2-.9a.8.8 0 0 1-.3-.7V9" />
+                    </svg>
+                  </span>
+                  <span class="live-control-btn-label">{t('live_control.disconnect')}</span>
                 </button>
               </>
             )}
