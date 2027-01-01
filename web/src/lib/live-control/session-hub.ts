@@ -31,6 +31,26 @@ import { LiveAudioIo } from './audio-io.js';
 import { liveControlBrainBridge } from './brain-bridge.js';
 import { createLiveControlProvider } from './provider-registry.js';
 
+const TRANSIENT_MODEL_TOOL_PARSE_ERROR_PATTERNS: readonly RegExp[] = [
+  /only\s+<param>\s+is\s+allowed\s+inside\s+<function>/i,
+  /unexpected\s+tag\s+inside\s+<function>/i,
+  /\binside\s+<function>/i,
+  /\binside\s+<param>/i,
+  /\binvalid\s+tool[\s_-]*call\b/i,
+  /\bmalformed\s+tool\b/i,
+  /\btool_call[^\n]*parse\b/i,
+  /\bfc_parse\b/i,
+];
+
+/**
+ * Returns true for non-fatal single-turn model tool-XML parser jitter that
+ * should be logged rather than pinned to the user-facing error banner.
+ */
+export function isTransientModelToolParseError(message: string): boolean {
+  if (!message) return false;
+  return TRANSIENT_MODEL_TOOL_PARSE_ERROR_PATTERNS.some((re) => re.test(message));
+}
+
 export interface SaveLiveControlConfigOptions {
   pendingKeys?: ReadonlyArray<{
     id: string;
@@ -321,6 +341,7 @@ export class LiveControlSessionHub {
               liveControlFleetRegistry.patchState({
                 connectionState: 'connected',
                 connectionDetail: profile.name,
+                lastError: null,
               });
               liveControlBrainBridge.notifyProviderReady();
               return;
@@ -337,6 +358,7 @@ export class LiveControlSessionHub {
             liveControlFleetRegistry.patchState({
               connectionState: nextState,
               connectionDetail: detail ?? profile.name,
+              ...(nextState === 'connected' ? { lastError: null } : {}),
             });
             if (nextState === 'connected') {
               liveControlBrainBridge.notifyProviderReady();
@@ -354,9 +376,17 @@ export class LiveControlSessionHub {
           onTranscript: (role, text, final) => {
             if (!isCurrentEpoch()) return;
             liveControlFleetRegistry.appendTranscript(role, text, final);
+            const shouldClearError = role === 'assistant'
+              && text.trim().length > 0
+              && liveControlFleetRegistry.getState().lastError !== null;
             if (role === 'assistant' && final) {
-              liveControlFleetRegistry.patchState({ assistantSpeaking: false });
+              liveControlFleetRegistry.patchState({
+                assistantSpeaking: false,
+                ...(shouldClearError ? { lastError: null } : {}),
+              });
               liveControlBrainBridge.notifyAudioIdle();
+            } else if (shouldClearError) {
+              liveControlFleetRegistry.patchState({ lastError: null });
             }
           },
           onToolCall: (call) => {
@@ -369,7 +399,18 @@ export class LiveControlSessionHub {
                     : Promise.resolve())
             );
             void this.executor.executeTool(call.name as LiveControlToolName, call.args)
-              .then((result) => sendReply(result))
+              .then((result) => {
+                if (
+                  isCurrentEpoch()
+                  && result
+                  && typeof result === 'object'
+                  && (result as { ok?: unknown }).ok === true
+                  && liveControlFleetRegistry.getState().lastError !== null
+                ) {
+                  liveControlFleetRegistry.patchState({ lastError: null });
+                }
+                return sendReply(result);
+              })
               .catch((err) => sendReply({
                 ok: false,
                 error: err instanceof Error ? err.message : 'tool_execution_failed',
@@ -377,6 +418,10 @@ export class LiveControlSessionHub {
           },
           onError: (err) => {
             if (!isCurrentEpoch()) return;
+            if (isTransientModelToolParseError(err.message)) {
+              console.warn('[live-control] transient model tool parse error:', err.message);
+              return;
+            }
             liveControlFleetRegistry.patchState({ lastError: err.message });
           },
         },

@@ -14,6 +14,10 @@ import { MiniCpmOLiveControlProvider } from '../src/lib/live-control/providers/m
 import { OpenAiRealtimeLiveControlProvider } from '../src/lib/live-control/providers/openai-realtime.js';
 import { GeminiLiveControlProvider } from '../src/lib/live-control/providers/gemini-live.js';
 import { prepareToolResultPayload } from '../src/lib/live-control/providers/tool-result-format.js';
+import {
+  AssistantTranscriptStreamSanitizer,
+  sanitizeAssistantTranscriptText,
+} from '../src/lib/live-control/providers/transcript-sanitizer.js';
 
 class FakeWebSocket {
   static OPEN = 1;
@@ -927,5 +931,154 @@ describe('Live Control provider registry & drivers', () => {
       uiTree: [{ role: 'button', name: 'OK' }],
       image: { omittedBase64: true },
     });
+  });
+
+  it('sanitizes leaked tool-call XML fragments in both whole-text and streaming modes without harming natural prose or commit SHAs', () => {
+    // 1. Real repro string inline and inside surrounding speech.
+    expect(sanitizeAssistantTranscriptText('7b4586da72c6a7</param><param name="include_ui_tree">')).toBe('');
+    expect(sanitizeAssistantTranscriptText('好的，7b4586da72c6a7</param><param name="include_ui_tree">true</param></function>正在查看')).toBe('好的，正在查看');
+    expect(sanitizeAssistantTranscriptText('Done. </param><tool_call name="x">{}</tool_call>')).toBe('Done.');
+    expect(sanitizeAssistantTranscriptText('好的，我看一下。</function>')).toBe('好的，我看一下。');
+    expect(sanitizeAssistantTranscriptText('正在检查<param name="include_ui')).toBe('正在检查');
+    expect(sanitizeAssistantTranscriptText('正在检查</func')).toBe('正在检查');
+    expect(sanitizeAssistantTranscriptText('a <function="bad">payload')).toBe('a');
+    expect(sanitizeAssistantTranscriptText('前文 <param name="a" /> 后文')).toBe('前文 后文');
+    expect(sanitizeAssistantTranscriptText('a\n<param name="x">1</param>\nb')).toBe('a\n\nb');
+
+    // 2. Preserves natural text, math operators, CJK brackets, non-tool tags, and prose hex SHAs.
+    const cleanProse = 'a < b and c > d, 1 < 2 < 3, 3 < 5 && 10 > 2, 中文《标题》正常输出';
+    expect(sanitizeAssistantTranscriptText(cleanProse)).toBe(cleanProse);
+    expect(sanitizeAssistantTranscriptText('commit 7b4586da72c6a7 pushed')).toBe('commit 7b4586da72c6a7 pushed');
+    expect(sanitizeAssistantTranscriptText('use <parameters> or <p> tags')).toBe('use <parameters> or <p> tags');
+
+    // 3. Cross-delta splits inside tags and between hex token and closing tag.
+    const s1 = new AssistantTranscriptStreamSanitizer();
+    const out1 = [
+      '好的，',
+      '<pa',
+      'ram name="include_ui_tree">true</par',
+      'am></function>',
+      '正在查看',
+    ].map((d) => s1.pushDelta(d)).join('');
+    expect(out1).toBe('好的，正在查看');
+    expect(s1.finish()).toBe('');
+
+    // 2-way and 3-way hex + closing tag splits.
+    const s2 = new AssistantTranscriptStreamSanitizer();
+    expect(s2.pushDelta('7b4586da72c6a7')).toBe('');
+    expect(s2.pushDelta('</param><param name="include_ui_tree">')).toBe('');
+    expect(s2.finish()).toBe('');
+
+    const s3 = new AssistantTranscriptStreamSanitizer();
+    expect(s3.pushDelta('7b4586da72c6a7')).toBe('');
+    expect(s3.pushDelta('</pa')).toBe('');
+    expect(s3.pushDelta('ram>')).toBe('');
+    expect(s3.finish()).toBe('');
+
+    // Normal hex commit SHA split across deltas flushes intact when NOT followed by a tool close tag.
+    const s4 = new AssistantTranscriptStreamSanitizer();
+    const out4 = [
+      '已推送 7b4586da',
+      '72c6a7',
+      ' 到 dev',
+    ].map((d) => s4.pushDelta(d)).join('') + s4.finish();
+    expect(out4).toBe('已推送 7b4586da72c6a7 到 dev');
+
+    // Hex SHA right at end of turn (no close tag) flushes intact on finish().
+    const s5 = new AssistantTranscriptStreamSanitizer();
+    expect(s5.pushDelta('commit 7b4586da72c6a7')).toBe('commit ');
+    expect(s5.finish()).toBe('7b4586da72c6a7');
+
+    // Split math '<' flushes cleanly.
+    const s6 = new AssistantTranscriptStreamSanitizer();
+    expect(s6.pushDelta('a <') + s6.pushDelta(' b') + s6.finish()).toBe('a < b');
+
+    // Partial tag at end of turn is dropped on finish().
+    const s7 = new AssistantTranscriptStreamSanitizer();
+    expect(s7.pushDelta('正在处理<param name="x')).toBe('正在处理');
+    expect(s7.finish()).toBe('');
+
+    // Self-closing tag does not swallow following speech.
+    const s8 = new AssistantTranscriptStreamSanitizer();
+    expect(s8.pushDelta('开始<param name="x" />结束')).toBe('开始结束');
+  });
+
+  it('wires transcript sanitization through MiniCPM-o deltas, finals, unit.committed, audio completion, and resets cleanly', async () => {
+    vi.useFakeTimers();
+    try {
+      let ws!: FakeWebSocket;
+      const onTranscript = vi.fn();
+      const onAudioChunk = vi.fn();
+      const provider = new MiniCpmOLiveControlProvider({
+        createWebSocket: (url, protocols) => {
+          ws = new FakeWebSocket(url, protocols);
+          queueMicrotask(() => queueMicrotask(() => {
+            ws.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
+          }));
+          return ws as unknown as WebSocket;
+        },
+      });
+      await provider.connect({
+        config: baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'),
+        visionSource: dummyVision,
+        executor: dummyExecutor,
+        tools: buildLiveControlToolSchemas(),
+        events: { onTranscript, onAudioChunk },
+      });
+
+      // Pure XML turn in spoken.delta + spoken.end emits NO empty delta and still signals final:true.
+      ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: '7b4586da72c6a7</param><param name="include_ui_tree">' }) });
+      expect(onTranscript).not.toHaveBeenCalled();
+      ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.end', full_text: '7b4586da72c6a7</param><param name="include_ui_tree">' }) });
+      expect(onTranscript).toHaveBeenCalledTimes(1);
+      expect(onTranscript).toHaveBeenCalledWith('assistant', '', true);
+
+      // Pure XML turn WITH audio still finishes speaking on response.done.
+      onTranscript.mockClear();
+      ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta.audio', audio: 'QVVESU8=', sample_rate: 24000 }) });
+      ws.emit('message', { data: JSON.stringify({ type: 'response.output.delta', kind: 'text', delta: '<function name="inspect">' }) });
+      expect(onTranscript).not.toHaveBeenCalled();
+      ws.emit('message', { data: JSON.stringify({ type: 'response.done', text: '<function name="inspect">x</function>' }) });
+      expect(onTranscript).toHaveBeenCalledWith('assistant', '', true);
+
+      // Cross-delta split across response.output.delta and response.unit.committed does NOT break suppression.
+      onTranscript.mockClear();
+      ws.emit('message', { data: JSON.stringify({ type: 'response.output.delta', kind: 'text', delta: '好的，<pa' }) });
+      ws.emit('message', { data: JSON.stringify({ type: 'response.unit.committed', text: '7b4586da72c6a7</param>' }) });
+      ws.emit('message', { data: JSON.stringify({ type: 'response.output.delta', kind: 'text', delta: 'ram name="a">1</param>继续' }) });
+      expect(onTranscript.mock.calls).toEqual([
+        ['assistant', '好的，', false],
+        ['assistant', '继续', false],
+      ]);
+
+      // response.spoken.done finalizes cleanly with sanitized text.
+      onTranscript.mockClear();
+      ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.done', text: '好的，</function>继续' }) });
+      expect(onTranscript).toHaveBeenCalledWith('assistant', '好的，继续', true);
+
+      // response.interrupted resets unclosed tag suppression so the next turn speaks normally.
+      onTranscript.mockClear();
+      ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: '<function name="broken">never closed' }) });
+      expect(onTranscript).not.toHaveBeenCalled();
+      ws.emit('message', { data: JSON.stringify({ type: 'response.interrupted' }) });
+      ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: '已打断' }) });
+      expect(onTranscript).toHaveBeenCalledWith('assistant', '已打断', false);
+
+      // Explicit interrupt() also resets unclosed tag suppression.
+      onTranscript.mockClear();
+      ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: '<param name="stuck">x' }) });
+      await provider.interrupt();
+      ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: '恢复正常' }) });
+      expect(onTranscript).toHaveBeenCalledWith('assistant', '恢复正常', false);
+
+      // Real math & CJK prose passes untouched.
+      onTranscript.mockClear();
+      ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: '结果 3 < 5 且 《报告》已推送 7b4586da72c6a7 到 dev' }) });
+      expect(onTranscript).toHaveBeenCalledWith('assistant', '结果 3 < 5 且 《报告》已推送 7b4586da72c6a7 到 dev', false);
+
+      await provider.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

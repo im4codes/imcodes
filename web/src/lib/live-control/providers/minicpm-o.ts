@@ -26,6 +26,10 @@ import type {
   LiveVisionSource,
 } from '@shared/live-control.js';
 import { prepareToolResultPayload } from './tool-result-format.js';
+import {
+  AssistantTranscriptStreamSanitizer,
+  sanitizeAssistantTranscriptText,
+} from './transcript-sanitizer.js';
 
 export interface MiniCpmOProviderOptions {
   createWebSocket?: (url: string, protocols?: string | string[]) => WebSocket;
@@ -160,6 +164,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   readonly providerType = 'minicpm-o' as const;
 
   private readonly createWebSocket: (url: string, protocols?: string | string[]) => WebSocket;
+  private readonly transcriptSanitizer = new AssistantTranscriptStreamSanitizer();
   private ws: WebSocket | null = null;
   private wsGeneration = 0;
   private connectOpts: MiniCpmOConnectOptions | null = null;
@@ -519,11 +524,12 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
 
     if (type === 'response.spoken.delta') {
       const stepsText = extractStepsText(msg.steps, SPOKEN_STEP_KINDS);
-      const delta = stepsText.length > 0
+      const rawDelta = stepsText.length > 0
         ? stepsText
         : (typeof msg.delta === 'string'
           ? msg.delta
           : (typeof msg.text === 'string' ? msg.text : ''));
+      const delta = rawDelta.length > 0 ? this.transcriptSanitizer.pushDelta(rawDelta) : '';
       if (delta.length > 0) {
         this.assistantSpeaking = true;
         this.events?.onTranscript?.('assistant', delta, false);
@@ -554,7 +560,8 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     if (type === 'response.output.delta') {
       const kind = typeof msg.kind === 'string' ? msg.kind : '';
       if (kind === 'text') {
-        const text = typeof msg.delta === 'string' ? msg.delta : (typeof msg.text === 'string' ? msg.text : '');
+        const rawText = typeof msg.delta === 'string' ? msg.delta : (typeof msg.text === 'string' ? msg.text : '');
+        const text = rawText.length > 0 ? this.transcriptSanitizer.pushDelta(rawText) : '';
         if (text.length > 0) {
           this.assistantSpeaking = true;
           this.events?.onTranscript?.('assistant', text, false);
@@ -575,14 +582,24 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     }
 
     if (type === 'response.spoken.end' || type === 'response.spoken.done' || type === 'response.unit.committed' || type === 'response.done') {
-      const text = type === 'response.spoken.end'
+      const rawText = type === 'response.spoken.end'
         ? (typeof msg.full_text === 'string' ? msg.full_text : (typeof msg.text === 'string' ? msg.text : ''))
         : (typeof msg.text === 'string' ? msg.text : '');
-      if (type === 'response.spoken.end' || type === 'response.spoken.done' || type === 'response.done') {
-        this.assistantSpeaking = false;
+      if (type === 'response.unit.committed') {
+        if (rawText) {
+          const cleanCommitted = sanitizeAssistantTranscriptText(rawText);
+          if (cleanCommitted.length > 0) {
+            this.events?.onTranscript?.('assistant', cleanCommitted, true);
+          }
+        }
+        this.maybeTriggerRollingReconnect();
+        return;
       }
-      if (type === 'response.spoken.end' || type === 'response.spoken.done' || text) {
-        this.events?.onTranscript?.('assistant', text, true);
+      const wasSpeaking = this.assistantSpeaking;
+      this.assistantSpeaking = false;
+      const cleanFinal = this.transcriptSanitizer.finish(rawText);
+      if (type === 'response.spoken.end' || type === 'response.spoken.done' || cleanFinal.length > 0 || wasSpeaking) {
+        this.events?.onTranscript?.('assistant', cleanFinal, true);
       }
       this.maybeTriggerRollingReconnect();
       return;
@@ -671,6 +688,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
 
     if (type === 'response.interrupted') {
       this.assistantSpeaking = false;
+      this.transcriptSanitizer.reset();
       this.events?.onStateChange?.('connected', 'interrupted');
       this.maybeTriggerRollingReconnect();
       return;
@@ -697,6 +715,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.sessionReady = false;
     this.initSent = false;
     this.assistantSpeaking = false;
+    this.transcriptSanitizer.reset();
     this.unitSeq = 0;
     this.legMetricsReceived = 0;
     this.lastKvCacheLength = 0;
@@ -900,6 +919,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
 
   async interrupt(): Promise<void> {
     this.assistantSpeaking = false;
+    this.transcriptSanitizer.reset();
     this.sendJson({ type: 'response.interrupt' });
   }
 
@@ -912,6 +932,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.connected = false;
     this.sessionReady = false;
     this.assistantSpeaking = false;
+    this.transcriptSanitizer.reset();
     this.stopUnitClock();
     this.bufferedAudio = [];
     this.bufferedAudioLen = 0;

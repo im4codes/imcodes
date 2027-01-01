@@ -37,7 +37,12 @@ vi.mock('react-i18next', () => ({
 
 import { LiveControlHost } from '../src/components/LiveControlHost.js';
 import { liveControlFleetRegistry } from '../src/lib/live-control/fleet-registry.js';
-import { liveControlSessionHub } from '../src/lib/live-control/session-hub.js';
+import {
+  isTransientModelToolParseError,
+  liveControlSessionHub,
+} from '../src/lib/live-control/session-hub.js';
+import { registerLiveControlProvider } from '../src/lib/live-control/provider-registry.js';
+import type { LiveControlProviderEvents } from '@shared/live-control.js';
 import { resolveScopedAccountUserId } from '../src/api.js';
 
 describe('LiveControlDock & LiveControlSettingsModal', () => {
@@ -329,5 +334,140 @@ describe('LiveControlDock & LiveControlSettingsModal', () => {
       if (origClientHeight) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight);
       else delete (HTMLElement.prototype as { clientHeight?: unknown }).clientHeight;
     }
+  });
+
+  it('classifies transient model tool parse errors and auto-clears recoverable lastError in Dock banner', async () => {
+    // 1. Pure classifier checks.
+    expect(isTransientModelToolParseError('only <param> is allowed inside <function>, got <>')).toBe(true);
+    expect(isTransientModelToolParseError('unexpected tag inside <function>')).toBe(true);
+    expect(isTransientModelToolParseError('invalid tool call payload')).toBe(true);
+    expect(isTransientModelToolParseError('malformed tool xml')).toBe(true);
+    expect(isTransientModelToolParseError('tool_call JSON parse error')).toBe(true);
+    expect(isTransientModelToolParseError('fc_parse: bad syntax')).toBe(true);
+    expect(isTransientModelToolParseError('live_control_ws_error')).toBe(false);
+    expect(isTransientModelToolParseError('connection_failed')).toBe(false);
+    expect(isTransientModelToolParseError('api_key_required_for_endpoint')).toBe(false);
+    expect(isTransientModelToolParseError('tool_execution_failed')).toBe(false);
+    expect(isTransientModelToolParseError('')).toBe(false);
+
+    // 2. Wire a fake provider into SessionHub to verify live Dock banner + recovery semantics.
+    let activeEvents: LiveControlProviderEvents | undefined;
+    registerLiveControlProvider('custom', () => ({
+      id: 'fake-hub-test',
+      providerType: 'custom',
+      connect: async ({ events }) => {
+        activeEvents = events;
+        events?.onStateChange?.('connected');
+      },
+      sendAudioChunk: async () => {},
+      sendVisionFrame: async () => {},
+      sendToolResult: async () => {},
+      disconnect: async () => {},
+    }));
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const execSpy = vi.spyOn(liveControlSessionHub.executor, 'executeTool');
+    const { LiveAudioIo } = await import('../src/lib/live-control/audio-io.js');
+    vi.spyOn(LiveAudioIo.prototype, 'startCapture').mockResolvedValue();
+
+    render(<LiveControlHost />);
+    await act(async () => {
+      liveControlFleetRegistry.patchState({
+        open: true,
+        activeProfileId: 'p-test',
+        profiles: [{
+          id: 'p-test',
+          name: 'Test Hub',
+          provider: 'custom',
+          endpointUrl: 'ws://127.0.0.1:9999/realtime',
+          model: 'test',
+          voice: null,
+          speed: 1,
+          hasApiKey: false,
+          maskedApiKey: null,
+          extraConfig: null,
+        }],
+      });
+      await liveControlSessionHub.connect('p-test');
+    });
+
+    expect(activeEvents).toBeDefined();
+
+    // Transient parser jitter MUST warn only and never populate the Dock error banner.
+    act(() => {
+      activeEvents!.onError!(new Error('only <param> is allowed inside <function>, got <>'));
+    });
+    expect(liveControlFleetRegistry.getState().lastError).toBeNull();
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[live-control] transient model tool parse error:',
+      'only <param> is allowed inside <function>, got <>',
+    );
+    expect(screen.queryByRole('status')).toBeNull();
+
+    // Genuine non-parser error appears in the Dock banner.
+    act(() => {
+      activeEvents!.onError!(new Error('temporary_glitch'));
+    });
+    expect(liveControlFleetRegistry.getState().lastError).toBe('temporary_glitch');
+    expect(screen.getByRole('status').textContent).toContain('temporary_glitch');
+
+    // Empty final assistant transcript and user transcript MUST NOT clear genuine lastError.
+    act(() => {
+      activeEvents!.onTranscript!('assistant', '', true);
+      activeEvents!.onTranscript!('user', 'hello', true);
+    });
+    expect(liveControlFleetRegistry.getState().lastError).toBe('temporary_glitch');
+
+    // Recovery A: non-empty assistant transcript clears lastError & hides banner.
+    act(() => {
+      activeEvents!.onTranscript!('assistant', '已恢复正常', false);
+    });
+    expect(liveControlFleetRegistry.getState().lastError).toBeNull();
+    expect(screen.queryByRole('status')).toBeNull();
+
+    // Recovery B: failed tool call (ok: false) keeps lastError; ok: true clears it.
+    act(() => {
+      activeEvents!.onError!(new Error('tool_glitched'));
+    });
+    execSpy.mockResolvedValueOnce({ ok: false, error: 'still_bad' });
+    await act(async () => {
+      activeEvents!.onToolCall!({ id: 'tc1', name: 'list_machines', args: {}, reply: async () => {} });
+      await Promise.resolve();
+    });
+    expect(liveControlFleetRegistry.getState().lastError).toBe('tool_glitched');
+
+    execSpy.mockResolvedValueOnce({ ok: true, machines: [] });
+    await act(async () => {
+      activeEvents!.onToolCall!({ id: 'tc2', name: 'list_machines', args: {}, reply: async () => {} });
+      await Promise.resolve();
+    });
+    expect(liveControlFleetRegistry.getState().lastError).toBeNull();
+
+    // Recovery C: rolling_reconnected and connected states clear lastError.
+    act(() => {
+      activeEvents!.onError!(new Error('before_roll'));
+      activeEvents!.onStateChange!('connected', 'rolling_reconnected');
+    });
+    expect(liveControlFleetRegistry.getState().lastError).toBeNull();
+
+    act(() => {
+      activeEvents!.onError!(new Error('before_connect'));
+      activeEvents!.onStateChange!('connected');
+    });
+    expect(liveControlFleetRegistry.getState().lastError).toBeNull();
+
+    // Fatal onStateChange('error', ...) still cleans up and shows lastError; stale callbacks are ignored.
+    const oldEvents = activeEvents!;
+    await act(async () => {
+      oldEvents.onStateChange!('error', 'fatal_ws_close');
+      await Promise.resolve();
+    });
+    expect(liveControlFleetRegistry.getState().connectionState).toBe('error');
+    expect(liveControlFleetRegistry.getState().lastError).toBe('fatal_ws_close');
+    act(() => {
+      oldEvents.onTranscript!('assistant', 'stale text', false);
+      oldEvents.onError!(new Error('stale error'));
+    });
+    expect(liveControlFleetRegistry.getState().lastError).toBe('fatal_ws_close');
   });
 });
