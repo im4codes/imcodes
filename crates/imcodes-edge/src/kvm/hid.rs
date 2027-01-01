@@ -112,6 +112,7 @@ enum HidSerializedOp {
         text: String,
         target_os: Option<String>,
         use_ui_bridge: bool,
+        allow_clipboard: bool,
     },
 }
 
@@ -334,6 +335,17 @@ impl KvmHidController {
         text: &str,
         target_os: Option<&str>,
     ) -> Result<(), KvmError> {
+        self.send_type_text_with_options(text, target_os, true, None)
+            .await
+    }
+
+    pub async fn send_type_text_with_options(
+        &self,
+        text: &str,
+        target_os: Option<&str>,
+        allow_clipboard: bool,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<(), KvmError> {
         if text.is_empty() || text.len() > KVM_LIMIT_HID_MAX_TYPE_TEXT_BYTES {
             return Err(KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid text"));
         }
@@ -345,13 +357,18 @@ impl KvmHidController {
             ),
             None => None,
         };
+        let cancel_ctx = HidCancelContext {
+            cancel_flag,
+            ..HidCancelContext::default()
+        };
         self.run_op(
             HidSerializedOp::TypeText {
                 text: text.to_string(),
                 target_os: normalized_os,
                 use_ui_bridge: true,
+                allow_clipboard,
             },
-            &HidCancelContext::default(),
+            &cancel_ctx,
         )
         .await
     }
@@ -651,6 +668,7 @@ impl KvmHidController {
                         text: text.to_string(),
                         target_os,
                         use_ui_bridge: tool != "set_value" || !has_element_index,
+                        allow_clipboard: true,
                     },
                     &cancel_ctx,
                 )
@@ -934,7 +952,13 @@ impl HidWorkerInner {
                     }
                     None => None,
                 };
-                self.type_text_inner(text, target_os, true, cancel_ctx)
+                let allow_clipboard = match payload.get("allowClipboard") {
+                    Some(v) => v.as_bool().ok_or_else(|| {
+                        KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid allowClipboard")
+                    })?,
+                    None => true,
+                };
+                self.type_text_inner(text, target_os, true, allow_clipboard, cancel_ctx)
                     .await?;
             }
             KVM_HID_EVENT_RELEASE_ALL => {
@@ -998,9 +1022,16 @@ impl HidWorkerInner {
                 text,
                 target_os,
                 use_ui_bridge,
+                allow_clipboard,
             } => {
-                self.type_text_inner(&text, target_os.as_deref(), use_ui_bridge, cancel_ctx)
-                    .await
+                self.type_text_inner(
+                    &text,
+                    target_os.as_deref(),
+                    use_ui_bridge,
+                    allow_clipboard,
+                    cancel_ctx,
+                )
+                .await
             }
         }
     }
@@ -1219,9 +1250,14 @@ impl HidWorkerInner {
         text: &str,
         cancel_ctx: &HidCancelContext,
     ) -> Result<(), KvmError> {
-        for ch in text.chars() {
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
             if cancel_ctx.is_cancelled() {
                 return Err(hid_cancelled_error());
+            }
+            // Collapse CRLF into a single Enter key press.
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
             }
             if let Some((key_name, shift)) = char_to_hid_key(ch) {
                 if shift {
@@ -1299,6 +1335,7 @@ impl HidWorkerInner {
         text: &str,
         target_os_hint: Option<&str>,
         use_ui_bridge: bool,
+        allow_clipboard: bool,
         cancel_ctx: &HidCancelContext,
     ) -> Result<(), KvmError> {
         if cancel_ctx.is_cancelled() {
@@ -1309,10 +1346,16 @@ impl HidWorkerInner {
             Some((arc, expected)) => (Some(Arc::clone(arc)), Some(*expected)),
             None => (None, None),
         };
+        let (hid_gen, expected_hid_gen) = match &cancel_ctx.hid_gen {
+            Some((arc, expected)) => (Some(Arc::clone(arc)), Some(*expected)),
+            None => (None, None),
+        };
         let bridge_ctx = UiBridgeCancelContext {
             cancel_flag: cancel_ctx.cancel_flag.clone(),
             conn_gen,
             expected_conn_gen,
+            hid_gen,
+            expected_hid_gen,
             deadline: std::time::Instant::now() + Duration::from_millis(4_500),
         };
         deliver_text_input_with_bridge(
@@ -1321,6 +1364,7 @@ impl HidWorkerInner {
             text,
             target_os_hint,
             use_ui_bridge,
+            allow_clipboard,
             bridge_ctx,
             || cancel_ctx.is_cancelled(),
             |keys| {

@@ -147,13 +147,15 @@ pub fn encode_non_ascii_hid_steps(ch: char, target_os: &str) -> Vec<HidTextStep>
             steps
         }
         KVM_TARGET_OS_MACOS => {
+            // Keep Option (AltLeft) held across BOTH UTF-16 surrogate units for non-BMP chars
+            // so macOS Unicode Hex Input commits a single character instead of two halves.
             let mut steps = Vec::new();
             let mut utf16 = [0u16; 2];
+            steps.push(HidTextStep::Key {
+                key: "AltLeft",
+                action: KvmInputAction::Pressed,
+            });
             for unit in ch.encode_utf16(&mut utf16) {
-                steps.push(HidTextStep::Key {
-                    key: "AltLeft",
-                    action: KvmInputAction::Pressed,
-                });
                 let hex = format!("{unit:04x}");
                 for d in hex.chars() {
                     steps.push(HidTextStep::Key {
@@ -161,11 +163,11 @@ pub fn encode_non_ascii_hid_steps(ch: char, target_os: &str) -> Vec<HidTextStep>
                         action: KvmInputAction::Click,
                     });
                 }
-                steps.push(HidTextStep::Key {
-                    key: "AltLeft",
-                    action: KvmInputAction::Released,
-                });
             }
+            steps.push(HidTextStep::Key {
+                key: "AltLeft",
+                action: KvmInputAction::Released,
+            });
             steps
         }
         _ => {
@@ -296,12 +298,14 @@ where
 
 /// Unified bridge-first text delivery executed inside the serialized HID worker so
 /// mouse clicks, text delivery, and trailing Enter/key events stay strictly FIFO-ordered.
+#[allow(clippy::too_many_arguments)]
 pub async fn deliver_text_input_with_bridge<FCombo, FutCombo, FPureHid, FutPureHid, FIsCancelled>(
     ui_bridge: Option<&Arc<UsbUiBridgeClient>>,
     ui_serial_dev: Option<PathBuf>,
     text: &str,
     target_os_hint: Option<&str>,
     use_ui_bridge: bool,
+    allow_clipboard: bool,
     bridge_ctx: UiBridgeCancelContext,
     mut is_cancelled: FIsCancelled,
     mut send_ctrl_v_combo: FCombo,
@@ -334,7 +338,10 @@ where
                 explicit_os.is_none() || explicit_os == Some(KVM_TARGET_OS_WINDOWS);
 
             // Priority 1: OneClip-style USB serial clipboard write + physical HID Ctrl+V (Windows).
-            if hint_allows_win_clipboard
+            // Skip clipboard for multi-chunk pastes (`allow_clipboard = false`) so a subsequent chunk
+            // cannot overwrite the system clipboard before the target app consumes WM_PASTE.
+            if allow_clipboard
+                && hint_allows_win_clipboard
                 && bridge
                     .ensure_clipboard_capability(BRIDGE_CAP_PROBE_TIMEOUT)
                     .await

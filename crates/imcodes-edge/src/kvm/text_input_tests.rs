@@ -197,7 +197,7 @@ fn encodes_macos_utf16be_option_hex_for_bmp_and_surrogate_pair() {
         ]
     );
 
-    // '🎉' == UTF-16 surrogate pair 0xD83C 0xDF89
+    // '🎉' == UTF-16 surrogate pair 0xD83C 0xDF89 held under a SINGLE Option press/release.
     let emoji = encode_non_ascii_hid_steps('🎉', "macos");
     assert_eq!(
         keys_of(&emoji),
@@ -207,8 +207,6 @@ fn encodes_macos_utf16be_option_hex_for_bmp_and_surrogate_pair() {
             ("Digit8", KvmInputAction::Click),
             ("Digit3", KvmInputAction::Click),
             ("KeyC", KvmInputAction::Click),
-            ("AltLeft", KvmInputAction::Released),
-            ("AltLeft", KvmInputAction::Pressed),
             ("KeyD", KvmInputAction::Click),
             ("KeyF", KvmInputAction::Click),
             ("Digit8", KvmInputAction::Click),
@@ -216,6 +214,355 @@ fn encodes_macos_utf16be_option_hex_for_bmp_and_surrogate_pair() {
             ("AltLeft", KvmInputAction::Released),
         ]
     );
+}
+
+#[tokio::test]
+async fn mixed_crlf_emits_single_enter_key() {
+    let (driver, cmds) = RecordingHidDriver::new();
+    let hid = KvmHidController::new(Arc::new(driver));
+    hid.send_type_text_with_os("中\r\n文", Some("windows"))
+        .await
+        .unwrap();
+    let enter_presses = cmds
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| matches!(c, KvmHidCommand::Key { key, action: KvmInputAction::Pressed } if key == "Enter"))
+        .count();
+    assert_eq!(enter_presses, 1, "CRLF in mixed text must emit exactly one Enter");
+}
+
+#[tokio::test]
+async fn multi_chunk_long_paste_skips_clipboard_and_delivers_all_text_in_order() {
+    struct DelayedAppTransport {
+        ops: StdMutex<Vec<String>>,
+        typed_chunks: StdMutex<Vec<String>>,
+    }
+    impl SerialBridgeTransport for DelayedAppTransport {
+        fn device_label(&self) -> String {
+            "/dev/ttyGS-long-paste".to_string()
+        }
+        fn roundtrip(
+            &self,
+            request_frame: &[u8],
+            request_id: &str,
+            _timeout: Duration,
+        ) -> Result<BridgeResponse, KvmError> {
+            let line = request_frame.strip_suffix(b"\n").unwrap_or(request_frame);
+            let req: BridgeRequest = decode_frame(line).unwrap();
+            self.ops.lock().unwrap().push(req.op.clone());
+            match req.op.as_str() {
+                "ping" => Ok(BridgeResponse::ok_ping_with_caps(
+                    request_id.into(),
+                    "windows",
+                    true,
+                    false,
+                    vec![
+                        CAP_UI_TREE.to_string(),
+                        CAP_TYPE_TEXT.to_string(),
+                        CAP_SET_CLIPBOARD.to_string(),
+                    ],
+                )),
+                OP_TYPE_TEXT => {
+                    self.typed_chunks
+                        .lock()
+                        .unwrap()
+                        .push(req.text.unwrap_or_default());
+                    Ok(BridgeResponse::ok_type_text(request_id.into(), true))
+                }
+                other => panic!("unexpected op on multi-chunk paste: {other}"),
+            }
+        }
+    }
+
+    let (driver, cmds) = RecordingHidDriver::new();
+    let hid = KvmHidController::new(Arc::new(driver));
+    let tx = Arc::new(DelayedAppTransport {
+        ops: StdMutex::new(Vec::new()),
+        typed_chunks: StdMutex::new(Vec::new()),
+    });
+    hid.set_ui_bridge(Some(Arc::new(UsbUiBridgeClient::from_transport(
+        Arc::clone(&tx) as Arc<dyn SerialBridgeTransport>,
+    ))));
+
+    let chunk1 = format!("{}{}", "中".repeat(1300), "A".repeat(190)); // 4090 bytes
+    let chunk2 = format!("{}{}", "B".repeat(500), "文".repeat(200)); // 1100 bytes
+    assert!(chunk1.len() <= 4096 && chunk2.len() <= 4096);
+    assert!(chunk1.len() + chunk2.len() > 4096);
+
+    // Send both chunks back-to-back with allowClipboard: false; simulate target app reading only at end.
+    for chunk in [&chunk1, &chunk2] {
+        hid.handle_message(&serde_json::json!({
+            "event": "type_text",
+            "text": chunk,
+            "targetOs": "windows",
+            "allowClipboard": false,
+        }))
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        *tx.ops.lock().unwrap(),
+        vec!["ping", OP_TYPE_TEXT, OP_TYPE_TEXT]
+    );
+    let consumed_by_app = tx.typed_chunks.lock().unwrap().concat();
+    assert_eq!(consumed_by_app, format!("{chunk1}{chunk2}"));
+    assert!(cmds.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn websocket_hid_gen_bump_cancels_queued_serial_bridge_call() {
+    use std::sync::atomic::AtomicU64;
+
+    struct BlockingFirstTransport {
+        entered_tx: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release_rx: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+        ops: Arc<StdMutex<Vec<String>>>,
+        saw_hid_gen_cancel: Arc<AtomicBool>,
+    }
+    impl SerialBridgeTransport for BlockingFirstTransport {
+        fn device_label(&self) -> String {
+            "/dev/ttyGS-hid-gen".to_string()
+        }
+        fn roundtrip(
+            &self,
+            request_frame: &[u8],
+            request_id: &str,
+            _timeout: Duration,
+        ) -> Result<BridgeResponse, KvmError> {
+            let line = request_frame.strip_suffix(b"\n").unwrap_or(request_frame);
+            let req: BridgeRequest = decode_frame(line).unwrap();
+            self.ops.lock().unwrap().push(req.op.clone());
+            Ok(BridgeResponse::ok_ping_with_caps(
+                request_id.into(),
+                "windows",
+                true,
+                false,
+                vec![CAP_UI_TREE.to_string(), CAP_TYPE_TEXT.to_string(), CAP_SET_CLIPBOARD.to_string()],
+            ))
+        }
+        fn roundtrip_cancellable(
+            &self,
+            request_frame: &[u8],
+            request_id: &str,
+            ctx: &crate::kvm::usb_ui_bridge::UiBridgeCancelContext,
+        ) -> Result<BridgeResponse, KvmError> {
+            let line = request_frame.strip_suffix(b"\n").unwrap_or(request_frame);
+            let req: BridgeRequest = decode_frame(line).unwrap();
+            if req.op == OP_SET_CLIPBOARD && req.text.as_deref() == Some("first") {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .expect("release signal timed out");
+                }
+                if ctx.is_cancelled() {
+                    self.saw_hid_gen_cancel.store(true, Ordering::Release);
+                    return Err(KvmError::new(
+                        crate::kvm::usb_ui_bridge::KVM_ERROR_UI_BRIDGE_CANCELLED,
+                        "cancelled by hid_gen",
+                    ));
+                }
+            }
+            if ctx.is_cancelled() {
+                return Err(KvmError::new(
+                    crate::kvm::usb_ui_bridge::KVM_ERROR_UI_BRIDGE_CANCELLED,
+                    "cancelled before dispatch",
+                ));
+            }
+            self.ops.lock().unwrap().push(req.op);
+            Ok(BridgeResponse::ok_set_clipboard(request_id.into(), true))
+        }
+    }
+
+    let conn_gen = Arc::new(AtomicU64::new(1));
+    let hid_gen = Arc::new(AtomicU64::new(1));
+    let (driver, cmds) = RecordingHidDriver::new();
+    let hid = Arc::new(KvmHidController::new_with_gens(
+        Arc::new(driver),
+        Arc::clone(&conn_gen),
+        Arc::clone(&hid_gen),
+    ));
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let ops = Arc::new(StdMutex::new(Vec::new()));
+    let saw_hid_gen_cancel = Arc::new(AtomicBool::new(false));
+    let tx = Arc::new(BlockingFirstTransport {
+        entered_tx: StdMutex::new(Some(entered_tx)),
+        release_rx: StdMutex::new(Some(release_rx)),
+        ops: Arc::clone(&ops),
+        saw_hid_gen_cancel: Arc::clone(&saw_hid_gen_cancel),
+    });
+    hid.set_ui_bridge(Some(Arc::new(UsbUiBridgeClient::from_transport(
+        tx as Arc<dyn SerialBridgeTransport>,
+    ))));
+
+    let rx1 = hid.enqueue_ws_message(
+        1,
+        1,
+        serde_json::json!({ "event": "type_text", "text": "first" }),
+    );
+    let rx2 = hid.enqueue_ws_message(
+        1,
+        1,
+        serde_json::json!({ "event": "type_text", "text": "second" }),
+    );
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("entered timed out")
+        .unwrap();
+    // Viewer changes (hid_gen bumps) while first call is inside serial bridge.
+    hid_gen.store(2, Ordering::Release);
+    release_tx.send(()).unwrap();
+
+    assert!(rx1.await.unwrap().is_err());
+    assert!(rx2.await.unwrap().is_err());
+    assert!(saw_hid_gen_cancel.load(Ordering::Acquire));
+    assert!(!ops.lock().unwrap().contains(&OP_SET_CLIPBOARD.to_string()));
+    assert!(cmds.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn webrtc_datachannel_text_routes_through_bridge_and_cancels_on_mode_epoch_or_shutdown() {
+    use crate::kvm::webrtc_worker::{test_dispatch_data_channel_json, test_new_kvm_control_session};
+    use crate::kvm::KvmPlugin;
+
+    struct DcBridgeTransport {
+        entered_tx: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release_rx: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+        block_text: Option<String>,
+        ops: Arc<StdMutex<Vec<(String, Option<String>)>>>,
+    }
+    impl SerialBridgeTransport for DcBridgeTransport {
+        fn device_label(&self) -> String {
+            "/dev/ttyGS-dc".to_string()
+        }
+        fn roundtrip(
+            &self,
+            request_frame: &[u8],
+            request_id: &str,
+            _timeout: Duration,
+        ) -> Result<BridgeResponse, KvmError> {
+            let line = request_frame.strip_suffix(b"\n").unwrap_or(request_frame);
+            let req: BridgeRequest = decode_frame(line).unwrap();
+            self.ops.lock().unwrap().push((req.op.clone(), req.text.clone()));
+            Ok(BridgeResponse::ok_ping_with_caps(
+                request_id.into(),
+                "windows",
+                true,
+                false,
+                vec![CAP_UI_TREE.to_string(), CAP_TYPE_TEXT.to_string(), CAP_SET_CLIPBOARD.to_string()],
+            ))
+        }
+        fn roundtrip_cancellable(
+            &self,
+            request_frame: &[u8],
+            request_id: &str,
+            ctx: &crate::kvm::usb_ui_bridge::UiBridgeCancelContext,
+        ) -> Result<BridgeResponse, KvmError> {
+            let line = request_frame.strip_suffix(b"\n").unwrap_or(request_frame);
+            let req: BridgeRequest = decode_frame(line).unwrap();
+            if self.block_text.as_deref() == req.text.as_deref() {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .expect("release signal timed out");
+                }
+            }
+            if ctx.is_cancelled() {
+                return Err(KvmError::new(
+                    crate::kvm::usb_ui_bridge::KVM_ERROR_UI_BRIDGE_CANCELLED,
+                    "cancelled by session state",
+                ));
+            }
+            self.ops.lock().unwrap().push((req.op.clone(), req.text.clone()));
+            Ok(BridgeResponse::ok_set_clipboard(request_id.into(), true))
+        }
+    }
+
+    // 1. Valid DataChannel text routes through ui_bridge set_clipboard + physical Ctrl+V + emits input_ack.
+    let (driver, cmds) = RecordingHidDriver::new();
+    let mut plugin = KvmPlugin::from_driver(Arc::new(driver));
+    plugin.probe_capabilities().await;
+    let ops = Arc::new(StdMutex::new(Vec::new()));
+    plugin.set_ui_bridge_for_test(Arc::new(UsbUiBridgeClient::from_transport(Arc::new(
+        DcBridgeTransport {
+            entered_tx: StdMutex::new(None),
+            release_rx: StdMutex::new(None),
+            block_text: None,
+            ops: Arc::clone(&ops),
+        },
+    ))));
+    let kvm = Arc::new(plugin);
+    let sess = test_new_kvm_control_session("sess-dc-1", "control", 7);
+    test_dispatch_data_channel_json(
+        &kvm,
+        &sess,
+        "imcodes-rd-keyboard",
+        &serde_json::json!({
+            "type": "remote_desktop.data.keyboard",
+            "sessionId": "sess-dc-1",
+            "sequence": 11,
+            "inputEpoch": 7,
+            "kind": "text",
+            "text": "你好DC",
+            "targetOs": "windows",
+        }),
+    )
+    .await;
+    assert!(ops.lock().unwrap().iter().any(|(op, t)| op == OP_SET_CLIPBOARD && t.as_deref() == Some("你好DC")));
+    assert_eq!(cmds.lock().unwrap().len(), 4); // ControlLeft+KeyV pressed/released
+    assert_eq!(sess.test_sent_control_msgs().len(), 1);
+    assert_eq!(sess.test_sent_control_msgs()[0]["acknowledgedSequence"], 11);
+
+    // 2. Switching control -> view while a DC text is in flight cancels before Ctrl+V & suppresses input_ack.
+    let (driver2, cmds2) = RecordingHidDriver::new();
+    let mut plugin2 = KvmPlugin::from_driver(Arc::new(driver2));
+    plugin2.probe_capabilities().await;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let ops2 = Arc::new(StdMutex::new(Vec::new()));
+    plugin2.set_ui_bridge_for_test(Arc::new(UsbUiBridgeClient::from_transport(Arc::new(
+        DcBridgeTransport {
+            entered_tx: StdMutex::new(Some(entered_tx)),
+            release_rx: StdMutex::new(Some(release_rx)),
+            block_text: Some("hold".to_string()),
+            ops: Arc::clone(&ops2),
+        },
+    ))));
+    let kvm2 = Arc::new(plugin2);
+    let sess2 = test_new_kvm_control_session("sess-dc-2", "control", 3);
+    let kvm_task = Arc::clone(&kvm2);
+    let sess_task = Arc::clone(&sess2);
+    let t1 = tokio::spawn(async move {
+        test_dispatch_data_channel_json(
+            &kvm_task,
+            &sess_task,
+            "imcodes-rd-keyboard",
+            &serde_json::json!({
+                "type": "remote_desktop.data.keyboard",
+                "sessionId": "sess-dc-2",
+                "sequence": 21,
+                "inputEpoch": 3,
+                "kind": "text",
+                "text": "hold",
+            }),
+        )
+        .await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("entered timed out")
+        .unwrap();
+    sess2.test_set_control_state("view", 3);
+    release_tx.send(()).unwrap();
+    t1.await.unwrap();
+    assert!(!ops2.lock().unwrap().iter().any(|(op, _)| op == OP_SET_CLIPBOARD));
+    assert!(cmds2.lock().unwrap().is_empty());
+    assert!(sess2.test_sent_control_msgs().is_empty());
 }
 
 #[tokio::test]

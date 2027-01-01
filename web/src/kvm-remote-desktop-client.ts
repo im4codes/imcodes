@@ -215,16 +215,21 @@ export function splitUtf8Chunks(text: string, maxBytes: number): string[] {
   const chunks: string[] = [];
   let cur = '';
   let curBytes = 0;
-  for (const ch of text) {
-    const chBytes = encoder.encode(ch).length;
-    if (curBytes + chBytes > maxBytes && cur.length > 0) {
+  const chars = Array.from(text);
+  for (let i = 0; i < chars.length; i += 1) {
+    const ch = chars[i]!;
+    // Keep CRLF together across chunk boundaries so neither half triggers an extra Enter.
+    const unit = ch === '\r' && chars[i + 1] === '\n' ? '\r\n' : ch;
+    if (unit.length === 2 && unit === '\r\n') i += 1;
+    const unitBytes = encoder.encode(unit).length;
+    if (curBytes + unitBytes > maxBytes && cur.length > 0) {
       chunks.push(cur);
       cur = '';
       curBytes = 0;
     }
-    if (chBytes > maxBytes) continue;
-    cur += ch;
-    curBytes += chBytes;
+    if (unitBytes > maxBytes) continue;
+    cur += unit;
+    curBytes += unitBytes;
   }
   if (cur.length > 0) chunks.push(cur);
   return chunks;
@@ -576,6 +581,8 @@ export class KvmRemoteDesktopClient {
   sendTypeText(text: string, targetOs?: KvmTargetOs | null): boolean {
     if (!text) return false;
     const chunks = splitUtf8Chunks(text, KVM_LIMITS.HID_MAX_TYPE_TEXT_BYTES);
+    // Avoid clipboard overwrites across multi-chunk pastes: only a single chunk may use Ctrl+V.
+    const allowClipboard = chunks.length === 1;
     let ok = true;
     for (const chunk of chunks) {
       if (!this.sendRaw({
@@ -583,6 +590,7 @@ export class KvmRemoteDesktopClient {
         event: KVM_HID_EVENT.TYPE_TEXT,
         text: chunk,
         ...(targetOs ? { targetOs } : {}),
+        ...(allowClipboard ? {} : { allowClipboard: false }),
       })) {
         ok = false;
       }

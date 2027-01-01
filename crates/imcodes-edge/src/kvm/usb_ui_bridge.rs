@@ -92,6 +92,8 @@ pub struct UiBridgeCancelContext {
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub conn_gen: Option<Arc<AtomicU64>>,
     pub expected_conn_gen: Option<u64>,
+    pub hid_gen: Option<Arc<AtomicU64>>,
+    pub expected_hid_gen: Option<u64>,
     pub deadline: Instant,
 }
 
@@ -101,6 +103,8 @@ impl UiBridgeCancelContext {
             cancel_flag: None,
             conn_gen: None,
             expected_conn_gen: None,
+            hid_gen: None,
+            expected_hid_gen: None,
             deadline: Instant::now() + timeout.min(Duration::from_millis(MAX_REQUEST_TIMEOUT_MS)),
         }
     }
@@ -114,6 +118,11 @@ impl UiBridgeCancelContext {
             return true;
         }
         if let (Some(gen), Some(expected)) = (&self.conn_gen, self.expected_conn_gen) {
+            if gen.load(Ordering::Acquire) != expected {
+                return true;
+            }
+        }
+        if let (Some(gen), Some(expected)) = (&self.hid_gen, self.expected_hid_gen) {
             if gen.load(Ordering::Acquire) != expected {
                 return true;
             }

@@ -195,13 +195,14 @@ fn is_unlock_secret_configured(dir: Option<&Path>) -> bool {
     }
 }
 
-struct ActiveKvmSession {
+pub(crate) struct ActiveKvmSession {
     session_id: String,
     request_id: String,
     capability: String,
     mode: Arc<StdMutex<String>>,
     input_epoch: Arc<AtomicU64>,
     authority_generation: Arc<AtomicU64>,
+    control_cancel_flag: Arc<StdMutex<Arc<AtomicBool>>>,
     layout_revision: Arc<AtomicU64>,
     last_topology_dims: Arc<StdMutex<Option<(u32, u32)>>>,
     data_seq: Arc<AtomicU64>,
@@ -243,6 +244,7 @@ impl ActiveKvmSession {
         relay_bitrate_cap_bps: Option<u64>,
     ) -> Self {
         let (stop_tx, _stop_rx) = watch::channel(false);
+        let initial_cancelled = mode != "control" || input_epoch == 0;
         Self {
             session_id,
             request_id,
@@ -250,6 +252,9 @@ impl ActiveKvmSession {
             mode: Arc::new(StdMutex::new(mode)),
             input_epoch: Arc::new(AtomicU64::new(input_epoch)),
             authority_generation: Arc::new(AtomicU64::new(0)),
+            control_cancel_flag: Arc::new(StdMutex::new(Arc::new(AtomicBool::new(
+                initial_cancelled,
+            )))),
             layout_revision: Arc::new(AtomicU64::new(1)),
             last_topology_dims: Arc::new(StdMutex::new(None)),
             data_seq: Arc::new(AtomicU64::new(0)),
@@ -334,9 +339,17 @@ impl ActiveKvmSession {
 
     fn set_control_state(&self, next_mode: String, next_epoch: u64) {
         let mut mode = self.mode.lock().unwrap();
+        let next_cancelled = next_mode != "control" || next_epoch == 0;
         *mode = next_mode;
         self.input_epoch.store(next_epoch, Ordering::Release);
         self.authority_generation.fetch_add(1, Ordering::AcqRel);
+        let mut flag_slot = self.control_cancel_flag.lock().unwrap();
+        flag_slot.store(true, Ordering::Release);
+        *flag_slot = Arc::new(AtomicBool::new(next_cancelled));
+    }
+
+    fn current_control_cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.control_cancel_flag.lock().unwrap())
     }
 
     fn has_unlock_authority(
@@ -454,6 +467,34 @@ impl ActiveKvmSession {
         Value::Object(obj)
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_for_control_test(session_id: &str, mode: &str, input_epoch: u64) -> Arc<Self> {
+        Arc::new(Self::new(
+            session_id.to_string(),
+            "req_test".to_string(),
+            "cap_test".to_string(),
+            mode.to_string(),
+            input_epoch,
+            Vec::new(),
+            None,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_control_state(&self, next_mode: &str, next_epoch: u64) {
+        self.set_control_state(next_mode.to_string(), next_epoch);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_sent_control_msgs(&self) -> Vec<Value> {
+        self.sent_control_msgs.lock().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_shutdown(&self, kvm: &KvmPlugin) {
+        self.shutdown(kvm).await;
+    }
+
     async fn push_task(&self, handle: JoinHandle<()>) {
         self.tasks.lock().await.push(handle);
     }
@@ -470,6 +511,10 @@ impl ActiveKvmSession {
     }
 
     async fn shutdown(&self, kvm: &KvmPlugin) {
+        self.control_cancel_flag
+            .lock()
+            .unwrap()
+            .store(true, Ordering::Release);
         let _ = self.stop_tx.send_replace(true);
         let tasks = {
             let mut g = self.tasks.lock().await;
@@ -1786,12 +1831,27 @@ async fn handle_data_channel_message(
                 "text" => {
                     if let Some(t) = obj.get("text").and_then(|v| v.as_str()) {
                         let target_os = obj.get("targetOs").and_then(|v| v.as_str());
-                        let _ = kvm
+                        let allow_clipboard = match obj.get("allowClipboard") {
+                            Some(Value::Bool(b)) => *b,
+                            Some(_) => return,
+                            None => true,
+                        };
+                        let cancel_flag = sess.current_control_cancel_flag();
+                        if kvm
                             .hid_controller()
-                            .send_type_text_with_os(t, target_os)
-                            .await;
-                        if let Some(s) = seq {
-                            send_input_ack(sess, s).await;
+                            .send_type_text_with_options(
+                                t,
+                                target_os,
+                                allow_clipboard,
+                                Some(Arc::clone(&cancel_flag)),
+                            )
+                            .await
+                            .is_ok()
+                            && !cancel_flag.load(Ordering::Acquire)
+                        {
+                            if let Some(s) = seq {
+                                send_input_ack(sess, s).await;
+                            }
                         }
                     }
                 }
@@ -2335,6 +2395,33 @@ fn build_quality_msg(
         "droppedFrames": dropped_frames,
         "rttMs": 0,
     })
+}
+
+#[cfg(test)]
+pub(crate) async fn test_dispatch_data_channel_json(
+    kvm: &Arc<KvmPlugin>,
+    sess: &Arc<ActiveKvmSession>,
+    channel_label: &str,
+    payload: &Value,
+) {
+    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+    let msg = DataChannelMessage {
+        is_string: true,
+        data: bytes::Bytes::from(serde_json::to_vec(payload).unwrap()),
+    };
+    handle_data_channel_message(kvm, sess, &ev_tx, channel_label, &msg).await;
+}
+
+#[cfg(test)]
+pub(crate) type TestKvmSessionHandle = Arc<ActiveKvmSession>;
+
+#[cfg(test)]
+pub(crate) fn test_new_kvm_control_session(
+    session_id: &str,
+    mode: &str,
+    input_epoch: u64,
+) -> TestKvmSessionHandle {
+    ActiveKvmSession::new_for_control_test(session_id, mode, input_epoch)
 }
 
 #[cfg(test)]

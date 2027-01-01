@@ -4505,4 +4505,52 @@ describe('AIKVM target OS detection and system-aligned keyboard mapping', () => 
 
     rendered.unmount();
   });
+
+  it('marks multi-chunk sendTypeText (>4096 bytes) with allowClipboard: false and preserves CRLF across splitUtf8Chunks', async () => {
+    const { KvmRemoteDesktopClient, splitUtf8Chunks } = await import('../src/kvm-remote-desktop-client.js');
+    // CRLF right at maxBytes boundary must stay together in the next chunk.
+    const crlfBoundary = splitUtf8Chunks('abc\r\ndef', 4);
+    expect(crlfBoundary).toEqual(['abc', '\r\nde', 'f']);
+
+    const sent: Array<Record<string, unknown>> = [];
+    const fakeWs = {
+      readyState: WebSocket.OPEN,
+      binaryType: 'arraybuffer',
+      send: (raw: string) => { sent.push(JSON.parse(raw) as Record<string, unknown>); },
+      close: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as WebSocket;
+
+    const client = new KvmRemoteDesktopClient({
+      serverId: 'srv-kvm-long-paste',
+      fetchTicket: async () => 'tkt',
+      createSocket: () => fakeWs,
+      onSnapshot: () => {},
+    });
+    (client as unknown as { socket: WebSocket }).socket = fakeWs;
+
+    // Single chunk omits allowClipboard to keep the fast Ctrl+V path.
+    expect(client.sendTypeText('你好', KVM_TARGET_OS.WINDOWS)).toBe(true);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toEqual({
+      type: KVM_MSG.HID,
+      event: KVM_HID_EVENT.TYPE_TEXT,
+      text: '你好',
+      targetOs: KVM_TARGET_OS.WINDOWS,
+    });
+    expect('allowClipboard' in sent[0]!).toBe(false);
+
+    // Multi-chunk (>4096 bytes) sets allowClipboard: false on every chunk.
+    sent.length = 0;
+    const longText = `${'中'.repeat(1500)}\r\n${'a'.repeat(500)}`; // > 4900 UTF-8 bytes
+    expect(client.sendTypeText(longText, KVM_TARGET_OS.WINDOWS)).toBe(true);
+    expect(sent.length).toBeGreaterThanOrEqual(2);
+    for (const msg of sent) {
+      expect(msg.allowClipboard).toBe(false);
+      expect(msg.targetOs).toBe(KVM_TARGET_OS.WINDOWS);
+    }
+    expect(sent.map((m) => m.text).join('')).toBe(longText);
+    client.dispose();
+  });
 });

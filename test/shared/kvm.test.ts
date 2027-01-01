@@ -31,6 +31,7 @@ import {
   KVM_PERFORMANCE_TIER,
   KVM_PERFORMANCE_TIERS,
   KVM_STREAM_STATE,
+  KVM_TARGET_OS,
   KVM_VIDEO_CODEC,
   KVM_VIDEO_CODECS,
   isKvmBackend,
@@ -176,6 +177,21 @@ describe('shared/kvm protocol contract', () => {
       event: KVM_HID_EVENT.KEY_COMBO,
       keys: ['ControlLeft', 'AltLeft', 'Delete'],
     })).toMatchObject({ ok: true });
+
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.HID,
+      event: KVM_HID_EVENT.TYPE_TEXT,
+      text: '你好',
+      targetOs: KVM_TARGET_OS.WINDOWS,
+      allowClipboard: false,
+    })).toMatchObject({ ok: true, value: { event: KVM_HID_EVENT.TYPE_TEXT, text: '你好', targetOs: KVM_TARGET_OS.WINDOWS, allowClipboard: false } });
+
+    expect(validateKvmInboundMessage({
+      type: KVM_MSG.HID,
+      event: KVM_HID_EVENT.TYPE_TEXT,
+      text: '你好',
+      allowClipboard: 'no',
+    })).toMatchObject({ ok: false, error: 'invalid_allowClipboard' });
 
     expect(validateKvmInboundMessage({
       type: KVM_MSG.MSD,

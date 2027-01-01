@@ -527,6 +527,7 @@ export type KvmHidPayload =
     event: typeof KVM_HID_EVENT.TYPE_TEXT;
     text: string;
     targetOs?: KvmTargetOs;
+    allowClipboard?: boolean;
   }
   | {
     event: typeof KVM_HID_EVENT.RELEASE_ALL;
@@ -851,13 +852,19 @@ export function validateKvmHidPayload(raw: unknown): KvmValidationResult<KvmHidP
       ) {
         return { ok: false, error: 'invalid_text' };
       }
-      if (raw.targetOs !== undefined) {
-        if (!isKvmTargetOs(raw.targetOs)) {
-          return { ok: false, error: 'invalid_targetOs' };
-        }
-        return { ok: true, value: { event, text: raw.text, targetOs: raw.targetOs } };
+      if (raw.targetOs !== undefined && !isKvmTargetOs(raw.targetOs)) {
+        return { ok: false, error: 'invalid_targetOs' };
       }
-      return { ok: true, value: { event, text: raw.text } };
+      if (raw.allowClipboard !== undefined && typeof raw.allowClipboard !== 'boolean') {
+        return { ok: false, error: 'invalid_allowClipboard' };
+      }
+      const value: Extract<KvmHidPayload, { event: typeof KVM_HID_EVENT.TYPE_TEXT }> = {
+        event,
+        text: raw.text,
+        ...(raw.targetOs !== undefined ? { targetOs: raw.targetOs } : {}),
+        ...(raw.allowClipboard !== undefined ? { allowClipboard: raw.allowClipboard } : {}),
+      };
+      return { ok: true, value };
     }
     case KVM_HID_EVENT.RELEASE_ALL: {
       return { ok: true, value: { event } };

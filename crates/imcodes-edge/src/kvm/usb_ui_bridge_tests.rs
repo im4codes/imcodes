@@ -277,6 +277,8 @@ fn pre_write_gate_checks_deadline_and_resync_poisons_stale_complete_json_without
         cancel_flag: None,
         conn_gen: None,
         expected_conn_gen: None,
+        hid_gen: None,
+        expected_hid_gen: None,
         deadline: Instant::now() - Duration::from_millis(1),
     };
     assert_eq!(check_pre_write_gate(&expired, true, 0).unwrap_err().code, KVM_ERROR_TIMEOUT);
@@ -288,6 +290,8 @@ fn pre_write_gate_checks_deadline_and_resync_poisons_stale_complete_json_without
         cancel_flag: Some(cancel_flag),
         conn_gen: None,
         expected_conn_gen: None,
+        hid_gen: None,
+        expected_hid_gen: None,
         deadline: Instant::now() + Duration::from_secs(5),
     };
     assert_eq!(check_pre_write_gate(&cancelled, true, 0).unwrap_err().code, KVM_ERROR_UI_BRIDGE_CANCELLED);
