@@ -1321,7 +1321,7 @@ describe('agy stale active-turn watchdog', () => {
     expect(await recoverAgyStalledSession({ name: contFailSession, agentType: 'agy-sdk' }, t0 + 60_000)).toBe(true);
     expect(sendMock).toHaveBeenCalledTimes(1);
     expect(sendMock).toHaveBeenCalledWith(
-      'Continue the interrupted work.',
+      expect.stringMatching(/^Continue the interrupted work\.\n\nWatchdog recovery note: the previous conversation stalled and was handed off after 12 minute\(s\) without output\./),
       expect.stringMatching(/^auto-agy-handoff-continue-retry:/),
       undefined,
       undefined,
