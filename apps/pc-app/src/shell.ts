@@ -413,6 +413,7 @@ export interface PcAppShellDeps {
   >;
   screenCaptureDeps?: Partial<ScreenCaptureControllerDeps>;
   getDisplayMediaSources?: () => Promise<DisplayMediaSourceLike[]> | DisplayMediaSourceLike[];
+  getPrimaryDisplayId?: () => string | null;
   webBundleDeps?: Partial<Pick<PcAppWebBundleControllerDeps, 'fetchImpl' | 'cooldownMs' | 'now'>>;
   externalDocsHosts?: readonly string[];
   getTotalMemoryBytes?: () => number;
@@ -2017,6 +2018,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       },
       onTrustedMediaPermissionRequest: () => voice.ensureMediaAccessOnWebPermissionRequest(),
       getDisplayMediaSources: deps.getDisplayMediaSources,
+      getPrimaryDisplayId: deps.getPrimaryDisplayId,
       onWebContentsAdded: (wc) => {
         allowedDownloadWebContents.add(wc);
         const shortcutWc = wc as TrustedShortcutWebContentsLike;

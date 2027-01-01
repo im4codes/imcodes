@@ -8723,6 +8723,7 @@
     "setup_mirror_modelscope": "ModelScope（國內）",
     "setup_mirror_huggingface": "HuggingFace",
     "setup_quant": "量化檔位",
+    "setup_poll_retrying": "狀態查詢中斷，正在重試…",
     "setup_port": "連接埠",
     "setup_install_dir": "安裝目錄",
     "setup_deploy_btn": "一鍵建置",

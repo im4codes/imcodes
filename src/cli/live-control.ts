@@ -3,7 +3,7 @@
  * Reuses `shared/live-control-setup-script.ts` directly (zero script duplication).
  *
  * Subcommands:
- * - `imcodes live-control setup-minicpm [--mirror modelscope|huggingface] [--quant Q4_K_M|Q5_K_M|Q8_0] [--dir <path>] [--port <port>] [--dry-run] [--json]`
+ * - `imcodes live-control setup-minicpm [--mirror modelscope|huggingface] [--quant Q4_K_M|Q8_0] [--dir <path>] [--port <port>] [--dry-run] [--json]`
  * - `imcodes live-control status [--dir <path>] [--port <port>] [--json]`
  * - `imcodes live-control start [--dir <path>] [--port <port>] [--json]`
  * - `imcodes live-control stop [--dir <path>] [--port <port>] [--json]`
@@ -52,7 +52,7 @@ const USAGE = [
   '',
   'Options:',
   '  --mirror <name>  modelscope | huggingface',
-  '  --quant <name>   Q4_K_M | Q5_K_M | Q8_0',
+  '  --quant <name>   Q4_K_M | Q8_0',
   '  --dir <path>     Install directory (default: ~/.imcodes/minicpm-o)',
   '  --port <port>    Gateway HTTP/WS port (default: 8066)',
   '  --dry-run        Print generated script without executing',
@@ -228,15 +228,23 @@ export async function runLiveControlCli(
     }
     const execRes = await runner(script, os);
     const ctrl = parseMiniCpmControlOutput(execRes.stdout);
+    const effectiveExit = ctrl && !ctrl.ok ? (execRes.code || 1) : execRes.code;
     if (flags.json) {
       return {
-        exitCode: execRes.code,
+        exitCode: effectiveExit,
         stdout: `${JSON.stringify(ctrl ?? { ok: execRes.code === 0, action: sub }, null, 2)}\n`,
         stderr: execRes.stderr,
       };
     }
+    if (ctrl && !ctrl.ok) {
+      return {
+        exitCode: effectiveExit,
+        stdout: '',
+        stderr: `${ctrl.error || `MiniCPM-o ${sub} failed`}\n`,
+      };
+    }
     return {
-      exitCode: execRes.code,
+      exitCode: effectiveExit,
       stdout: `MiniCPM-o ${sub}: ${ctrl?.health.ok ? 'healthy' : 'ok'}\n`,
       stderr: execRes.stderr,
     };

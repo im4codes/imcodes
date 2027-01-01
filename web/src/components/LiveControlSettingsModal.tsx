@@ -2,9 +2,11 @@ import { useEffect, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   LIVE_CONTROL_PROVIDER_TYPES,
+  liveControlProfileToUpdate,
   validateLiveControlEndpointUrl,
   type LiveControlProviderType,
 } from '@shared/live-control.js';
+import type { LiveControlTransport } from '@shared/live-control-p2p.js';
 import type { LiveControlProfileUpdate } from '../api/live-control.js';
 import { liveControlFleetRegistry } from '../lib/live-control/fleet-registry.js';
 import { canUseLocalLiveControl } from '../lib/live-control/capabilities.js';
@@ -29,6 +31,12 @@ interface DraftProfile {
   clearApiKey: boolean;
   hasApiKey: boolean;
   maskedApiKey: string | null;
+  transport: LiveControlTransport;
+  hostServerId: string | null;
+  hostDisplayName: string | null;
+  localPort: number | null;
+  wsPath: string | null;
+  extraConfig: Record<string, unknown> | null;
 }
 
 function defaultModelForProvider(provider: LiveControlProviderType): string {
@@ -70,6 +78,12 @@ function createDraft(provider: LiveControlProviderType = 'minicpm-o'): DraftProf
     clearApiKey: false,
     hasApiKey: false,
     maskedApiKey: null,
+    transport: 'direct',
+    hostServerId: null,
+    hostDisplayName: null,
+    localPort: null,
+    wsPath: null,
+    extraConfig: null,
   };
 }
 
@@ -97,6 +111,12 @@ export function LiveControlSettingsModal() {
       clearApiKey: false,
       hasApiKey: p.hasApiKey,
       maskedApiKey: p.maskedApiKey,
+      transport: p.transport === 'p2p' ? 'p2p' : 'direct',
+      hostServerId: p.hostServerId ?? null,
+      hostDisplayName: p.hostDisplayName ?? null,
+      localPort: p.localPort ?? null,
+      wsPath: p.wsPath ?? null,
+      extraConfig: p.extraConfig ?? null,
     }));
     setDrafts(mapped);
     const initialActive = state.activeProfileId ?? mapped[0]?.id ?? null;
@@ -158,13 +178,14 @@ export function LiveControlSettingsModal() {
   };
 
   const handleSave = async () => {
+    if (!state.configLoaded) return;
     setError(null);
     const payloadProfiles: LiveControlProfileUpdate[] = [];
     const pendingKeys: Array<{ id: string; apiKey?: string | null; clearApiKey?: boolean }> = [];
 
     for (const draft of drafts) {
       const urlCheck = validateLiveControlEndpointUrl(draft.endpointUrl);
-      if (!urlCheck.ok) {
+      if (draft.transport !== 'p2p' && !urlCheck.ok) {
         setError(t('live_control.settings_invalid_url', { name: draft.name || draft.id }));
         return;
       }
@@ -177,14 +198,25 @@ export function LiveControlSettingsModal() {
         setError(t('live_control.settings_invalid_speed'));
         return;
       }
-      payloadProfiles.push({
+      const base = liveControlProfileToUpdate({
         id: draft.id,
         name: draft.name.trim(),
         provider: draft.provider,
-        endpointUrl: urlCheck.url,
+        endpointUrl: urlCheck.ok ? urlCheck.url : draft.endpointUrl,
         model: draft.model.trim(),
         voice: draft.voice.trim() || null,
         speed: speedNum,
+        hasApiKey: draft.hasApiKey,
+        maskedApiKey: draft.maskedApiKey,
+        extraConfig: draft.extraConfig,
+        transport: draft.transport,
+        hostServerId: draft.hostServerId,
+        hostDisplayName: draft.hostDisplayName,
+        localPort: draft.localPort,
+        wsPath: draft.wsPath,
+      });
+      payloadProfiles.push({
+        ...base,
         ...(draft.clearApiKey ? { clearApiKey: true } : {}),
         ...(draft.apiKey.trim() && !draft.clearApiKey ? { apiKey: draft.apiKey.trim() } : {}),
       });
@@ -448,7 +480,7 @@ export function LiveControlSettingsModal() {
           <button type="button" class="live-control-btn" onClick={() => liveControlSessionHub.setSettingsOpen(false)}>
             {t('common.cancel')}
           </button>
-          <button type="button" class="live-control-btn is-primary" disabled={saving} onClick={() => { void handleSave(); }}>
+          <button type="button" class="live-control-btn is-primary" disabled={saving || !state.configLoaded} onClick={() => { void handleSave(); }}>
             {saving ? t('common.saving') : t('common.save')}
           </button>
         </footer>

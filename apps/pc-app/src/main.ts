@@ -391,7 +391,18 @@ export async function startPcApp(): Promise<void> {
         types: ['screen'],
         thumbnailSize: { width: 0, height: 0 },
       });
-      return sources.map((source) => ({ id: source.id, name: source.name }));
+      return sources.map((source) => ({
+        id: source.id,
+        name: source.name,
+        display_id: source.display_id,
+      }));
+    },
+    getPrimaryDisplayId: () => {
+      try {
+        return String(screen.getPrimaryDisplay().id);
+      } catch {
+        return null;
+      }
     },
     screenCaptureDeps: {
       globalShortcut,

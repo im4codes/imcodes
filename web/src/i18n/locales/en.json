@@ -8723,6 +8723,7 @@
     "setup_mirror_modelscope": "ModelScope (CN)",
     "setup_mirror_huggingface": "HuggingFace",
     "setup_quant": "Quantization",
+    "setup_poll_retrying": "Status check interrupted — retrying…",
     "setup_port": "Port",
     "setup_install_dir": "Install directory",
     "setup_deploy_btn": "Deploy now",

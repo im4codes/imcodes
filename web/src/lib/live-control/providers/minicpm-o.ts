@@ -71,7 +71,6 @@ const DEFAULT_ROLLING_BACKOFF_MS = 500;
 const DEFAULT_ROLLING_RELEASE_DELAY_MS = 250;
 const MAX_ROLLING_BACKOFF_MS = 10_000;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
-const DEFAULT_ROLLING_STABLE_UNITS = 2;
 const DEFAULT_SPEAKING_STUCK_TIMEOUT_MS = 8_000;
 const DEFAULT_LIVENESS_TIMEOUT_MS = 25_000;
 
@@ -83,6 +82,9 @@ const NON_RECOVERABLE_CLOSE_REASONS = new Set([
   'invalid_ticket',
   'invalid_mode',
   'unsupported_mode',
+  'protocol_error',
+  'input_mode_error',
+  'client_closed',
   'provider_busy',
   'host_upgrade_required',
   'user_interrupted',
@@ -98,11 +100,15 @@ function isNonRecoverableCloseReason(reason: string): boolean {
   if (NON_RECOVERABLE_CLOSE_REASONS.has(normalized)) return true;
   return (
     normalized.startsWith('auth_')
+    || normalized.startsWith('protocol_')
+    || normalized.includes('input_mode')
     || normalized.includes('unauthorized')
     || normalized.includes('forbidden')
     || normalized.includes('invalid_api_key')
     || normalized.includes('invalid_mode')
     || normalized.includes('unsupported_mode')
+    || normalized.includes('provider_busy')
+    || normalized.includes('host_upgrade_required')
   );
 }
 
@@ -234,7 +240,6 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   private rollingBackoffMs = DEFAULT_ROLLING_BACKOFF_MS;
   private rollingReleaseDelayMs = DEFAULT_ROLLING_RELEASE_DELAY_MS;
   private rollHandshakeTimeoutMs = DEFAULT_HANDSHAKE_TIMEOUT_MS;
-  private rollingStableUnits = DEFAULT_ROLLING_STABLE_UNITS;
   private speakingStuckTimeoutMs = DEFAULT_SPEAKING_STUCK_TIMEOUT_MS;
   private livenessTimeoutMs = DEFAULT_LIVENESS_TIMEOUT_MS;
   private speakingStuckTimer: ReturnType<typeof setTimeout> | null = null;
@@ -355,6 +360,69 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.clearSpeakingStuckTimer();
   }
 
+  private finishRollingSuccess(myRollSeq: number): void {
+    if (this.manuallyDisconnected || myRollSeq !== this.rollingSeq) return;
+    this.rollingInFlight = false;
+    this.rollingReason = null;
+    this.rollingReconnectCount += 1;
+    // Re-arm liveness watchdog now that rollingInFlight is false.
+    this.armLivenessTimer();
+    this.emitMetricsSnapshot();
+    this.events?.onStateChange?.('connected', 'rolling_reconnected');
+    const connectResolve = this.pendingConnectResolver;
+    this.pendingConnectResolver = null;
+    this.pendingConnectRejecter = null;
+    connectResolve?.();
+  }
+
+  private abortRollingForFatalError(reason: string): void {
+    this.rollingInFlight = false;
+    this.rollingReason = null;
+    this.rollingSeq += 1;
+    this.pendingInterruptDirective = false;
+    this.clearRollingTimer();
+    this.clearHandshakeTimer();
+    this.clearSpeakingStuckTimer();
+    this.clearLivenessTimer();
+    this.stopUnitClock();
+    this.invalidateVisionFrame();
+    this.activeTools.clear();
+    this.pendingToolResults.clear();
+    this.wsGeneration += 1;
+    const oldWs = this.ws;
+    this.ws = null;
+    if (this.initRejecter) {
+      const rej = this.initRejecter;
+      this.initResolver = null;
+      this.initRejecter = null;
+      rej(new Error(reason));
+    }
+    if (this.pendingConnectRejecter) {
+      const rej = this.pendingConnectRejecter;
+      this.pendingConnectResolver = null;
+      this.pendingConnectRejecter = null;
+      rej(new Error(reason));
+    }
+    if (oldWs) {
+      try {
+        oldWs.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    this.events?.onStateChange?.('error', reason);
+  }
+
+  private handleRollingFailure(myRollSeq: number, err: unknown): void {
+    if (this.manuallyDisconnected || myRollSeq !== this.rollingSeq) return;
+    const errMsg = err instanceof Error ? err.message : String(err ?? '');
+    if (isNonRecoverableCloseReason(errMsg)) {
+      this.abortRollingForFatalError(errMsg);
+      return;
+    }
+    this.scheduleRollingReconnect('retry');
+  }
+
   /** Resume backoff-waiting or dropped sockets immediately on foreground/online events. */
   onResume(): void {
     if (this.manuallyDisconnected || !this.connectOpts) return;
@@ -362,19 +430,9 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       this.clearRollingTimer();
       const myRollSeq = this.rollingSeq;
       if (myRollSeq === this.rollingSeq && !this.manuallyDisconnected && this.connectOpts) {
-        this.openSocket(this.connectOpts, true)
-          .then(() => {
-            if (this.manuallyDisconnected || myRollSeq !== this.rollingSeq) return;
-            this.rollingInFlight = false;
-            this.rollingReason = null;
-            this.rollingReconnectCount += 1;
-            this.emitMetricsSnapshot();
-            this.events?.onStateChange?.('connected', 'rolling_reconnected');
-          })
-          .catch(() => {
-            if (this.manuallyDisconnected || myRollSeq !== this.rollingSeq) return;
-            this.scheduleRollingReconnect('retry');
-          });
+        void this.openSocket(this.connectOpts, true)
+          .then(() => this.finishRollingSuccess(myRollSeq))
+          .catch((err) => this.handleRollingFailure(myRollSeq, err));
       }
       return;
     }
@@ -384,7 +442,9 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   }
 
   private markLegProgress(): void {
-    if (this.rollingRetryCount > 0 && (this.legMetricsReceived >= 1 || this.unitSeq >= this.rollingStableUnits)) {
+    // Only reset retry budget on REAL server progress (metrics / committed unit / spoken output),
+    // never purely on locally emitted empty unitSeq ticks.
+    if (this.rollingRetryCount > 0 && this.legMetricsReceived >= 1) {
       this.rollingRetryCount = 0;
     }
   }
@@ -594,6 +654,17 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       this.wsGeneration += 1;
       this.ws = null;
       if (oldWs) {
+        // Notify direct single-worker gateways with session.close before closing socket so the slot releases cleanly.
+        if (reason !== 'interrupt' && reason !== 'retry' && oldWs.readyState === WebSocket.OPEN) {
+          try {
+            oldWs.send(JSON.stringify({
+              type: 'session.close',
+              reason: reason === 'threshold' ? 'rolling_refresh' : reason,
+            }));
+          } catch {
+            // Ignore send errors on closing sockets.
+          }
+        }
         try {
           oldWs.close();
         } catch {
@@ -616,24 +687,8 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
           ))
         : this.openSocket(this.connectOpts, true);
       void attemptPromise
-        .then(() => {
-          if (this.manuallyDisconnected || myRollSeq !== this.rollingSeq) return;
-          this.rollingInFlight = false;
-          this.rollingReason = null;
-          // Do NOT reset rollingRetryCount here: require real unit progress (markLegProgress)
-          // so rapid session.created -> context_full loops still exhaust maxRollingRetries.
-          this.rollingReconnectCount += 1;
-          this.emitMetricsSnapshot();
-          this.events?.onStateChange?.('connected', 'rolling_reconnected');
-          const connectResolve = this.pendingConnectResolver;
-          this.pendingConnectResolver = null;
-          this.pendingConnectRejecter = null;
-          connectResolve?.();
-        })
-        .catch(() => {
-          if (this.manuallyDisconnected || myRollSeq !== this.rollingSeq) return;
-          this.scheduleRollingReconnect('retry');
-        });
+        .then(() => this.finishRollingSuccess(myRollSeq))
+        .catch((err) => this.handleRollingFailure(myRollSeq, err));
     };
 
     if (delayMs <= 0) {
@@ -693,7 +748,6 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
 
     const inputId = `u${this.unitSeq}`;
     this.unitSeq += 1;
-    this.markLegProgress();
     const input: Record<string, unknown> = {
       input_id: inputId,
       audio: float32ToBase64(audio),
@@ -816,7 +870,9 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       this.sessionReady = true;
       this.pendingInterruptDirective = false;
       this.startUnitClock();
-      this.armLivenessTimer();
+      if (!this.rollingInFlight) {
+        this.armLivenessTimer();
+      }
       this.events?.onStateChange?.('connected');
       const resolve = this.initResolver;
       this.initResolver = null;
@@ -935,6 +991,8 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         return;
       }
       if (type === 'response.unit.committed') {
+        this.legMetricsReceived += 1;
+        this.markLegProgress();
         if (rawText) {
           const cleanCommitted = sanitizeAssistantTranscriptText(rawText);
           if (cleanCommitted.length > 0) {
@@ -1191,9 +1249,9 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
           return;
         }
         if (wasConnected && !this.rollingInFlight) {
-          const closeReason = event && typeof event === 'object' && 'reason' in event
+          const closeReason = (event && typeof event === 'object' && 'reason' in event
             ? String((event as { reason?: unknown }).reason ?? '').trim()
-            : '';
+            : '') || (lastSocketErrorCode && isNonRecoverableCloseReason(lastSocketErrorCode) ? lastSocketErrorCode : '');
           if (!this.manuallyDisconnected && this.connectOpts && !isNonRecoverableCloseReason(closeReason)) {
             this.scheduleRollingReconnect('unexpected_close');
             return;
@@ -1227,7 +1285,6 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.rollingBackoffMs = readNonNegativeNumber(extra, 'rollingBackoffMs', DEFAULT_ROLLING_BACKOFF_MS);
     this.rollingReleaseDelayMs = readNonNegativeNumber(extra, 'rollingReleaseDelayMs', DEFAULT_ROLLING_RELEASE_DELAY_MS);
     this.rollHandshakeTimeoutMs = readPositiveNumber(extra, 'rollHandshakeTimeoutMs', DEFAULT_HANDSHAKE_TIMEOUT_MS);
-    this.rollingStableUnits = Math.max(1, Math.floor(readPositiveNumber(extra, 'rollingStableUnits', DEFAULT_ROLLING_STABLE_UNITS)));
     this.speakingStuckTimeoutMs = readNonNegativeNumber(extra, 'speakingStuckTimeoutMs', DEFAULT_SPEAKING_STUCK_TIMEOUT_MS);
     this.livenessTimeoutMs = readNonNegativeNumber(extra, 'livenessTimeoutMs', DEFAULT_LIVENESS_TIMEOUT_MS);
     await this.openSocket(opts, false);

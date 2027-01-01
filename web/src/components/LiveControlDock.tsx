@@ -103,6 +103,7 @@ export function LiveControlDock() {
   const wasDrawerVisibleRef = useRef(false);
 
   const isActiveCall = state.connectionState === 'connected' || state.connectionState === 'connecting';
+  const isReconnecting = state.connectionState === 'connecting' && state.connectionDetail === 'reconnecting';
   const hasLogs = state.transcript.length > 0 || state.actionLog.length > 0;
   const canShowLog = isActiveCall || hasLogs;
   const effectiveLogExpanded = logExpanded && canShowLog;
@@ -223,7 +224,7 @@ export function LiveControlDock() {
 
   return (
     <aside
-      class={`live-control-dock${mobileMenuOpen && hasSecondaryControls ? ' is-mobile-menu-open' : ''}${showHostBadge ? ' has-host-badge' : ''}`}
+      class={`live-control-dock${mobileMenuOpen && hasSecondaryControls ? ' is-mobile-menu-open' : ''}${showHostBadge ? ' has-host-badge' : ''}${isReconnecting ? ' is-reconnecting' : ''}`}
       data-state={state.connectionState}
       data-view-mode={state.viewMode}
       data-entry-context={state.entryContext}

@@ -8723,6 +8723,7 @@
     "setup_mirror_modelscope": "ModelScope（中国）",
     "setup_mirror_huggingface": "HuggingFace",
     "setup_quant": "量子化",
+    "setup_poll_retrying": "状態確認が中断されました。再試行中…",
     "setup_port": "ポート",
     "setup_install_dir": "導入先",
     "setup_deploy_btn": "今すぐ導入",

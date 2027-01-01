@@ -455,6 +455,53 @@ export interface LiveControlPublicConfig {
   profiles: LiveControlProviderConfig[];
 }
 
+export interface LiveControlProfileUpdatePayload {
+  id: string;
+  name: string;
+  provider: LiveControlProviderType;
+  endpointUrl?: string;
+  model: string;
+  voice?: string | null;
+  speed?: number | null;
+  apiKey?: string | null;
+  clearApiKey?: boolean;
+  extraConfig?: Record<string, unknown> | null;
+  transport?: LiveControlTransport;
+  hostServerId?: string | null;
+  hostDisplayName?: string | null;
+  localPort?: number | null;
+  wsPath?: string | null;
+}
+
+/**
+ * Losslessly converts a public profile to a PUT update payload, preserving P2P
+ * routing metadata and provider-specific `extraConfig`.
+ */
+export function liveControlProfileToUpdate(
+  profile: LiveControlProviderConfig,
+): LiveControlProfileUpdatePayload {
+  const transport: LiveControlTransport = profile.transport === 'p2p' ? 'p2p' : 'direct';
+  return {
+    id: profile.id,
+    name: profile.name,
+    provider: profile.provider,
+    endpointUrl: profile.endpointUrl,
+    model: profile.model,
+    voice: profile.voice,
+    speed: profile.speed,
+    extraConfig: profile.extraConfig ?? null,
+    transport,
+    ...(transport === 'p2p'
+      ? {
+          hostServerId: profile.hostServerId ?? null,
+          hostDisplayName: profile.hostDisplayName ?? null,
+          localPort: profile.localPort ?? null,
+          wsPath: profile.wsPath ?? null,
+        }
+      : {}),
+  };
+}
+
 export interface LiveControlProviderEvents {
   onStateChange?: (state: 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error', detail?: string) => void;
   onAudioChunk?: (pcmBase64: string, sampleRate: number) => void;

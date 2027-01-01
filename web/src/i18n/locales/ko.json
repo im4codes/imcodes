@@ -8723,6 +8723,7 @@
     "setup_mirror_modelscope": "ModelScope (중국)",
     "setup_mirror_huggingface": "HuggingFace",
     "setup_quant": "양자화",
+    "setup_poll_retrying": "상태 확인이 중단되었습니다. 다시 시도 중…",
     "setup_port": "포트",
     "setup_install_dir": "설치 경로",
     "setup_deploy_btn": "지금 설치",

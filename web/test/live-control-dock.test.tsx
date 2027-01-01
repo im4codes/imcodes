@@ -149,6 +149,7 @@ describe('LiveControlDock & LiveControlSettingsModal', () => {
 
   it('clears pending draft API key when changing endpoint URL or provider before saving', async () => {
     const saveSpy = vi.spyOn(liveControlSessionHub, 'saveConfig').mockResolvedValue({ ok: true });
+    liveControlFleetRegistry.patchState({ configLoaded: true });
 
     render(<LiveControlHost />);
     act(() => { liveControlSessionHub.openDock('single'); });

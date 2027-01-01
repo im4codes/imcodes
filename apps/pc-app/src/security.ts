@@ -240,6 +240,7 @@ export interface SecurityWebContentsLike {
 export interface DisplayMediaSourceLike {
   id: string;
   name: string;
+  display_id?: string;
 }
 
 export interface DisplayMediaRequestFrameLike {
@@ -312,6 +313,8 @@ export interface WindowSecurityGuardOptions {
   onTrustedMediaPermissionRequest?: (details?: PermissionRequestDetailsLike) => Promise<boolean> | boolean;
   /** Returns screen sources (e.g. `desktopCapturer.getSources({ types: ['screen'] })`) for trusted `getDisplayMedia()` calls. */
   getDisplayMediaSources?: () => Promise<DisplayMediaSourceLike[]> | DisplayMediaSourceLike[];
+  /** Returns the primary display ID string (e.g. `String(screen.getPrimaryDisplay().id)`) for multi-monitor selection. */
+  getPrimaryDisplayId?: () => string | null;
   onWebContentsAdded?: (webContents: unknown) => void;
   onWebContentsRemoved?: (webContents: unknown) => void;
   onWebContentsNavigatedAway?: (webContents: unknown) => void;
@@ -417,6 +420,7 @@ export function attachWindowSecurityGuards(options: WindowSecurityGuardOptions):
     promptSavePathSync,
     onTrustedMediaPermissionRequest,
     getDisplayMediaSources,
+    getPrimaryDisplayId,
     onWebContentsAdded,
     onWebContentsRemoved,
     onWebContentsNavigatedAway,
@@ -466,12 +470,58 @@ export function attachWindowSecurityGuards(options: WindowSecurityGuardOptions):
     return isSameActiveOrigin(wc.getURL(), getActiveOrigin(), getTrustedOrigins()) ? getActiveOrigin() : null;
   };
 
+  const isAllowedDisplayCaptureOrigin = (requestingUrl: string, wc: unknown): boolean => {
+    const activeOrigin = getActiveOrigin();
+    const trustedOrigins = getTrustedOrigins();
+    const currentTrusted = getCurrentTrustedOrigin();
+    if (!currentTrusted || !activeOrigin || !requestingUrl) return false;
+    if (!allowedWebContents.has(wc)) return false;
+    if ((wc as { isDestroyed?: () => boolean } | null)?.isDestroyed?.()) return false;
+    if (isSecurityWebContents(wc)) {
+      const liveUrl = wc.getURL();
+      if (!liveUrl || !isSameActiveOrigin(liveUrl, activeOrigin, trustedOrigins)) return false;
+    }
+    const pageOrigin = resolveWindowPageOrigin(wc);
+    if (!pageOrigin) return false;
+    return isSameActiveOrigin(requestingUrl, activeOrigin, trustedOrigins)
+      && isSameActiveOrigin(pageOrigin, activeOrigin, trustedOrigins);
+  };
+
+  const isLiveAllowedMainFrame = (frame: DisplayMediaRequestFrameLike | null): boolean => {
+    if (!frame) return false;
+    const activeOrigin = getActiveOrigin();
+    const trustedOrigins = getTrustedOrigins();
+    if (!activeOrigin) return false;
+    const topRef = frame.top ?? frame;
+    for (const wc of allowedWebContents) {
+      if ((wc as { isDestroyed?: () => boolean } | null)?.isDestroyed?.()) continue;
+      const mf = (wc as { mainFrame?: unknown } | null)?.mainFrame;
+      if (!mf || (mf !== topRef && mf !== frame)) continue;
+      if (isSecurityWebContents(wc)) {
+        const liveUrl = wc.getURL();
+        if (!liveUrl || !isSameActiveOrigin(liveUrl, activeOrigin, trustedOrigins)) {
+          return false;
+        }
+      }
+      const pageOrigin = resolveWindowPageOrigin(wc);
+      if (!pageOrigin || !isSameActiveOrigin(pageOrigin, activeOrigin, trustedOrigins)) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  };
+
   session.setPermissionRequestHandler((wc, permission, callback, details) => {
     if (!allowedWebContents.has(wc)) {
       callback(false);
       return;
     }
     const requestingUrl = details?.requestingUrl || (isSecurityWebContents(wc) ? wc.getURL() : webContents.getURL());
+    if (permission === 'display-capture' && getDisplayMediaSources) {
+      callback(isAllowedDisplayCaptureOrigin(requestingUrl, wc));
+      return;
+    }
     const granted = isAllowedPermissionRequest({
       requestingUrl,
       permission,
@@ -495,8 +545,12 @@ export function attachWindowSecurityGuards(options: WindowSecurityGuardOptions):
 
   session.setPermissionCheckHandler?.((wc, permission, requestingOrigin) => {
     if (!allowedWebContents.has(wc)) return false;
+    const requestingUrl = requestingOrigin || (isSecurityWebContents(wc) ? wc.getURL() : webContents.getURL());
+    if (permission === 'display-capture' && getDisplayMediaSources) {
+      return isAllowedDisplayCaptureOrigin(requestingUrl, wc);
+    }
     return isAllowedPermissionRequest({
-      requestingUrl: requestingOrigin || (isSecurityWebContents(wc) ? wc.getURL() : webContents.getURL()),
+      requestingUrl,
       permission,
       activeOrigin: getActiveOrigin(),
       trustedOrigins: getTrustedOrigins(),
@@ -512,44 +566,43 @@ export function attachWindowSecurityGuards(options: WindowSecurityGuardOptions):
         settled = true;
         callback(streams);
       };
-      const activeOrigin = getActiveOrigin();
-      const trustedOrigins = getTrustedOrigins();
-      const currentTrusted = getCurrentTrustedOrigin();
-      if (!currentTrusted || !activeOrigin || request?.videoRequested === false) {
-        respond({});
-        return;
-      }
-      const frame = request?.frame ?? null;
-      const frameUrl = typeof frame?.url === 'string' ? frame.url : '';
-      const secOrigin = typeof request?.securityOrigin === 'string' ? request.securityOrigin : '';
-      if (!frameUrl && !secOrigin) {
-        respond({});
-        return;
-      }
-      if (frameUrl && !isSameActiveOrigin(frameUrl, activeOrigin, trustedOrigins)) {
-        respond({});
-        return;
-      }
-      if (secOrigin && !isSameActiveOrigin(secOrigin, activeOrigin, trustedOrigins)) {
-        respond({});
-        return;
-      }
-      // Verify frame belongs to an allowed WebContents when mainFrame references are exposed.
-      const allowedMainFrames = new Set<unknown>();
-      for (const wc of allowedWebContents) {
-        const mf = (wc as { mainFrame?: unknown } | null)?.mainFrame;
-        if (mf) allowedMainFrames.add(mf);
-      }
-      if (allowedMainFrames.size > 0 && frame) {
-        const topRef = frame.top ?? frame;
-        if (!allowedMainFrames.has(topRef) && !allowedMainFrames.has(frame)) {
-          respond({});
-          return;
+      const verifyRequest = (): boolean => {
+        const activeOrigin = getActiveOrigin();
+        const trustedOrigins = getTrustedOrigins();
+        const currentTrusted = getCurrentTrustedOrigin();
+        if (!currentTrusted || !activeOrigin || request?.videoRequested === false) {
+          return false;
         }
+        const frame = request?.frame ?? null;
+        if (!isLiveAllowedMainFrame(frame)) {
+          return false;
+        }
+        const frameUrl = typeof frame?.url === 'string' ? frame.url : '';
+        const secOrigin = typeof request?.securityOrigin === 'string' ? request.securityOrigin : '';
+        if (!frameUrl && !secOrigin) return false;
+        if (frameUrl && !isSameActiveOrigin(frameUrl, activeOrigin, trustedOrigins)) return false;
+        if (secOrigin && !isSameActiveOrigin(secOrigin, activeOrigin, trustedOrigins)) return false;
+        return true;
+      };
+      if (!verifyRequest()) {
+        respond({});
+        return;
       }
       Promise.resolve(getDisplayMediaSources()).then(
         (sources) => {
-          const primary = Array.isArray(sources) ? sources[0] : undefined;
+          // Re-verify trust and live frame ownership after async source enumeration.
+          if (!verifyRequest()) {
+            respond({});
+            return;
+          }
+          if (!Array.isArray(sources) || sources.length === 0) {
+            respond({});
+            return;
+          }
+          const primaryDisplayId = getPrimaryDisplayId?.() ?? null;
+          const primary = (primaryDisplayId
+            ? sources.find((s) => s.display_id !== undefined && String(s.display_id) === String(primaryDisplayId))
+            : undefined) ?? sources[0];
           if (!primary || typeof primary.id !== 'string' || !primary.id) {
             respond({});
             return;

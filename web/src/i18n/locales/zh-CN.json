@@ -8723,6 +8723,7 @@
     "setup_mirror_modelscope": "ModelScope（国内）",
     "setup_mirror_huggingface": "HuggingFace",
     "setup_quant": "量化档位",
+    "setup_poll_retrying": "状态查询中断，正在重试…",
     "setup_port": "端口",
     "setup_install_dir": "安装目录",
     "setup_deploy_btn": "一键搭建",

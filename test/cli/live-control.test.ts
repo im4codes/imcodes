@@ -9,7 +9,7 @@ import { runLiveControlCli } from '../../src/cli/live-control.js';
 describe('cli/live-control', () => {
   it('prints dry-run deploy script reusing shared generator', async () => {
     const res = await runLiveControlCli(
-      ['setup-minicpm', '--mirror', 'huggingface', '--quant', 'Q5_K_M', '--port', '8090', '--dry-run'],
+      ['setup-minicpm', '--mirror', 'huggingface', '--quant', 'Q8_0', '--port', '8090', '--dry-run'],
       { platform: 'linux' },
     );
     expect(res.exitCode).toBe(0);
@@ -27,6 +27,9 @@ describe('cli/live-control', () => {
 
     const badQuant = await runLiveControlCli(['setup-minicpm', '--quant', 'BAD'], { platform: 'linux' });
     expect(badQuant.exitCode).toBe(2);
+
+    const unverifiedQuant = await runLiveControlCli(['setup-minicpm', '--quant', 'Q5_K_M'], { platform: 'linux' });
+    expect(unverifiedQuant.exitCode).toBe(2);
   });
 
   it('supports status, start, stop, restart, and JSON output', async () => {

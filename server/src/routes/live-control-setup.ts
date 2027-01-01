@@ -308,6 +308,10 @@ export function createLiveControlSetupRoutes(deps: LiveControlSetupRouteDeps) {
         502,
       );
     }
+    if (!deploy.ok) {
+      const status = deploy.error === 'directory_not_managed' || deploy.error === 'lock_busy' ? 409 : 500;
+      return c.json({ ok: false, error: deploy.error || 'deploy_launch_failed', serverId: resolved.host.id, deploy }, status);
+    }
     return c.json({
       ok: true,
       serverId: resolved.host.id,
@@ -345,6 +349,10 @@ export function createLiveControlSetupRoutes(deps: LiveControlSetupRouteDeps) {
     const control = parseMiniCpmControlOutput(exec.stdout);
     if (!control) {
       return c.json({ ok: false, error: 'control_parse_failed', message: exec.stderr || 'Failed to parse control output' }, 502);
+    }
+    if (!control.ok) {
+      const status = control.error === 'directory_not_managed' || control.error === 'lock_busy' ? 409 : 500;
+      return c.json({ ok: false, error: control.error || 'control_failed', serverId: resolved.host.id, control }, status);
     }
     return c.json({ ok: true, serverId: resolved.host.id, control });
   });

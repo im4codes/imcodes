@@ -755,6 +755,15 @@
   .live-control-status-text {
     display: none;
   }
+  /* Keep localized "Reconnecting..." label visible on mobile during auto-recovery. */
+  .live-control-dock.is-reconnecting .live-control-brand strong {
+    display: none;
+  }
+  .live-control-dock.is-reconnecting .live-control-status-text {
+    display: inline;
+    font-weight: 600;
+    white-space: nowrap;
+  }
   .live-control-host-badge {
     max-width: 100%;
     flex: 0 1 auto;

@@ -403,18 +403,24 @@ export class LiveControlSessionHub {
       this.sessionEpoch === myEpoch
       && liveControlFleetRegistry.getAccountEpoch() === accountEpoch
     );
+    // Consume explicit takeover intent ONLY on the very first dial; retries/auto-reconnects never preempt.
+    let pendingTakeover = options?.takeover === true;
     const p2pSocketFactory = isP2pProfile && profile.hostServerId
-      ? () => new P2pRealtimeWebSocket({
-          hostServerId: profile.hostServerId!,
-          localPort: profile.localPort ?? LIVE_CONTROL_P2P_DEFAULT_PORT,
-          wsPath: profile.wsPath ?? LIVE_CONTROL_P2P_DEFAULT_WS_PATH,
-          takeover: options?.takeover === true,
-          onRouteKind: (kind) => {
-            if (isCurrentEpoch()) {
-              liveControlFleetRegistry.patchState({ activeRouteKind: kind });
-            }
-          },
-        })
+      ? () => {
+          const useTakeover = pendingTakeover;
+          pendingTakeover = false;
+          return new P2pRealtimeWebSocket({
+            hostServerId: profile.hostServerId!,
+            localPort: profile.localPort ?? LIVE_CONTROL_P2P_DEFAULT_PORT,
+            wsPath: profile.wsPath ?? LIVE_CONTROL_P2P_DEFAULT_WS_PATH,
+            takeover: useTakeover,
+            onRouteKind: (kind) => {
+              if (isCurrentEpoch()) {
+                liveControlFleetRegistry.patchState({ activeRouteKind: kind });
+              }
+            },
+          });
+        }
       : undefined;
 
     try {
@@ -461,8 +467,13 @@ export class LiveControlSessionHub {
               return;
             }
             if ((nextState === 'disconnected' || nextState === 'error') && this.provider === provider) {
-              const errCode = nextState === 'error' ? (detail ?? 'connection_failed') : null;
-              if (errCode === LIVE_CONTROL_P2P_ERROR.PROVIDER_BUSY) {
+              const detailCode = detail?.trim() || null;
+              const isBusy = detailCode === LIVE_CONTROL_P2P_ERROR.PROVIDER_BUSY;
+              const isExhausted = detailCode === 'rolling_reconnect_exhausted';
+              const errCode = nextState === 'error'
+                ? (detailCode ?? 'connection_failed')
+                : (isBusy || isExhausted ? detailCode : null);
+              if (isBusy) {
                 liveControlFleetRegistry.patchState({
                   busyTakeoverPending: true,
                   busyHostName: profile.hostDisplayName || profile.name,
@@ -470,10 +481,15 @@ export class LiveControlSessionHub {
               }
               // Remote close / fatal error tears down timers, mic, vision, and queued actions.
               this.sessionEpoch += 1;
-              void this.cleanupSession(nextState, errCode, detail ?? null, {
-                releaseLocalStream: true,
-                clearTransient: true,
-              });
+              void this.cleanupSession(
+                nextState === 'error' || isExhausted || isBusy ? 'error' : 'disconnected',
+                errCode,
+                detailCode,
+                {
+                  releaseLocalStream: true,
+                  clearTransient: true,
+                },
+              );
               return;
             }
             liveControlFleetRegistry.patchState({

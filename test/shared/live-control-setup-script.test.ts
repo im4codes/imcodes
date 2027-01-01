@@ -24,7 +24,7 @@ describe('shared/live-control-setup-script', () => {
     expect(validateSetupMirror('evil.com')).toMatchObject({ ok: false });
 
     expect(validateSetupQuant('Q4_K_M')).toEqual({ ok: true, quant: 'Q4_K_M' });
-    expect(validateSetupQuant('Q5_K_M')).toEqual({ ok: true, quant: 'Q5_K_M' });
+    expect(validateSetupQuant('Q5_K_M')).toMatchObject({ ok: false });
     expect(validateSetupQuant('Q8_0')).toEqual({ ok: true, quant: 'Q8_0' });
     expect(validateSetupQuant('Q4;rm -rf /')).toMatchObject({ ok: false });
 
@@ -56,23 +56,42 @@ describe('shared/live-control-setup-script', () => {
     expect(macProbe).toContain('sysctl -n machdep.cpu.brand_string');
     expect(macProbe).toContain(LIVE_CONTROL_SETUP_PROBE_MARKER);
 
-    const linuxDeploy = buildMiniCpmDeployScript({ os: 'linux', mirror: 'huggingface', quant: 'Q5_K_M', port: 8080 });
+    const linuxDeploy = buildMiniCpmDeployScript({ os: 'linux', mirror: 'huggingface', quant: 'Q8_0', port: 8080 });
     expect(linuxDeploy).toContain('-DGGML_CUDA=ON');
     expect(linuxDeploy).toContain('huggingface_hub');
     expect(linuxDeploy).toContain('nohup bash "$LC_SCRIPT"');
     expect(linuxDeploy).toContain('setup-state.json');
+    expect(linuxDeploy).toContain('token2wav-gguf/prompt_cache.gguf');
+    expect(linuxDeploy).not.toContain('python3 -m pip install');
 
     const macDeploy = buildMiniCpmDeployScript({ os: 'darwin', mirror: 'modelscope', quant: 'Q4_K_M' });
     expect(macDeploy).toContain('-DGGML_METAL=ON');
     expect(macDeploy).toContain('modelscope');
     expect(macDeploy).not.toContain('/Users/k/minicpm-o-5_5-bench');
+    expect(macDeploy).not.toContain('python3 -m pip install');
 
     const winDeploy = buildMiniCpmDeployScript({ os: 'win32', mirror: 'modelscope', quant: 'Q4_K_M' });
     expect(winDeploy).toContain('Start-Process');
-    expect(winDeploy).toContain('-DGGML_CUDA=ON');
+    expect(winDeploy).toContain('FromBase64String');
+    expect(winDeploy).toContain('Enter-LcLock');
+    const winB64Match = winDeploy.match(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/);
+    expect(winB64Match).not.toBeNull();
+    const decodedWinDeploy = Buffer.from(winB64Match![1]!, 'base64').toString('utf8');
+    expect(decodedWinDeploy).not.toContain('%USERPROFILE%');
+    expect(decodedWinDeploy).toContain('LASTEXITCODE');
+    expect(decodedWinDeploy).toContain('llama-omni-server');
+    expect(decodedWinDeploy).toContain('gateway.py');
+    expect(decodedWinDeploy).toContain('worker.py');
+    expect(decodedWinDeploy).toContain('Test-LcHealthReady');
+
+    const winRestart = buildMiniCpmControlScript({ os: 'win32', action: 'restart', port: 8066 });
+    expect(winRestart).toContain('Stop-LcPidFile');
+    expect(winRestart).toContain('Start-Process');
+    expect(winRestart).toContain('Test-LcHealthReady');
+    expect(winRestart).toContain('managed-config.json');
 
     const macStop = buildMiniCpmControlScript({ os: 'darwin', action: 'stop', port: 8066 });
-    expect(macStop).toContain('$LC_PIDS/$name.pid');
+    expect(macStop).toContain('lc_stop_pid_file');
     expect(macStop).not.toContain('pkill');
 
     const cmd = buildMiniCpmOneLineCommand({ os: 'darwin', mirror: 'modelscope', quant: 'Q4_K_M', port: 8066 });
