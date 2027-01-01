@@ -135,6 +135,14 @@ describe('shared/live-control-setup-script', () => {
     expect(macStop).toContain('lc_stop_pid_file');
     expect(macStop).not.toContain('pkill');
 
+    // POSIX PID/command inspections must pass -ww so narrow terminals (e.g. COLUMNS=40) never truncate long paths.
+    for (const posixScript of [linuxDeploy, macDeploy, macStop]) {
+      expect(posixScript).toContain('ps -ww -p "$pid" -o args=');
+      expect(posixScript).toContain('["ps", "-ww", "-p", str(pid), "-o", "args="]');
+      expect(posixScript).not.toContain('ps -p "$pid" -o args=');
+      expect(posixScript).not.toContain('["ps", "-p", str(pid), "-o", "args="]');
+    }
+
     const cmd = buildMiniCpmOneLineCommand({ os: 'darwin', mirror: 'modelscope', quant: 'Q4_K_M', port: 8066 });
     expect(cmd).toBe("imcodes live-control setup-minicpm --mirror modelscope --quant Q4_K_M --port 8066 --dir '~/.imcodes/minicpm-o'");
   });

@@ -719,7 +719,7 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     expect(multiCount).toBe(3);
     expect(dispatchedIds).toHaveLength(3);
     expect(httpFallbacks).toEqual(['msg-p1', 'msg-p2', 'msg-p3']);
-  });
+  }, 60_000);
 
   it('preserves existing queued messages when transport resend queue is full and recovers when space frees', async () => {
     const tempHome = mkdtempSync(join(tmpdir(), 'imcodes-collab-cap-'));

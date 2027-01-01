@@ -6,6 +6,7 @@ import { h } from 'preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CRON_COMPLETION_POLICY,
+  CRON_CONTROL_CONTRACT,
   CRON_MSG,
   CRON_RUN_TIMELINE,
   buildCronRunTimelineProjection,
@@ -26,7 +27,7 @@ vi.mock('react-i18next', () => ({
 
 import { __ChatEventForTests } from '../../src/components/ChatView.js';
 
-const RAW_WRAPPER = '<imcodes-cron-control {"contractRef":"supervision_cron_control_v2"}></imcodes-cron-control>';
+const RAW_WRAPPER = `<imcodes-cron-control {"contractRef":"${CRON_CONTROL_CONTRACT.contractId}"}></imcodes-cron-control>`;
 
 function cronEvent(sessionId = 'deck_project_brain'): TimelineEvent {
   const dispatch: CronDispatchMessage = {
@@ -87,7 +88,7 @@ describe('cron run timeline card', () => {
     fireEvent.click(toggle);
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
     expect(view.getByText('Generate the authorized report without printing secrets.')).toBeTruthy();
-    expect(view.getByText(/supervision_cron_control_v2/)).toBeTruthy();
+    expect(view.getByText(new RegExp(CRON_CONTROL_CONTRACT.contractId))).toBeTruthy();
     fireEvent.click(toggle);
     expect(view.queryByText('Generate the authorized report without printing secrets.')).toBeNull();
   });

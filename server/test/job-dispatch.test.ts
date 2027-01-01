@@ -1,10 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   CRON_COMPLETION_POLICY,
+  CRON_CONTROL_CAPABILITY_V3,
   CRON_CONTROL_CONTRACT,
   CRON_STATUS,
   CRON_MSG,
   buildLegacyCronControlBlock,
+  projectCronActionForDaemon,
+  type CronAction,
   type CronDispatchMessage,
 } from '../../shared/cron-types.js';
 
@@ -12,11 +15,13 @@ import {
 
 const mockSendToDaemon = vi.fn();
 const mockIsDaemonConnected = vi.fn(() => true);
+const mockHasDaemonCapability = vi.fn((_cap: string) => false);
 vi.mock('../src/ws/bridge.js', () => ({
   WsBridge: {
     get: () => ({
       sendToDaemon: mockSendToDaemon,
       isDaemonConnected: mockIsDaemonConnected,
+      hasDaemonCapability: mockHasDaemonCapability,
     }),
   },
 }));
@@ -52,6 +57,7 @@ describe('jobDispatchCron', () => {
     dbRows.length = 0;
     dbExecutes.length = 0;
     mockIsDaemonConnected.mockReturnValue(true);
+    mockHasDaemonCapability.mockReturnValue(false);
     // Force Math.random to return a high value so cleanup doesn't fire
     vi.spyOn(Math, 'random').mockReturnValue(0.5);
 
@@ -130,7 +136,7 @@ describe('jobDispatchCron', () => {
       entry.sql.includes('UPDATE cron_jobs SET action') && entry.params.includes('legacy-self')
     ));
     expect(migration).toBeDefined();
-    const persisted = JSON.parse(String(migration?.params[0])) as Record<string, unknown>;
+    const persisted = JSON.parse(String(migration?.params[0])) as CronAction;
     expect(persisted).toMatchObject({
       type: 'command', command: 'Inspect progress', selfManaged: true,
       cronControl: {
@@ -139,15 +145,28 @@ describe('jobDispatchCron', () => {
       },
     });
     const sent = JSON.parse(mockSendToDaemon.mock.calls[0][0]) as CronDispatchMessage;
-    expect(sent.action).toEqual(persisted);
+    expect(mockHasDaemonCapability).toHaveBeenCalledWith(CRON_CONTROL_CAPABILITY_V3);
+    expect(sent.action).toEqual(projectCronActionForDaemon(persisted, false));
 
-    // A restart hydrates the durable registration without rewriting it.
+    // A restart with a legacy daemon hydrates the durable v3 row without rewriting it and still projects v2 on the wire.
     dbRows[0]!.action = String(migration?.params[0]);
     dbExecutes.length = 0;
     mockSendToDaemon.mockClear();
     await jobDispatchCron(mockEnv);
     expect(mockSendToDaemon).toHaveBeenCalledOnce();
     expect(dbExecutes.some((entry) => entry.sql.includes('UPDATE cron_jobs SET action'))).toBe(false);
+    expect((JSON.parse(mockSendToDaemon.mock.calls[0][0]) as CronDispatchMessage).action)
+      .toEqual(projectCronActionForDaemon(persisted, false));
+
+    // A v3-capable daemon receives the persisted v3 contract verbatim without rewriting the row.
+    mockHasDaemonCapability.mockReturnValue(true);
+    dbExecutes.length = 0;
+    mockSendToDaemon.mockClear();
+    await jobDispatchCron(mockEnv);
+    expect(mockSendToDaemon).toHaveBeenCalledOnce();
+    expect(dbExecutes.some((entry) => entry.sql.includes('UPDATE cron_jobs SET action'))).toBe(false);
+    expect((JSON.parse(mockSendToDaemon.mock.calls[0][0]) as CronDispatchMessage).action)
+      .toEqual(persisted);
   });
 
   it('hydrates and persists the same registered contract on manual dispatch', async () => {
@@ -165,12 +184,25 @@ describe('jobDispatchCron', () => {
 
     const migration = dbExecutes.find((entry) => entry.sql.includes('UPDATE cron_jobs SET action'));
     expect(migration).toBeDefined();
-    expect(JSON.parse(String(migration?.params[0]))).toMatchObject({
+    const persisted = JSON.parse(String(migration?.params[0])) as CronAction;
+    expect(persisted).toMatchObject({
       command: 'Inspect manually',
       cronControl: { contractId: CRON_CONTROL_CONTRACT.contractId, scheduleId: 'manual-self' },
     });
-    expect(JSON.parse(mockSendToDaemon.mock.calls[0][0]).action)
-      .toEqual(JSON.parse(String(migration?.params[0])));
+    expect(mockHasDaemonCapability).toHaveBeenCalledWith(CRON_CONTROL_CAPABILITY_V3);
+    expect((JSON.parse(mockSendToDaemon.mock.calls[0][0]) as CronDispatchMessage).action)
+      .toEqual(projectCronActionForDaemon(persisted, false));
+
+    // A v3-capable daemon receives the persisted v3 contract verbatim on manual dispatch.
+    mockHasDaemonCapability.mockReturnValue(true);
+    job.action = String(migration?.params[0]);
+    dbExecutes.length = 0;
+    mockSendToDaemon.mockClear();
+    await dispatchJobNow(mockEnv, job);
+    expect(mockSendToDaemon).toHaveBeenCalledOnce();
+    expect(dbExecutes.some((entry) => entry.sql.includes('UPDATE cron_jobs SET action'))).toBe(false);
+    expect((JSON.parse(mockSendToDaemon.mock.calls[0][0]) as CronDispatchMessage).action)
+      .toEqual(persisted);
   });
 
   it.each([

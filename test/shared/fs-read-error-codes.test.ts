@@ -41,6 +41,8 @@ const ALLOWED_NON_FS_READ_LITERAL_FILES = new Map<string, ReadonlySet<string>>([
   // iOS native UIPasteControl clipboard paste limit error, alongside SessionControls.tsx (non-fs-read).
   ['web/src/components/SessionControls.tsx', new Set(['file_too_large'])],
   ['web/src/hooks/useIosNativePasteOverlay.ts', new Set(['file_too_large'])],
+  // MiniCPM-o `/v1/realtime` wire protocol error code, unrelated to fs-read.
+  ['web/src/lib/live-control/providers/minicpm-o-helpers.ts', new Set(['invalid_request'])],
 ]);
 
 function collectProductionSources(root: string): string[] {

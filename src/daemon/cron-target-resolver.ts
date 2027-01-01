@@ -8,6 +8,7 @@ const MAIN_SESSION_PATTERN = /^deck_(.+)_(brain|w\d+)$/;
 const SUB_SESSION_PATTERN = /^deck_sub_[a-zA-Z0-9_-]+$/;
 
 export interface CronTargetSessionRecord extends SessionScopeRecord {
+  role?: string;
   agentType?: string;
   executionCloneMetadata?: { kind?: unknown } | null;
 }
@@ -124,20 +125,27 @@ export function resolveCronTargetForProject(input: ResolveCronTargetInput): Reso
         const suffix = trimmed.slice(prefix.length);
         return MAIN_ROLE_PATTERN.test(suffix) ? suffix : null;
       })();
-      const isMainFromRecord = Boolean(
-        knownSession
-        && !knownSession.parentSession
-        && (() => {
-          const effProj = resolveEffectiveProjectName(knownSession, sessions);
-          const prefix = `deck_${effProj}_`;
-          if (!knownSession.name.startsWith(prefix)) return false;
-          return MAIN_ROLE_PATTERN.test(knownSession.name.slice(prefix.length));
-        })(),
-      );
+      const isSubName = SUB_SESSION_PATTERN.test(trimmed);
+      const mainRoleFromRecord = (() => {
+        if (!knownSession || knownSession.parentSession) return null;
+        const effProj = resolveEffectiveProjectName(knownSession, sessions);
+        const prefix = `deck_${effProj}_`;
+        if (knownSession.name.startsWith(prefix)) {
+          const suffix = knownSession.name.slice(prefix.length);
+          if (MAIN_ROLE_PATTERN.test(suffix)) return suffix;
+        }
+        // Keep orphaned/legacy deck_sub_* records (without parentSession) classified as
+        // sub-sessions unless their name matches deck_<effectiveProject>_<role> above.
+        if (isSubName) return null;
+        const explicitRole = knownSession.role?.trim();
+        if (explicitRole && MAIN_ROLE_PATTERN.test(explicitRole)) return explicitRole;
+        const parsed = MAIN_SESSION_PATTERN.exec(knownSession.name);
+        return parsed?.[2] && MAIN_ROLE_PATTERN.test(parsed[2]) ? parsed[2] : null;
+      })();
+      const isMainFromRecord = Boolean(mainRoleFromRecord);
       const treatAsMain = knownSession
         ? isMainFromRecord
         : Boolean(isCanonicalProjectMain);
-      const isSubName = SUB_SESSION_PATTERN.test(trimmed);
       const mainMatch = !treatAsMain && !isSubName ? MAIN_SESSION_PATTERN.exec(trimmed) : null;
 
       if (treatAsMain) {
@@ -152,7 +160,7 @@ export function resolveCronTargetForProject(input: ResolveCronTargetInput): Reso
           };
         }
         const matchedRole = knownSession
-          ? knownSession.name.slice(`deck_${effectiveProject}_`.length)
+          ? mainRoleFromRecord!
           : isCanonicalProjectMain!;
         if (targetRole !== undefined && targetRole !== matchedRole) {
           return {

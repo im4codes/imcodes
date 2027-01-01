@@ -19,9 +19,12 @@ import {
 } from '../../shared/live-control-setup-script.js';
 import { buildPosixHelpers } from '../../shared/live-control-setup-templates.js';
 
-function runBash(script: string): Promise<{ code: number; stdout: string; stderr: string }> {
+function runBash(script: string, env?: NodeJS.ProcessEnv): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn('bash', ['-c', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn('bash', ['-c', script], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: env ? { ...process.env, ...env } : process.env,
+    });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (c) => { stdout += c.toString('utf8'); });
@@ -555,5 +558,74 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     const afterCrash = await runBash(`${preamble}\nif lc_acquire_lock control ""; then echo ACQ_OK; lc_release_lock_if_owned; else echo ACQ_BUSY; fi`);
     expect(afterCrash.stdout.trim()).toBe('ACQ_OK');
     expect(existsSync(join(dir, '.lock'))).toBe(false);
+  }, 20_000);
+
+  it('matches long command paths (>100 chars) under narrow COLUMNS=40 without truncation via ps -ww', async () => {
+    const baseDir = mkTemp();
+    const longDir = join(baseDir, `lc-long-${'a'.repeat(105)}`);
+    mkdirSync(longDir, { recursive: true });
+    const needle = `${longDir}/target-marker.py`;
+    const helpers = buildPosixHelpers({
+      os: 'linux',
+      port: 18066,
+      installDir: longDir,
+      mirror: 'modelscope',
+      quant: 'Q4_K_M',
+      dirExpr: `'${longDir}'`,
+      probeMarker: 'P',
+      deployMarker: 'D',
+      controlMarker: 'C',
+      managedBy: LIVE_CONTROL_SETUP_MANAGED_BY,
+      managedMarker: LIVE_CONTROL_SETUP_MANAGED_MARKER,
+      configFile: LIVE_CONTROL_SETUP_CONFIG_FILE,
+      internalGatewayPort: 18067,
+      workerPort: LIVE_CONTROL_SETUP_WORKER_PORT,
+      backendPort: LIVE_CONTROL_SETUP_BACKEND_PORT,
+      quantFiles: { Q4_K_M: 'a.gguf', Q8_0: 'b.gguf' },
+      requiredAssets: [],
+      requiredFiles: [],
+      repoId: 'r',
+      llamaRepoUrl: 'u1',
+      demoRepoUrl: 'u2',
+    }).join('\n');
+    const preamble = [
+      'set -eu',
+      'export COLUMNS=40',
+      `LC_DIR='${longDir}'`,
+      'LC_PORT=18066',
+      'LC_QUANT=Q4_K_M',
+      'LC_MIRROR=modelscope',
+      helpers,
+    ].join('\n');
+
+    const holder = spawn('python3', ['-c', 'import time; time.sleep(30)', needle], { stdio: 'ignore' });
+    try {
+      expect(holder.pid).toBeDefined();
+      expect(needle.length).toBeGreaterThan(100);
+      const pidFile = join(longDir, 'pids', 'gateway.json');
+      const recRes = await runBash(
+        `${preamble}\nlc_record_pid gateway ${holder.pid} '${needle}'\nprintf '%s' "$LC_CMD"`,
+        { COLUMNS: '40' },
+      );
+      expect(recRes.code).toBe(0);
+      expect(recRes.stdout).toContain(needle);
+
+      const verifyRes = await runBash(`${preamble}\nlc_verify_pid_file '${pidFile}' '${needle}'`, { COLUMNS: '40' });
+      expect(verifyRes.code).toBe(0);
+      expect(verifyRes.stdout.trim()).toBe(String(holder.pid));
+
+      mkdirSync(join(longDir, '.lock'), { recursive: true });
+      const recorded = JSON.parse(readFileSync(pidFile, 'utf8')) as { startTime: string };
+      writeFileSync(
+        join(longDir, '.lock', 'owner.json'),
+        JSON.stringify({ role: 'deploy', pid: holder.pid, startTime: recorded.startTime, command: needle, needle }),
+      );
+      const ownerRes = await runBash(`${preamble}\nlc_lock_owner_alive`, { COLUMNS: '40' });
+      expect(ownerRes.code).toBe(0);
+      expect(ownerRes.stdout.trim()).toBe('deploy');
+    } finally {
+      holder.kill('SIGKILL');
+      await new Promise<void>((resolve) => holder.once('exit', () => resolve()));
+    }
   }, 20_000);
 });

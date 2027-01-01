@@ -244,6 +244,51 @@ describe('resolveCronTargetForProject', () => {
       isCreate: true,
     })).toEqual({ ok: true, targetRole: 'brain', targetSessionName: 'deck_sub_w1' });
   });
+
+  it('accepts same-project main sessions with sanitized/custom prefixes and still rejects cross-project records', () => {
+    const customPrefixSessions: CronTargetSessionRecord[] = [
+      makeSession({ name: 'deck_e2emcp_abc_w1', projectName: 'e2e-mcp-project', role: 'w1', agentType: 'codex-sdk' }),
+      makeSession({ name: 'deck_u8463_1_brain', projectName: '项目', role: 'brain', agentType: 'claude-code' }),
+      makeSession({ name: 'deck_myproj_w1', projectName: 'other', role: 'w1', agentType: 'codex-sdk' }),
+    ];
+
+    expect(resolveCronTargetForProject({
+      projectName: 'e2e-mcp-project',
+      hasTargetSessionName: true,
+      targetSessionName: 'deck_e2emcp_abc_w1',
+      actionType: 'command',
+      sessions: customPrefixSessions,
+      isCreate: true,
+    })).toEqual({ ok: true, targetRole: 'w1', targetSessionName: null });
+
+    expect(resolveCronTargetForProject({
+      projectName: '项目',
+      hasTargetSessionName: true,
+      targetSessionName: 'deck_u8463_1_brain',
+      actionType: 'command',
+      sessions: customPrefixSessions,
+      isCreate: true,
+    })).toEqual({ ok: true, targetRole: 'brain', targetSessionName: null });
+
+    expect(resolveCronTargetForProject({
+      projectName: 'myproj',
+      hasTargetSessionName: true,
+      targetSessionName: 'deck_myproj_w1',
+      actionType: 'command',
+      sessions: customPrefixSessions,
+      isCreate: true,
+    })).toMatchObject({ ok: false, reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN });
+
+    // Unknown main session name (not in sessions) still falls back to prefix/role validation.
+    expect(resolveCronTargetForProject({
+      projectName: 'myproj',
+      hasTargetSessionName: true,
+      targetSessionName: 'deck_myproj_w3',
+      actionType: 'command',
+      sessions: [],
+      isCreate: true,
+    })).toEqual({ ok: true, targetRole: 'w3', targetSessionName: null });
+  });
 });
 
 describe('cron_create / cron_update MCP handlers for same-project targets', () => {

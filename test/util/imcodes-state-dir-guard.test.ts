@@ -42,6 +42,10 @@ const ALLOWED: Record<string, AllowedEntry> = {
     reason: 'assertSafeIsolatedTargetPath guard lists protected real-home .imcodes subdirs so isolated installers never touch ~/.imcodes',
     expectedCount: 2,
   },
+  'shared/live-control-setup-script.ts': {
+    reason: 'remote-host Windows install directory default template string (%USERPROFILE%/.imcodes/minicpm-o), never a local daemon state path',
+    expectedCount: 1,
+  },
   'scripts/restart-daemon.sh': 'restarts the DEFAULT launchd service (label imcodes.daemon), which by definition lives in $HOME/.imcodes',
   'scripts/diagnose-windows-controlled-node.ps1': 'reads the default SYSTEM-profile service log of a controlled node',
   'scripts/build-windows-installer.mjs': {
@@ -125,6 +129,10 @@ describe('IMCODES_HOME reaches every state path', () => {
       {
         rel: 'shared/desktop-installer-compatibility.ts',
         extraLine: "const leaked = `${homedir()}/.imcodes`;",
+      },
+      {
+        rel: 'shared/live-control-setup-script.ts',
+        extraLine: "const leaked = '%USERPROFILE%/.imcodes/extra';",
       },
       {
         rel: 'scripts/build-windows-installer.mjs',

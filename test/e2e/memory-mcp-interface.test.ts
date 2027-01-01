@@ -768,7 +768,10 @@ describe('memory MCP interface e2e', () => {
     expect(fetches.at(-1)?.body).toMatchObject({
       serverId: SERVER_ID,
       projectName: PROJECT_NAME,
-      targetSessionName: targetOne,
+      // Main session targets normalize to targetRole + targetSessionName: null
+      // to match server cron-api.ts (which only allows deck_sub_* in targetSessionName).
+      targetRole: 'w1',
+      targetSessionName: null,
       action: {
         type: 'send',
         target: targetOne,

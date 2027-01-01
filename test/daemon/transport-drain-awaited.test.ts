@@ -109,6 +109,12 @@ describe('drainResend awaited contract (audit cae1de69-826 / R-Drain)', () => {
       const policyIndex = sources.resend.indexOf(dispatchPolicy, drainStart);
       const dispatchIndex = sources.resend.indexOf(dispatchTransfer, drainStart);
       const firstReleaseIndex = sources.resend.indexOf(release, drainStart);
+      const handoffBranchStart = sources.runtime.indexOf('let persistedSupersededCommandByClientId = new Map<string, string>();\n      if (entry.queueHandoff) {');
+      const elseBranchStart = handoffBranchStart >= 0 ? sources.runtime.indexOf('} else {', handoffBranchStart) : -1;
+      const handoffBranch = handoffBranchStart >= 0 && elseBranchStart > handoffBranchStart
+        ? sources.runtime.slice(handoffBranchStart, elseBranchStart)
+        : '';
+      const versionBumpIndex = elseBranchStart >= 0 ? sources.runtime.indexOf('this._pendingVersion++;', elseBranchStart) : -1;
       return drainStart >= 0
         && policyIndex > drainStart
         && dispatchIndex > policyIndex
@@ -116,8 +122,10 @@ describe('drainResend awaited contract (audit cae1de69-826 / R-Drain)', () => {
         && sources.manager.includes('deliverTransportResendEntry(runtime, entry, ownership)')
         && sources.delivery.includes('queueHandoff: ownership')
         && sources.delivery.includes('entry.clientMessageId ?? entry.commandId')
-        && sources.runtime.includes('if (entry.queueHandoff) {')
-        && sources.runtime.includes('if (!entry.queueHandoff) this._pendingVersion++')
+        && handoffBranchStart >= 0
+        && elseBranchStart > handoffBranchStart
+        && !handoffBranch.includes('enqueueEntryDurably(')
+        && versionBumpIndex > elseBranchStart
         && sources.runtime.includes('if (entry.queueHandoff) addReservation(entry.queueHandoff.handoffId, entry.clientMessageId)');
     };
     const sources = { resend, manager, delivery, runtime };
@@ -155,6 +163,13 @@ describe('drainResend awaited contract (audit cae1de69-826 / R-Drain)', () => {
       ...sources,
       runtime: runtime.replaceAll('if (entry.queueHandoff) {', 'if (false) {'),
     }), 'runtime reinsert mutant').toBe(false);
+    expect(preservesExactlyOnceTransfer({
+      ...sources,
+      runtime: runtime.replace(
+        'this.persistAskQuestionDeferral(entry);',
+        'this.enqueueEntryDurably(entry, "normal");',
+      ),
+    }), 'handoff enqueueEntryDurably mutant').toBe(false);
     expect(preservesExactlyOnceTransfer({
       ...sources,
       runtime: runtime.replace(
