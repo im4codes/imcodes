@@ -31,13 +31,24 @@ describe('shared/mobile-assistant-sms contract', () => {
     expect(isLikelyOtpSms('App', '为了您的账号安全，请不要将动态码告诉任何人：391042')).toBe(true);
     expect(isLikelyOtpSms('サービス', '認証コードは 482910 です。5分間有効です。')).toBe(true);
     expect(isLikelyOtpSms('서비스', '[서비스] 인증번호 [482910]를 입력해주세요.')).toBe(true);
+    // Alphanumeric OTP codes across common EN/CN/JA/KO connectors and prefix phrasing
+    expect(isLikelyOtpSms('Service', 'Your verification code is AB12CD')).toBe(true);
+    expect(isLikelyOtpSms('Pay', 'Your payment verification code is 72X4A9')).toBe(true);
+    expect(isLikelyOtpSms('Bank', 'Your one-time passcode is: 9K4M2P')).toBe(true);
+    expect(isLikelyOtpSms('Auth', '2FA code = A1B2C3')).toBe(true);
+    expect(isLikelyOtpSms('Login', 'AB12CD is your login code.')).toBe(true);
+    expect(isLikelyOtpSms('某银行', '您的动态密码为 A8B9C0，5分钟内有效')).toBe(true);
+    expect(isLikelyOtpSms('サービス', '認証コードは AB12CD です。')).toBe(true);
+    expect(isLikelyOtpSms('서비스', '인증번호는 7X4A92 입니다.')).toBe(true);
     // Mixed parcel + explicit login OTP MUST still block
     expect(isLikelyOtpSms('菜鸟驿站', '取件码123456，同时您的登录验证码为654321，5分钟内有效')).toBe(true);
 
-    // Must ALLOW (bank alerts, parcel pickup codes, normal notices)
+    // Must ALLOW (bank alerts, parcel pickup codes, normal notices, non-digit words)
     expect(isLikelyOtpSms('招商银行', '【招商银行】您账户*1234入账50000.00元，余额120000.00元')).toBe(false);
     expect(isLikelyOtpSms('建设银行', '【建设银行】您尾号1234的储蓄卡收入人民币10000.00元，活期余额25000.00元。切勿向陌生人泄露短信验证码。')).toBe(false);
     expect(isLikelyOtpSms('ICBC', 'Your account ending 1234 received 5000.00 CNY. Never share your verification code with anyone.')).toBe(false);
+    expect(isLikelyOtpSms('Auth', 'Your verification code expired. Request a new one in settings.')).toBe(false);
+    expect(isLikelyOtpSms('Shop', 'Your order number is AB12CD')).toBe(false);
     expect(isLikelyOtpSms('菜鸟驿站', '【菜鸟驿站】凭取件码 8-2-3041 取件')).toBe(false);
     expect(isLikelyOtpSms('丰巢', '【丰巢】凭取件码 123456 到 3 号柜取件')).toBe(false);
     expect(isLikelyOtpSms('XX物流', '【XX物流】您的提货码为 884213，请于今日提货')).toBe(false);

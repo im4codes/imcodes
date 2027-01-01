@@ -164,6 +164,12 @@ function createFakeSmsDb() {
           const val = Number(params[Number(seqMatch[1]) - 1]);
           rows = rows.filter((m) => m.seq > val);
         }
+        const descKeysetMatch = /\(received_at < \$(\d+) OR \(received_at = \$\1 AND seq < \$(\d+)\)\)/.exec(s);
+        if (descKeysetMatch) {
+          const rVal = Number(params[Number(descKeysetMatch[1]) - 1]);
+          const sVal = Number(params[Number(descKeysetMatch[2]) - 1]);
+          rows = rows.filter((m) => m.received_at < rVal || (m.received_at === rVal && m.seq < sVal));
+        }
         if (s.includes('ORDER BY seq ASC')) {
           rows.sort((a, b) => a.seq - b.seq);
         } else {
@@ -1019,5 +1025,87 @@ describe('mobile-assistant SMS routes & service', () => {
     // Keep unused import check satisfied by exercising devices path cleanly.
     const devsRes = await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES, { headers: alice });
     expect(devsRes.status).toBe(200);
+  });
+
+  it('scans past sparse OTP/non-matching batches in both ascending cursor and descending reads', async () => {
+    const db = createFakeSmsDb();
+    const app = createTestApp(db);
+    const alice = await authHeader('u-alice');
+
+    // Insert 60 OTP messages followed by 2 matching bank messages (and 5 more OTPs after).
+    const baseTs = 1_700_100_000_000;
+    const insertMsg = async (seq: number, sender: string, body: string, receivedAt: number) => {
+      db.messages.set(`sparse-${seq}`, {
+        seq,
+        id: `sparse-${seq}`,
+        user_id: 'u-alice',
+        source: MOBILE_ASSISTANT_SMS_SOURCE.IOS_SHORTCUT,
+        device_id: null,
+        device_name: 'iPhone',
+        webhook_id: 'wh-1',
+        source_msg_id: null,
+        dedup_hash: `hash-${seq}`,
+        sender,
+        body,
+        received_at: receivedAt,
+        created_at: receivedAt,
+      });
+    };
+
+    // First 3 messages are OTPs / non-matching, 4th and 5th match (reproduces Round 1 auditor counterexample).
+    for (let i = 1; i <= 55; i += 1) {
+      await insertMsg(i, 'Service', `Your verification code is ${String(100000 + i)}`, baseTs + i * 1_000);
+    }
+    await insertMsg(56, '95555', '【招商银行】入账100.00元', baseTs + 56_000);
+    await insertMsg(57, '95555', '【招商银行】入账200.00元', baseTs + 57_000);
+    for (let i = 58; i <= 120; i += 1) {
+      await insertMsg(i, 'Pay', `Your payment verification code is ${String(10 + (i % 89))}X4A9`, baseTs + i * 1_000);
+    }
+
+    // Ascending cursor sync (afterSeq=0, limit=1) MUST scan past 55 OTPs, return seq=56 with nextAfterSeq=56.
+    const asc1 = await app.request(
+      `${MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES}?afterSeq=0&limit=1&sender=95555&query=${encodeURIComponent('入账')}`,
+      { headers: alice },
+    );
+    expect(asc1.status).toBe(200);
+    const asc1Body = await asc1.json() as { messages: Array<{ seq: number; body: string }>; nextAfterSeq: number | null };
+    expect(asc1Body.messages.map((m) => m.seq)).toEqual([56]);
+    expect(asc1Body.nextAfterSeq).toBe(56);
+
+    // Retry from nextAfterSeq=56 MUST return seq=57 (never skips match 2).
+    const asc2 = await app.request(
+      `${MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES}?afterSeq=56&limit=1&sender=95555&query=${encodeURIComponent('入账')}`,
+      { headers: alice },
+    );
+    const asc2Body = await asc2.json() as { messages: Array<{ seq: number }>; nextAfterSeq: number | null };
+    expect(asc2Body.messages.map((m) => m.seq)).toEqual([57]);
+    expect(asc2Body.nextAfterSeq).toBe(57);
+
+    // Tail full of OTPs exhausts table and advances cursor cleanly to 120 without infinite re-scan.
+    const asc3 = await app.request(
+      `${MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES}?afterSeq=57&limit=1&sender=95555&query=${encodeURIComponent('入账')}`,
+      { headers: alice },
+    );
+    const asc3Body = await asc3.json() as { messages: Array<{ seq: number }>; nextAfterSeq: number | null };
+    expect(asc3Body.messages).toHaveLength(0);
+    expect(asc3Body.nextAfterSeq).toBe(120);
+
+    // Descending (no afterSeq) read MUST scan past the 63 newer OTPs and still return seq=57, 56.
+    const desc = await app.request(
+      `${MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES}?limit=2&sender=95555&query=${encodeURIComponent('入账')}`,
+      { headers: alice },
+    );
+    expect(desc.status).toBe(200);
+    const descBody = await desc.json() as { messages: Array<{ seq: number }>; nextAfterSeq: number | null };
+    expect(descBody.messages.map((m) => m.seq)).toEqual([57, 56]);
+    expect(descBody.nextAfterSeq).toBe(57);
+
+    // Explicit includeOtp=true returns newest OTPs including alphanumeric payment code.
+    const withOtp = await app.request(
+      `${MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES}?limit=2&includeOtp=true`,
+      { headers: alice },
+    );
+    const withOtpBody = await withOtp.json() as { messages: Array<{ seq: number }> };
+    expect(withOtpBody.messages.map((m) => m.seq)).toEqual([120, 119]);
   });
 });

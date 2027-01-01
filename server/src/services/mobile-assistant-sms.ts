@@ -889,59 +889,103 @@ export async function listSmsMessages(
     const p = pushParam(Math.trunc(params.untilMs));
     conditions.push(`received_at <= ${p}`);
   }
-  if (typeof params.afterSeq === 'number' && Number.isFinite(params.afterSeq)) {
-    const p = pushParam(Math.trunc(params.afterSeq));
-    conditions.push(`seq > ${p}`);
-  }
 
   const useCursorAsc = typeof params.afterSeq === 'number' && Number.isFinite(params.afterSeq);
   const limit = clampSmsListLimit(params.limit);
-  // Over-fetch slightly so post-SQL OTP/sender/query normalization still fills the requested page.
-  const fetchLimit = Math.min(limit * 3, 300);
-  const pLimit = pushParam(fetchLimit);
-
-  const rows = await db.query<MobileAssistantSmsMessageRow>(
-    `SELECT ${MESSAGE_SELECT_COLUMNS}
-       FROM mobile_assistant_sms_messages
-      WHERE ${conditions.join(' AND ')}
-      ORDER BY ${useCursorAsc ? 'seq ASC' : 'received_at DESC, seq DESC'}
-      LIMIT ${pLimit}`,
-    values,
-  );
+  // Scan in bounded keyset batches up to per-user retention cap so sparse OTP/sender/query
+  // filtering never misses matching messages or stalls the ascending sync cursor.
+  const batchSize = Math.min(Math.max(limit * 3, 50), 200);
+  const maxScan = MOBILE_ASSISTANT_SMS_LIMITS.MAX_STORED_MESSAGES_PER_USER;
 
   const filtered: MobileAssistantSmsMessage[] = [];
-  for (const row of rows) {
-    const msg = toSmsMessage(row);
-    if (!params.includeOtp && isLikelyOtpSms(msg.sender, msg.body)) continue;
-    if (
-      params.sender
-      && !matchesSmsRuleFilter(
-        {
-          deviceId: null,
-          webhookId: null,
-          senderContains: params.sender,
-          bodyContains: null,
-          skipOtp: false,
-        },
-        msg,
-      )
-    ) {
-      continue;
+  let scanned = 0;
+  let scanAfterSeq: number | null = useCursorAsc ? Math.trunc(params.afterSeq!) : null;
+  let scanBeforeReceivedAt: number | null = null;
+  let scanBeforeSeq: number | null = null;
+  let lastScannedSeq: number | null = scanAfterSeq;
+  let reachedLimit = false;
+
+  while (scanned < maxScan && filtered.length < limit) {
+    const batchConditions = [...conditions];
+    const batchValues = [...values];
+    const pushBatchParam = (val: unknown): string => {
+      batchValues.push(val);
+      return `$${batchValues.length}`;
+    };
+
+    if (useCursorAsc && scanAfterSeq !== null) {
+      batchConditions.push(`seq > ${pushBatchParam(scanAfterSeq)}`);
+    } else if (!useCursorAsc && scanBeforeReceivedAt !== null && scanBeforeSeq !== null) {
+      const pR = pushBatchParam(scanBeforeReceivedAt);
+      const pS = pushBatchParam(scanBeforeSeq);
+      batchConditions.push(`(received_at < ${pR} OR (received_at = ${pR} AND seq < ${pS}))`);
     }
-    if (params.query) {
-      const q = params.query.toLowerCase();
-      if (!msg.sender.toLowerCase().includes(q) && !msg.body.toLowerCase().includes(q)) continue;
+
+    const pLimit = pushBatchParam(batchSize);
+    const rows = await db.query<MobileAssistantSmsMessageRow>(
+      `SELECT ${MESSAGE_SELECT_COLUMNS}
+         FROM mobile_assistant_sms_messages
+        WHERE ${batchConditions.join(' AND ')}
+        ORDER BY ${useCursorAsc ? 'seq ASC' : 'received_at DESC, seq DESC'}
+        LIMIT ${pLimit}`,
+      batchValues,
+    );
+    if (rows.length === 0) break;
+
+    for (const row of rows) {
+      scanned += 1;
+      const msg = toSmsMessage(row);
+      if (useCursorAsc) {
+        scanAfterSeq = msg.seq;
+        lastScannedSeq = msg.seq;
+      } else {
+        scanBeforeReceivedAt = msg.receivedAt;
+        scanBeforeSeq = msg.seq;
+      }
+
+      if (!params.includeOtp && isLikelyOtpSms(msg.sender, msg.body)) continue;
+      if (
+        params.sender
+        && !matchesSmsRuleFilter(
+          {
+            deviceId: null,
+            webhookId: null,
+            senderContains: params.sender,
+            bodyContains: null,
+            skipOtp: false,
+          },
+          msg,
+        )
+      ) {
+        continue;
+      }
+      if (params.query) {
+        const q = params.query.toLowerCase();
+        if (!msg.sender.toLowerCase().includes(q) && !msg.body.toLowerCase().includes(q)) continue;
+      }
+
+      filtered.push(msg);
+      if (filtered.length >= limit) {
+        reachedLimit = true;
+        break;
+      }
     }
-    filtered.push(msg);
-    if (filtered.length >= limit) break;
+
+    if (reachedLimit || rows.length < batchSize) break;
   }
 
-  let nextAfterSeq: number | null =
-    typeof params.afterSeq === 'number' && Number.isFinite(params.afterSeq)
-      ? Math.trunc(params.afterSeq)
-      : null;
-  for (const msg of filtered) {
-    if (nextAfterSeq === null || msg.seq > nextAfterSeq) nextAfterSeq = msg.seq;
+  let nextAfterSeq: number | null;
+  if (useCursorAsc) {
+    // When hitting `limit`, advance strictly to the last returned match so no unreturned
+    // match is skipped; when exhausted or capped, advance to the last scanned row.
+    nextAfterSeq = reachedLimit
+      ? (filtered[filtered.length - 1]?.seq ?? Math.trunc(params.afterSeq!))
+      : lastScannedSeq;
+  } else {
+    nextAfterSeq = null;
+    for (const msg of filtered) {
+      if (nextAfterSeq === null || msg.seq > nextAfterSeq) nextAfterSeq = msg.seq;
+    }
   }
 
   return { messages: filtered, nextAfterSeq };

@@ -243,9 +243,12 @@ const EN_OTP_DISCLAIMER_CLAUSE_RE = /(?:do\s+not|never)\s+share\s+(?:this|your)\
 // Strong explicit authentication / login / payment OTP phrasing.
 const STRONG_OTP_CUE_RE = /(?:验证码|校验码|动态码|动态密码|登录码|确认码|安全码|口令码|短信码|一次性密码|認証コード|確認コード|ワンタイムパスワード|セキュリティコード|인증번호|인증코드|일회용\s*비밀번호|보안코드)|\b(?:verification\s+code|verif(?:y|ication)\s+otp|one[- ]time\s+(?:password|passcode|code)|otp|security\s+code|login\s+code|sign[- ]?in\s+code|passcode|2fa(?:\s+code)?|mfa(?:\s+code)?|auth(?:entication)?\s+code|confirm(?:ation)?\s+code)\b/i;
 
-// 4-8 digit numeric code OR alphanumeric code attached to a code label (e.g. G-482910 or code: AB12CD).
+// 4-8 digit numeric code OR alphanumeric code attached to an explicit OTP label
+// across common CN/EN/JA/KO connectors (requires at least one digit in mixed codes
+// so plain words like "expires" or "will" never false-positive).
 const NUMERIC_CODE_TOKEN_RE = /(?<![\dA-Za-z])\d{4,8}(?![\dA-Za-z])/;
-const LABELED_ALNUM_CODE_RE = /(?:验证码|校验码|动态码|动态密码|登录码|确认码|安全码|口令码|短信码|code|otp|passcode|認証コード|인증번호)[:：是为\s\[\(（-]{1,6}[A-Za-z0-9]{4,8}(?![\dA-Za-z])/i;
+const LABELED_ALNUM_CODE_RE = /(?:验证码|校验码|动态码|动态密码|登录码|确认码|安全码|口令码|短信码|一次性密码|認証コード|確認コード|セキュリティコード|인증번호|인증코드|보안코드|\b(?:verification\s+code|verif(?:y|ication)\s+otp|one[- ]time\s+(?:password|passcode|code)|otp|security\s+code|login\s+code|sign[- ]?in\s+code|passcode|2fa(?:\s+code)?|mfa(?:\s+code)?|auth(?:entication)?\s+code|confirm(?:ation)?\s+code)\b)(?:(?:\s+(?:is|was|are)\b)?[\s:：=是为は는은\[\(（\-]{1,6})(?=[A-Za-z0-9]{4,8}(?![\dA-Za-z]))[A-Za-z0-9]*\d[A-Za-z0-9]*/i;
+const PREFIX_ALNUM_OTP_RE = /(?<![\dA-Za-z])(?=[A-Za-z0-9-]{4,10}(?![\dA-Za-z-]))[A-Za-z0-9]*\d[A-Za-z0-9-]*\s+is\s+(?:your\s+)?(?:[A-Za-z0-9-]+\s+){0,3}(?:verification\s+code|one[- ]time\s+(?:password|passcode|code)|otp|security\s+code|login\s+code|sign[- ]?in\s+code|passcode|2fa(?:\s+code)?|mfa(?:\s+code)?|auth(?:entication)?\s+code|confirm(?:ation)?\s+code)\b/i;
 const OTP_EXPIRY_PHRASE_RE = /(?:切勿|请勿|不要)(?:向?(?:他人|陌生人|任何人))?(?:泄露|告知|告诉|转发)|(?:分钟|秒|分間|분)(?:内|以内)?有效|有效期|expires?\s+in\s+\d+\s*(?:min|minute|sec|second)|valid\s+for\s+\d+\s*(?:min|minute|sec|second)|do\s+not\s+share|never\s+share/i;
 
 // Parcel/pickup notifications MUST pass unless they also contain a real login/auth OTP cue.
@@ -274,7 +277,10 @@ export function isLikelyOtpSms(sender: string, body: string): boolean {
   }
 
   // Real OTP SMS containing both a parcel mention and an explicit auth OTP cue are still blocked.
-  const hasCodeToken = NUMERIC_CODE_TOKEN_RE.test(strippedForCue) || LABELED_ALNUM_CODE_RE.test(strippedForCue);
+  const hasCodeToken =
+    NUMERIC_CODE_TOKEN_RE.test(strippedForCue)
+    || LABELED_ALNUM_CODE_RE.test(strippedForCue)
+    || PREFIX_ALNUM_OTP_RE.test(strippedForCue);
   if (hasCodeToken) return true;
 
   // Even without a numeric token, explicit auth-only OTP phrasing (e.g. "登录验证码，请勿告知他人")
