@@ -74,7 +74,8 @@ describe('project vs session identity inheritance boundary', () => {
       expect(desc).toMatch(/no append/i);
       expect(desc).toMatch(/dedup/i);
       expect(desc).toMatch(/conflict/i);
-      expect(desc).toMatch(/compact/i);
+      expect(desc).toMatch(/without over-compressing or losing core meaning/i);
+      expect(desc).not.toMatch(/compact/i);
       expect(desc).toMatch(/get once if hidden\/localOverride/i);
     }
     expect(SESSION_IDENTITY_SCOPE_PARAM_DESCRIPTION).toContain('Brain+ALL sub-sessions+peers');

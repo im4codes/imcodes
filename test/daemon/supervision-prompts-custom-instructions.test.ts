@@ -215,7 +215,7 @@ describe('supervision prompt custom-instructions merge', () => {
           forbid: ['verbose_debug_logs', 'transient_execution_history'],
           tool: 'session_identity_set',
           appendSupport: false,
-          updatePolicy: 'no_append_dedup_drop_conflicts_compact_overwrite_from_visible_target_pass_localOverride_true_for_local_read_once_via_session_identity_get_if_localOverride_hides_synced_project_or_target_hidden_preserve_unrelated_rules_and_marked_blocks',
+          updatePolicy: 'no_append_dedup_drop_conflicts_overwrite_preserving_core_semantics_no_over_compression_from_visible_target_pass_localOverride_true_for_local_read_once_via_session_identity_get_if_localOverride_hides_synced_project_or_target_hidden_preserve_unrelated_rules_and_marked_blocks',
           complementaryMemoryLoop: 'keep_historical_events_debug_facts_and_decision_rationale_in_save_observation_search_memory_on_demand_keep_active_rules_always_injected_in_session_identity_promote_stable_rules_via_dedup_conflict_pruned_overwrite',
           autoCollabTopologySync: 'pair_create_idempotent_marked_block_preserves_user_rules',
           pairSharedWhiteboard: 'session_identity_set_identityScope_pair_dedup_conflict_pruned_overwrite_syncs_shared_constraints_env_handoffs_to_executor_auditor_and_reassigned_replacements',
