@@ -13,6 +13,7 @@ import {
 import { MiniCpmOLiveControlProvider } from '../src/lib/live-control/providers/minicpm-o.js';
 import { OpenAiRealtimeLiveControlProvider } from '../src/lib/live-control/providers/openai-realtime.js';
 import { GeminiLiveControlProvider } from '../src/lib/live-control/providers/gemini-live.js';
+import { prepareToolResultPayload } from '../src/lib/live-control/providers/tool-result-format.js';
 
 class FakeWebSocket {
   static OPEN = 1;
@@ -601,5 +602,330 @@ describe('Live Control provider registry & drivers', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('sanitizes inspect_screen base64 payloads without mutating inputs, handles circular refs/data URLs/JSON strings, and deduplicates/caps extracted frames at 4', () => {
+    const bigBase64 = 'A'.repeat(84_000);
+    const pngDataUrl = `data:image/png;base64,${'B'.repeat(120)}`;
+    const jpegDataUrl = `data:image/jpeg;base64,${'C'.repeat(120)}`;
+    const rawResult: Record<string, unknown> = {
+      ok: true,
+      targetId: 'm3-mac',
+      width: 1440,
+      height: 900,
+      physicalWidth: 2880,
+      physicalHeight: 1800,
+      capturedAt: 1_700_000_000_000,
+      image: {
+        targetId: 'm3-mac',
+        width: 1440,
+        height: 900,
+        mimeType: 'image/jpeg',
+        dataBase64: bigBase64,
+        capturedAt: 1_700_000_000_000,
+        label: 'Main',
+      },
+      uiTree: [{ role: 'button', name: 'Submit', preview: pngDataUrl }],
+      nested: { raw: { dataBase64: 'ZGF0YS1ub3QtYS1mcmFtZQ==', note: jpegDataUrl } },
+    };
+    const snapshot = structuredClone(rawResult);
+    const prepared = prepareToolResultPayload(rawResult);
+
+    // Caller object MUST remain unmutated.
+    expect(rawResult).toEqual(snapshot);
+    expect(prepared.serialized).not.toContain(bigBase64);
+    expect(prepared.serialized).not.toContain('dataBase64');
+    expect(prepared.serialized).not.toContain('data:image/');
+    expect(prepared.serialized).toContain('[image_base64_omitted]');
+    const parsed = JSON.parse(prepared.serialized) as Record<string, unknown>;
+    expect(parsed).toMatchObject({
+      ok: true,
+      targetId: 'm3-mac',
+      width: 1440,
+      height: 900,
+      physicalWidth: 2880,
+      physicalHeight: 1800,
+      capturedAt: 1_700_000_000_000,
+      image: {
+        targetId: 'm3-mac',
+        width: 1440,
+        height: 900,
+        mimeType: 'image/jpeg',
+        capturedAt: 1_700_000_000_000,
+        label: 'Main',
+        omittedBase64: true,
+      },
+      nested: { raw: { note: '[image_base64_omitted]', omittedBase64: true } },
+    });
+    expect(prepared.extractedFrames).toHaveLength(1);
+    expect(prepared.extractedFrames[0]).toMatchObject({
+      targetId: 'm3-mac',
+      mimeType: 'image/jpeg',
+      dataBase64: bigBase64,
+    });
+
+    // Top-level JSON string containing base64 is sanitized & re-stringified; plain text is preserved.
+    const jsonStr = prepareToolResultPayload(JSON.stringify(rawResult));
+    expect(jsonStr.serialized).not.toContain(bigBase64);
+    expect(jsonStr.serialized).not.toContain('data:image/');
+    expect(jsonStr.extractedFrames).toHaveLength(1);
+    const plain = prepareToolResultPayload('plain tool output');
+    expect(plain.serialized).toBe('plain tool output');
+    expect(plain.extractedFrames).toHaveLength(0);
+    const badJson = prepareToolResultPayload(`not json ${jpegDataUrl}`);
+    expect(badJson.serialized).toBe('not json [image_base64_omitted]');
+
+    // Circular refs never throw.
+    const circular: Record<string, unknown> = { ok: true, note: pngDataUrl };
+    circular.self = circular;
+    const circOut = prepareToolResultPayload(circular);
+    expect(circOut.serialized).toContain('[circular]');
+    expect(circOut.serialized).not.toContain('data:image/');
+
+    // Deduplicates by targetId keeping newest capturedAt, and caps at 4 newest frames.
+    const manyFrames = prepareToolResultPayload({
+      frames: [
+        { targetId: 't1', width: 10, height: 10, mimeType: 'image/jpeg', dataBase64: 'OLD1', capturedAt: 10 },
+        { targetId: 't1', width: 10, height: 10, mimeType: 'image/jpeg', dataBase64: 'NEW1', capturedAt: 20 },
+        { targetId: 't2', width: 10, height: 10, mimeType: 'image/jpeg', dataBase64: 'F2', capturedAt: 30 },
+        { targetId: 't3', width: 10, height: 10, mimeType: 'image/jpeg', dataBase64: 'F3', capturedAt: 40 },
+        { targetId: 't4', width: 10, height: 10, mimeType: 'image/jpeg', dataBase64: 'F4', capturedAt: 50 },
+        { targetId: 't5', width: 10, height: 10, mimeType: 'image/jpeg', dataBase64: 'F5', capturedAt: 60 },
+      ],
+    });
+    expect(manyFrames.extractedFrames).toHaveLength(4);
+    expect(manyFrames.extractedFrames.map((f) => f.targetId)).toEqual(['t2', 't3', 't4', 't5']);
+    expect(manyFrames.serialized).not.toContain('OLD1');
+    expect(manyFrames.serialized).not.toContain('F5');
+  });
+
+  it('routes extracted inspect_screen frames to native vision channels across all 3 providers and blocks video frames in MiniCPM-o audio mode and stale WS gens', async () => {
+    const frameB64 = 'R'.repeat(80_000);
+    const inspectResult = {
+      ok: true,
+      targetId: 'm3-mac',
+      width: 1440,
+      height: 900,
+      physicalWidth: 2880,
+      physicalHeight: 1800,
+      capturedAt: Date.now(),
+      image: {
+        targetId: 'm3-mac',
+        width: 1440,
+        height: 900,
+        mimeType: 'image/jpeg',
+        dataBase64: frameB64,
+        capturedAt: Date.now(),
+      },
+      uiTree: [{ role: 'button', name: 'OK' }],
+    };
+
+    // 1. MiniCPM-o omni mode: both reply() and sendToolResult() strip base64 and cache frame for next unit.
+    vi.useFakeTimers();
+    try {
+      const omniSockets: FakeWebSocket[] = [];
+      let capturedReply!: (res: unknown) => Promise<void>;
+      const omniProvider = new MiniCpmOLiveControlProvider({
+        createWebSocket: (url, protocols) => {
+          const sock = new FakeWebSocket(url, protocols);
+          omniSockets.push(sock);
+          queueMicrotask(() => queueMicrotask(() => {
+            sock.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
+          }));
+          return sock as unknown as WebSocket;
+        },
+      });
+      await omniProvider.connect({
+        config: { ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'), extraConfig: { inputMode: 'omni' } },
+        visionSource: dummyVision,
+        executor: dummyExecutor,
+        tools: buildLiveControlToolSchemas(),
+        events: { onToolCall: (call) => { if (call.reply) capturedReply = call.reply; } },
+      });
+      const wsOmni = omniSockets[0]!;
+      wsOmni.emit('message', {
+        data: JSON.stringify({ type: 'response.tool_call.done', tool_call_id: 'tc_img', name: 'inspect_screen', arguments: '{}' }),
+      });
+      await capturedReply(inspectResult);
+      const replyMsg = wsOmni.sent.find((m) => m.type === 'input.tool_result' && m.tool_call_id === 'tc_img');
+      expect(replyMsg).toBeDefined();
+      expect(String(replyMsg!.content)).not.toContain(frameB64);
+      expect(String(replyMsg!.content)).not.toContain('dataBase64');
+      expect(JSON.parse(String(replyMsg!.content))).toMatchObject({
+        ok: true,
+        width: 1440,
+        height: 900,
+        uiTree: [{ role: 'button', name: 'OK' }],
+        image: { omittedBase64: true },
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      const unitMsg = wsOmni.sent.find((m) => m.type === 'input.append');
+      expect(((unitMsg?.input as Record<string, unknown>)?.video_frames as string[])).toEqual([frameB64]);
+
+      // Direct sendToolResult() also strips base64 and caches frame.
+      await omniProvider.sendToolResult('tc_direct', inspectResult);
+      const directMsg = wsOmni.sent.find((m) => m.type === 'input.tool_result' && m.tool_call_id === 'tc_direct');
+      expect(String(directMsg!.content)).not.toContain(frameB64);
+      expect(JSON.parse(String(directMsg!.content))).toMatchObject({ image: { omittedBase64: true } });
+
+      // Stale WS generation drops BOTH frame caching and tool_result send.
+      let staleReply!: (res: unknown) => Promise<void>;
+      const staleSockets: FakeWebSocket[] = [];
+      const staleProvider = new MiniCpmOLiveControlProvider({
+        createWebSocket: (url, protocols) => {
+          const sock = new FakeWebSocket(url, protocols);
+          staleSockets.push(sock);
+          queueMicrotask(() => queueMicrotask(() => {
+            sock.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
+          }));
+          return sock as unknown as WebSocket;
+        },
+      });
+      await staleProvider.connect({
+        config: { ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'), extraConfig: { inputMode: 'omni' } },
+        visionSource: dummyVision,
+        executor: dummyExecutor,
+        tools: buildLiveControlToolSchemas(),
+        events: { onToolCall: (call) => { if (call.reply) staleReply = call.reply; } },
+      });
+      const wsStale1 = staleSockets[0]!;
+      wsStale1.emit('message', {
+        data: JSON.stringify({ type: 'response.tool_call.done', tool_call_id: 'tc_stale', name: 'inspect_screen', arguments: '{}' }),
+      });
+      wsStale1.emit('message', { data: JSON.stringify({ type: 'session.closed', reason: 'context_full' }) });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(staleSockets.length).toBeGreaterThanOrEqual(2);
+      const wsStale2 = staleSockets[1]!;
+      const sentBefore = wsStale1.sent.length + wsStale2.sent.length;
+      const sendVisionSpy = vi.spyOn(staleProvider, 'sendVisionFrame');
+      await staleReply(inspectResult);
+      expect(sendVisionSpy).not.toHaveBeenCalled();
+      expect(wsStale1.sent.length + wsStale2.sent.length).toBe(sentBefore);
+      await staleProvider.disconnect();
+      await omniProvider.disconnect();
+
+      // 2. MiniCPM-o audio-only mode: strips base64 and NEVER emits video_frames on unit ticks.
+      const audioSockets: FakeWebSocket[] = [];
+      let audioReply!: (res: unknown) => Promise<void>;
+      const audioProvider = new MiniCpmOLiveControlProvider({
+        createWebSocket: (url, protocols) => {
+          const sock = new FakeWebSocket(url, protocols);
+          audioSockets.push(sock);
+          queueMicrotask(() => queueMicrotask(() => {
+            sock.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
+          }));
+          return sock as unknown as WebSocket;
+        },
+      });
+      await audioProvider.connect({
+        config: { ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'), extraConfig: { inputMode: 'audio' } },
+        visionSource: dummyVision,
+        executor: dummyExecutor,
+        tools: buildLiveControlToolSchemas(),
+        events: { onToolCall: (call) => { if (call.reply) audioReply = call.reply; } },
+      });
+      const wsAudio = audioSockets[0]!;
+      wsAudio.emit('message', {
+        data: JSON.stringify({ type: 'response.tool_call.done', tool_call_id: 'tc_audio', name: 'inspect_screen', arguments: '{}' }),
+      });
+      await audioReply(inspectResult);
+      await audioProvider.sendToolResult('tc_audio_direct', inspectResult);
+      await audioProvider.sendVisionFrame(inspectResult.image);
+      await vi.advanceTimersByTimeAsync(1_000);
+      for (const msg of wsAudio.sent.filter((m) => m.type === 'input.tool_result')) {
+        expect(String(msg.content)).not.toContain(frameB64);
+        expect(String(msg.content)).not.toContain('dataBase64');
+      }
+      const audioUnit = wsAudio.sent.find((m) => m.type === 'input.append');
+      expect(audioUnit).toBeDefined();
+      expect((audioUnit!.input as Record<string, unknown>)).not.toHaveProperty('video_frames');
+      await audioProvider.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 3. OpenAI Realtime: sends input_image via sendVisionFrame BEFORE function_call_output + response.create.
+    let wsOai!: FakeWebSocket;
+    const oaiProvider = new OpenAiRealtimeLiveControlProvider({
+      createWebSocket: (url, protocols) => {
+        wsOai = new FakeWebSocket(url, protocols);
+        queueMicrotask(() => queueMicrotask(() => {
+          wsOai.emit('message', { data: JSON.stringify({ type: 'session.updated' }) });
+        }));
+        return wsOai as unknown as WebSocket;
+      },
+    });
+    await oaiProvider.connect({
+      config: { ...baseConfig('openai-realtime', 'wss://api.openai.com/v1/realtime'), model: 'gpt-realtime' },
+      apiKey: 'sk-test',
+      visionSource: dummyVision,
+      executor: dummyExecutor,
+      tools: buildLiveControlToolSchemas(),
+    });
+    wsOai.sent.length = 0;
+    await oaiProvider.sendToolResult('call_oai_1', inspectResult);
+    expect(wsOai.sent).toHaveLength(3);
+    expect(wsOai.sent[0]).toMatchObject({
+      type: 'conversation.item.create',
+      item: {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_image', image_url: `data:image/jpeg;base64,${frameB64}` }],
+      },
+    });
+    expect(wsOai.sent[1]).toMatchObject({
+      type: 'conversation.item.create',
+      item: { type: 'function_call_output', call_id: 'call_oai_1' },
+    });
+    const oaiOutput = String((wsOai.sent[1]!.item as Record<string, unknown>).output);
+    expect(oaiOutput).not.toContain(frameB64);
+    expect(oaiOutput).not.toContain('dataBase64');
+    expect(JSON.parse(oaiOutput)).toMatchObject({
+      ok: true,
+      width: 1440,
+      height: 900,
+      uiTree: [{ role: 'button', name: 'OK' }],
+      image: { omittedBase64: true },
+    });
+    expect(wsOai.sent[2]).toEqual({ type: 'response.create' });
+
+    // 4. Gemini Live: sends realtimeInput.mediaChunks via sendVisionFrame BEFORE toolResponse.
+    let wsGem!: FakeWebSocket;
+    const gemProvider = new GeminiLiveControlProvider({
+      createWebSocket: (url) => {
+        wsGem = new FakeWebSocket(url);
+        return wsGem as unknown as WebSocket;
+      },
+    });
+    const gemConnect = gemProvider.connect({
+      config: { ...baseConfig('gemini-live', 'wss://example.com/live'), model: '' },
+      apiKey: 'gem-key',
+      visionSource: dummyVision,
+      executor: dummyExecutor,
+      tools: buildLiveControlToolSchemas(),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    wsGem.emit('message', { data: JSON.stringify({ setupComplete: {} }) });
+    await gemConnect;
+    wsGem.sent.length = 0;
+    await gemProvider.sendToolResult('call_gem_1', inspectResult);
+    expect(wsGem.sent).toHaveLength(2);
+    expect(wsGem.sent[0]).toEqual({
+      realtimeInput: {
+        mediaChunks: [{ mimeType: 'image/jpeg', data: frameB64 }],
+      },
+    });
+    const gemToolResp = wsGem.sent[1]!;
+    expect(JSON.stringify(gemToolResp)).not.toContain(frameB64);
+    expect(JSON.stringify(gemToolResp)).not.toContain('dataBase64');
+    expect(
+      (((gemToolResp.toolResponse as Record<string, unknown>).functionResponses as Array<{ response: { result: Record<string, unknown> } }>)[0]!.response.result),
+    ).toMatchObject({
+      ok: true,
+      width: 1440,
+      height: 900,
+      uiTree: [{ role: 'button', name: 'OK' }],
+      image: { omittedBase64: true },
+    });
   });
 });

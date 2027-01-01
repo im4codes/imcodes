@@ -20,6 +20,7 @@ import type {
   LiveVisionFrame,
   LiveVisionSource,
 } from '@shared/live-control.js';
+import { prepareToolResultPayload } from './tool-result-format.js';
 
 export interface GeminiLiveProviderOptions {
   createWebSocket?: (url: string) => WebSocket;
@@ -375,12 +376,16 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
     if (!this.setupReady) return;
     const name = this.pendingCallNames.get(callId);
     this.pendingCallNames.delete(callId);
+    const { sanitized, extractedFrames } = prepareToolResultPayload(result);
+    for (const frame of extractedFrames) {
+      await this.sendVisionFrame(frame);
+    }
     this.sendJson({
       toolResponse: {
         functionResponses: [{
           id: callId,
           ...(name ? { name } : {}),
-          response: { result },
+          response: { result: sanitized },
         }],
       },
     });

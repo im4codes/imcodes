@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  BRAIN_RECENT_COMPLETION_COOLDOWN_MS,
   BRAIN_SUMMARY_MAX_CHARS,
+  BRAIN_TERMINAL_NO_REDISPATCH_SUFFIX,
   LiveControlBrainBridge,
+  formatTerminalSpokenReport,
   resolveBrainStopStrategy,
   truncateBrainSummary,
   type BrainTargetScope,
@@ -366,5 +369,195 @@ describe('LiveControlBrainBridge', () => {
     expect(bridge.dispatchToBrain({ project: 'app', instruction: 'check active' }))
       .toMatchObject({ ok: true, sessionName: 'deck_sub_worker1', project: 'app' });
     expect(sendMessage).toHaveBeenLastCalledWith('deck_sub_worker1', 'check active', currentScope);
+  });
+
+  it('appends unclipped anti-redispatch suffix on done and failed spoken reports even for ultra-long summaries and session names', async () => {
+    // Case 1: completed with 260-char summary on normal session name.
+    const d1 = bridge.dispatchToBrain({ session_name: 'deck_app_brain', instruction: 'Inspect build logs' });
+    expect(d1.ok).toBe(true);
+    bridge.ingestSessionEvent({
+      type: 'idle',
+      sessionName: 'deck_app_brain',
+      serverId: 'srv-1',
+      accountUserId: 'user-a',
+      accountScope: 'acct-a',
+      text: 'A'.repeat(260),
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(injectSpokenEvent).toHaveBeenCalledTimes(1);
+    const doneSpoken = String(injectSpokenEvent.mock.calls[0]![0]);
+    expect(Array.from(doneSpoken).length).toBeLessThanOrEqual(BRAIN_SUMMARY_MAX_CHARS);
+    expect(doneSpoken.endsWith(BRAIN_TERMINAL_NO_REDISPATCH_SUFFIX)).toBe(true);
+    expect(doneSpoken).toContain('Task update (deck_app_brain, done):');
+
+    // Case 2: error with 260-char summary on normal session name.
+    const d2 = bridge.dispatchToBrain({ session_name: 'deck_proc_brain', instruction: 'Deploy staging' });
+    expect(d2.ok).toBe(true);
+    bridge.ingestSessionEvent({
+      type: 'error',
+      sessionName: 'deck_proc_brain',
+      serverId: 'srv-1',
+      accountUserId: 'user-a',
+      accountScope: 'acct-a',
+      error: 'E'.repeat(260),
+    });
+    await vi.advanceTimersByTimeAsync(350);
+    expect(injectSpokenEvent).toHaveBeenCalledTimes(2);
+    const failedSpoken = String(injectSpokenEvent.mock.calls[1]![0]);
+    expect(Array.from(failedSpoken).length).toBeLessThanOrEqual(BRAIN_SUMMARY_MAX_CHARS);
+    expect(failedSpoken.endsWith(BRAIN_TERMINAL_NO_REDISPATCH_SUFFIX)).toBe(true);
+    expect(failedSpoken).toContain('Task update (deck_proc_brain, failed):');
+
+    // Case 3: ultra-long 120-char session name + 260-char summary still preserves exact suffix within cap.
+    const longSessionName = `deck_${'very_long_project_name_'.repeat(5)}brain`;
+    expect(longSessionName.length).toBeGreaterThan(100);
+    bridge.registerHost({
+      getCurrentScope: () => currentScope,
+      getSessions: () => [
+        { name: longSessionName, project: 'long', state: 'idle', isSub: false, label: 'Long', runtimeType: 'transport', agentType: 'agy-sdk' },
+      ],
+      getActiveSessionName: () => longSessionName,
+      getCurrentServerId: () => currentScope?.serverId ?? null,
+      sendMessage: sendMessage as never,
+      stopSession: stopSession as never,
+    });
+    const d3 = bridge.dispatchToBrain({ session_name: longSessionName, instruction: 'Summarize long session' });
+    expect(d3.ok).toBe(true);
+    bridge.ingestSessionEvent({
+      type: 'error',
+      sessionName: longSessionName,
+      serverId: 'srv-1',
+      accountUserId: 'user-a',
+      accountScope: 'acct-a',
+      error: 'Z'.repeat(260),
+    });
+    await vi.advanceTimersByTimeAsync(350);
+    expect(injectSpokenEvent).toHaveBeenCalledTimes(3);
+    const longSpoken = String(injectSpokenEvent.mock.calls[2]![0]);
+    expect(Array.from(longSpoken).length).toBeLessThanOrEqual(BRAIN_SUMMARY_MAX_CHARS);
+    expect(longSpoken.endsWith(BRAIN_TERMINAL_NO_REDISPATCH_SUFFIX)).toBe(true);
+
+    // Direct helper check for both outcomes including Unicode code points (emoji).
+    const direct = formatTerminalSpokenReport('deck_emoji_brain', 'done', '🚀'.repeat(200));
+    expect(Array.from(direct).length).toBeLessThanOrEqual(BRAIN_SUMMARY_MAX_CHARS);
+    expect(direct.endsWith(BRAIN_TERMINAL_NO_REDISPATCH_SUFFIX)).toBe(true);
+  });
+
+  it('enforces 15s normalized post-completion duplicate cooldown with scope isolation and clean bypass on different/stopped/reset/expired retries', () => {
+    // Complete an instruction on srv-1 / deck_app_brain.
+    const first = bridge.dispatchToBrain({ session_name: 'deck_app_brain', instruction: 'Check Status' });
+    expect(first.ok).toBe(true);
+    const firstRef = String(first.taskRef);
+    bridge.ingestSessionEvent({
+      type: 'idle',
+      sessionName: 'deck_app_brain',
+      serverId: 'srv-1',
+      accountUserId: 'user-a',
+      accountScope: 'acct-a',
+      text: 'All services green',
+    });
+    sendMessage.mockClear();
+
+    // Whitespace/case variant within cooldown MUST be blocked without calling host.sendMessage.
+    const dup = bridge.dispatchToBrain({ session_name: 'deck_app_brain', instruction: '  check   STATUS  ' });
+    expect(dup).toEqual({
+      ok: false,
+      error: 'recently_completed_duplicate',
+      taskRef: firstRef,
+      sessionName: 'deck_app_brain',
+      status: 'completed',
+      lastSummary: 'All services green',
+      retryAfterMs: BRAIN_RECENT_COMPLETION_COOLDOWN_MS,
+    });
+    expect(sendMessage).not.toHaveBeenCalled();
+
+    // Different instruction on the SAME session is allowed.
+    const diffInstr = bridge.dispatchToBrain({ session_name: 'deck_app_brain', instruction: 'Run lint' });
+    expect(diffInstr.ok).toBe(true);
+    bridge.ingestSessionEvent({
+      type: 'error',
+      sessionName: 'deck_app_brain',
+      serverId: 'srv-1',
+      accountUserId: 'user-a',
+      accountScope: 'acct-a',
+      error: 'Lint failed',
+    });
+
+    // Error terminal state ALSO enforces cooldown on normalized duplicates.
+    sendMessage.mockClear();
+    expect(bridge.dispatchToBrain({ session_name: 'deck_app_brain', instruction: 'run   lint' })).toMatchObject({
+      ok: false,
+      error: 'recently_completed_duplicate',
+      taskRef: diffInstr.taskRef,
+      sessionName: 'deck_app_brain',
+      status: 'error',
+      lastSummary: 'Lint failed',
+    });
+    expect(sendMessage).not.toHaveBeenCalled();
+
+    // Same instruction on a DIFFERENT session is allowed.
+    expect(bridge.dispatchToBrain({ session_name: 'deck_proc_brain', instruction: 'check status' }).ok).toBe(true);
+
+    // Same instruction on a DIFFERENT server scope (srv-2) MUST NOT hit srv-1's cooldown.
+    currentScope = { accountScope: 'acct-a', serverId: 'srv-2', externalRelayOrigin: null, accountUserId: 'user-a' };
+    expect(bridge.dispatchToBrain({ session_name: 'deck_app_brain', instruction: 'check status' }).ok).toBe(true);
+
+    // Exact boundary check on srv-1: 14,999ms rejects with retryAfterMs === 1; 15,000ms allows.
+    currentScope = { accountScope: 'acct-a', serverId: 'srv-1', externalRelayOrigin: null, accountUserId: 'user-a' };
+    vi.advanceTimersByTime(BRAIN_RECENT_COMPLETION_COOLDOWN_MS - 1);
+    sendMessage.mockClear();
+    const atBoundary = bridge.dispatchToBrain({ session_name: 'deck_app_brain', instruction: 'check status' });
+    expect(atBoundary).toEqual({
+      ok: false,
+      error: 'recently_completed_duplicate',
+      taskRef: firstRef,
+      sessionName: 'deck_app_brain',
+      status: 'completed',
+      lastSummary: 'All services green',
+      retryAfterMs: 1,
+    });
+    expect(sendMessage).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1);
+    expect(bridge.dispatchToBrain({ session_name: 'deck_app_brain', instruction: 'check status' }).ok).toBe(true);
+
+    // Manual stopTask ('stopped') MUST allow immediate retry with no cooldown.
+    expect(bridge.stopTask({ session_name: 'deck_app_brain' })).toMatchObject({ ok: true, status: 'stopped' });
+    expect(bridge.dispatchToBrain({ session_name: 'deck_app_brain', instruction: 'check status' }).ok).toBe(true);
+
+    // reset() clears cooldown immediately while keeping host/binding intact.
+    bridge.ingestSessionEvent({
+      type: 'idle',
+      sessionName: 'deck_app_brain',
+      serverId: 'srv-1',
+      accountUserId: 'user-a',
+      accountScope: 'acct-a',
+      text: 'Done again',
+    });
+    expect(bridge.dispatchToBrain({ session_name: 'deck_app_brain', instruction: 'check status' }))
+      .toMatchObject({ ok: false, error: 'recently_completed_duplicate' });
+    bridge.reset();
+    expect(bridge.dispatchToBrain({ session_name: 'deck_app_brain', instruction: 'check status' }).ok).toBe(true);
+
+    // unbindLiveSession() + bindLiveSession() clears cooldown immediately.
+    bridge.ingestSessionEvent({
+      type: 'idle',
+      sessionName: 'deck_app_brain',
+      serverId: 'srv-1',
+      accountUserId: 'user-a',
+      accountScope: 'acct-a',
+      text: 'Done third time',
+    });
+    expect(bridge.dispatchToBrain({ session_name: 'deck_app_brain', instruction: 'check status' }))
+      .toMatchObject({ ok: false, error: 'recently_completed_duplicate' });
+    bridge.unbindLiveSession();
+    bridge.bindLiveSession({
+      sessionEpoch: 2,
+      isProviderReady: () => providerReady,
+      isSpeaking: () => speaking,
+      isPlaybackActive: () => playbackActive,
+      injectSpokenEvent: injectSpokenEvent as never,
+    });
+    expect(bridge.dispatchToBrain({ session_name: 'deck_app_brain', instruction: 'check status' }).ok).toBe(true);
   });
 });

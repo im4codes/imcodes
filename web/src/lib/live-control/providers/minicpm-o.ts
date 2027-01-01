@@ -25,6 +25,7 @@ import type {
   LiveVisionFrame,
   LiveVisionSource,
 } from '@shared/live-control.js';
+import { prepareToolResultPayload } from './tool-result-format.js';
 
 export interface MiniCpmOProviderOptions {
   createWebSocket?: (url: string, protocols?: string | string[]) => WebSocket;
@@ -445,10 +446,16 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       ) {
         return;
       }
+      const { serialized, extractedFrames } = prepareToolResultPayload(result);
+      if (this.inputMode === 'omni') {
+        for (const frame of extractedFrames) {
+          void this.sendVisionFrame(frame);
+        }
+      }
       ws.send(JSON.stringify({
         type: 'input.tool_result',
         tool_call_id: callId,
-        content: typeof result === 'string' ? result : JSON.stringify(result),
+        content: serialized,
       }));
       this.maybeTriggerRollingReconnect();
     };
@@ -855,7 +862,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   }
 
   async sendVisionFrame(frame: LiveVisionFrame): Promise<void> {
-    if (!this.sessionReady || !frame.dataBase64) return;
+    if (!this.sessionReady || this.inputMode !== 'omni' || !frame.dataBase64) return;
     // Only cache the latest frame; the single audio-unit clock sends audio + latest frame together.
     if (this.latestFrameTargetId !== null && this.latestFrameTargetId !== frame.targetId) {
       this.invalidateVisionFrame();
@@ -866,10 +873,16 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   }
 
   async sendToolResult(callId: string, result: unknown): Promise<void> {
+    const { serialized, extractedFrames } = prepareToolResultPayload(result);
+    if (this.inputMode === 'omni' && this.sessionReady) {
+      for (const frame of extractedFrames) {
+        void this.sendVisionFrame(frame);
+      }
+    }
     this.sendJson({
       type: 'input.tool_result',
       tool_call_id: callId,
-      content: typeof result === 'string' ? result : JSON.stringify(result),
+      content: serialized,
     });
   }
 

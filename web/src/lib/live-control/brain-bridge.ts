@@ -22,6 +22,8 @@ import { isTransportSessionAgentType } from '@shared/agent-types.js';
 import type { LiveControlTranscriptEntry } from './fleet-registry.js';
 
 export const BRAIN_SUMMARY_MAX_CHARS = 150;
+export const BRAIN_TERMINAL_NO_REDISPATCH_SUFFIX = 'Report this once to the user; do not re-dispatch.';
+export const BRAIN_RECENT_COMPLETION_COOLDOWN_MS = 15_000;
 const SPOKEN_RETRY_INTERVAL_MS = 250;
 
 /** Determine whether a session should be cancelled via transport RPC or terminal interrupt key. */
@@ -110,6 +112,7 @@ export interface TrackedBrainTask {
   scope: BrainTargetScope;
   serverId: string | null;
   instructionPreview: string;
+  normalizedInstruction: string;
   status: 'dispatched' | 'running' | 'completed' | 'error' | 'stopped';
   lastSummary: string;
   dispatchedAt: number;
@@ -176,6 +179,26 @@ function scopeSessionKey(scope: BrainTargetScope, sessionName: string): string {
     normalizeShareKey(scope.shareTargetKey),
     sessionName,
   ].join('\0');
+}
+
+function normalizeInstruction(raw: string): string {
+  return raw.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function recentTerminalKey(
+  scope: BrainTargetScope,
+  sessionName: string,
+  normalizedInstruction: string,
+): string {
+  return `${scopeSessionKey(scope, sessionName)}\0${normalizedInstruction}`;
+}
+
+interface RecentTerminalRecord {
+  taskRef: string;
+  sessionName: string;
+  status: 'completed' | 'error';
+  lastSummary: string;
+  finishedAt: number;
 }
 
 function isTerminalStatus(status: TrackedBrainTask['status']): boolean {
@@ -361,6 +384,41 @@ export function truncateBrainSummary(raw: string, maxChars = BRAIN_SUMMARY_MAX_C
   return `${chars.slice(0, limit - 1).join('')}…`;
 }
 
+/**
+ * Format a terminal Brain spoken report within `BRAIN_SUMMARY_MAX_CHARS` while
+ * preserving the trailing anti-redispatch instruction completely unclipped.
+ */
+export function formatTerminalSpokenReport(
+  sessionName: string,
+  outcome: 'done' | 'failed',
+  summary: string,
+): string {
+  const suffix = BRAIN_TERMINAL_NO_REDISPATCH_SUFFIX;
+  const cleanSession = sessionName.replace(/\s+/g, ' ').trim();
+  const cleanSummary = summary.replace(/\s+/g, ' ').trim()
+    || (outcome === 'failed' ? 'Task failed' : 'Task completed');
+  const build = (name: string, body: string) => `Task update (${name}, ${outcome}): ${body} ${suffix}`;
+
+  const full = build(cleanSession, cleanSummary);
+  if (Array.from(full).length <= BRAIN_SUMMARY_MAX_CHARS) return full;
+
+  // Budget the summary first so the full session name and suffix stay intact.
+  const fixedForSession = Array.from(build(cleanSession, '')).length;
+  const summaryBudget = BRAIN_SUMMARY_MAX_CHARS - fixedForSession;
+  if (summaryBudget >= 4) {
+    return build(cleanSession, truncateBrainSummary(cleanSummary, summaryBudget));
+  }
+
+  // Extreme session name: clip it so prefix, minimal summary marker, and suffix fit.
+  const fallbackBody = summaryBudget >= 1 ? truncateBrainSummary(cleanSummary, summaryBudget) : '…';
+  const minWithEmptySession = Array.from(build('', fallbackBody)).length;
+  const sessionBudget = BRAIN_SUMMARY_MAX_CHARS - minWithEmptySession;
+  if (sessionBudget >= 1) {
+    return build(truncateBrainSummary(cleanSession, sessionBudget), fallbackBody);
+  }
+  return truncateBrainSummary(suffix, BRAIN_SUMMARY_MAX_CHARS);
+}
+
 export class LiveControlBrainBridge {
   private host: BrainHostAdapter | null = null;
   private binding: LiveBrainBinding | null = null;
@@ -368,6 +426,7 @@ export class LiveControlBrainBridge {
   private taskSeq = 0;
   private readonly tasksByRef = new Map<string, TrackedBrainTask>();
   private readonly activeRefByScopeSession = new Map<string, string>();
+  private readonly recentTerminalByKey = new Map<string, RecentTerminalRecord>();
   private readonly spokenQueue: string[] = [];
   private drainTimer: ReturnType<typeof setTimeout> | null = null;
   private injectInFlight = false;
@@ -376,23 +435,28 @@ export class LiveControlBrainBridge {
     this.host = adapter;
   }
 
-  bindLiveSession(binding: LiveBrainBinding): void {
+  private clearSessionState(): void {
     this.clearDrainTimer();
     this.spokenQueue.length = 0;
     this.tasksByRef.clear();
     this.activeRefByScopeSession.clear();
+    this.recentTerminalByKey.clear();
     this.injectInFlight = false;
     this.bridgeEpoch += 1;
+  }
+
+  /** Clear all tracked tasks, spoken queues, and completion cooldowns while keeping host/binding. */
+  reset(): void {
+    this.clearSessionState();
+  }
+
+  bindLiveSession(binding: LiveBrainBinding): void {
+    this.clearSessionState();
     this.binding = binding;
   }
 
   unbindLiveSession(): void {
-    this.clearDrainTimer();
-    this.spokenQueue.length = 0;
-    this.tasksByRef.clear();
-    this.activeRefByScopeSession.clear();
-    this.injectInFlight = false;
-    this.bridgeEpoch += 1;
+    this.clearSessionState();
     this.binding = null;
   }
 
@@ -570,6 +634,23 @@ export class LiveControlBrainBridge {
       this.activeRefByScopeSession.delete(key);
     }
 
+    const normalizedInstruction = normalizeInstruction(instruction);
+    const now = Date.now();
+    this.pruneExpiredRecentTerminal(now);
+    const cooldownKey = recentTerminalKey(currentScope, target.name, normalizedInstruction);
+    const recent = this.recentTerminalByKey.get(cooldownKey);
+    if (recent && now - recent.finishedAt < BRAIN_RECENT_COMPLETION_COOLDOWN_MS) {
+      return {
+        ok: false,
+        error: 'recently_completed_duplicate',
+        taskRef: recent.taskRef,
+        sessionName: recent.sessionName,
+        status: recent.status,
+        lastSummary: recent.lastSummary,
+        retryAfterMs: Math.max(1, BRAIN_RECENT_COMPLETION_COOLDOWN_MS - (now - recent.finishedAt)),
+      };
+    }
+
     const sent = this.host.sendMessage(target.name, instruction, currentScope);
     if (!sent) {
       return { ok: false, error: 'brain_send_failed' };
@@ -577,7 +658,6 @@ export class LiveControlBrainBridge {
 
     this.taskSeq += 1;
     const taskRef = `bt_${this.taskSeq}`;
-    const now = Date.now();
     const task: TrackedBrainTask = {
       taskRef,
       sessionName: target.name,
@@ -591,6 +671,7 @@ export class LiveControlBrainBridge {
       },
       serverId: currentScope.serverId,
       instructionPreview: truncateBrainSummary(instruction, 80),
+      normalizedInstruction,
       status: 'dispatched',
       lastSummary: '',
       dispatchedAt: now,
@@ -842,9 +923,10 @@ export class LiveControlBrainBridge {
       task.lastSummary = summary;
       task.updatedAt = now;
       this.activeRefByScopeSession.delete(key);
+      this.recordRecentTerminal(task, 'error', now);
       if (task.announcedTerminalStatus !== 'error') {
         task.announcedTerminalStatus = 'error';
-        this.enqueueSpokenReport(`Task update (${task.sessionName}, failed): ${summary}`);
+        this.enqueueSpokenReport(formatTerminalSpokenReport(task.sessionName, 'failed', summary));
       }
       return;
     }
@@ -856,11 +938,32 @@ export class LiveControlBrainBridge {
       task.lastSummary = summary;
       task.updatedAt = now;
       this.activeRefByScopeSession.delete(key);
+      this.recordRecentTerminal(task, 'completed', now);
       if (task.announcedTerminalStatus !== 'completed') {
         task.announcedTerminalStatus = 'completed';
-        this.enqueueSpokenReport(`Task update (${task.sessionName}, done): ${summary}`);
+        this.enqueueSpokenReport(formatTerminalSpokenReport(task.sessionName, 'done', summary));
       }
     }
+  }
+
+  private pruneExpiredRecentTerminal(now: number): void {
+    for (const [entryKey, entry] of this.recentTerminalByKey.entries()) {
+      if (now - entry.finishedAt >= BRAIN_RECENT_COMPLETION_COOLDOWN_MS) {
+        this.recentTerminalByKey.delete(entryKey);
+      }
+    }
+  }
+
+  private recordRecentTerminal(task: TrackedBrainTask, status: 'completed' | 'error', finishedAt: number): void {
+    this.pruneExpiredRecentTerminal(finishedAt);
+    const entryKey = recentTerminalKey(task.scope, task.sessionName, task.normalizedInstruction);
+    this.recentTerminalByKey.set(entryKey, {
+      taskRef: task.taskRef,
+      sessionName: task.sessionName,
+      status,
+      lastSummary: task.lastSummary,
+      finishedAt,
+    });
   }
 
   private enqueueSpokenReport(text: string): void {

@@ -19,6 +19,7 @@ import type {
   LiveVisionFrame,
   LiveVisionSource,
 } from '@shared/live-control.js';
+import { prepareToolResultPayload } from './tool-result-format.js';
 
 export interface OpenAiRealtimeProviderOptions {
   createWebSocket?: (url: string, protocols?: string | string[]) => WebSocket;
@@ -293,12 +294,16 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
 
   async sendToolResult(callId: string, result: unknown): Promise<void> {
     if (!this.sessionReady) return;
+    const { serialized, extractedFrames } = prepareToolResultPayload(result);
+    for (const frame of extractedFrames) {
+      await this.sendVisionFrame(frame);
+    }
     this.sendJson({
       type: 'conversation.item.create',
       item: {
         type: 'function_call_output',
         call_id: callId,
-        output: JSON.stringify(result),
+        output: serialized,
       },
     });
     this.sendJson({ type: 'response.create' });
