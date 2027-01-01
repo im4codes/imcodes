@@ -7529,7 +7529,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       })) as unknown as Promise<ToolResult>;
     },
     [MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF]: async (input) => {
-      const args = pickAllowedMcpArgs(input, ['cronExpr', 'shortIntervalReason', 'message', 'name', 'timezone', 'expiresAt', 'completionPolicy', 'preCheck']);
+      const args = pickAllowedMcpArgs(input, ['cronExpr', 'shortIntervalReason', 'message', 'name', 'timezone', 'expiresAt', 'completionPolicy', 'onlyWhenIdle', 'preCheck']);
       const cronExpr = stringArg(args, 'cronExpr');
       const shortIntervalReason = stringArg(args, 'shortIntervalReason');
       const message = stringArg(args, 'message');
@@ -7540,6 +7540,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const completionPolicy = cronCompletionPolicyArg(args.completionPolicy);
       if (completionPolicy === 'invalid') return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'completionPolicy must be recurring or until_complete');
       const effectiveCompletionPolicy = completionPolicy ?? CRON_COMPLETION_POLICY.RECURRING;
+      const onlyWhenIdle = boolArg(args, 'onlyWhenIdle');
+      if (args.onlyWhenIdle !== undefined && onlyWhenIdle === undefined) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'onlyWhenIdle must be a boolean');
+      }
       const timezone = stringArg(args, 'timezone');
       const scheduleError = validateAgentCronScheduleInput({ cronExpr, timezone, shortIntervalReason });
       if (scheduleError) return scheduleError;
@@ -7567,6 +7571,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         timezone,
         expiresAt,
         completionPolicy: effectiveCompletionPolicy,
+        ...(onlyWhenIdle !== undefined ? { onlyWhenIdle } : { onlyWhenIdle: true }),
         ...(preCheck ? { preCheck } : {}),
       }, cronOptions);
       if (result.status !== 'ok') return result as unknown as ToolResult;
@@ -7577,12 +7582,13 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       } as unknown as ToolResult;
     },
     [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF]: async (input) => {
-      const args = pickAllowedMcpArgs(input, ['id', 'cronExpr', 'shortIntervalReason', 'message', 'name', 'timezone', 'expiresAt', 'completionPolicy', 'force', 'preCheck']);
+      const args = pickAllowedMcpArgs(input, ['id', 'cronExpr', 'shortIntervalReason', 'message', 'name', 'timezone', 'expiresAt', 'completionPolicy', 'onlyWhenIdle', 'force', 'preCheck']);
       const id = stringArg(args, 'id');
       if (!id) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'id is required');
       const hasUpdate = ['cronExpr', 'message', 'name', 'timezone'].some((key) => stringArg(args, key) !== undefined)
         || args.expiresAt !== undefined
         || args.completionPolicy !== undefined
+        || args.onlyWhenIdle !== undefined
         || args.preCheck !== undefined;
       if (!hasUpdate) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'at least one update field is required');
       if (args.message !== undefined && !stringArg(args, 'message')) {
@@ -7592,6 +7598,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (Number.isNaN(expiresAt)) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'expiresAt must be a timestamp or ISO string');
       const completionPolicy = cronCompletionPolicyArg(args.completionPolicy);
       if (completionPolicy === 'invalid') return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'completionPolicy must be recurring or until_complete');
+      const requestedOnlyWhenIdle = boolArg(args, 'onlyWhenIdle');
+      if (args.onlyWhenIdle !== undefined && requestedOnlyWhenIdle === undefined) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'onlyWhenIdle must be a boolean');
+      }
       const binding = resolveCronSelfBinding(caller, deps, MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF);
       if (!isCronSelfBinding(binding)) return binding;
       let nextPreCheck: CronScriptPreCheck | null | undefined;
@@ -7627,6 +7637,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const existingCmd = job.action?.type === 'command' ? job.action : undefined;
       let effectiveMessage = stringArg(args, 'message');
       let effectivePreCheck = nextPreCheck;
+      let effectiveOnlyWhenIdle = requestedOnlyWhenIdle;
+      if (requestedOnlyWhenIdle !== undefined && !existingCmd) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'onlyWhenIdle on cron_update_self requires a command cron job');
+      }
       if (nextPreCheck !== undefined && effectiveMessage === undefined) {
         if (!existingCmd) {
           return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'preCheck can only be set on command cron jobs');
@@ -7634,6 +7648,15 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         effectiveMessage = existingCmd.command;
       } else if (nextPreCheck === undefined && effectiveMessage !== undefined && existingCmd?.preCheck) {
         effectivePreCheck = existingCmd.preCheck;
+      }
+      if (requestedOnlyWhenIdle !== undefined && effectiveMessage === undefined && existingCmd) {
+        effectiveMessage = existingCmd.command;
+        if (effectivePreCheck === undefined && existingCmd.preCheck) {
+          effectivePreCheck = existingCmd.preCheck;
+        }
+      }
+      if (effectiveOnlyWhenIdle === undefined && effectiveMessage !== undefined && existingCmd?.onlyWhenIdle !== undefined) {
+        effectiveOnlyWhenIdle = existingCmd.onlyWhenIdle;
       }
       const result = await updateSelfCron({
         id,
@@ -7645,6 +7668,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         timezone: nextTimezone,
         expiresAt,
         completionPolicy,
+        ...(effectiveOnlyWhenIdle !== undefined ? { onlyWhenIdle: effectiveOnlyWhenIdle } : {}),
         ...(effectivePreCheck !== undefined ? { preCheck: effectivePreCheck } : {}),
         force: boolArg(args, 'force') === true,
       }, cronOptions);
@@ -9950,7 +9974,7 @@ const schemas = {
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF]: z.object({
     cronExpr: z.string().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m: shortIntervalReason).`),
     shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
-    message: z.string().describe('Alert prompt; supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}.'),
+    message: z.string().describe('Prompt ({{exitCode}}/{{stdout}}/{{stderr}}/{{matchedRules}}/{{logFile}}).'),
     name: z.string().optional().describe(CRON_JOB_NAME_FIELD_DESC),
     timezone: z.string().optional(),
     expiresAt: z.union([z.number(), z.string(), z.null()]).optional().describe('Epoch-ms/ISO.'),
@@ -9958,6 +9982,7 @@ const schemas = {
       CRON_COMPLETION_POLICY.RECURRING,
       CRON_COMPLETION_POLICY.UNTIL_COMPLETE,
     ]).optional(),
+    onlyWhenIdle: z.boolean().optional().describe('Default true.'),
     preCheck: z.object({
       script: z.string().describe('imcodes exec <nodeId> -- <cmd>, from imcodes import Imcodes, $IMCODES_TS_SDK.'),
       cwd: z.string().optional(),
@@ -9977,7 +10002,7 @@ const schemas = {
   [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF]: z.object({
     id: z.string(),
     cronExpr: z.string().optional().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m: shortIntervalReason).`),
-    shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
+    shortIntervalReason: z.string().optional(),
     message: z.string().optional(),
     name: z.string().optional().describe(CRON_JOB_NAME_FIELD_DESC),
     timezone: z.string().optional(),
@@ -9986,6 +10011,7 @@ const schemas = {
       CRON_COMPLETION_POLICY.RECURRING,
       CRON_COMPLETION_POLICY.UNTIL_COMPLETE,
     ]).optional(),
+    onlyWhenIdle: z.boolean().optional(),
     force: z.boolean().optional().describe('For recurring→until_complete.'),
     preCheck: z.record(z.string(), z.unknown()).nullable().optional().describe('Script-first {script,cwd?,timeoutMs?,asyncCallback?,triggerOn} or null.'),
   }),
@@ -10020,7 +10046,7 @@ const schemas = {
     id: z.string(),
     name: z.string().optional().describe(CRON_JOB_NAME_FIELD_DESC),
     cronExpr: z.string().optional().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m: shortIntervalReason).`),
-    shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
+    shortIntervalReason: z.string().optional(),
     projectName: z.string().optional(),
     targetRole: z.string().optional(),
     targetSessionName: z.string().nullable().optional().describe('Sibling source.'),

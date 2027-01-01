@@ -88,7 +88,7 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
   let tempDir: string;
   let logRoot: string;
   let sentResults: Array<Record<string, unknown>>;
-  let sentCommands: Array<{ sessionName: string; text: string }>;
+  let sentCommands: Array<{ sessionName: string; text: string; options?: Record<string, unknown> }>;
   const mockServerLink = {
     send: vi.fn((msg: Record<string, unknown>) => {
       sentResults.push(msg);
@@ -113,8 +113,8 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
     mockGetTransportRuntime.mockReset();
     sentResults = [];
     sentCommands = [];
-    __setCronProcessCommandSenderForTests(async (sess, text) => {
-      sentCommands.push({ sessionName: sess, text });
+    __setCronProcessCommandSenderForTests(async (sess, text, options) => {
+      sentCommands.push({ sessionName: sess, text, options: options as Record<string, unknown> | undefined });
     });
     const brainSession = {
       name: 'deck_proj_brain',
@@ -189,7 +189,7 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
       },
     }, mockServerLink as never);
     expect(Date.now() - secondStartMs).toBeLessThan(200);
-    expect(sentCommands).toEqual([{ sessionName: 'deck_proj_brain', text: 'immediate command' }]);
+    expect(sentCommands).toEqual([expect.objectContaining({ sessionName: 'deck_proj_brain', text: 'immediate command' })]);
 
     // Wait for slow preCheck to finish cleanly -> skipped_ok, no AI command, no log file written
     const finalOk = await waitFor(() =>
@@ -601,6 +601,41 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
       expect(putBody.action.command).toBe('Fix build');
       expect(putBody.action.preCheck).toBeUndefined();
 
+      // Tuning onlyWhenIdle alone keeps existing command & preCheck; message-only update keeps existing onlyWhenIdle
+      const updateIdleOnly = await ownerHandlers[MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF]({
+        id: 'job-mcp-1',
+        onlyWhenIdle: false,
+      });
+      expect(updateIdleOnly.status).toBe('ok');
+      const putIdleCall = fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT').at(-1)!;
+      const putIdleBody = JSON.parse(String(putIdleCall[1]!.body)) as { action: { command: string; onlyWhenIdle?: boolean; preCheck?: { script: string } } };
+      expect(putIdleBody.action.command).toBe('Fix build');
+      expect(putIdleBody.action.onlyWhenIdle).toBe(false);
+      expect(putIdleBody.action.preCheck?.script).toBe('npm test');
+
+      // Override GET to return onlyWhenIdle: false, then verify message-only update preserves it
+      fetchMock.mockImplementationOnce(async () => new Response(JSON.stringify({
+        jobs: [{
+          id: 'job-mcp-1',
+          name: 'Self Check',
+          cronExpr: '*/20 * * * *',
+          projectName: 'proj',
+          targetRole: 'brain',
+          targetSessionName: null,
+          completionPolicy: 'recurring',
+          action: { type: 'command', command: 'Fix build', selfManaged: true, onlyWhenIdle: false },
+        }],
+      }), { status: 200 }));
+      const updateMsgOnly = await ownerHandlers[MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF]({
+        id: 'job-mcp-1',
+        message: 'Fix build v2',
+      });
+      expect(updateMsgOnly.status).toBe('ok');
+      const putMsgCall = fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT').at(-1)!;
+      const putMsgBody = JSON.parse(String(putMsgCall[1]!.body)) as { action: { command: string; onlyWhenIdle?: boolean } };
+      expect(putMsgBody.action.command).toBe('Fix build v2');
+      expect(putMsgBody.action.onlyWhenIdle).toBe(false);
+
       const sharedHandlers = createMemoryMcpToolHandlers(
         {
           userId: 'guest-1',
@@ -677,7 +712,7 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
       action: { type: 'command', command: 'fast concurrent ping' },
     }, mockServerLink as never);
     expect(Date.now() - startDispatches).toBeLessThan(100);
-    expect(sentCommands).toEqual([{ sessionName: 'deck_proj_brain', text: 'fast concurrent ping' }]);
+    expect(sentCommands).toEqual([expect.objectContaining({ sessionName: 'deck_proj_brain', text: 'fast concurrent ping' })]);
 
     // Bounded worker terminates catastrophic regex cleanly -> treated as non-match (skipped_ok)
     const redosSettled = await waitFor(() =>
@@ -753,11 +788,11 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
     expect(sentCommands.at(-1)!.text).toContain('Alert fast cb rules=outputRegex');
   });
 
-  it('enforces onlyWhenIdle and reports accurate delivered status on callback and expiry sweep failures', async () => {
+  it('queues preCheck alerts without expiry when target is busy and reports accurate delivered status on send failures', async () => {
     const { createHash } = await import('node:crypto');
     const hash = (tok: string) => createHash('sha256').update(tok).digest('hex');
 
-    // 1. Busy process target with onlyWhenIdle=true skips delivery on callback
+    // 1. Busy process target with onlyWhenIdle=true queues for immediate idle drain on callback
     mockDetectStatusAsync.mockResolvedValue('tool_running');
     getTransportQueueStore().registerCronPreCheckCallback({
       tokenHash: hash('tok-busy-proc'),
@@ -771,7 +806,7 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
       onlyWhenIdle: true,
       actionJson: JSON.stringify({
         type: 'command',
-        command: 'Should skip busy proc',
+        command: 'Should queue busy proc',
         onlyWhenIdle: true,
         preCheck: { script: 'x', asyncCallback: true, triggerOn: { nonZeroExit: true } },
       }),
@@ -781,11 +816,16 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
       token: 'tok-busy-proc',
       payload: { exitCode: 1, stderr: 'boom' },
     });
-    expect(busyProcRes).toMatchObject({ ok: true, status: 200, triggered: true, delivered: false, reason: 'target_busy' });
-    expect(sentCommands).toHaveLength(0);
+    expect(busyProcRes).toMatchObject({ ok: true, status: 200, triggered: true, delivered: true });
+    expect(sentCommands).toHaveLength(1);
+    expect(sentCommands[0].options).toMatchObject({
+      commandId: 'cron:job-busy-proc:exec-busy-proc',
+      deliveryMode: 'queue',
+      forceQueue: true,
+    });
 
-    // 2. Busy transport target with onlyWhenIdle=true skips delivery on BOTH callback & expiry sweep
-    const transportSendMock = vi.fn().mockResolvedValue('sent');
+    // 2. Busy transport target with onlyWhenIdle=true queues durably on BOTH callback & expiry sweep
+    const transportSendMock = vi.fn().mockResolvedValue('queued');
     mockGetSession.mockImplementation((name) => (
       name === 'deck_proj_brain'
         ? {
@@ -817,7 +857,7 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
       onlyWhenIdle: true,
       actionJson: JSON.stringify({
         type: 'command',
-        command: 'Should skip busy transport',
+        command: 'Should queue busy transport',
         onlyWhenIdle: true,
         preCheck: { script: 'x', asyncCallback: true, triggerOn: { nonZeroExit: true, timeout: true } },
       }),
@@ -827,10 +867,16 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
       token: 'tok-busy-tr',
       payload: { exitCode: 2 },
     });
-    expect(busyTrRes).toMatchObject({ ok: true, triggered: true, delivered: false, reason: 'target_busy' });
-    expect(transportSendMock).not.toHaveBeenCalled();
+    expect(busyTrRes).toMatchObject({ ok: true, triggered: true, delivered: true });
+    expect(transportSendMock).toHaveBeenCalledTimes(1);
+    expect(transportSendMock.mock.calls[0][4]).toMatchObject({
+      deliveryMode: 'queue',
+      nonEvictable: true,
+      noExpiry: true,
+      commandId: 'cron:job-busy-tr:exec-busy-tr:attempt:1',
+    });
 
-    // Expiry sweep must also skip busy target when onlyWhenIdle=true
+    // Expiry sweep must also queue busy target when onlyWhenIdle=true
     getTransportQueueStore().registerCronPreCheckCallback({
       tokenHash: hash('tok-sweep-busy'),
       serverId: 'srv-1',
@@ -843,15 +889,21 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
       onlyWhenIdle: true,
       actionJson: JSON.stringify({
         type: 'command',
-        command: 'Sweep should skip busy',
+        command: 'Sweep should queue busy',
         onlyWhenIdle: true,
         preCheck: { script: 'x', asyncCallback: true, triggerOn: { timeout: true } },
       }),
       createdAt: 1_000,
       expiresAt: 2_000,
     });
-    expect(await sweepExpiredCronPreCheckCallbacks(5_000)).toBe(0);
-    expect(transportSendMock).not.toHaveBeenCalled();
+    expect(await sweepExpiredCronPreCheckCallbacks(5_000)).toBe(1);
+    expect(transportSendMock).toHaveBeenCalledTimes(2);
+    expect(transportSendMock.mock.calls[1][4]).toMatchObject({
+      deliveryMode: 'queue',
+      nonEvictable: true,
+      noExpiry: true,
+      commandId: 'cron:job-sweep-busy:exec-sweep-busy:attempt:1',
+    });
 
     // 3. When idle but transport send throws, delivered must be false (not misrepresented as true)
     mockGetTransportRuntime.mockReturnValue({

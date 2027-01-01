@@ -19,6 +19,7 @@ import {
   CRON_CONTROL_CONTRACT,
   CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR,
   LEGACY_CRON_CONTROL_CONTRACT_V1,
+  LEGACY_CRON_CONTROL_CONTRACT_V2,
   CRON_STATUS,
   isAllowedExternalCliRestrictedCronAction,
   normalizeCronCompletionPolicy,
@@ -95,8 +96,25 @@ const legacyCronControlRegistrationSchema = z.object({
   }).strict(),
 }).strict();
 
+const legacyCronControlRegistrationV2Schema = z.object({
+  contractId: z.literal(LEGACY_CRON_CONTROL_CONTRACT_V2.contractId), version: z.literal(LEGACY_CRON_CONTROL_CONTRACT_V2.version), scheduleId: z.string().min(1),
+  constraints: z.object({
+    authorization: z.literal(LEGACY_CRON_CONTROL_CONTRACT_V2.constraints.authorization),
+    executeTaskBody: z.literal(LEGACY_CRON_CONTROL_CONTRACT_V2.constraints.executeTaskBody),
+    scope: z.literal(LEGACY_CRON_CONTROL_CONTRACT_V2.constraints.scope),
+    secrets: z.literal(LEGACY_CRON_CONTROL_CONTRACT_V2.constraints.secrets),
+    updateSelf: z.literal(LEGACY_CRON_CONTROL_CONTRACT_V2.constraints.updateSelf),
+    cancelRecurring: z.literal(LEGACY_CRON_CONTROL_CONTRACT_V2.constraints.cancelRecurring),
+    cancelUntilComplete: z.literal(LEGACY_CRON_CONTROL_CONTRACT_V2.constraints.cancelUntilComplete),
+    silent: z.literal(LEGACY_CRON_CONTROL_CONTRACT_V2.constraints.silent),
+    network: z.literal(LEGACY_CRON_CONTROL_CONTRACT_V2.constraints.network),
+    finalResponse: z.literal(LEGACY_CRON_CONTROL_CONTRACT_V2.constraints.finalResponse),
+  }).strict(),
+}).strict();
+
 const cronControlRegistrationSchema = z.union([
   currentCronControlRegistrationSchema,
+  legacyCronControlRegistrationV2Schema,
   legacyCronControlRegistrationSchema,
 ]);
 

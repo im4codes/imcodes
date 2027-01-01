@@ -33,6 +33,7 @@ import { resolveStructuredSessionBootstrap } from '../agent/structured-session-b
 import type { TransportEffortLevel } from '../../shared/effort-levels.js';
 import { usesProviderResumeId } from '../agent/transport-resume-opts.js';
 import { isCodeBuddyProviderId } from '../../shared/codebuddy.js';
+import { clearProcessAutomationQueue } from './process-automation-queue.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
 import { TRAE_CLI_PROVIDER_ID } from '../../shared/trae-cli.js';
 import { DOUBAO_CLI_PROVIDER_ID } from '../../shared/doubao-cli.js';
@@ -687,6 +688,7 @@ export async function stopSubSession(
       void syncActiveProjectSubscriptions(serverLink).catch(() => {});
     }
     clearResend(sessionName, 'session_removed');
+    clearProcessAutomationQueue(sessionName, 'session_removed');
     clearSessionRestartContinuation(sessionName);
     cleanupSessionSharedMachineAuthorityOnRemoval(sessionName);
     timelineEmitter.forgetSession(sessionName);
@@ -765,6 +767,7 @@ export async function stopSubSession(
         void syncActiveProjectSubscriptions(serverLink);
       }
       clearResend(sessionName, 'session_removed');
+      clearProcessAutomationQueue(sessionName, 'session_removed');
       clearSessionRestartContinuation(sessionName);
       authorizeClosedSessionRemoval(sessionName);
       removeSession(sessionName);

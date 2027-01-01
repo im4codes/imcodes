@@ -312,7 +312,7 @@ describe('command-handler participant shell/script execution', () => {
     expect(sendKeysDelayedEnterMock).toHaveBeenCalledWith(
       'deck_qdrain_brain',
       'second-succeeds',
-      { verbatim: true, onBeforeFirstByte: expect.any(Function) },
+      { verbatim: true, onBeforeDispatch: expect.any(Function), onBeforeFirstByte: expect.any(Function) },
     );
     expect(getProcessAutomationQueueDepth('deck_qdrain_brain')).toBe(0);
   });

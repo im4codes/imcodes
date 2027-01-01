@@ -119,7 +119,7 @@ import { peerAuditService } from './peer-audit-service.js';
 import { timelineStore } from './timeline-store.js';
 import { getDefaultAckOutbox } from './ack-outbox.js';
 import { closeHookServer, drainQueue, startHookServer } from './hook-server.js';
-import { startCronPreCheckCallbackSweeper, stopCronPreCheckCallbackSweeper } from './cron-executor.js';
+import { initializeCronRuntime, startCronPreCheckCallbackSweeper, stopCronPreCheckCallbackSweeper } from './cron-executor.js';
 import { initTempFileStore } from '../store/temp-file-store.js';
 import { setupCCHooks } from '../agent/signal.js';
 import type http from 'http';
@@ -1275,6 +1275,7 @@ export async function startup(): Promise<DaemonContext> {
     sessionPersistQueue?.stop();
     sessionPersistQueue = createLifecycleSessionPersistQueue(workerUrl!, serverId, token);
     serverLink = new ServerLink({ workerUrl: workerUrl!, serverId, token, authorizedSessions: listSessions().map((session) => session.name), authorizedSessionsProvider: () => listSessions().map((session) => session.name) });
+    initializeCronRuntime(serverLink);
     const capabilityBlobClient = createCapabilityBlobHttpClient({
       serverId,
       loadCredentials: async () => ({ serverId, token, workerUrl: workerUrl! }),
@@ -2043,6 +2044,7 @@ export async function startup(): Promise<DaemonContext> {
     rebindOnListenerLoss: true,
   });
   hookServer = hookResult.server;
+  if (serverLink) initializeCronRuntime(serverLink);
   startCronPreCheckCallbackSweeper();
   // Rewrite all CC hook scripts with the actual port (may differ from last run)
   await setupCCHooks().catch((e) => logger.warn({ err: e }, 'CC hook setup failed'));

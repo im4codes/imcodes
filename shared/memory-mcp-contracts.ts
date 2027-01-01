@@ -1563,13 +1563,14 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       completionPolicy: stringSchema('recurring or bounded until_complete (self-cancel only after overall goal completes).', {
         enum: [CRON_COMPLETION_POLICY.RECURRING, CRON_COMPLETION_POLICY.UNTIL_COMPLETE],
       }),
+      onlyWhenIdle: booleanSchema('Default true.'),
       preCheck: { ...CRON_PRECHECK_INPUT_SCHEMA, description: CRON_PRECHECK_GUIDE },
     }, ['cronExpr', 'message']),
     outputSchema: statusSchema,
   },
   [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF]: {
     name: MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF,
-    description: 'Update self-wakeup (script-first deterministic preCheck or null).',
+    description: 'Tune self-wakeup (script-first deterministic preCheck/message/idle/schedule).',
     inputSchema: objectSchema({
       id: stringSchema('Job id.'),
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
@@ -1581,6 +1582,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       completionPolicy: stringSchema('Lifecycle policy.', {
         enum: [CRON_COMPLETION_POLICY.RECURRING, CRON_COMPLETION_POLICY.UNTIL_COMPLETE],
       }),
+      onlyWhenIdle: booleanSchema('Default true.'),
       force: booleanSchema('Required when changing recurring to until_complete.'),
       preCheck: { type: ['object', 'null'], description: `${CRON_PRECHECK_GUIDE} Pass null to clear.` },
     }, ['id']),
@@ -1607,7 +1609,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       projectName: stringSchema('Caller project.'),
       targetRole: stringSchema('Source role (default brain).'),
       targetSessionName: stringSchema('Optional source session to resolve sibling target.'),
-      action: { type: 'object', description: 'Send action { type: "send", ... } with optional onlyWhenIdle (default true <=15m).', additionalProperties: true },
+      action: { type: 'object', description: 'Send action { type: "send", ... }; onlyWhenIdle queues without expiry until idle (default true).', additionalProperties: true },
       timezone: stringSchema('Optional cron timezone.'),
       expiresAt: stringSchema(`Epoch-ms or offset-ISO expiry (<=${MEMORY_MCP_CAPS.CRON_EXPIRES_AT_MAX_DAYS}d; future sends only).`),
       completionPolicy: stringSchema('Lifecycle policy (default recurring).', {
@@ -1636,7 +1638,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       projectName: stringSchema('Project filter.'),
       targetRole: stringSchema('Source role.'),
       targetSessionName: stringSchema('Source session to resolve sibling target.'),
-      action: { type: 'object', description: 'Replacement send action (onlyWhenIdle skips busy; default true <=15m).', additionalProperties: true },
+      action: { type: 'object', description: 'Replacement send action (onlyWhenIdle queues without expiry until idle; default true, tunable).', additionalProperties: true },
       timezone: stringSchema('Replacement cron timezone.'),
       expiresAt: stringSchema(`Epoch-ms/offset-ISO expiry (<=${MEMORY_MCP_CAPS.CRON_EXPIRES_AT_MAX_DAYS}d; future sends only).`),
       completionPolicy: stringSchema('Lifecycle policy.', {

@@ -230,4 +230,53 @@ describe('sendProcessSessionMessageForAutomation queue-when-busy', () => {
     );
     expect(getProcessAutomationQueueDepth('deck_proj_proc')).toBe(0);
   });
+
+  it('coalesces repeated cron fires per scheduleId with onSuperseded, never expires after 2h+, and supports forceQueue', async () => {
+    const superseded: string[] = [];
+    const aborted: string[] = [];
+    sessionState = 'idle';
+    const baseNow = Date.now();
+    const dateSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow);
+    try {
+      // forceQueue queues even when sessionState is stale 'idle'
+      for (let i = 1; i <= 5; i += 1) {
+        const res = await sendProcessSessionMessageForAutomation('deck_proj_proc', `job-A run ${i}`, {
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+          forceQueue: true,
+          commandId: `cron:job-A:exec-${i}`,
+          verbatim: true,
+          onSuperseded: () => superseded.push(`A-${i}`),
+          onAborted: () => aborted.push(`A-${i}`),
+        });
+        expect(res).toBe('queued');
+      }
+      const resB = await sendProcessSessionMessageForAutomation('deck_proj_proc', 'job-B run 1', {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+        forceQueue: true,
+        commandId: 'cron:job-B:exec-1',
+        verbatim: true,
+        onSuperseded: () => superseded.push('B-1'),
+        onAborted: () => aborted.push('B-1'),
+      });
+      expect(resB).toBe('queued');
+      expect(superseded).toEqual(['A-1', 'A-2', 'A-3', 'A-4']);
+      expect(aborted).toEqual([]);
+      expect(getProcessAutomationQueueDepth('deck_proj_proc')).toBe(2);
+
+      // Advance clock 3 hours — cron entries must NEVER expire
+      dateSpy.mockReturnValue(baseNow + 3 * 60 * 60 * 1000);
+      timelineEmitter.emit('deck_proj_proc', 'session.state', { state: 'idle' });
+      await flushAsync();
+      expect(sendKeysMock).toHaveBeenCalledTimes(1);
+      expect(sendKeysMock.mock.calls[0]).toEqual(expect.arrayContaining(['deck_proj_proc', 'job-A run 5']));
+
+      timelineEmitter.emit('deck_proj_proc', 'session.state', { state: 'idle' });
+      await flushAsync();
+      expect(sendKeysMock).toHaveBeenCalledTimes(2);
+      expect(sendKeysMock.mock.calls[1]).toEqual(expect.arrayContaining(['deck_proj_proc', 'job-B run 1']));
+      expect(getProcessAutomationQueueDepth('deck_proj_proc')).toBe(0);
+    } finally {
+      dateSpy.mockRestore();
+    }
+  });
 });

@@ -451,7 +451,13 @@ export async function applyCronExecutionResult(
       `UPDATE cron_executions
           SET status = 'dispatched',
               receipt_state = $1,
-              detail = CASE WHEN detail IS NULL OR detail = 'late_catch_up' THEN $2::text ELSE detail END,
+              detail = CASE
+                WHEN detail IS NULL
+                  OR detail = 'late_catch_up'
+                  OR detail LIKE '{%'
+                THEN $2::text
+                ELSE detail
+              END,
               claim_lease_expires_at = NULL
         WHERE id = $3 AND job_id = $4 AND status IN ('dispatched', 'sending') AND (receipt_state IS NULL OR receipt_state IN ('awaiting_receipt', 'accepted'))`,
       [CRON_RECEIPT_STATES.CONFIRMED, input.detail, existing.id, input.jobId],

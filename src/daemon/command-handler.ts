@@ -113,7 +113,6 @@ import type { ServerLink } from './server-link.js';
 import { getAuthenticatedCapabilityOwner } from '../capability/capability-authorization.js';
 import { LEGACY_DAEMON_LOCAL_USER_ID as DAEMON_LOCAL_PREFERENCE_USER_ID } from '../../shared/memory-namespace.js';
 import { timelineEmitter } from './timeline-emitter.js';
-import { registerProcessQueueDrainer } from './hook-server.js';
 import {
   allocateTurnAuthorityIssueSeq,
   bindProcessSharedMachineCommand,
@@ -986,23 +985,22 @@ const TRANSPORT_LIST_MODELS_DEFAULT_TTL_MS = 5_000;
 const TRANSPORT_LIST_MODELS_MAX_TTL_MS = 60_000;
 const TRANSPORT_LIST_MODELS_TTL_ENV = 'IMCODES_TRANSPORT_LIST_MODELS_CACHE_TTL_MS';
 const transportListModelsCache = new Map<string, { expiresAt: number; generation: number; value: TransportListModelsResult }>();
+import {
+  clearProcessAutomationQueue,
+  clearProcessAutomationQueuesForTest,
+  drainProcessAutomationQueue as drainExtractedProcessAutomationQueue,
+  enqueueProcessAutomationMessage,
+  ensureProcessAutomationQueueHooks,
+  getProcessAutomationQueueDepth,
+  hasProcessAutomationQueuePending,
+  registerProcessAutomationQueueHost,
+} from './process-automation-queue.js';
+export { getProcessAutomationQueueDepth, clearProcessAutomationQueuesForTest };
 const transportListModelsInflight = new Map<string, { generation: number; promise: Promise<TransportListModelsResult> }>();
 let transportListModelsCacheGeneration = 0;
 const sessionResetGenerations = new Map<string, number>();
 const sessionHandoffStopGenerations = new Map<string, number>();
 let nextSessionResetGeneration = 0;
-
-const MAX_PROCESS_AUTOMATION_QUEUE_DEPTH = 50;
-
-interface QueuedProcessAutomationMessage {
-  text: string;
-  options?: Parameters<typeof sendProcessSessionMessage>[3];
-}
-
-const processAutomationQueues = new Map<string, QueuedProcessAutomationMessage[]>();
-const processAutomationDrainInFlight = new Set<string>();
-const scheduledProcessAutomationDrains = new Set<string>();
-let processAutomationHooksRegistered = false;
 
 let detectAgentsRequestSeq = 0;
 let latestPublishedDetectAgentsSeq = 0;
@@ -1046,6 +1044,13 @@ let cloudDocSummaryHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
 const DEFAULT_CLOUD_DOC_SUMMARY_WRITEBACK_TIMEOUT_MS = 15_000;
 const HANDOFF_AUTO_CONTINUE_PROMPT = 'Continue the interrupted work from the handoff context above.';
 const HANDOFF_FALLBACK_AUTO_CONTINUE_PROMPT = 'Continue the interrupted work.';
+const processAutomationQueueHost = {
+  getSession,
+  sendMessage: (sessionName: string, text: string, options?: Parameters<typeof sendProcessSessionMessage>[3]) => (
+    sendProcessSessionMessage(sessionName, text, [], options)
+  ),
+};
+registerProcessAutomationQueueHost(processAutomationQueueHost);
 
 function getSessionManagerOptional<K extends keyof typeof sessionManagerMod>(
   name: K,
@@ -2265,6 +2270,7 @@ export async function handoffSessionConversation(
         }
       } else {
         clearResend(sessionName);
+        clearProcessAutomationQueue(sessionName, 'conversation_reset');
       }
       const trimmedHandoffNote = options?.handoffNote?.trim();
       const relaunchOptions = (preservePendingMessages || options?.cancelOrigin || trimmedHandoffNote)
@@ -2372,6 +2378,7 @@ async function clearProcessConversation(
   const token = admitAndAllocateSessionResetToken(sessionName, record.sessionInstanceId, resetToken);
   await runSerializedSessionReset(sessionName, record, async (currentRecord) => {
     clearResend(sessionName);
+    clearProcessAutomationQueue(sessionName, 'cleared');
     await relaunchSessionWithSettings(currentRecord, { fresh: true });
   }, token);
   await finalizeConversationReset(sessionName, serverLink, record.sessionInstanceId, token);
@@ -4719,6 +4726,7 @@ export async function startMainSessionOnDaemon(
       // The fresh session starts under the SAME name, so its predecessor's
       // durable queue must be cleared and its authority rotated first.
       clearResend(`deck_${project}_brain`, 'session_removed');
+      clearProcessAutomationQueue(`deck_${project}_brain`, 'session_removed');
       removeSession(`deck_${project}_brain`);
       cleanupSessionSharedMachineAuthorityOnRemoval(`deck_${project}_brain`);
     }
@@ -5988,6 +5996,7 @@ function cancelTransportTurnNow(
   if (!isTransportStop) return false;
 
   clearResend(sessionName, 'user_stopped');
+  clearProcessAutomationQueue(sessionName, 'user_stopped');
   if (commandId) emitCommandAck(sessionName, commandId, 'accepted', undefined, serverLink);
   emitSessionControlTimelineFeedback(sessionName, 'stop');
   // Reflect idle PROMPTLY so the "working" spinner clears on STOP even when the
@@ -6093,6 +6102,7 @@ async function handleSessionCancel(cmd: Record<string, unknown>, serverLink: Ser
  */
 export function stopSessionNow(sessionName: string): boolean {
   if (cancelTransportTurnNow(sessionName, undefined, undefined)) return true;
+  clearProcessAutomationQueue(sessionName, 'stopped');
   bumpSessionHandoffStopGeneration(sessionName);
   const record = getSession(sessionName);
   if (!record) return false;
@@ -6164,16 +6174,22 @@ async function sendShellAwareCommand(
   agentType: string,
   verbatim?: boolean,
   onBeforeFirstByte?: () => void,
+  onBeforeDispatch?: () => void,
 ): Promise<void> {
   const isShellLike = agentType === 'shell' || agentType === 'script';
   if (isShellLike && getLiveSessionTerminalBackend(sessionName, getSession(sessionName)) === 'rust-pty') {
     const payload = (text.endsWith('\n') || text.endsWith('\r')) ? text : `${text}\r`;
+    onBeforeDispatch?.();
     rustPtyHost.sendInput(sessionName, payload, onBeforeFirstByte);
     return;
   }
   const isVerbatim = Boolean(verbatim || isShellLike);
   const resolvedOpts = resolveProcessSendOptions(sessionName, agentType, isVerbatim);
-  const opts = onBeforeFirstByte ? { ...resolvedOpts, onBeforeFirstByte } : resolvedOpts;
+  const opts = {
+    ...resolvedOpts,
+    ...(onBeforeFirstByte ? { onBeforeFirstByte } : {}),
+    ...(onBeforeDispatch ? { onBeforeDispatch } : {}),
+  };
   if (isShellLike) {
     // Shell/script session: deliver verbatim directly, never treat leading '!' as claude-code escape
     await sendKeysDelayedEnter(sessionName, text, opts);
@@ -8148,6 +8164,10 @@ async function sendProcessSessionMessage(
     onTyped?: () => void;
     /** Committed durably before writing any PTY bytes; paired with onPreWriteError rollback. */
     onBeforePtyWrite?: () => void;
+    /** Invoked synchronously immediately before the first byte is written to the PTY. */
+    onBeforeFirstByte?: () => void;
+    /** Invoked synchronously immediately before spawning the terminal write subprocess (cancel/claim gate). */
+    onBeforeDispatch?: () => void;
     /** Invoked only when sendShellAwareCommand fails before writing any PTY bytes. */
     onPreWriteError?: () => void;
     /** Rechecked after async recall and the delivery lock, before any terminal typing. */
@@ -8205,7 +8225,8 @@ async function sendProcessSessionMessage(
   // carries only referenced names + a hash of resolved values, never plaintext.
   if (options?.aliasAudit) extra.aliasAudit = options.aliasAudit;
   if (options?.userMessageMetadata) Object.assign(extra, options.userMessageMetadata);
-  const userEvent = options?.suppressTimeline
+  const deferUserEventForCron = Boolean(options?.userMessageMetadata?.cronRun) && !options?.suppressTimeline;
+  let userEvent = (options?.suppressTimeline || deferUserEventForCron)
     ? undefined
     : emitProcessUserMessageEvent(sessionName, options?.originalText ?? finalText, extra);
   if (options?.commandId && !options.ackAlreadySent) {
@@ -8314,8 +8335,12 @@ async function sendProcessSessionMessage(
         }),
       );
       await sendShellAwareCommand(sessionName, textToDeliver, liveAgentType, liveIsVerbatim, () => {
+        options?.onBeforeFirstByte?.();
         ptyWriteStarted = true;
-      });
+      }, options?.onBeforeDispatch);
+      if (!userEvent && deferUserEventForCron) {
+        userEvent = emitProcessUserMessageEvent(sessionName, options?.originalText ?? finalText, extra);
+      }
       if (pendingHandoff) {
         try {
           const markConsumed = getSessionManagerOptional('markProcessHandoffPackConsumed');
@@ -8389,88 +8414,8 @@ async function sendProcessSessionMessage(
   return true;
 }
 
-function scheduleProcessAutomationDrain(sessionName: string): void {
-  if (!processAutomationQueues.has(sessionName)) return;
-  if (scheduledProcessAutomationDrains.has(sessionName)) return;
-  scheduledProcessAutomationDrains.add(sessionName);
-  queueMicrotask(() => {
-    scheduledProcessAutomationDrains.delete(sessionName);
-    void drainProcessAutomationQueue(sessionName);
-  });
-}
-
-function ensureProcessAutomationQueueHooks(): void {
-  if (processAutomationHooksRegistered) return;
-  processAutomationHooksRegistered = true;
-  registerProcessQueueDrainer((sessionName) => {
-    scheduleProcessAutomationDrain(sessionName);
-  });
-  if (typeof timelineEmitter.on === 'function') {
-    timelineEmitter.on((e) => {
-      if (
-        e.type === 'session.state'
-        && !isServerLinkResyncStatePayload(e.payload)
-        && (e.payload as Record<string, unknown>).state === 'idle'
-      ) {
-        scheduleProcessAutomationDrain(e.sessionId);
-      }
-    });
-  }
-}
-
 export async function drainProcessAutomationQueue(sessionName: string): Promise<void> {
-  if (processAutomationDrainInFlight.has(sessionName)) return;
-  const queue = processAutomationQueues.get(sessionName);
-  if (!queue || queue.length === 0) return;
-
-  const record = getSession(sessionName);
-  if (!record) {
-    processAutomationQueues.delete(sessionName);
-    for (const item of queue) {
-      item.options?.onAborted?.();
-    }
-    return;
-  }
-  if (record.state === 'stopped') return;
-
-  processAutomationDrainInFlight.add(sessionName);
-  let currentNext: { text: string; options?: Parameters<typeof sendProcessSessionMessage>[3] } | null = null;
-  try {
-    while (queue.length > 0) {
-      const next = queue.shift()!;
-      currentNext = next;
-      if (next.options?.beforeTyping && !next.options.beforeTyping()) {
-        next.options.onAborted?.();
-        currentNext = null;
-        continue;
-      }
-      const delivered = await sendProcessSessionMessage(sessionName, next.text, [], next.options);
-      currentNext = null;
-      if (!delivered) {
-        next.options?.onAborted?.();
-        continue;
-      }
-      break; // Deliver one queued turn per idle transition.
-    }
-  } catch (err) {
-    currentNext?.options?.onAborted?.();
-    logger.warn({ err, sessionName }, 'Failed to deliver queued process automation message');
-  } finally {
-    processAutomationDrainInFlight.delete(sessionName);
-    if (queue.length === 0) {
-      processAutomationQueues.delete(sessionName);
-    }
-  }
-}
-
-export function getProcessAutomationQueueDepth(sessionName: string): number {
-  return processAutomationQueues.get(sessionName)?.length ?? 0;
-}
-
-export function clearProcessAutomationQueuesForTest(): void {
-  processAutomationQueues.clear();
-  processAutomationDrainInFlight.clear();
-  scheduledProcessAutomationDrains.clear();
+  await drainExtractedProcessAutomationQueue(sessionName, processAutomationQueueHost);
 }
 
 export async function sendProcessSessionMessageForAutomation(
@@ -8480,6 +8425,7 @@ export async function sendProcessSessionMessageForAutomation(
     commandId?: string;
     ackAlreadySent?: boolean;
     deliveryMode?: MemoryMcpSendDeliveryMode;
+    forceQueue?: boolean;
     suppressTimeline?: boolean;
     /** Command mode (shared/send-command-mode.ts): no memory recall, sandbox path rewrite or preamble. */
     verbatim?: boolean;
@@ -8491,12 +8437,20 @@ export async function sendProcessSessionMessageForAutomation(
     onTyped?: () => void;
     /** Durable pre-write claim inside the mutex before typing PTY bytes. */
     onBeforePtyWrite?: () => void;
+    /** Invoked synchronously immediately before the first byte is written to the PTY. */
+    onBeforeFirstByte?: () => void;
+    /** Invoked synchronously immediately before spawning the terminal write subprocess (cancel/claim gate). */
+    onBeforeDispatch?: () => void;
     /** Proven pre-write rollback before any PTY byte was emitted. */
     onPreWriteError?: () => void;
     /** Rechecked after async recall and the delivery lock, before any terminal typing. */
     beforeTyping?: () => boolean;
     /** Invoked if a queued automation turn aborts in beforeTyping during async drain. */
     onAborted?: () => void;
+    /** Invoked when a newer fire of the same cron job supersedes this queued entry. */
+    onSuperseded?: () => void;
+    /** Comparable occurrence order timestamp for out-of-order cron coalescing. */
+    cronOrder?: number;
     userMessageMetadata?: Readonly<{
       allowDuplicate?: boolean;
       memoryExcluded?: boolean;
@@ -8517,9 +8471,13 @@ export async function sendProcessSessionMessageForAutomation(
     }>;
   },
 ): Promise<'sent' | 'queued' | 'aborted'> {
-  const sendOpts: Parameters<typeof sendProcessSessionMessage>[3] = {
+  const sendOpts: Parameters<typeof sendProcessSessionMessage>[3] & {
+    onSuperseded?: () => void;
+    cronOrder?: number;
+  } = {
     originalText: text,
     ...(options?.commandId ? { commandId: options.commandId } : {}),
+    ...(typeof options?.cronOrder === 'number' ? { cronOrder: options.cronOrder } : {}),
     ...(options?.ackAlreadySent ? { ackAlreadySent: true } : {}),
     ...(options?.verbatim ? { verbatim: true } : {}),
     ...(options?.consumePendingHandoff ? { consumePendingHandoff: true } : {}),
@@ -8527,30 +8485,25 @@ export async function sendProcessSessionMessageForAutomation(
     ...(options?.suppressTimeline ? { suppressTimeline: true } : {}),
     ...(options?.onTyped ? { onTyped: options.onTyped } : {}),
     ...(options?.onBeforePtyWrite ? { onBeforePtyWrite: options.onBeforePtyWrite } : {}),
+    ...(options?.onBeforeFirstByte ? { onBeforeFirstByte: options.onBeforeFirstByte } : {}),
+    ...(options?.onBeforeDispatch ? { onBeforeDispatch: options.onBeforeDispatch } : {}),
     ...(options?.onPreWriteError ? { onPreWriteError: options.onPreWriteError } : {}),
     ...(options?.beforeTyping ? { beforeTyping: options.beforeTyping } : {}),
     ...(options?.onAborted ? { onAborted: options.onAborted } : {}),
+    ...(options?.onSuperseded ? { onSuperseded: options.onSuperseded } : {}),
     ...(options?.userMessageMetadata ? { userMessageMetadata: options.userMessageMetadata } : {}),
   };
 
   if (options?.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE) {
     const session = getSession(sessionName);
-    const hasPendingQueue = (processAutomationQueues.get(sessionName)?.length ?? 0) > 0
-      || processAutomationDrainInFlight.has(sessionName);
-    const isBusy = session !== null && session !== undefined && PROCESS_IN_PROGRESS_STATES.has(session.state);
+    const hasPendingQueue = hasProcessAutomationQueuePending(sessionName);
+    const isBusy = Boolean(options?.forceQueue)
+      || (session !== null && session !== undefined && PROCESS_IN_PROGRESS_STATES.has(session.state));
     if (isBusy || hasPendingQueue) {
-      ensureProcessAutomationQueueHooks();
-      let queue = processAutomationQueues.get(sessionName);
-      if (!queue) {
-        queue = [];
-        processAutomationQueues.set(sessionName, queue);
-      }
-      if (queue.length >= MAX_PROCESS_AUTOMATION_QUEUE_DEPTH) {
-        throw new Error(`process automation queue full for ${sessionName} (${MAX_PROCESS_AUTOMATION_QUEUE_DEPTH})`);
-      }
-      queue.push({ text, options: sendOpts });
-      logger.debug({ sessionName, depth: queue.length }, 'Queued process session automation message');
-      return 'queued';
+      ensureProcessAutomationQueueHooks(processAutomationQueueHost);
+      const enqueued = enqueueProcessAutomationMessage(sessionName, text, sendOpts, processAutomationQueueHost);
+      logger.debug({ sessionName, depth: enqueued.depth, supersededCount: enqueued.supersededCount }, 'Queued process session automation message');
+      return enqueued.staleCronSuperseded ? 'aborted' : 'queued';
     }
   }
 

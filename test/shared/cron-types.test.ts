@@ -6,14 +6,18 @@ import {
   CRON_MSG,
   CRON_PRECHECK_DEFAULTS,
   LEGACY_CRON_CONTROL_CONTRACT_V1,
+  LEGACY_CRON_CONTROL_CONTRACT_V2,
+  buildCronCommandId,
   buildCronRunTimelineProjection,
   buildRegisteredCronSystemContract,
   buildLegacyCronControlBlock,
   evaluateCronPreCheckResult,
+  extractCronScheduleId,
   isAllowedExternalCliRestrictedCronAction,
   isCronExprShortInterval,
   normalizeCronExecutionDetail,
   normalizeCronSendActionForInterval,
+  readCronRunTimelineProjection,
   registerCronControlAction,
   renderCronPreCheckCommand,
   validateCronScriptPreCheck,
@@ -97,16 +101,16 @@ describe('cron idle-only schedule default', () => {
 });
 
 describe('registered cron control state', () => {
-  it('pins the complete v2 execution authority behind the compact reference', () => {
+  it('pins the complete v3 execution authority behind the compact reference', () => {
     expect(CRON_CONTROL_CONTRACT).toEqual({
-      contractId: 'supervision_cron_control_v2',
-      version: 2,
+      contractId: 'supervision_cron_control_v3',
+      version: 3,
       constraints: {
         authorization: 'user_authorized_scheduled_execution',
         executeTaskBody: 'must_execute_authoritative_task_body_now',
         scope: 'authoritative_task_body_only',
         secrets: 'never_echo_secrets',
-        updateSelf: 'explicit_user_request_only',
+        updateSelf: 'allow_parameter_tuning_never_disable_or_cancel_recurring',
         cancelRecurring: 'explicit_user_request_only',
         cancelUntilComplete: 'overall_goal_complete_only',
         silent: 'first_non_empty_SILENT_stops_immediately_no_more_tools',
@@ -114,6 +118,75 @@ describe('registered cron control state', () => {
         finalResponse: 'exactly_one',
       },
     });
+  });
+
+  it('extracts canonical schedule ids from cron command ids', () => {
+    expect(buildCronCommandId('job-1', 'exec-2', 3)).toBe('cron:job-1:exec-2:attempt:3');
+    expect(buildCronCommandId('job-1', undefined)).toBe('cron:job-1:dispatch');
+    expect(extractCronScheduleId('cron:job-1:exec-2:attempt:3')).toBe('job-1');
+    expect(extractCronScheduleId('cron:job-1:dispatch')).toBe('job-1');
+    expect(extractCronScheduleId('ordinary-msg-1')).toBeUndefined();
+  });
+
+  it('migrates exact legacy v2 registrations to v3, accepts v2 in validator for skew, and reads v1/v2/v3 timeline rows', () => {
+    const legacyV2 = {
+      type: 'command',
+      command: 'task',
+      selfManaged: true,
+      cronControl: { ...LEGACY_CRON_CONTROL_CONTRACT_V2, scheduleId: 'job-2' },
+    } as const;
+    expect(registerCronControlAction(legacyV2, 'job-2', CRON_COMPLETION_POLICY.RECURRING)).toMatchObject({
+      ok: true,
+      migrated: true,
+      action: {
+        cronControl: {
+          contractId: 'supervision_cron_control_v3',
+          version: 3,
+          scheduleId: 'job-2',
+        },
+      },
+    });
+    expect(validateRegisteredCronControlAction(legacyV2, 'job-2')).toMatchObject({
+      ok: true,
+      migrated: false,
+      action: { cronControl: { contractId: 'supervision_cron_control_v2', version: 2 } },
+    });
+    expect(validateRegisteredCronControlAction({
+      ...legacyV2,
+      cronControl: {
+        ...legacyV2.cronControl,
+        constraints: { ...legacyV2.cronControl.constraints, cancelRecurring: 'always' },
+      },
+    }, 'job-2')).toEqual({ ok: false, reason: 'tampered_contract_ref' });
+
+    for (const [id, ver, constraints] of [
+      [LEGACY_CRON_CONTROL_CONTRACT_V1.contractId, LEGACY_CRON_CONTROL_CONTRACT_V1.version, LEGACY_CRON_CONTROL_CONTRACT_V1.constraints],
+      [LEGACY_CRON_CONTROL_CONTRACT_V2.contractId, LEGACY_CRON_CONTROL_CONTRACT_V2.version, LEGACY_CRON_CONTROL_CONTRACT_V2.constraints],
+      [CRON_CONTROL_CONTRACT.contractId, CRON_CONTROL_CONTRACT.version, CRON_CONTROL_CONTRACT.constraints],
+    ] as const) {
+      const parsed = readCronRunTimelineProjection({
+        scheduleId: 'job-2',
+        name: 'Daily',
+        completionPolicy: CRON_COMPLETION_POLICY.RECURRING,
+        taskBody: 'Check',
+        contractId: id,
+        contractVersion: ver,
+        constraints,
+        status: 'dispatched',
+      });
+      expect(parsed?.contractId).toBe(id);
+      expect(parsed?.contractVersion).toBe(ver);
+    }
+    expect(readCronRunTimelineProjection({
+      scheduleId: 'job-2',
+      name: 'Daily',
+      completionPolicy: CRON_COMPLETION_POLICY.RECURRING,
+      taskBody: 'Check',
+      contractId: 'supervision_cron_control_v99',
+      contractVersion: 99,
+      constraints: CRON_CONTROL_CONTRACT.constraints,
+      status: 'dispatched',
+    })).toBeUndefined();
   });
 
   it('makes execution mandatory without weakening scope, secrets, SILENT, or explicit network authority', () => {

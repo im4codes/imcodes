@@ -534,4 +534,79 @@ describe('buildCronExecutionResultUpdate', () => {
     expect(lateDup).toEqual({ updated: false, stateChanged: false, retrying: false, expired: false });
     expect(exec.status).toBe('skipped_ok');
   });
+
+  it('replaces JSON outbox detail with readable queued detail on delivered receipt and allows final assistant text overwrite', async () => {
+    const baseNow = 1_700_000_000_000;
+    const job = {
+      id: 'job-q-detail',
+      server_id: 'srv-A',
+      status: 'active',
+      completion_policy: 'recurring',
+      next_run_at: baseNow + 3_600_000,
+      expires_at: null,
+    };
+    const exec = {
+      id: 'exec-q-detail',
+      job_id: 'job-q-detail',
+      status: 'dispatched',
+      detail: JSON.stringify({ triggerKind: 'scheduled', claimedAt: baseNow }) as string | null,
+      occurrence_meta: null as string | null,
+      receipt_state: 'awaiting_receipt' as string | null,
+      created_at: baseNow,
+      claim_lease_expires_at: baseNow + 60_000 as number | null,
+      trigger_kind: 'scheduled',
+    };
+    const mockDb = {
+      query: async () => [],
+      exec: async () => {},
+      close: async () => {},
+      queryOne: async <T = unknown>(sql: string, params: unknown[]) => {
+        if (sql.includes('FROM cron_jobs')) return job as T;
+        if (sql.includes('FROM cron_executions')) {
+          return (params[0] === exec.id && params[1] === exec.job_id ? exec : null) as T;
+        }
+        return null;
+      },
+      execute: async (sql: string, params: unknown[]) => {
+        if (sql.includes("receipt_state = $1") && sql.includes("detail LIKE '{%'")) {
+          if (exec.detail === null || exec.detail === 'late_catch_up' || exec.detail.startsWith('{')) {
+            exec.detail = String(params[1]);
+          }
+          exec.receipt_state = String(params[0]);
+          exec.claim_lease_expires_at = null;
+          return { changes: 1 };
+        }
+        if (sql.startsWith('UPDATE cron_executions SET detail = $1')) {
+          exec.detail = String(params[0]);
+          return { changes: 1 };
+        }
+        return { changes: 0 };
+      },
+    } as unknown as Database;
+
+    const queuedConfirm = await applyCronExecutionResult(mockDb, {
+      authenticatedServerId: 'srv-A',
+      jobId: 'job-q-detail',
+      executionId: 'exec-q-detail',
+      status: 'dispatched',
+      ledgerState: 'delivered',
+      detail: 'Queued for immediate delivery when deck_proj_brain becomes idle',
+      now: baseNow + 1_000,
+    });
+    expect(queuedConfirm.updated).toBe(true);
+    expect(exec.receipt_state).toBe('confirmed');
+    expect(exec.claim_lease_expires_at).toBeNull();
+    expect(exec.detail).toBe('Queued for immediate delivery when deck_proj_brain becomes idle');
+
+    // Three hours later, when idle arrives and turn completes, final assistant text overwrites detail
+    const finalResult = await applyCronExecutionResult(mockDb, {
+      authenticatedServerId: 'srv-A',
+      jobId: 'job-q-detail',
+      executionId: 'exec-q-detail',
+      detail: 'All checks green after waiting 3h',
+      now: baseNow + 3 * 3_600_000,
+    });
+    expect(finalResult.updated).toBe(true);
+    expect(exec.detail).toBe('All checks green after waiting 3h');
+  });
 });

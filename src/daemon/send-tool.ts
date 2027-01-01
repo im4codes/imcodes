@@ -436,6 +436,12 @@ export interface SendMessageInput {
   internalStructuredPayload?: true;
   /** Daemon-only owner-turn device authority propagated for non-shared cron structured sends. */
   internalOwnerMachineAuthority?: string;
+  /** Internal cron commandId (`cron:<scheduleId>:...`) for coalescing and non-expiry queueing. */
+  internalCronCommandId?: string;
+  /** Internal flag keeping queued cron sends non-evictable and exempt from TTL expiry. */
+  internalCronNoExpiry?: true;
+  /** Internal occurrence order timestamp so late older cron callbacks never overwrite newer queued fires. */
+  internalCronOrder?: number;
   /** Daemon-only participant envelope propagated for shared cron structured sends. */
   internalSharedActor?: SharedActorEnvelope;
   /** Daemon-only participant authority token propagated for shared cron structured sends. */
@@ -790,6 +796,9 @@ export interface CronSendDispatchInput {
   /** Allow sending to an exact live target outside the caller project. */
   force?: boolean;
   idempotencyKey?: string;
+  deliveryMode?: MemoryMcpSendDeliveryMode;
+  cronCommandId?: string;
+  cronOrder?: number;
   ownerMachineAuthority?: string;
   sharedActor?: SharedActorEnvelope;
   sharedMachineAuthority?: string;
@@ -3235,6 +3244,9 @@ export async function dispatchSendMessage(
           ? { queueSupervisionReference: input.internalQueueSupervisionReference }
           : {}),
         deliveryMode: input.deliveryMode ?? MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        ...(input.internalCronCommandId ? { cronCommandId: input.internalCronCommandId } : {}),
+        ...(input.internalCronNoExpiry ? { nonEvictable: true as const, noExpiry: true as const } : {}),
+        ...(input.internalCronOrder !== undefined ? { cronOrder: input.internalCronOrder } : {}),
         ...(targets.crossProjectForced ? { force: true } : {}),
         ...(input.emergency ? { emergency: true } : {}),
         ...(deps?.cancelSession ? { cancelSession: deps.cancelSession } : {}),
@@ -3256,17 +3268,27 @@ export async function dispatchSendMessage(
             }),
       });
       const execution = resolveDeliveryExecution(target, supervisedAssignmentId);
-      deliveries.push({
-        target: target.name,
-        messageId,
-        ...(replyAuthority ? { delegationId: replyAuthority.record.delegationId } : {}),
-        ...(supervisedTaskId ? { taskId: supervisedTaskId } : {}),
-        ...(supervisedAssignmentId ? { assignmentId: supervisedAssignmentId } : {}),
-        ...(supervisedTaskId && supervisedTaskTitle ? { taskTitle: supervisedTaskTitle } : {}),
-        ...(supervisedTaskId && supervisedTaskObjective ? { taskObjective: supervisedTaskObjective } : {}),
-        status: dispatchResult === 'queued' ? 'queued' : 'delivered',
-        ...(execution ? { execution } : {}),
-      });
+      if (dispatchResult === 'capacity_exhausted' || dispatchResult === 'aborted') {
+        deliveries.push({
+          target: target.name,
+          messageId,
+          status: 'failed',
+          error: `dispatch ${dispatchResult}`,
+          ...(execution ? { execution } : {}),
+        });
+      } else {
+        deliveries.push({
+          target: target.name,
+          messageId,
+          ...(replyAuthority ? { delegationId: replyAuthority.record.delegationId } : {}),
+          ...(supervisedTaskId ? { taskId: supervisedTaskId } : {}),
+          ...(supervisedAssignmentId ? { assignmentId: supervisedAssignmentId } : {}),
+          ...(supervisedTaskId && supervisedTaskTitle ? { taskTitle: supervisedTaskTitle } : {}),
+          ...(supervisedTaskId && supervisedTaskObjective ? { taskObjective: supervisedTaskObjective } : {}),
+          status: dispatchResult === 'queued' ? 'queued' : 'delivered',
+          ...(execution ? { execution } : {}),
+        });
+      }
     } catch (err) {
       if (replyAuthority && createdReplyAuthority) expireDelegationReplyAuthority(replyAuthority.record.delegationId);
       deliveries.push({ target: target.name, status: 'failed', error: sanitizeMcpErrorMessage(err) });
@@ -6006,6 +6028,9 @@ async function dispatchCommandSend(
         messageId,
         messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
         deliveryMode: input.deliveryMode ?? MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        ...(input.internalCronCommandId ? { cronCommandId: input.internalCronCommandId } : {}),
+        ...(input.internalCronNoExpiry ? { nonEvictable: true as const, noExpiry: true as const } : {}),
+        ...(input.internalCronOrder !== undefined ? { cronOrder: input.internalCronOrder } : {}),
         command: true,
         ...(targets.crossProjectForced ? { force: true } : {}),
         ...(input.emergency ? { emergency: true } : {}),
@@ -6024,11 +6049,20 @@ async function dispatchCommandSend(
                 : {}),
             }),
       });
-      deliveries.push({
-        target: target.name,
-        messageId,
-        status: dispatchResult === 'queued' ? 'queued' : 'delivered',
-      });
+      if (dispatchResult === 'capacity_exhausted' || dispatchResult === 'aborted') {
+        deliveries.push({
+          target: target.name,
+          messageId,
+          status: 'failed',
+          error: `dispatch ${dispatchResult}`,
+        });
+      } else {
+        deliveries.push({
+          target: target.name,
+          messageId,
+          status: dispatchResult === 'queued' ? 'queued' : 'delivered',
+        });
+      }
     } catch (err) {
       deliveries.push({ target: target.name, status: 'failed', error: sanitizeMcpErrorMessage(err) });
     }
@@ -6254,10 +6288,10 @@ export async function dispatchHookSend(input: HookSendDispatchInput, deps?: Send
         ...(dispatchHooks?.onProcessAborted ? { onProcessAborted: dispatchHooks.onProcessAborted } : {}),
         ...actorOption,
       });
-      const finalStatus = result === 'queued' ? 'queued' : 'delivered';
-      const callbackStatus = result === 'aborted' || result === 'capacity_exhausted' ? 'failed' : finalStatus;
-      input.onTargetDispatchResult?.({ target, dispatchId, messageId, status: callbackStatus });
-      if (callbackStatus === 'failed' && input.hasCallbackWebhook) {
+      const failedDispatch = result === 'aborted' || result === 'capacity_exhausted';
+      const finalStatus = failedDispatch ? 'failed' : result === 'queued' ? 'queued' : 'delivered';
+      input.onTargetDispatchResult?.({ target, dispatchId, messageId, status: finalStatus });
+      if (failedDispatch) {
         errors.push(`${target.name}: dispatch ${result}`);
         continue;
       }
@@ -6307,6 +6341,9 @@ export async function dispatchCronSend(
     ...(input.sharedActor ? { internalSharedActor: input.sharedActor } : {}),
     ...(input.sharedActor && input.sharedMachineAuthority ? { internalSharedMachineAuthority: input.sharedMachineAuthority } : {}),
     ...(!input.sharedActor && input.ownerMachineAuthority ? { internalOwnerMachineAuthority: input.ownerMachineAuthority } : {}),
+    ...(input.deliveryMode ? { deliveryMode: input.deliveryMode } : {}),
+    ...(input.cronCommandId ? { internalCronCommandId: input.cronCommandId, internalCronNoExpiry: true as const } : {}),
+    ...(input.cronOrder !== undefined ? { internalCronOrder: input.cronOrder } : {}),
     // A cron tick creates work on a schedule nobody is watching, so it gets the
     // wider refusal: firing every N minutes into a target that cannot run the
     // task builds a backlog and burns the retry budget for nothing.

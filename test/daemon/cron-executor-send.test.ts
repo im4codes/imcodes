@@ -117,6 +117,9 @@ describe('executeCronJob structured send actions', () => {
       message: 'please review this',
       reply: true,
       idempotencyKey: 'idem-1',
+      deliveryMode: 'queue',
+      cronCommandId: 'cron:job-send:exec-send',
+      cronOrder: expect.any(Number),
     });
     expect(sendKeys).not.toHaveBeenCalled();
     expect(mockServerLink.send).toHaveBeenCalledWith({
@@ -172,8 +175,12 @@ describe('executeCronJob structured send actions', () => {
     });
   });
 
-  it('skips an idle-only send when the recipient is busy without invoking the dispatcher', async () => {
-    const dispatchCronSend = vi.fn();
+  it('queues an idle-only send when the recipient is busy instead of skipping', async () => {
+    const dispatchCronSend = vi.fn(async (_input: CronSendDispatchInput) => ({
+      dispatchId: 'send_dispatch_queued',
+      status: 'dispatched' as const,
+      deliveries: [{ target: 'deck_myapp_w1', messageId: 'send_message_q', status: 'queued' as const }],
+    }));
     __setCronSendDispatcherForTests(dispatchCronSend);
     (detectStatusAsync as ReturnType<typeof vi.fn>).mockImplementation(async (name: string) => (
       name === 'deck_myapp_brain' ? 'idle' : 'streaming'
@@ -184,21 +191,25 @@ describe('executeCronJob structured send actions', () => {
       action: { ...makeSendMsg().action, onlyWhenIdle: true },
     }, mockServerLink);
 
-    expect(dispatchCronSend).not.toHaveBeenCalled();
-    expect(mockServerLink.send).toHaveBeenCalledWith({
+    expect(dispatchCronSend).toHaveBeenCalledWith(expect.objectContaining({
+      target: 'w1',
+      deliveryMode: 'queue',
+      cronCommandId: 'cron:job-send:exec-send',
+    }));
+    expect(mockServerLink.send).toHaveBeenCalledWith(expect.objectContaining({
       type: CRON_MSG.COMMAND_RESULT,
       jobId: 'job-send',
       executionId: 'exec-send',
-      status: 'skipped_busy',
-      detail: 'Cron idle-only recipient is busy: deck_myapp_w1 (streaming)',
-    });
+      status: 'dispatched',
+      ledgerState: 'delivered',
+    }));
   });
 
-  it('re-evaluates an idle-only recipient on the next occurrence after it becomes idle', async () => {
+  it('queues an idle-only recipient immediately on busy fire and accepts subsequent occurrences', async () => {
     const dispatchCronSend = vi.fn(async (_input: CronSendDispatchInput) => ({
       dispatchId: 'send_dispatch_idle',
       status: 'dispatched' as const,
-      deliveries: [{ target: 'deck_myapp_w1', messageId: 'send_message_idle', status: 'delivered' as const }],
+      deliveries: [{ target: 'deck_myapp_w1', messageId: 'send_message_idle', status: 'queued' as const }],
     }));
     __setCronSendDispatcherForTests(dispatchCronSend);
     (detectStatusAsync as ReturnType<typeof vi.fn>)
@@ -210,30 +221,35 @@ describe('executeCronJob structured send actions', () => {
       action: { ...makeSendMsg().action, onlyWhenIdle: true },
     };
     await executeCronJob(msg, mockServerLink);
-    expect(dispatchCronSend).not.toHaveBeenCalled();
-    expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
-      type: CRON_MSG.COMMAND_RESULT,
-      status: 'skipped_busy',
-    }));
-
-    await executeCronJob({ ...msg, executionId: 'exec-send-2' }, mockServerLink);
-
     expect(dispatchCronSend).toHaveBeenCalledTimes(1);
     expect(dispatchCronSend).toHaveBeenCalledWith(expect.objectContaining({
       target: 'w1',
       message: 'please review this',
+      deliveryMode: 'queue',
+      cronCommandId: 'cron:job-send:exec-send',
     }));
-    expect(mockServerLink.send).toHaveBeenCalledWith(expect.objectContaining({
+    expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
       type: CRON_MSG.COMMAND_RESULT,
       status: 'dispatched',
+      ledgerState: 'delivered',
+    }));
+
+    await executeCronJob({ ...msg, executionId: 'exec-send-2' }, mockServerLink);
+
+    expect(dispatchCronSend).toHaveBeenCalledTimes(2);
+    expect(dispatchCronSend).toHaveBeenLastCalledWith(expect.objectContaining({
+      target: 'w1',
+      message: 'please review this',
+      deliveryMode: 'queue',
+      cronCommandId: 'cron:job-send:exec-send-2',
     }));
   });
 
-  it('allows server retry of the same executionId for idle-only send after skipped_busy, then dedupes replays', async () => {
+  it('dedupes replays of the same executionId once idle-only send is durably queued', async () => {
     const dispatchCronSend = vi.fn(async (_input: CronSendDispatchInput) => ({
       dispatchId: 'send_dispatch_retry_same_id',
       status: 'dispatched' as const,
-      deliveries: [{ target: 'deck_myapp_w1', messageId: 'send_message_retry_same_id', status: 'delivered' as const }],
+      deliveries: [{ target: 'deck_myapp_w1', messageId: 'send_message_retry_same_id', status: 'queued' as const }],
     }));
     __setCronSendDispatcherForTests(dispatchCronSend);
     (detectStatusAsync as ReturnType<typeof vi.fn>)
@@ -246,31 +262,28 @@ describe('executeCronJob structured send actions', () => {
       action: { ...makeSendMsg().action, onlyWhenIdle: true },
     };
     await executeCronJob(msg, mockServerLink);
-    expect(dispatchCronSend).not.toHaveBeenCalled();
+    expect(dispatchCronSend).toHaveBeenCalledTimes(1);
     expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
       executionId: 'exec-send-retry-same-id',
-      status: 'skipped_busy',
+      status: 'dispatched',
+      ledgerState: 'delivered',
     }));
 
-    // Retry with same executionId once idle -> delivers once
-    await executeCronJob(msg, mockServerLink);
-    expect(dispatchCronSend).toHaveBeenCalledTimes(1);
-
-    // Replay after real send -> deduped
+    // Replay after durable enqueue -> deduped
     await executeCronJob(msg, mockServerLink);
     expect(dispatchCronSend).toHaveBeenCalledTimes(1);
     expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
-      executionId: 'exec-send-retry-same_id'.replace('_id', '-id'),
+      executionId: 'exec-send-retry-same-id',
       status: 'dispatched',
       detail: 'Cron execution already accepted; duplicate dispatch ignored',
     }));
   });
 
-  it('defaults daily structured sends to skip busy recipients', async () => {
+  it('defaults daily structured sends to queue busy recipients without expiry', async () => {
     const dispatchCronSend = vi.fn(async (_input: CronSendDispatchInput) => ({
       dispatchId: 'send_dispatch_default',
       status: 'dispatched' as const,
-      deliveries: [{ target: 'deck_myapp_w1', messageId: 'send_message_default', status: 'delivered' as const }],
+      deliveries: [{ target: 'deck_myapp_w1', messageId: 'send_message_default', status: 'queued' as const }],
     }));
     __setCronSendDispatcherForTests(dispatchCronSend);
     (detectStatusAsync as ReturnType<typeof vi.fn>).mockImplementation(async (name: string) => (
@@ -279,12 +292,22 @@ describe('executeCronJob structured send actions', () => {
 
     await executeCronJob(makeSendMsg(), mockServerLink);
 
-    expect(dispatchCronSend).not.toHaveBeenCalled();
-    expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'skipped_busy' }));
+    expect(dispatchCronSend).toHaveBeenCalledWith(expect.objectContaining({
+      deliveryMode: 'queue',
+      cronCommandId: 'cron:job-send:exec-send',
+    }));
+    expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
+      status: 'dispatched',
+      ledgerState: 'delivered',
+    }));
   });
 
-  it('defensively defaults omitted idle-only policy for a short schedule', async () => {
-    const dispatchCronSend = vi.fn();
+  it('defensively defaults omitted idle-only policy for a short schedule to queue delivery', async () => {
+    const dispatchCronSend = vi.fn(async (_input: CronSendDispatchInput) => ({
+      dispatchId: 'send_dispatch_short_default',
+      status: 'dispatched' as const,
+      deliveries: [{ target: 'deck_myapp_w1', messageId: 'send_message_short', status: 'queued' as const }],
+    }));
     __setCronSendDispatcherForTests(dispatchCronSend);
     (detectStatusAsync as ReturnType<typeof vi.fn>).mockImplementation(async (name: string) => (
       name === 'deck_myapp_brain' ? 'idle' : 'streaming'
@@ -296,8 +319,14 @@ describe('executeCronJob structured send actions', () => {
       action: { ...makeSendMsg().action },
     }, mockServerLink);
 
-    expect(dispatchCronSend).not.toHaveBeenCalled();
-    expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'skipped_busy' }));
+    expect(dispatchCronSend).toHaveBeenCalledWith(expect.objectContaining({
+      deliveryMode: 'queue',
+      cronCommandId: 'cron:job-send:exec-send',
+    }));
+    expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
+      status: 'dispatched',
+      ledgerState: 'delivered',
+    }));
   });
 
   it('lets explicit false override the short-schedule default', async () => {
@@ -338,15 +367,13 @@ describe('executeCronJob structured send actions', () => {
     const msg = { ...makeSendMsg(), executionId: 'exec-send-busy', action: { ...makeSendMsg().action, onlyWhenIdle: true } };
 
     (detectStatusAsync as ReturnType<typeof vi.fn>).mockResolvedValueOnce('streaming').mockResolvedValue('idle');
-    await executeCronJob(msg, mockServerLink); // busy occurrence is skipped
-    expect(dispatchCronSend).not.toHaveBeenCalled();
+    await executeCronJob(msg, mockServerLink); // busy occurrence queues immediately with idempotency key
+    expect(dispatchCronSend).toHaveBeenCalledTimes(1);
 
     // Recreate the dispatcher as a fresh daemon process would, while retaining
     // the durable idempotency key in the request contract.
     __setCronSendDispatcherForTests(dispatchCronSend);
-    const deliveredMsg = { ...msg, executionId: 'exec-send-2' };
-    await executeCronJob(deliveredMsg, mockServerLink);
-    await executeCronJob(deliveredMsg, mockServerLink);
+    await executeCronJob(msg, mockServerLink);
     expect(dispatchCronSend).toHaveBeenCalledTimes(1);
     expect(dispatchCronSend.mock.calls.map((call) => call[0].idempotencyKey)).toEqual(['idem-1']);
     expect(delivered).toEqual(new Set(['idem-1']));

@@ -631,4 +631,28 @@ describe('cron MCP client', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect((fetchImpl.mock.calls[1] as [string, RequestInit])[0]).toContain('/api/server/srv-bound/cron-restricted');
   });
+
+  it('forwards explicit onlyWhenIdle on cronMcpCreateSelf and cronMcpUpdateSelf', async () => {
+    const fetchImpl = vi.fn(async (_url: string, _init?: RequestInit) => okJson({ id: 'job-created' }));
+
+    await cronMcpCreateSelf({
+      name: 'Immediate Self',
+      cronExpr: '*/30 * * * *',
+      projectName: 'proj',
+      targetRole: 'brain',
+      message: 'run now',
+      onlyWhenIdle: false,
+    }, { ...boundIdentity, fetchImpl });
+    const createBody = JSON.parse(String((fetchImpl.mock.calls[0] as [string, RequestInit])[1].body));
+    expect(createBody.action.onlyWhenIdle).toBe(false);
+
+    await cronMcpUpdateSelf({
+      id: 'job-self-idle',
+      message: 'updated metrics',
+      onlyWhenIdle: true,
+    }, { ...boundIdentity, fetchImpl });
+    const putBody = JSON.parse(String((fetchImpl.mock.calls[1] as [string, RequestInit])[1].body));
+    expect(putBody.action.onlyWhenIdle).toBe(true);
+    expect(putBody.action.command).toBe('updated metrics');
+  });
 });

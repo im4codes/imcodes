@@ -19,6 +19,7 @@
  *     discard pending work (`/stop`, `/clear`, session removal).
  */
 
+import { extractCronScheduleId, type CronRunTimelineProjection } from '../../shared/cron-types.js';
 import type { ChatMessageOrigin } from '../../shared/chat-message-origin.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -49,9 +50,9 @@ export const RESEND_EXPIRY_MS = 5 * 60 * 1000;
 /** Per-session cap to prevent unbounded growth during prolonged outages. */
 export const MAX_RESEND_ENTRIES = 10;
 
-function cronScheduleId(commandId: string | undefined): string | undefined {
-  const match = typeof commandId === 'string' ? /^cron:([^:]+):/.exec(commandId.trim()) : null;
-  return match?.[1] || undefined;
+/** True when a queued resend entry must wait indefinitely without TTL expiry. */
+export function isNeverExpireResendEntry(entry: Pick<ResendEntry, 'noExpiry' | 'commandId'>): boolean {
+  return entry.noExpiry === true || Boolean(extractCronScheduleId(entry.commandId));
 }
 
 export interface ResendEntry {
@@ -152,6 +153,12 @@ export interface ResendEntry {
    * ordinary messages fill the queue.
    */
   nonEvictable?: boolean;
+  /** Keep this entry exempt from RESEND_EXPIRY_MS while waiting for idle/reconnect. */
+  noExpiry?: true;
+  /** Comparable occurrence order timestamp so late older cron callbacks never overwrite newer queued fires. */
+  cronOrder?: number;
+  /** Optional cron timeline metadata emitted once when a queued cron actually delivers. */
+  cronRun?: CronRunTimelineProjection;
   /** Private dynamic system contract required to reconstruct a queued cron turn. */
   registeredSystemContract?: {
     contractId: string;
@@ -485,6 +492,8 @@ export type EnqueueResendResult = {
   pendingVersion: number;
   queueSnapshot?: QueueSnapshot;
   dropSnapshot?: QueueSnapshot;
+  staleCronSuperseded?: boolean;
+  supersededCronCommandIds?: string[];
 } | {
   accepted: false;
   droppedOldest: false;
@@ -512,10 +521,13 @@ function enqueueResendInternal(
   let list = queues.get(sessionName) ?? [];
   const clientMessageId = entry.clientMessageId?.trim() || randomUUID();
   let droppedOldest = false;
+  const schedule = extractCronScheduleId(entry.commandId);
+  const neverExpire = entry.noExpiry === true || Boolean(schedule);
   const normalizedEntry: ResendEntry = {
     ...entry,
     clientMessageId,
-    ...(entry.nonEvictable || entry.preserveExistingOnFull ? { nonEvictable: true } : {}),
+    ...(entry.nonEvictable || entry.preserveExistingOnFull || neverExpire ? { nonEvictable: true } : {}),
+    ...(neverExpire ? { noExpiry: true } : {}),
   };
   const privateMaterialJson = JSON.stringify({
     clientMessageId: normalizedEntry.clientMessageId,
@@ -567,6 +579,9 @@ function enqueueResendInternal(
       ? { registeredSystemContract: normalizedEntry.registeredSystemContract }
       : {}),
     ...(normalizedEntry.nonEvictable ? { nonEvictable: true } : {}),
+    ...(normalizedEntry.noExpiry ? { noExpiry: true } : {}),
+    ...(typeof normalizedEntry.cronOrder === 'number' ? { cronOrder: normalizedEntry.cronOrder } : {}),
+    ...(normalizedEntry.cronRun ? { cronRun: normalizedEntry.cronRun } : {}),
   });
   // Stable message ids are replay authority. An exact retry is accepted once;
   // the same id carrying different bytes or recipient context is rejected
@@ -661,10 +676,15 @@ function enqueueResendInternal(
     };
   }
   const isNonEvictable = Boolean(normalizedEntry.nonEvictable || normalizedEntry.preserveExistingOnFull);
-  const evicted = list.length >= MAX_RESEND_ENTRIES
+  const willCoalesceInMemory = Boolean(
+    retainInMemory
+    && schedule
+    && list.some((candidate) => extractCronScheduleId(candidate.commandId) === schedule),
+  );
+  const evicted = !willCoalesceInMemory && list.length >= MAX_RESEND_ENTRIES
     ? (normalizedEntry.preserveExistingOnFull ? undefined : list.find((candidate) => !candidate.nonEvictable))
     : undefined;
-  if (list.length >= MAX_RESEND_ENTRIES && !evicted) {
+  if (!willCoalesceInMemory && list.length >= MAX_RESEND_ENTRIES && !evicted) {
     return {
       accepted: false,
       droppedOldest: false,
@@ -675,6 +695,7 @@ function enqueueResendInternal(
   let queueSnapshot: QueueSnapshot;
   let dropSnapshot: QueueSnapshot | undefined;
   let sqliteEvictedClientMessageId: string | undefined;
+  let supersededCronCommandIds: string[] | undefined;
   try {
     const result = getTransportQueueStore().enqueueWithCapacityEviction({
       sessionName,
@@ -685,6 +706,7 @@ function enqueueResendInternal(
       now: normalizedEntry.queuedAt,
       privateMaterialJson,
       nonEvictable: isNonEvictable,
+      ...(typeof normalizedEntry.cronOrder === 'number' ? { cronOrder: normalizedEntry.cronOrder } : {}),
       maxPendingEntries: MAX_RESEND_ENTRIES,
       preserveExistingOnFull: Boolean(normalizedEntry.preserveExistingOnFull),
       ...(typeof normalizedEntry.authorityIssueSeq === 'number'
@@ -695,6 +717,16 @@ function enqueueResendInternal(
     queueSnapshot = result.queueSnapshot;
     dropSnapshot = result.dropSnapshot;
     sqliteEvictedClientMessageId = result.evictedClientMessageId;
+    supersededCronCommandIds = result.supersededCronCommandIds;
+    if (result.staleCronSuperseded) {
+      return {
+        accepted: true,
+        droppedOldest: false,
+        pendingVersion: queueSnapshot.pendingMessageVersion,
+        queueSnapshot,
+        staleCronSuperseded: true,
+      };
+    }
     if (result.cancelled) {
       return {
         accepted: false,
@@ -774,15 +806,32 @@ function enqueueResendInternal(
       pendingVersion: queueSnapshot.pendingMessageVersion,
       queueSnapshot,
       ...(dropSnapshot ? { dropSnapshot } : {}),
+      ...(supersededCronCommandIds ? { supersededCronCommandIds } : {}),
     };
   }
   // The durable store marks older pending fires as superseded. Mirror that
   // decision in the in-memory holder so a same-process drain cannot replay
   // entries that were already coalesced in SQLite.
-  const schedule = cronScheduleId(normalizedEntry.commandId);
   if (schedule) {
     const before = list.length;
-    const kept = list.filter((candidate) => cronScheduleId(candidate.commandId) !== schedule);
+    const incomingOrder = typeof normalizedEntry.cronOrder === 'number' && Number.isFinite(normalizedEntry.cronOrder)
+      ? normalizedEntry.cronOrder
+      : normalizedEntry.queuedAt;
+    if (list.some((candidate) => (
+      extractCronScheduleId(candidate.commandId) === schedule
+      && (typeof candidate.cronOrder === 'number' && Number.isFinite(candidate.cronOrder)
+        ? candidate.cronOrder
+        : candidate.queuedAt) > incomingOrder
+    ))) {
+      return {
+        accepted: true,
+        droppedOldest: false,
+        pendingVersion: queueSnapshot.pendingMessageVersion,
+        queueSnapshot,
+        staleCronSuperseded: true,
+      };
+    }
+    const kept = list.filter((candidate) => extractCronScheduleId(candidate.commandId) !== schedule);
     if (kept.length !== before) {
       list = kept;
       queues.set(sessionName, list);
@@ -830,7 +879,9 @@ export function getResendEntries(sessionName: string): ResendEntry[] {
 
 /** Non-mutating snapshot of non-expired entries for UI / diagnostics. */
 export function getFreshResendEntries(sessionName: string, nowMs: number = Date.now()): ResendEntry[] {
-  return (queues.get(sessionName) ?? []).filter((entry) => nowMs - entry.queuedAt <= RESEND_EXPIRY_MS);
+  return (queues.get(sessionName) ?? []).filter(
+    (entry) => isNeverExpireResendEntry(entry) || nowMs - entry.queuedAt <= RESEND_EXPIRY_MS,
+  );
 }
 
 /** Non-mutating snapshot of every resend queue for daemon status diagnostics. */
@@ -846,7 +897,7 @@ export function listFreshResendQueues(nowMs: number = Date.now()): Array<{ sessi
   return [...queues.entries()]
     .map(([sessionName, entries]) => ({
       sessionName,
-      entries: entries.filter((entry) => nowMs - entry.queuedAt <= RESEND_EXPIRY_MS),
+      entries: entries.filter((entry) => isNeverExpireResendEntry(entry) || nowMs - entry.queuedAt <= RESEND_EXPIRY_MS),
     }))
     .filter((queue) => queue.entries.length > 0);
 }
@@ -912,8 +963,8 @@ export function expireResendEntries(sessionName: string, nowMs: number = Date.no
   const list = queues.get(sessionName);
   if (!list || list.length === 0) return undefined;
 
-  const freshEntries = list.filter((entry) => nowMs - entry.queuedAt <= RESEND_EXPIRY_MS);
-  const expiredEntries = list.filter((entry) => nowMs - entry.queuedAt > RESEND_EXPIRY_MS);
+  const freshEntries = list.filter((entry) => isNeverExpireResendEntry(entry) || nowMs - entry.queuedAt <= RESEND_EXPIRY_MS);
+  const expiredEntries = list.filter((entry) => !isNeverExpireResendEntry(entry) && nowMs - entry.queuedAt > RESEND_EXPIRY_MS);
   if (expiredEntries.length === 0) return undefined;
 
   if (freshEntries.length > 0) {
@@ -1191,8 +1242,8 @@ export async function drainResend(
     queues.set(sessionName, activeList);
     bumpTransportQueueRevision(sessionName);
   }
-  const freshEntries = activeList.filter((entry) => now - entry.queuedAt <= RESEND_EXPIRY_MS);
-  const expiredEntries = activeList.filter((entry) => now - entry.queuedAt > RESEND_EXPIRY_MS);
+  const freshEntries = activeList.filter((entry) => isNeverExpireResendEntry(entry) || now - entry.queuedAt <= RESEND_EXPIRY_MS);
+  const expiredEntries = activeList.filter((entry) => !isNeverExpireResendEntry(entry) && now - entry.queuedAt > RESEND_EXPIRY_MS);
   const freshClientMessageIds = freshEntries.map((entry) => entry.clientMessageId).filter((id): id is string => typeof id === 'string' && id.length > 0);
   if (freshClientMessageIds.length !== freshEntries.length) {
     logger.warn({ sessionName }, 'transport resend drain blocked: entry missing clientMessageId');
@@ -1249,7 +1300,7 @@ export async function drainResend(
   inFlightDrainedBatches.add(activeList);
   try {
     for (const entry of activeList) {
-      if (now - entry.queuedAt > RESEND_EXPIRY_MS) {
+      if (!isNeverExpireResendEntry(entry) && now - entry.queuedAt > RESEND_EXPIRY_MS) {
         if (entry.collabMessageId) {
           notifyCollabResendCancelled(entry.collabMessageId, sessionName, 'expired');
         }

@@ -75,18 +75,23 @@ async function ensureWeztermServer(): Promise<void> {
 }
 
 /** Run a wezterm cli command and return trimmed stdout. */
-async function weztermRunWithHook(onBeforeExecute?: () => void, ...args: string[]): Promise<string> {
+async function weztermRunWithHook(
+  onBeforeExecute?: () => void,
+  onBeforeDispatch?: () => void,
+  ...args: string[]
+): Promise<string> {
   await ensureWeztermServer();
   const { stdout } = await execWithPreWriteHook(
     () => execFile('wezterm', ['cli', ...args], { windowsHide: true }),
     onBeforeExecute,
+    onBeforeDispatch,
   );
   return stdout.trim();
 }
 
 /** Run a wezterm cli command and return trimmed stdout. */
 async function weztermRun(...args: string[]): Promise<string> {
-  return weztermRunWithHook(undefined, ...args);
+  return weztermRunWithHook(undefined, undefined, ...args);
 }
 
 export interface WeztermNewSessionOptions {
@@ -199,9 +204,14 @@ export async function weztermListSessions(): Promise<string[]> {
 }
 
 /** Send text literally to a WezTerm pane (no Enter). */
-export async function weztermSendText(name: string, text: string, onBeforeFirstByte?: () => void): Promise<void> {
+export async function weztermSendText(
+  name: string,
+  text: string,
+  onBeforeFirstByte?: () => void,
+  onBeforeDispatch?: () => void,
+): Promise<void> {
   const paneId = requirePaneId(name);
-  await weztermRunWithHook(onBeforeFirstByte, 'send-text', '--pane-id', paneId, '--no-paste', '--', text);
+  await weztermRunWithHook(onBeforeFirstByte, onBeforeDispatch, 'send-text', '--pane-id', paneId, '--no-paste', '--', text);
 }
 
 /** Send Enter key to a WezTerm pane. */

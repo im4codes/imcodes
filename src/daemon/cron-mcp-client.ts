@@ -91,6 +91,7 @@ export interface CronCreateSelfInput {
   timezone?: string;
   expiresAt?: number | null;
   completionPolicy?: CronCompletionPolicy;
+  onlyWhenIdle?: boolean;
   preCheck?: CronScriptPreCheck;
 }
 
@@ -104,6 +105,7 @@ export interface CronUpdateSelfInput {
   timezone?: string;
   expiresAt?: number | null;
   completionPolicy?: CronCompletionPolicy;
+  onlyWhenIdle?: boolean;
   preCheck?: CronScriptPreCheck | null;
   force?: boolean;
 }
@@ -407,6 +409,7 @@ export async function cronMcpCreateSelf(
       type: 'command',
       command: input.message,
       selfManaged: true,
+      ...(input.onlyWhenIdle !== undefined ? { onlyWhenIdle: input.onlyWhenIdle } : {}),
       ...(input.preCheck ? { preCheck: input.preCheck } : {}),
     })),
   }, options);
@@ -442,6 +445,7 @@ export async function cronMcpUpdateSelf(
     type: 'command',
     command: input.message,
     selfManaged: true,
+    ...(input.onlyWhenIdle !== undefined ? { onlyWhenIdle: input.onlyWhenIdle } : {}),
     ...(input.preCheck ? { preCheck: input.preCheck } : {}),
   };
   const suffix = `/${encodeURIComponent(input.id)}${input.force ? '?force=true' : ''}`;

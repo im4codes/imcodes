@@ -434,6 +434,7 @@ describe('memory MCP shared contracts', () => {
       'timezone',
       'expiresAt',
       'completionPolicy',
+      'onlyWhenIdle',
       'preCheck',
     ]);
     expect(cronCreateSelf.required).toEqual(['cronExpr', 'message']);
@@ -449,6 +450,7 @@ describe('memory MCP shared contracts', () => {
       'timezone',
       'expiresAt',
       'completionPolicy',
+      'onlyWhenIdle',
       'force',
       'preCheck',
     ]);

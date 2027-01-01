@@ -3785,8 +3785,8 @@
     }
   },
   "cron": {
-    "send_only_when_idle_help": "目標忙碌時略過本次執行（所有頻率預設開啟）",
-    "send_only_when_idle": "忙碌時不追加",
+    "send_only_when_idle_help": "目標忙碌時永不過期排隊，閒置後立即觸發（所有頻率預設開啟，可自由調整）",
+    "send_only_when_idle": "忙碌時排隊等待",
     "only_when_idle_badge": "空閒才發",
     "title": "排程任務",
     "create": "新增任務",

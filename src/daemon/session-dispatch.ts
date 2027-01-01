@@ -52,7 +52,9 @@ import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
 import { getSession as getStoredSession, type SessionRecord } from '../store/session-store.js';
 import { drainTransportResendQueueForDispatch, ensureTransportRuntimeForPendingResend, getTransportRuntime } from '../agent/session-manager.js';
 import { getSessionRuntimeType } from '../../shared/agent-types.js';
+import { detectStatusAsync, type AgentType } from '../agent/detect.js';
 import { buildTransportQueueSnapshotPayload } from './transport-queue-projection.js';
+import { notifyCronRecipientSuperseded } from './cron-superseded-tracker.js';
 import { clearResend, enqueueResend, recipientFromSessionRecord } from './transport-resend-queue.js';
 import { retireRestartContinuation } from './restart-continuation.js';
 import logger from '../util/logger.js';
@@ -131,6 +133,16 @@ export interface SessionDispatchMessageOptions {
   cancelSession?: (target: SessionRecord) => Promise<boolean> | boolean;
   /** Refuse instead of evicting older durable entries when a session's queue is at capacity. */
   preserveExistingOnFull?: boolean;
+  /** Canonical cron commandId (`cron:<scheduleId>:...`) for coalescing and non-expiry. */
+  cronCommandId?: string;
+  /** Keep queued entry exempt from capacity eviction. */
+  nonEvictable?: true;
+  /** Keep queued entry exempt from TTL expiry. */
+  noExpiry?: true;
+  /** Comparable occurrence order timestamp so late older cron callbacks never overwrite newer queued fires. */
+  cronOrder?: number;
+  /** Force queueing into the process automation queue when live busy detection observed busy. */
+  forceQueue?: boolean;
   /** Synchronous callback fired only after local durable receipt (SQLite queue or PTY commit). */
   onDurableReceipt?: () => void;
   /** Invoked inside process mutex right before PTY write commits (at-most-once claim). */
@@ -143,6 +155,8 @@ export interface SessionDispatchMessageOptions {
   onProcessDelivered?: () => void;
   /** Fired when a queued process-session message aborts/fails before delivery. */
   onProcessAborted?: () => void;
+  /** Fired when a queued process-session cron message is superseded by a newer occurrence. */
+  onProcessSuperseded?: () => void;
 }
 
 export type SessionDispatchOptions = SessionDispatchMessageOptions;
@@ -445,13 +459,25 @@ export async function dispatchSessionMessage(
       return 'sent';
     }
     const runtime = getTransportRuntime(target.name);
+    const cronMetadata = {
+      ...(options.cronCommandId ? { commandId: options.cronCommandId } : {}),
+      ...(options.nonEvictable ? { nonEvictable: true as const } : {}),
+      ...(options.noExpiry ? { noExpiry: true as const } : {}),
+      ...(typeof options.cronOrder === 'number' ? { cronOrder: options.cronOrder } : {}),
+    };
+    const cronResendFields = {
+      commandId: options.cronCommandId ?? options.messageId,
+      ...(options.nonEvictable || options.cronCommandId ? { nonEvictable: true as const } : {}),
+      ...(options.noExpiry || options.cronCommandId ? { noExpiry: true as const } : {}),
+      ...(typeof options.cronOrder === 'number' ? { cronOrder: options.cronOrder } : {}),
+    };
     if (options.durableQueue) {
       const queued = enqueueResend(target.name, {
         // Bind the durable row to the live runtime, not to the reusable name.
         ...(recipientFromSessionRecord(target) ? { recipient: recipientFromSessionRecord(target) } : {}),
         text: message,
-        commandId: options.messageId,
         clientMessageId: options.messageId,
+        ...cronResendFields,
         ...(options.collabMessageId ? { collabMessageId: options.collabMessageId } : {}),
         ...(options.quickCollabMirror ? { quickCollabMirror: options.quickCollabMirror } : {}),
         ...(options.quickCollabWakeupCoverage ? { quickCollabWakeupCoverage: options.quickCollabWakeupCoverage } : {}),
@@ -478,6 +504,15 @@ export async function dispatchSessionMessage(
         if (queued.reason === 'capacity_exhausted') return 'capacity_exhausted';
         throw new Error(`transport queue unavailable for session ${target.name}`);
       }
+      if (queued.supersededCronCommandIds?.length) {
+        for (const cmdId of queued.supersededCronCommandIds) {
+          notifyCronRecipientSuperseded(target.name, cmdId);
+        }
+      }
+      if (queued.staleCronSuperseded) {
+        notifyCronRecipientSuperseded(target.name, options.cronCommandId);
+        return 'aborted';
+      }
       options.onDurableReceipt?.();
       timelineEmitter.emit(target.name, 'session.state', {
         state: 'queued',
@@ -500,8 +535,8 @@ export async function dispatchSessionMessage(
         // Bind the durable row to the live runtime, not to the reusable name.
         ...(recipientFromSessionRecord(target) ? { recipient: recipientFromSessionRecord(target) } : {}),
         text: message,
-        commandId: options.messageId,
         clientMessageId: options.messageId,
+        ...cronResendFields,
         ...(options.collabMessageId ? { collabMessageId: options.collabMessageId } : {}),
         ...(options.quickCollabMirror ? { quickCollabMirror: options.quickCollabMirror } : {}),
         ...(options.quickCollabWakeupCoverage ? { quickCollabWakeupCoverage: options.quickCollabWakeupCoverage } : {}),
@@ -522,6 +557,15 @@ export async function dispatchSessionMessage(
         if (queued.reason === 'capacity_exhausted') return 'capacity_exhausted';
         throw new Error(`transport queue unavailable for session ${target.name}`);
       }
+      if (queued.supersededCronCommandIds?.length) {
+        for (const cmdId of queued.supersededCronCommandIds) {
+          notifyCronRecipientSuperseded(target.name, cmdId);
+        }
+      }
+      if (queued.staleCronSuperseded) {
+        notifyCronRecipientSuperseded(target.name, options.cronCommandId);
+        return 'aborted';
+      }
       options.onDurableReceipt?.();
       timelineEmitter.emit(target.name, 'session.state', {
         state: 'queued',
@@ -541,6 +585,7 @@ export async function dispatchSessionMessage(
       const privateMetadata = {
         timelineCommitted: options.suppressTimeline === true,
         ...originMetadata(options),
+        ...cronMetadata,
         ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
         ...(options.quickCollabWakeupCoverage ? { quickCollabWakeupCoverage: options.quickCollabWakeupCoverage } : {}),
         ...liveAuthorityFields(),
@@ -582,6 +627,7 @@ export async function dispatchSessionMessage(
             ? { supervisionReference: options.queueSupervisionReference }
             : {}),
           ...originMetadata(options),
+          ...cronMetadata,
         });
         if (fallback === 'sent' && !options.suppressTimeline) {
           emitStructuredTransportUserMessage(
@@ -623,15 +669,20 @@ export async function dispatchSessionMessage(
         ...liveAuthorityFields(),
           ...(options.suppressTimeline ? { timelineCommitted: true } : {}),
           ...originMetadata(options),
+          ...cronMetadata,
         })
       : options.sharedActor || options.ownerMachineAuthority
       ? runtime.send(message, options.messageId, undefined, undefined, {
           ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
           ...liveAuthorityFields(),
           ...originMetadata(options),
+          ...cronMetadata,
         })
-      : options.messageOrigin || options.command || options.originSource
-      ? runtime.send(message, options.messageId, undefined, undefined, originMetadata(options))
+      : options.messageOrigin || options.command || options.originSource || options.cronCommandId || options.nonEvictable || options.noExpiry || options.cronOrder !== undefined
+      ? runtime.send(message, options.messageId, undefined, undefined, {
+          ...originMetadata(options),
+          ...cronMetadata,
+        })
       : runtime.send(message, options.messageId);
     if (result === 'sent' && !options.suppressTimeline) {
       emitStructuredTransportUserMessage(target.name, message, options.messageId, options.sharedActor, options.messageOrigin);
@@ -690,8 +741,19 @@ export async function dispatchSessionMessage(
           )
         : null
     : null;
+  let liveForceQueue = options.forceQueue;
+  if (deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE && options.cronCommandId && liveForceQueue === undefined) {
+    try {
+      const detected = await detectStatusAsync(target.name, target.agentType as AgentType);
+      if (detected === 'streaming' || detected === 'thinking' || detected === 'tool_running' || detected === 'permission') {
+        liveForceQueue = true;
+      }
+    } catch (err) {
+      logger.warn({ sessionName: target.name, err }, 'session-dispatch: cron live busy probe failed, falling back to stored state');
+    }
+  }
   const processDeliveryMode = deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
-    ? { deliveryMode }
+    ? { deliveryMode, ...(liveForceQueue ? { forceQueue: true } : {}) }
     : {};
   const userMessageMetadata = options.messageOrigin
     ? { userMessageMetadata: { [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: options.messageOrigin } }
@@ -702,10 +764,19 @@ export async function dispatchSessionMessage(
   const hasDurableReceiptBoundary = Boolean(
     options.onDurableReceipt || options.onBeforeProcessWrite || options.isAlreadyCommitted,
   );
+  const effectiveProcessCommandId = options.cronCommandId
+    ?? (options.messageId && hasDurableReceiptBoundary ? options.messageId : undefined);
+  let processAuthoritySettled = false;
+  const settleProcessAuthority = () => {
+    if (processAuthoritySettled) return;
+    processAuthoritySettled = true;
+    processAuthorityBinding?.settle();
+  };
   const processOptions = {
-    ...(options.messageId && hasDurableReceiptBoundary
-      ? { commandId: options.messageId, ackAlreadySent: true }
+    ...(effectiveProcessCommandId
+      ? { commandId: effectiveProcessCommandId, ...(hasDurableReceiptBoundary ? { ackAlreadySent: true } : {}) }
       : {}),
+    ...(typeof options.cronOrder === 'number' ? { cronOrder: options.cronOrder } : {}),
     ...((options.messageId.startsWith(TASK_PAIR_NUDGE_ID_PREFIX) || options.isAlreadyCommitted)
       ? {
           beforeTyping: () => {
@@ -718,8 +789,30 @@ export async function dispatchSessionMessage(
         }
       : {}),
     ...(options.onBeforeProcessWrite ? { onBeforePtyWrite: options.onBeforeProcessWrite } : {}),
-    ...(options.onProcessPreWriteRollback ? { onPreWriteError: options.onProcessPreWriteRollback } : {}),
-    ...(options.onProcessAborted ? { onAborted: options.onProcessAborted } : {}),
+    ...((options.onProcessPreWriteRollback || processAuthorityBinding)
+      ? {
+          onPreWriteError: () => {
+            options.onProcessPreWriteRollback?.();
+            settleProcessAuthority();
+          },
+        }
+      : {}),
+    ...((options.onProcessAborted || processAuthorityBinding)
+      ? {
+          onAborted: () => {
+            options.onProcessAborted?.();
+            settleProcessAuthority();
+          },
+        }
+      : {}),
+    ...((options.onProcessSuperseded || processAuthorityBinding)
+      ? {
+          onSuperseded: () => {
+            options.onProcessSuperseded?.();
+            settleProcessAuthority();
+          },
+        }
+      : {}),
     ...(options.suppressTimeline ? { suppressTimeline: true as const } : {}),
     ...processDeliveryMode,
     ...userMessageMetadata,
@@ -730,18 +823,23 @@ export async function dispatchSessionMessage(
             processAuthorityBinding?.typed();
             if (!options.onBeforeProcessWrite) options.onDurableReceipt?.();
             options.onProcessDelivered?.();
+            settleProcessAuthority();
           },
         }
       : {}),
   };
+  let queuedForLater = false;
   try {
     const result = Object.keys(processOptions).length > 0
       ? await sendProcessSessionMessageForAutomation(target.name, message, processOptions)
       : await sendProcessSessionMessageForAutomation(target.name, message);
+    queuedForLater = result === 'queued';
     if (result === 'queued' || result === 'aborted' || result === 'sent') return result;
   } finally {
-    // Delivery is over whatever happened: an input that never reached the terminal is not a turn that will run.
-    processAuthorityBinding?.settle();
+    // Keep the binding alive while queued; settle when actually typed, aborted, superseded, or on immediate return.
+    if (!queuedForLater) {
+      settleProcessAuthority();
+    }
   }
 }
 

@@ -38,6 +38,7 @@ import {
 import type { Database } from '../db/client.js';
 import { dispatchCronAlertToChannels } from '../channels/notifications.js';
 import {
+  CRON_CONTROL_CAPABILITY_V3,
   CRON_DELIVERY_LEDGER_CAPABILITY_V2,
   CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR,
   CRON_EXACT_SEND_CAPABILITY_V1,
@@ -46,6 +47,7 @@ import {
   EXTERNAL_CLI_RESTRICTED_CRON_ACTION_TYPE,
   isExternalCliRestrictedPersistedCronAction,
   normalizeCronCompletionPolicy,
+  projectCronActionForDaemon,
   registerCronControlAction,
   wrapExternalCliRestrictedCronAction,
   type CronAction,
@@ -917,6 +919,8 @@ export async function dispatchJobNow(
     if (claim.shareRevoked) throw new Error('share_revoked');
     throw new Error('cron_dispatch_aborted');
   }
+  const supportsControlV3 = typeof (bridge as { hasDaemonCapability?: unknown }).hasDaemonCapability === 'function'
+    && (bridge as { hasDaemonCapability: (cap: string) => boolean }).hasDaemonCapability(CRON_CONTROL_CAPABILITY_V3);
   const msg: CronDispatchMessage = {
     type: CRON_MSG.DISPATCH,
     jobId: job.id,
@@ -931,10 +935,11 @@ export async function dispatchJobNow(
     completionPolicy: normalizeCronCompletionPolicy(job.completion_policy),
     previousRunAt: job.last_run_at,
     nextRunAt: job.next_run_at,
+    dispatchedAt: now,
     ...(job.target_session_name ? { targetSessionName: job.target_session_name } : {}),
     ...(auth.exactTargetSessionName ? { exactTargetSessionName: auth.exactTargetSessionName } : {}),
     ...authorityFields,
-    action,
+    action: projectCronActionForDaemon(action, supportsControlV3),
   };
   const finishSettlement = typeof (bridge as { beginCronDispatchSettlement?: (jobId: string, executionId?: string) => () => void }).beginCronDispatchSettlement === 'function'
     ? (bridge as { beginCronDispatchSettlement: (jobId: string, executionId?: string) => () => void }).beginCronDispatchSettlement(job.id, executionId)
@@ -1460,6 +1465,8 @@ export async function jobDispatchCron(env: Env): Promise<void> {
         job.execution_occurrence_meta = claim.occurrenceMeta;
         occMeta = parseCronOccurrenceMeta(claim.occurrenceMeta, job.execution_outbox_detail);
       }
+      const supportsControlV3 = typeof (bridge as { hasDaemonCapability?: unknown }).hasDaemonCapability === 'function'
+        && (bridge as { hasDaemonCapability: (cap: string) => boolean }).hasDaemonCapability(CRON_CONTROL_CAPABILITY_V3);
       const msg: CronDispatchMessage = {
         type: CRON_MSG.DISPATCH,
         jobId: job.id,
@@ -1476,10 +1483,11 @@ export async function jobDispatchCron(env: Env): Promise<void> {
           ? job.previous_run_at
           : job.last_run_at,
         nextRunAt: nextRun,
+        dispatchedAt: occMeta?.dispatchedAttemptAt ?? now,
         ...(job.target_session_name ? { targetSessionName: job.target_session_name } : {}),
         ...(auth.exactTargetSessionName ? { exactTargetSessionName: auth.exactTargetSessionName } : {}),
         ...authorityFields,
-        action,
+        action: projectCronActionForDaemon(action, supportsControlV3),
       };
       const finishSettlement = typeof (bridge as { beginCronDispatchSettlement?: (jobId: string, executionId?: string) => () => void }).beginCronDispatchSettlement === 'function'
         ? (bridge as { beginCronDispatchSettlement: (jobId: string, executionId?: string) => () => void }).beginCronDispatchSettlement(job.id, executionId)

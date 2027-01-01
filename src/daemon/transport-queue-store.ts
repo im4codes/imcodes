@@ -1,3 +1,4 @@
+import { extractCronScheduleId } from '../../shared/cron-types.js';
 import { isIncognitoSessionName } from '../../shared/session-incognito-context.js';
 import {
   buildTargetMachinePreamble,
@@ -148,10 +149,31 @@ export interface EnqueueTransportQueueEntryInput {
   supervisionReference?: QueueSupervisionReference;
   /** Keep this entry exempt from FIFO capacity eviction across all queue producers. */
   nonEvictable?: boolean;
+  /** Comparable occurrence order timestamp so late older cron callbacks never overwrite newer queued fires. */
+  cronOrder?: number;
   /** Maximum live pending rows allowed when enforcing capacity eviction or rejection inside SQLite. */
   maxPendingEntries?: number;
   /** When true and capacity is full, refuse instead of evicting any existing row. */
   preserveExistingOnFull?: boolean;
+}
+
+export interface ProcessCronQueueRecord {
+  sessionName: string;
+  commandId: string;
+  scheduleId: string;
+  executionId: string | null;
+  sessionInstanceId: string | null;
+  runtimeEpoch: string | null;
+  cronOrder: number;
+  text: string;
+  userMessageMetadataJson: string | null;
+  createdAt: number;
+}
+
+export interface EnqueueProcessCronResult {
+  persisted: boolean;
+  staleCronSuperseded: boolean;
+  superseded: Array<{ commandId: string; executionId: string | null }>;
 }
 
 export interface EnqueueTransportQueueEntryResult {
@@ -163,6 +185,14 @@ export interface EnqueueTransportQueueEntryResult {
   capacityExhausted?: boolean;
   /** Exact clientMessageId evicted by this enqueue, if any. */
   evictedClientMessageId?: string;
+  /** True when an incoming cron entry was older than an already queued entry for the same schedule. */
+  staleCronSuperseded?: boolean;
+  /** Canonical commandIds of older queued cron rows superseded by this enqueue. */
+  supersededCronCommandIds?: string[];
+  /** Client message IDs of older queued cron rows superseded by this enqueue. */
+  supersededCronClientMessageIds?: string[];
+  /** Paired clientMessageId + canonical commandId of older queued cron rows superseded by this enqueue. */
+  supersededCronEntries?: Array<{ clientMessageId: string; commandId: string }>;
 }
 
 export interface CancelQueuedMessageResult {
@@ -234,11 +264,6 @@ function normalizeSessionName(sessionName: string): string {
 function requireNonEmpty(value: string, label: string): string {
   if (!value) throw new Error(`transport queue ${label} is required`);
   return value;
-}
-
-function cronScheduleId(commandId: string | undefined): string | undefined {
-  const match = typeof commandId === 'string' ? /^cron:([^:]+):/.exec(commandId.trim()) : null;
-  return match?.[1] || undefined;
 }
 
 function nowMs(input?: number): number {
@@ -523,6 +548,23 @@ export class TransportQueueStore {
       );
       CREATE INDEX IF NOT EXISTS idx_cron_precheck_callbacks_expires_at
         ON cron_precheck_callbacks (expires_at, consumed_at);
+
+      -- Durable idle-wait queue for process-session cron commands, bound to sessionInstanceId.
+      CREATE TABLE IF NOT EXISTS process_cron_queue (
+        session_name TEXT NOT NULL,
+        command_id TEXT NOT NULL,
+        schedule_id TEXT NOT NULL,
+        execution_id TEXT,
+        session_instance_id TEXT,
+        runtime_epoch TEXT,
+        cron_order INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        user_message_metadata_json TEXT,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (session_name, command_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_process_cron_queue_session_order
+        ON process_cron_queue (session_name, created_at);
     `);
     this.migrateRecipientIdentityColumns();
     this.migrateSupervisionReferenceColumn();
@@ -734,6 +776,307 @@ export class TransportQueueStore {
       state,
       detail: typeof row.detail === 'string' ? row.detail : null,
     };
+  }
+
+  /** Record that a structured send execution is in flight so early supersede events are retained until deliveries commit. */
+  markCronSendPending(jobIdInput: string, executionIdInput: string, now = Date.now()): void {
+    const jobId = jobIdInput.trim();
+    const executionId = executionIdInput.trim();
+    if (!jobId || !executionId) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare(
+        'SELECT detail FROM cron_dispatch_ledger WHERE job_id = ? AND execution_id = ?',
+      ).get(jobId, executionId) as { detail?: unknown } | undefined;
+      const initialPending = JSON.stringify({ pendingSend: true, pendingSuperseded: [], pendingDelivered: [] });
+      if (!row) {
+        this.db.prepare(`
+          INSERT INTO cron_dispatch_ledger (job_id, execution_id, created_at, state, detail, updated_at)
+          VALUES (?, ?, ?, 'accepted', ?, ?)
+        `).run(jobId, executionId, now, initialPending, now);
+      } else if (typeof row.detail !== 'string' || !row.detail.trim()) {
+        this.db.prepare(`
+          UPDATE cron_dispatch_ledger SET detail = ?, updated_at = ?
+          WHERE job_id = ? AND execution_id = ?
+        `).run(initialPending, now, jobId, executionId);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* transaction may already be rolled back */ }
+      throw err;
+    }
+  }
+
+  /**
+   * Commit structured send deliveries into `cron_dispatch_ledger.detail`, merging any
+   * recipient supersede events that arrived before dispatch returned.
+   */
+  commitCronSendDeliveries(
+    jobIdInput: string,
+    executionIdInput: string,
+    dispatchId: string,
+    deliveries: Array<{ target: string; messageId?: string; status: 'delivered' | 'queued' | 'failed' | 'superseded'; error?: string }>,
+    supersededDetail: string,
+    now = Date.now(),
+  ): {
+    dispatchId: string;
+    deliveries: Array<{ target: string; messageId?: string; status: 'delivered' | 'queued' | 'failed' | 'superseded'; error?: string }>;
+    allSuperseded: boolean;
+    hasIssues: boolean;
+    mergedPreSuperseded: boolean;
+    detail: string;
+  } {
+    const jobId = jobIdInput.trim();
+    const executionId = executionIdInput.trim();
+    const merged = deliveries.map((d) => ({ ...d }));
+    let mergedPreSuperseded = false;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare(
+        'SELECT detail FROM cron_dispatch_ledger WHERE job_id = ? AND execution_id = ?',
+      ).get(jobId, executionId) as { detail?: unknown } | undefined;
+      if (row && typeof row.detail === 'string') {
+        try {
+          const parsed = JSON.parse(row.detail) as {
+            pendingSend?: unknown;
+            pendingSuperseded?: unknown;
+            pendingDelivered?: unknown;
+          };
+          if (parsed?.pendingSend === true) {
+            // Apply early delivered facts FIRST so real deliveries are never overwritten by supersede.
+            if (Array.isArray(parsed.pendingDelivered)) {
+              const earlyDelivered = new Set(parsed.pendingDelivered.filter((t): t is string => typeof t === 'string'));
+              for (const delivery of merged) {
+                if (earlyDelivered.has(delivery.target) && delivery.status === 'queued') {
+                  delivery.status = 'delivered';
+                }
+              }
+            }
+            if (Array.isArray(parsed.pendingSuperseded)) {
+              const earlyTargets = new Set(parsed.pendingSuperseded.filter((t): t is string => typeof t === 'string'));
+              for (const delivery of merged) {
+                if (earlyTargets.has(delivery.target) && delivery.status === 'queued') {
+                  delivery.status = 'superseded';
+                  delivery.error = supersededDetail;
+                  mergedPreSuperseded = true;
+                }
+              }
+            }
+          }
+        } catch {
+          // Non-JSON detail ignored.
+        }
+      }
+      const allSuperseded = merged.length > 0 && merged.every((d) => d.status === 'superseded');
+      const hasIssues = merged.some((d) => d.status === 'superseded' || d.status === 'failed');
+      const detail = allSuperseded ? supersededDetail : JSON.stringify({ dispatchId, deliveries: merged });
+      if (jobId && executionId) {
+        if (!row) {
+          this.db.prepare(`
+            INSERT INTO cron_dispatch_ledger (job_id, execution_id, created_at, state, detail, updated_at)
+            VALUES (?, ?, ?, 'delivered', ?, ?)
+          `).run(jobId, executionId, now, detail, now);
+        } else {
+          this.db.prepare(`
+            UPDATE cron_dispatch_ledger SET state = 'delivered', detail = ?, updated_at = ?
+            WHERE job_id = ? AND execution_id = ?
+          `).run(detail, now, jobId, executionId);
+        }
+      }
+      this.db.exec('COMMIT');
+      return { dispatchId, deliveries: merged, allSuperseded, hasIssues, mergedPreSuperseded, detail };
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* transaction may already be rolled back */ }
+      throw err;
+    }
+  }
+
+  /** Atomically transition a queued structured send recipient in SQLite ledger to `delivered`. */
+  recordCronSendRecipientDelivered(
+    jobIdInput: string,
+    executionIdInput: string,
+    targetName: string,
+    now = Date.now(),
+  ): boolean {
+    const jobId = jobIdInput.trim();
+    const executionId = executionIdInput.trim();
+    if (!jobId || !executionId || !targetName) return false;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare(
+        'SELECT detail FROM cron_dispatch_ledger WHERE job_id = ? AND execution_id = ?',
+      ).get(jobId, executionId) as { detail?: unknown } | undefined;
+      if (!row || typeof row.detail !== 'string') {
+        this.db.exec('COMMIT');
+        return false;
+      }
+      let parsed: {
+        pendingSend?: unknown;
+        pendingDelivered?: unknown;
+        pendingSuperseded?: unknown;
+        dispatchId?: unknown;
+        deliveries?: unknown;
+      };
+      try {
+        parsed = JSON.parse(row.detail) as typeof parsed;
+      } catch {
+        this.db.exec('COMMIT');
+        return false;
+      }
+      if (parsed?.pendingSend === true) {
+        const deliveredList = Array.isArray(parsed.pendingDelivered)
+          ? parsed.pendingDelivered.filter((t): t is string => typeof t === 'string')
+          : [];
+        const supersededList = Array.isArray(parsed.pendingSuperseded)
+          ? parsed.pendingSuperseded.filter((t): t is string => typeof t === 'string')
+          : [];
+        if (!deliveredList.includes(targetName)) {
+          deliveredList.push(targetName);
+          const remainingSuperseded = supersededList.filter((t) => t !== targetName);
+          this.db.prepare(`
+            UPDATE cron_dispatch_ledger SET detail = ?, updated_at = ?
+            WHERE job_id = ? AND execution_id = ?
+          `).run(JSON.stringify({ pendingSend: true, pendingSuperseded: remainingSuperseded, pendingDelivered: deliveredList }), now, jobId, executionId);
+        }
+        this.db.exec('COMMIT');
+        return true;
+      }
+      if (!Array.isArray(parsed?.deliveries)) {
+        this.db.exec('COMMIT');
+        return false;
+      }
+      let updated = false;
+      const deliveries = parsed.deliveries.map((item) => {
+        if (!item || typeof item !== 'object') return item;
+        const d = item as { target?: unknown; status?: unknown };
+        if (d.target === targetName && d.status === 'queued') {
+          updated = true;
+          return { ...d, status: 'delivered' };
+        }
+        return d;
+      });
+      if (updated) {
+        this.db.prepare(`
+          UPDATE cron_dispatch_ledger SET detail = ?, updated_at = ?
+          WHERE job_id = ? AND execution_id = ?
+        `).run(JSON.stringify({ ...parsed, deliveries }), now, jobId, executionId);
+      }
+      this.db.exec('COMMIT');
+      return updated;
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* transaction may already be rolled back */ }
+      throw err;
+    }
+  }
+
+  /**
+   * Atomically mark a queued structured send recipient as `superseded` in SQLite ledger.
+   * Returns `null` when a send is still pending registration (pre-recorded in `pendingSuperseded`)
+   * or when the recipient is already delivered/superseded.
+   */
+  applyCronSendRecipientSuperseded(
+    jobIdInput: string,
+    executionIdInput: string,
+    targetName: string,
+    supersededDetail: string,
+    now = Date.now(),
+  ):
+    | {
+        kind: 'send';
+        jobId: string;
+        executionId: string;
+        dispatchId: string;
+        deliveries: Array<{ target: string; messageId?: string; status: 'delivered' | 'queued' | 'failed' | 'superseded'; error?: string }>;
+        allSuperseded: boolean;
+        status: 'skipped_ok' | 'partial' | 'dispatched';
+        detail: string;
+      }
+    | { kind: 'command'; jobId: string; executionId: string; status: 'skipped_ok'; detail: string }
+    | null {
+    const jobId = jobIdInput.trim();
+    const executionId = executionIdInput.trim();
+    if (!jobId || !executionId) return null;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare(
+        'SELECT detail FROM cron_dispatch_ledger WHERE job_id = ? AND execution_id = ?',
+      ).get(jobId, executionId) as { detail?: unknown } | undefined;
+      if (!row || typeof row.detail !== 'string' || !row.detail.trim()) {
+        this.db.exec('COMMIT');
+        return { kind: 'command', jobId, executionId, status: 'skipped_ok', detail: supersededDetail };
+      }
+      let parsed: {
+        pendingSend?: unknown;
+        pendingDelivered?: unknown;
+        pendingSuperseded?: unknown;
+        dispatchId?: unknown;
+        deliveries?: unknown;
+      };
+      try {
+        parsed = JSON.parse(row.detail) as typeof parsed;
+      } catch {
+        this.db.exec('COMMIT');
+        return { kind: 'command', jobId, executionId, status: 'skipped_ok', detail: supersededDetail };
+      }
+      if (parsed?.pendingSend === true) {
+        const deliveredList = Array.isArray(parsed.pendingDelivered)
+          ? parsed.pendingDelivered.filter((t): t is string => typeof t === 'string')
+          : [];
+        if (deliveredList.includes(targetName)) {
+          this.db.exec('COMMIT');
+          return null;
+        }
+        const list = Array.isArray(parsed.pendingSuperseded)
+          ? parsed.pendingSuperseded.filter((t): t is string => typeof t === 'string')
+          : [];
+        if (!list.includes(targetName)) list.push(targetName);
+        this.db.prepare(`
+          UPDATE cron_dispatch_ledger SET detail = ?, updated_at = ?
+          WHERE job_id = ? AND execution_id = ?
+        `).run(JSON.stringify({ pendingSend: true, pendingSuperseded: list, pendingDelivered: deliveredList }), now, jobId, executionId);
+        this.db.exec('COMMIT');
+        return null;
+      }
+      if (!Array.isArray(parsed?.deliveries)) {
+        this.db.exec('COMMIT');
+        return { kind: 'command', jobId, executionId, status: 'skipped_ok', detail: supersededDetail };
+      }
+      let matched = false;
+      const deliveries = parsed.deliveries.map((item) => {
+        const d = item as { target: string; messageId?: string; status: 'delivered' | 'queued' | 'failed' | 'superseded'; error?: string };
+        if (d.target === targetName && d.status === 'queued') {
+          matched = true;
+          return { ...d, status: 'superseded' as const, error: supersededDetail };
+        }
+        return d;
+      });
+      if (!matched) {
+        this.db.exec('COMMIT');
+        return null;
+      }
+      const dispatchId = typeof parsed.dispatchId === 'string' ? parsed.dispatchId : '';
+      const allSuperseded = deliveries.length > 0 && deliveries.every((d) => d.status === 'superseded');
+      const hasIssues = deliveries.some((d) => d.status === 'superseded' || d.status === 'failed');
+      const detail = allSuperseded ? supersededDetail : JSON.stringify({ dispatchId, deliveries });
+      this.db.prepare(`
+        UPDATE cron_dispatch_ledger SET state = 'delivered', detail = ?, updated_at = ?
+        WHERE job_id = ? AND execution_id = ?
+      `).run(detail, now, jobId, executionId);
+      this.db.exec('COMMIT');
+      return {
+        kind: 'send',
+        jobId,
+        executionId,
+        dispatchId,
+        deliveries,
+        allSuperseded,
+        status: allSuperseded ? 'skipped_ok' : hasIssues ? 'partial' : 'dispatched',
+        detail,
+      };
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* transaction may already be rolled back */ }
+      throw err;
+    }
   }
 
   /** Mark an accepted cron execution as actually delivered to its target session/workflow. */
@@ -1286,20 +1629,67 @@ export class TransportQueueStore {
       }
       // Cron executions are identified by `cron:<scheduleId>:...`. A busy
       // target may receive many fires before becoming idle; retain only the
-      // newest pending fire for each schedule. This is durable, so the rule
-      // also holds across a daemon restart.
-      const cronSchedule = cronScheduleId(input.commandId);
+      // newest pending fire for each schedule and drop superseded private material.
+      // This is durable, so the rule also holds across a daemon restart.
+      const cronSchedule = extractCronScheduleId(input.commandId);
+      let preservedNonEvictable = Boolean(input.nonEvictable || cronSchedule);
+      const supersededCronCommandIds: string[] = [];
+      const supersededCronClientMessageIds: string[] = [];
+      const supersededCronEntries: Array<{ clientMessageId: string; commandId: string }> = [];
       if (cronSchedule) {
-        this.db.prepare(`
-          UPDATE queue_entries
-          SET status = 'expired', failure_reason = 'expired', drop_reason = 'superseded',
-            handoff_id = NULL, handoff_started_at = NULL, handoff_expires_at = NULL, updated_at = ?
-          WHERE session_name = ? AND status = 'queued'
-            AND command_id LIKE ?
-        `).run(now, sessionName, `cron:${cronSchedule}:%`);
+        const incomingOrder = typeof input.cronOrder === 'number' && Number.isFinite(input.cronOrder)
+          ? input.cronOrder
+          : now;
+        const existingCronRows = this.db.prepare(`
+          SELECT
+            e.client_message_id AS clientMessageId,
+            e.command_id AS commandId,
+            e.created_at AS createdAt,
+            CASE WHEN json_valid(p.material_json) THEN json_extract(p.material_json, '$.cronOrder') END AS cronOrder
+          FROM queue_entries e
+          LEFT JOIN queue_private_material p
+            ON p.session_name = e.session_name AND p.client_message_id = e.client_message_id
+          WHERE e.session_name = ? AND e.status = 'queued'
+            AND e.command_id LIKE ?
+        `).all(sessionName, `cron:${cronSchedule}:%`) as Array<{
+          clientMessageId: string;
+          commandId: string | null;
+          createdAt: number;
+          cronOrder: number | null;
+        }>;
+        const hasNewerQueued = existingCronRows.some((row) => {
+          const existingOrder = typeof row.cronOrder === 'number' && Number.isFinite(row.cronOrder)
+            ? row.cronOrder
+            : row.createdAt;
+          return existingOrder > incomingOrder;
+        });
+        if (hasNewerQueued) {
+          this.db.exec('COMMIT');
+          return {
+            queueSnapshot: this.readSnapshot(sessionName, 'enqueue'),
+            staleCronSuperseded: true,
+          };
+        }
+        if (existingCronRows.length > 0) {
+          this.db.prepare(`
+            UPDATE queue_entries
+            SET status = 'expired', failure_reason = 'expired', drop_reason = 'superseded',
+              handoff_id = NULL, handoff_started_at = NULL, handoff_expires_at = NULL, updated_at = ?
+            WHERE session_name = ? AND status = 'queued'
+              AND command_id LIKE ?
+          `).run(now, sessionName, `cron:${cronSchedule}:%`);
+          for (const row of existingCronRows) {
+            this.db.prepare('DELETE FROM queue_private_material WHERE session_name = ? AND client_message_id = ?')
+              .run(sessionName, row.clientMessageId);
+            supersededCronClientMessageIds.push(row.clientMessageId);
+            if (row.commandId) {
+              supersededCronCommandIds.push(row.commandId);
+              supersededCronEntries.push({ clientMessageId: row.clientMessageId, commandId: row.commandId });
+            }
+          }
+        }
       }
       let effectiveEvictClientMessageId: string | undefined;
-      let preservedNonEvictable = Boolean(input.nonEvictable);
       if (evictClientMessageId && evictClientMessageId === clientMessageId) {
         effectiveEvictClientMessageId = evictClientMessageId;
         const existingSameId = this.db.prepare(`
@@ -1414,6 +1804,9 @@ export class TransportQueueStore {
               evictedClientMessageId: effectiveEvictClientMessageId,
             }
           : {}),
+        ...(supersededCronCommandIds.length > 0 ? { supersededCronCommandIds } : {}),
+        ...(supersededCronClientMessageIds.length > 0 ? { supersededCronClientMessageIds } : {}),
+        ...(supersededCronEntries.length > 0 ? { supersededCronEntries } : {}),
       };
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -1492,6 +1885,7 @@ export class TransportQueueStore {
         FROM queue_entries
         WHERE status = 'queued' AND created_at < ?
           AND text LIKE '<imcodes-agent-delegation-sender-v1>%'
+          AND (command_id IS NULL OR command_id NOT LIKE 'cron:%')
         ORDER BY created_at ASC
       `).all(cutoff) as unknown as StaleDelegationQueueEntry[];
       if (rows.length > 0) {
@@ -1501,6 +1895,7 @@ export class TransportQueueStore {
             handoff_id = NULL, handoff_started_at = NULL, handoff_expires_at = NULL, updated_at = ?
           WHERE status = 'queued' AND created_at < ?
             AND text LIKE '<imcodes-agent-delegation-sender-v1>%'
+            AND (command_id IS NULL OR command_id NOT LIKE 'cron:%')
         `).run(now, cutoff);
         for (const row of rows) {
           this.db.prepare('DELETE FROM queue_private_material WHERE session_name = ? AND client_message_id = ?')
@@ -3563,6 +3958,196 @@ export class TransportQueueStore {
       ORDER BY CASE e.placement WHEN 'front' THEN 0 ELSE 1 END, e.ordinal, e.created_at, e.client_message_id
     `).all(sessionName, ...(gate?.params ?? [])) as Array<Record<string, unknown>>;
     return rows.map(parseStoredEntry);
+  }
+
+  /** Persist a process-session cron entry atomically with per-schedule ordering and coalescing. */
+  enqueueProcessCron(input: {
+    sessionName: string;
+    commandId: string;
+    scheduleId: string;
+    executionId?: string | null;
+    sessionInstanceId?: string | null;
+    runtimeEpoch?: string | null;
+    cronOrder: number;
+    text: string;
+    userMessageMetadataJson?: string | null;
+    now?: number;
+  }): EnqueueProcessCronResult {
+    const sessionName = normalizeSessionName(input.sessionName);
+    const now = nowMs(input.now);
+    const cronOrder = Number.isFinite(input.cronOrder) ? input.cronOrder : now;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existingRows = this.db.prepare(`
+        SELECT command_id AS commandId, execution_id AS executionId, cron_order AS cronOrder
+        FROM process_cron_queue
+        WHERE session_name = ? AND schedule_id = ?
+      `).all(sessionName, input.scheduleId) as Array<{
+        commandId: string;
+        executionId: string | null;
+        cronOrder: number;
+      }>;
+      if (existingRows.some((row) => row.commandId !== input.commandId && row.cronOrder > cronOrder)) {
+        this.db.exec('COMMIT');
+        return { persisted: false, staleCronSuperseded: true, superseded: [] };
+      }
+      const superseded: Array<{ commandId: string; executionId: string | null }> = [];
+      for (const row of existingRows) {
+        if (row.commandId === input.commandId) continue;
+        this.db.prepare('DELETE FROM process_cron_queue WHERE session_name = ? AND command_id = ?')
+          .run(sessionName, row.commandId);
+        superseded.push({ commandId: row.commandId, executionId: row.executionId ?? null });
+      }
+      this.db.prepare(`
+        INSERT OR REPLACE INTO process_cron_queue (
+          session_name, command_id, schedule_id, execution_id,
+          session_instance_id, runtime_epoch, cron_order, text,
+          user_message_metadata_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        sessionName,
+        input.commandId,
+        input.scheduleId,
+        input.executionId ?? null,
+        input.sessionInstanceId ?? null,
+        input.runtimeEpoch ?? null,
+        cronOrder,
+        input.text,
+        input.userMessageMetadataJson ?? null,
+        now,
+      );
+      this.db.exec('COMMIT');
+      return { persisted: true, staleCronSuperseded: false, superseded };
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* transaction may already be rolled back */ }
+      throw err;
+    }
+  }
+
+  /** List durable queued process-session cron entries in FIFO order. */
+  listProcessCron(sessionName?: string): ProcessCronQueueRecord[] {
+    const rows = (sessionName
+      ? this.db.prepare(`
+          SELECT session_name AS sessionName, command_id AS commandId, schedule_id AS scheduleId,
+            execution_id AS executionId, session_instance_id AS sessionInstanceId,
+            runtime_epoch AS runtimeEpoch, cron_order AS cronOrder, text,
+            user_message_metadata_json AS userMessageMetadataJson, created_at AS createdAt
+          FROM process_cron_queue
+          WHERE session_name = ?
+          ORDER BY created_at ASC, rowid ASC
+        `).all(normalizeSessionName(sessionName))
+      : this.db.prepare(`
+          SELECT session_name AS sessionName, command_id AS commandId, schedule_id AS scheduleId,
+            execution_id AS executionId, session_instance_id AS sessionInstanceId,
+            runtime_epoch AS runtimeEpoch, cron_order AS cronOrder, text,
+            user_message_metadata_json AS userMessageMetadataJson, created_at AS createdAt
+          FROM process_cron_queue
+          ORDER BY created_at ASC, rowid ASC
+        `).all()) as unknown as ProcessCronQueueRecord[];
+    return rows;
+  }
+
+  getProcessCron(sessionName: string, commandId: string): ProcessCronQueueRecord | null {
+    const row = this.db.prepare(`
+      SELECT session_name AS sessionName, command_id AS commandId, schedule_id AS scheduleId,
+        execution_id AS executionId, session_instance_id AS sessionInstanceId,
+        runtime_epoch AS runtimeEpoch, cron_order AS cronOrder, text,
+        user_message_metadata_json AS userMessageMetadataJson, created_at AS createdAt
+      FROM process_cron_queue
+      WHERE session_name = ? AND command_id = ?
+    `).get(normalizeSessionName(sessionName), commandId) as unknown as ProcessCronQueueRecord | undefined;
+    return row ?? null;
+  }
+
+  /** Atomically claim and remove a process cron row right before PTY bytes are written. */
+  claimProcessCronForWrite(sessionName: string, commandId: string): ProcessCronQueueRecord | null {
+    const name = normalizeSessionName(sessionName);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare(`
+        SELECT session_name AS sessionName, command_id AS commandId, schedule_id AS scheduleId,
+          execution_id AS executionId, session_instance_id AS sessionInstanceId,
+          runtime_epoch AS runtimeEpoch, cron_order AS cronOrder, text,
+          user_message_metadata_json AS userMessageMetadataJson, created_at AS createdAt
+        FROM process_cron_queue
+        WHERE session_name = ? AND command_id = ?
+      `).get(name, commandId) as unknown as ProcessCronQueueRecord | undefined;
+      if (!row) {
+        this.db.exec('COMMIT');
+        return null;
+      }
+      this.db.prepare('DELETE FROM process_cron_queue WHERE session_name = ? AND command_id = ?')
+        .run(name, commandId);
+      this.db.exec('COMMIT');
+      return row;
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* transaction may already be rolled back */ }
+      throw err;
+    }
+  }
+
+  /**
+   * Restore a claimed row ONLY on proven pre-write failure before any PTY bytes were written.
+   * Checks per-schedule `cron_order` atomically inside `BEGIN IMMEDIATE` so an older
+   * rolled-back item can never coexist with or overwrite a newer queued occurrence.
+   */
+  restoreProcessCron(row: ProcessCronQueueRecord): { restored: boolean; supersededByNewer: boolean } {
+    const sessionName = normalizeSessionName(row.sessionName);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existingRows = this.db.prepare(`
+        SELECT command_id AS commandId, cron_order AS cronOrder
+        FROM process_cron_queue
+        WHERE session_name = ? AND schedule_id = ?
+      `).all(sessionName, row.scheduleId) as Array<{ commandId: string; cronOrder: number }>;
+      if (existingRows.some((existing) => existing.commandId !== row.commandId && existing.cronOrder >= row.cronOrder)) {
+        this.db.exec('COMMIT');
+        return { restored: false, supersededByNewer: true };
+      }
+      if (existingRows.some((existing) => existing.commandId === row.commandId)) {
+        this.db.exec('COMMIT');
+        return { restored: true, supersededByNewer: false };
+      }
+      this.db.prepare(`
+        INSERT INTO process_cron_queue (
+          session_name, command_id, schedule_id, execution_id,
+          session_instance_id, runtime_epoch, cron_order, text,
+          user_message_metadata_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        sessionName,
+        row.commandId,
+        row.scheduleId,
+        row.executionId ?? null,
+        row.sessionInstanceId ?? null,
+        row.runtimeEpoch ?? null,
+        row.cronOrder,
+        row.text,
+        row.userMessageMetadataJson ?? null,
+        row.createdAt,
+      );
+      this.db.exec('COMMIT');
+      return { restored: true, supersededByNewer: false };
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* transaction may already be rolled back */ }
+      throw err;
+    }
+  }
+
+  deleteProcessCron(sessionName: string, commandId: string): void {
+    this.db.prepare('DELETE FROM process_cron_queue WHERE session_name = ? AND command_id = ?')
+      .run(normalizeSessionName(sessionName), commandId);
+  }
+
+  clearProcessCronForSession(sessionName: string): Array<{ commandId: string; executionId: string | null }> {
+    const name = normalizeSessionName(sessionName);
+    const rows = this.db.prepare(`
+      SELECT command_id AS commandId, execution_id AS executionId
+      FROM process_cron_queue
+      WHERE session_name = ?
+    `).all(name) as Array<{ commandId: string; executionId: string | null }>;
+    this.db.prepare('DELETE FROM process_cron_queue WHERE session_name = ?').run(name);
+    return rows;
   }
 }
 

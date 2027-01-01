@@ -1,3 +1,4 @@
+import { extractCronExecutionId, extractCronScheduleId, readCronRunTimelineProjection, type CronRunTimelineProjection } from '../../shared/cron-types.js';
 import { SESSION_MODEL_APPLIED } from '../../shared/session-model-control.js';
 import {
   ASK_CANCEL_OUTCOMES,
@@ -384,6 +385,45 @@ export interface PendingTransportMessage {
   };
   /** @internal: prevents capacity eviction across requeues, active-append retries, and restart recovery; excluded from public snapshots. */
   nonEvictable?: true;
+  /** @internal: keeps queued entry exempt from TTL expiry while waiting for idle/reconnect. */
+  noExpiry?: true;
+  /** @internal: comparable occurrence order timestamp so late older cron callbacks never overwrite newer queued fires. */
+  cronOrder?: number;
+  /** @internal: canonical queue commandId (e.g. `cron:<scheduleId>:...`) for coalescing and non-expiry. */
+  commandId?: string;
+  /** @internal: optional cron timeline card emitted once when a queued cron actually delivers. */
+  cronRun?: CronRunTimelineProjection;
+}
+
+export interface CronTransportDeliveredHookEvent {
+  sessionName: string;
+  clientMessageId: string;
+  scheduleId: string;
+  executionId?: string;
+  /** True only for command crons that expect an assistant reply collector; false for structured send deliveries. */
+  hasCronRun?: boolean;
+}
+
+export interface CronTransportSupersededHookEvent {
+  sessionName: string;
+  clientMessageId: string;
+  scheduleId: string;
+  executionId?: string;
+}
+
+let cronTransportDeliveredHook: ((event: CronTransportDeliveredHookEvent) => void) | null = null;
+let cronTransportSupersededHook: ((event: CronTransportSupersededHookEvent) => void) | null = null;
+
+export function setCronTransportDeliveredHook(
+  hook: ((event: CronTransportDeliveredHookEvent) => void) | null,
+): void {
+  cronTransportDeliveredHook = hook;
+}
+
+export function setCronTransportSupersededHook(
+  hook: ((event: CronTransportSupersededHookEvent) => void) | null,
+): void {
+  cronTransportSupersededHook = hook;
 }
 
 export type ExternalAppendResult = 'sent' | 'queued' | 'appended' | 'stale' | 'retry' | 'unsupported';
@@ -483,6 +523,10 @@ function publicPendingEntry(entry: PendingTransportMessage): PendingTransportMes
   delete publicEntry.queueHandoff;
   delete publicEntry.registeredSystemContract;
   delete publicEntry.nonEvictable;
+  delete publicEntry.noExpiry;
+  delete publicEntry.cronOrder;
+  delete publicEntry.cronRun;
+  delete publicEntry.commandId;
   return publicEntry;
 }
 
@@ -598,6 +642,14 @@ export interface TransportSendMetadata {
   targetMachineNodeId?: string;
   /** @internal: prevents capacity eviction across requeues, active-append retries, and restart recovery. */
   nonEvictable?: true;
+  /** @internal: keeps queued entry exempt from TTL expiry while waiting for idle/reconnect. */
+  noExpiry?: true;
+  /** @internal: comparable occurrence order timestamp so late older cron callbacks never overwrite newer queued fires. */
+  cronOrder?: number;
+  /** @internal: canonical queue commandId (e.g. `cron:<scheduleId>:...`) for coalescing and non-expiry. */
+  commandId?: string;
+  /** @internal: optional cron timeline card emitted once when a queued cron actually delivers. */
+  cronRun?: CronRunTimelineProjection;
 }
 
 const MISSED_ASK_TOOL_NAME_RE = /\b(?:ask_user|ask_question|AskUserQuestion|request_user_input)\b/gu;
@@ -958,6 +1010,7 @@ function takeDrainBatch(
     entry.commandMode === true
     || entry.emergency === true
     || entry.askAnswer === true
+    || Boolean(entry.cronRun)
     || isSlashControlCommandText(entry.text.trim())
   ),
   splitBy?: (entry: PendingTransportMessage) => boolean,
@@ -3181,6 +3234,10 @@ export class TransportSessionRuntime implements SessionRuntime {
             supervisionReference?: unknown;
             registeredSystemContract?: unknown;
             nonEvictable?: unknown;
+            noExpiry?: unknown;
+            cronOrder?: unknown;
+            commandId?: unknown;
+            cronRun?: unknown;
           };
           if (material.busyOnlySteering === true) {
             // Busy-only steering notifications belong strictly to the original
@@ -3302,6 +3359,17 @@ export class TransportSessionRuntime implements SessionRuntime {
                 ? { registeredSystemContract: material.registeredSystemContract as PendingTransportMessage['registeredSystemContract'] }
                 : {}),
               ...(material.nonEvictable === true ? { nonEvictable: true as const } : {}),
+              ...(material.noExpiry === true ? { noExpiry: true as const } : {}),
+              ...(typeof material.cronOrder === 'number' && Number.isFinite(material.cronOrder)
+                ? { cronOrder: material.cronOrder }
+                : {}),
+              ...(typeof material.commandId === 'string' && material.commandId.trim()
+                ? { commandId: material.commandId.trim() }
+                : {}),
+              ...(() => {
+                const parsedCronRun = readCronRunTimelineProjection(material.cronRun);
+                return parsedCronRun ? { cronRun: parsedCronRun } : {};
+              })(),
             };
           }
         }
@@ -3587,6 +3655,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     dropReason: QueueDropReason,
     failureReason?: string,
     snapshot?: QueueSnapshot,
+    canonicalCommandId?: string,
   ): void {
     this._queuedViaRuntimeIds.delete(clientMessageId);
     try {
@@ -3603,6 +3672,22 @@ export class TransportSessionRuntime implements SessionRuntime {
       }, { source: 'daemon', confidence: 'high' });
     } catch (err) {
       logger.warn({ err, sessionKey: this.sessionKey, clientMessageId, dropReason }, 'runtime: queue failure event emit failed');
+    }
+    if (dropReason === 'superseded' && cronTransportSupersededHook) {
+      const effectiveCommandId = canonicalCommandId ?? clientMessageId;
+      const scheduleId = extractCronScheduleId(effectiveCommandId);
+      if (scheduleId) {
+        try {
+          cronTransportSupersededHook({
+            sessionName: this.sessionKey,
+            clientMessageId: effectiveCommandId,
+            scheduleId,
+            executionId: extractCronExecutionId(effectiveCommandId),
+          });
+        } catch (err) {
+          logger.warn({ err, sessionKey: this.sessionKey, clientMessageId: effectiveCommandId }, 'runtime: cronTransportSupersededHook threw');
+        }
+      }
     }
   }
 
@@ -3658,6 +3743,32 @@ export class TransportSessionRuntime implements SessionRuntime {
         );
         for (const fact of finalized.deliveryFacts) {
           finalizedIds.add(fact.clientMessageId);
+          const deliveredEntry = this._activeDispatchEntries.find(
+            (entry) => entry.clientMessageId === fact.clientMessageId,
+          );
+          const deliveredCmdId = deliveredEntry?.commandId ?? fact.clientMessageId;
+          const deliveredScheduleId = deliveredEntry?.cronRun?.scheduleId ?? extractCronScheduleId(deliveredCmdId);
+          if (deliveredScheduleId) {
+            try {
+              cronTransportDeliveredHook?.({
+                sessionName: this.sessionKey,
+                clientMessageId: deliveredCmdId,
+                scheduleId: deliveredScheduleId,
+                executionId: deliveredEntry?.cronRun?.executionId ?? extractCronExecutionId(deliveredCmdId),
+                hasCronRun: Boolean(deliveredEntry?.cronRun),
+              });
+            } catch (hookErr) {
+              logger.warn({ hookErr, sessionKey: this.sessionKey, clientMessageId: fact.clientMessageId }, 'cron transport delivered hook threw');
+            }
+          }
+          if (deliveredEntry?.cronRun) {
+            timelineEmitter.emit(this.sessionKey, 'user.message', {
+              text: deliveredEntry.text,
+              allowDuplicate: true,
+              cronRun: deliveredEntry.cronRun,
+              [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
+            }, { source: 'daemon', confidence: 'high' });
+          }
           timelineEmitter.emit(this.sessionKey, 'transport.queue.delivery', { ...fact }, {
             source: 'daemon',
             confidence: 'high',
@@ -3684,6 +3795,29 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (directQueuedEntries.length > 0) {
       const snapshot = store.readSnapshotSafely(this.sessionKey, 'direct_queued_delivery');
       for (const entry of directQueuedEntries) {
+        const directCmdId = entry.commandId ?? entry.clientMessageId;
+        const directScheduleId = entry.cronRun?.scheduleId ?? extractCronScheduleId(directCmdId);
+        if (directScheduleId) {
+          try {
+            cronTransportDeliveredHook?.({
+              sessionName: this.sessionKey,
+              clientMessageId: directCmdId,
+              scheduleId: directScheduleId,
+              executionId: entry.cronRun?.executionId ?? extractCronExecutionId(directCmdId),
+              hasCronRun: Boolean(entry.cronRun),
+            });
+          } catch (hookErr) {
+            logger.warn({ hookErr, sessionKey: this.sessionKey, clientMessageId: entry.clientMessageId }, 'cron transport delivered hook threw');
+          }
+        }
+        if (entry.cronRun) {
+          timelineEmitter.emit(this.sessionKey, 'user.message', {
+            text: entry.text,
+            allowDuplicate: true,
+            cronRun: entry.cronRun,
+            [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
+          }, { source: 'daemon', confidence: 'high' });
+        }
         timelineEmitter.emit(this.sessionKey, 'transport.queue.delivery', {
           type: 'transport.queue.delivery',
           sessionName: this.sessionKey,
@@ -5037,7 +5171,19 @@ export class TransportSessionRuntime implements SessionRuntime {
       ...(metadata?.registeredSystemContract
         ? { registeredSystemContract: { ...metadata.registeredSystemContract } }
         : {}),
-      ...(metadata?.nonEvictable ? { nonEvictable: true as const } : {}),
+      ...(metadata?.nonEvictable || metadata?.noExpiry || extractCronScheduleId(metadata?.commandId ?? clientMessageId)
+        ? { nonEvictable: true as const }
+        : {}),
+      ...(metadata?.noExpiry || extractCronScheduleId(metadata?.commandId ?? clientMessageId)
+        ? { noExpiry: true as const }
+        : {}),
+      ...(typeof metadata?.cronOrder === 'number' && Number.isFinite(metadata.cronOrder)
+        ? { cronOrder: metadata.cronOrder }
+        : {}),
+      ...(typeof metadata?.commandId === 'string' && metadata.commandId.trim()
+        ? { commandId: metadata.commandId.trim() }
+        : {}),
+      ...(metadata?.cronRun ? { cronRun: metadata.cronRun } : {}),
     };
 
     // Revalidate daemon-owned control messages at the last synchronous edge
@@ -5089,36 +5235,85 @@ export class TransportSessionRuntime implements SessionRuntime {
         }
         return 'queued';
       }
+      const cronSchedule = extractCronScheduleId(entry.commandId ?? entry.clientMessageId);
+      const isCronEntry = Boolean(entry.noExpiry || cronSchedule);
+      // Persist BEFORE mutating in-memory pending entries or emitting superseded events.
+      // For cron idle-wait entries, SQLite failure MUST throw so callers never confirm
+      // durable receipt to the server while leaving the old persisted row intact.
+      let persistedCancelled = false;
+      let persistedSnapshot: QueueSnapshot | undefined;
+      let staleCronSuperseded = false;
+      let persistedSupersededIds: string[] = [];
+      let persistedSupersededCommandByClientId = new Map<string, string>();
+      if (entry.queueHandoff) {
+        try {
+          if (deferForPendingAskQuestion && !this.canBypassPendingAskQuestion(entry)) {
+            this.persistAskQuestionDeferral(entry);
+          }
+        } catch (err) {
+          if (isCronEntry) throw err;
+          logger.warn({ err, sessionKey: this.sessionKey, clientMessageId: entry.clientMessageId }, 'transport queue sqlite deferral failed; preserving runtime-local queue');
+        }
+      } else {
+        try {
+          const persisted = this.enqueueEntryDurably(entry, metadata?.queuePlacement ?? 'normal');
+          persistedCancelled = Boolean(persisted.cancelled);
+          persistedSnapshot = persisted.queueSnapshot;
+          staleCronSuperseded = Boolean(persisted.staleCronSuperseded);
+          persistedSupersededIds = persisted.supersededCronClientMessageIds ?? [];
+          for (const pair of persisted.supersededCronEntries ?? []) {
+            persistedSupersededCommandByClientId.set(pair.clientMessageId, pair.commandId);
+          }
+        } catch (err) {
+          if (isCronEntry) throw err;
+          logger.warn({ err, sessionKey: this.sessionKey, clientMessageId: entry.clientMessageId }, 'transport queue sqlite enqueue failed; preserving runtime-local queue');
+        }
+      }
+      if (staleCronSuperseded) {
+        this.emitQueueFailureEvent(entry.clientMessageId, 'superseded', 'superseded', persistedSnapshot, entry.commandId);
+        return 'queued';
+      }
+      if (cronSchedule) {
+        const supersededInMemory = this._pendingMessages.filter(
+          (candidate) => candidate.clientMessageId !== entry.clientMessageId
+            && (extractCronScheduleId(candidate.commandId ?? candidate.clientMessageId) === cronSchedule
+              || persistedSupersededIds.includes(candidate.clientMessageId)),
+        );
+        if (supersededInMemory.length > 0 || persistedSupersededIds.length > 0) {
+          const commandByClientId = new Map<string, string>(persistedSupersededCommandByClientId);
+          for (const candidate of supersededInMemory) {
+            if (candidate.commandId && !commandByClientId.has(candidate.clientMessageId)) {
+              commandByClientId.set(candidate.clientMessageId, candidate.commandId);
+            }
+          }
+          const supersededIds = new Set([
+            ...supersededInMemory.map((candidate) => candidate.clientMessageId),
+            ...persistedSupersededIds,
+          ]);
+          this._pendingMessages = this._pendingMessages.filter(
+            (candidate) => !supersededIds.has(candidate.clientMessageId),
+          );
+          for (const oldId of supersededIds) {
+            this._queuedViaRuntimeIds.delete(oldId);
+            this.emitQueueFailureEvent(oldId, 'superseded', 'superseded', undefined, commandByClientId.get(oldId));
+          }
+        }
+      }
       this._queuedViaRuntimeIds.add(entry.clientMessageId);
       if (metadata?.queuePlacement === 'front') {
         this._pendingMessages.unshift(entry);
       } else {
         this._pendingMessages.push(entry);
       }
-      try {
-        // drainResend already owns this durable row under queueHandoff.  Inserting
-        // the same id again would either violate the primary key or, after an
-        // eager release, make restore/rehydrate see a second queued copy.  The
-        // runtime now owns the original lease and will finalize or release it.
-        if (entry.queueHandoff) {
-          if (deferForPendingAskQuestion && !this.canBypassPendingAskQuestion(entry)) {
-            this.persistAskQuestionDeferral(entry);
-          }
-          this._pendingVersion++;
-        } else {
-          const persisted = this.enqueueEntryDurably(entry, metadata?.queuePlacement ?? 'normal');
-          if (persisted.cancelled) {
-            this._pendingMessages = this._pendingMessages.filter(
-              (candidate) => candidate.clientMessageId !== entry.clientMessageId,
-            );
-            this.cancelDroppedCollabEntries([entry], 'cancelled_tombstone');
-            this.emitQueueFailureEvent(entry.clientMessageId, 'user_cleared', 'cancelled_tombstone', persisted.queueSnapshot);
-          }
-        }
-      } catch (err) {
-        logger.warn({ err, sessionKey: this.sessionKey, clientMessageId: entry.clientMessageId }, 'transport queue sqlite enqueue failed; preserving runtime-local queue');
+      if (persistedCancelled) {
+        this._pendingMessages = this._pendingMessages.filter(
+          (candidate) => candidate.clientMessageId !== entry.clientMessageId,
+        );
+        this._queuedViaRuntimeIds.delete(entry.clientMessageId);
+        this.cancelDroppedCollabEntries([entry], 'cancelled_tombstone');
+        this.emitQueueFailureEvent(entry.clientMessageId, 'user_cleared', 'cancelled_tombstone', persistedSnapshot);
       }
-      if (!entry.queueHandoff) this._pendingVersion++;
+      this._pendingVersion++;
       if (!deferForPendingAskQuestion && !this._pendingThreadRotation && entry.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND) {
         if (this._activeDispatchId !== null) {
           if (this._activeDispatchProviderAccepted) {
@@ -5675,6 +5870,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     // content. Publish a confirmed side effect immediately: later rejection,
     // withdrawal, timeout or Stop must never replay already-admitted ids.
     const needsOwnAdmission = (entry: PendingTransportMessage): boolean => entry.commandMode === true
+      || Boolean(entry.cronRun)
       || isDelegationUnsupportedControlText(entry.text)
       || this.hasUnsupportedAppendAttachments(entry.attachments)
       || !this.canAppendEntriesToCurrentThread([entry]);
@@ -7476,11 +7672,13 @@ export class TransportSessionRuntime implements SessionRuntime {
     placement: QueuePlacement,
     evictSameId = false,
   ) {
+    const effectiveCommandId = entry.commandId?.trim() || entry.clientMessageId;
+    const isCronEntry = Boolean(extractCronScheduleId(effectiveCommandId));
     return getTransportQueueStore().enqueueWithCapacityEviction({
       sessionName: this.sessionKey,
       ...(this.queueRecipient ? { recipient: this.queueRecipient } : {}),
       clientMessageId: entry.clientMessageId,
-      commandId: entry.clientMessageId,
+      commandId: effectiveCommandId,
       text: entry.text,
       placement,
       activityGeneration: normalizeActivityGeneration(this.currentActivityGeneration()) ?? undefined,
@@ -7527,9 +7725,14 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(entry.askQuestionAutoNudge ? { askQuestionAutoNudge: true } : {}),
         ...(entry.supervisionReference ? { supervisionReference: entry.supervisionReference } : {}),
         ...(entry.registeredSystemContract ? { registeredSystemContract: entry.registeredSystemContract } : {}),
-        ...(entry.nonEvictable ? { nonEvictable: true } : {}),
+        ...(entry.nonEvictable || entry.noExpiry || isCronEntry ? { nonEvictable: true } : {}),
+        ...(entry.noExpiry || isCronEntry ? { noExpiry: true } : {}),
+        ...(typeof entry.cronOrder === 'number' ? { cronOrder: entry.cronOrder } : {}),
+        ...(entry.commandId ? { commandId: entry.commandId } : {}),
+        ...(entry.cronRun ? { cronRun: entry.cronRun } : {}),
       }),
-      ...(entry.nonEvictable ? { nonEvictable: true } : {}),
+      ...(entry.nonEvictable || entry.noExpiry || isCronEntry ? { nonEvictable: true } : {}),
+      ...(typeof entry.cronOrder === 'number' ? { cronOrder: entry.cronOrder } : {}),
       ...(typeof entry.authorityIssueSeq === 'number' ? { authorityIssueSeq: entry.authorityIssueSeq } : {}),
       ...(entry.supervisionReference
         ? { supervisionReference: entry.supervisionReference }

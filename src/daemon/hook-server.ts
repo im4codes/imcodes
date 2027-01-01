@@ -18,6 +18,7 @@ import {
   setActiveCronHookPort,
 } from './cron-executor.js';
 import { CRON_PRECHECK_CALLBACK_PATH, CRON_PRECHECK_DEFAULTS } from '../../shared/cron-types.js';
+import { scheduleProcessAutomationDrain } from './process-automation-queue.js';
 import { isLocalHookRequest } from './hook-request-guard.js';
 import { getEffectiveHookCredential, hookClaimAllowed, hookCredentialMatches, sameHookCredential } from './hook-session-credential.js';
 import { HOOK_SESSION_CREDENTIAL_ERROR, HOOK_SESSION_CREDENTIAL_HEADER } from '../../shared/hook-session-credential.js';
@@ -248,6 +249,8 @@ export interface QueuedMessage {
   message: string;
   queuedAt: number;
   depth: number;
+  /** Keep queued entry exempt from QUEUE_EXPIRY_MS (e.g. cron idle-wait messages). */
+  noExpiry?: true;
 }
 
 /** In-memory queue: target session name → queued messages (FIFO) */
@@ -821,6 +824,8 @@ export async function drainQueue(sessionName: string): Promise<void> {
   if (!queue || queue.length === 0) {
     if (processQueueDrainer) {
       await processQueueDrainer(sessionName);
+    } else {
+      scheduleProcessAutomationDrain(sessionName);
     }
     return;
   }
@@ -833,7 +838,7 @@ export async function drainQueue(sessionName: string): Promise<void> {
   // the entire backlog into a session that can only process one message at a time.
   while (queue.length > 0) {
     const msg = queue.shift()!;
-    if (now - msg.queuedAt > QUEUE_EXPIRY_MS) {
+    if (!msg.noExpiry && now - msg.queuedAt > QUEUE_EXPIRY_MS) {
       logger.debug({ target: sessionName, from: msg.from }, 'Skipping expired queued message');
       continue; // skip expired, try next
     }
@@ -852,8 +857,12 @@ export async function drainQueue(sessionName: string): Promise<void> {
   }
   // Clean up empty queue entry
   if (queue.length === 0) messageQueue.delete(sessionName);
-  if (!deliveredFromHookQueue && processQueueDrainer) {
-    await processQueueDrainer(sessionName);
+  if (!deliveredFromHookQueue) {
+    if (processQueueDrainer) {
+      await processQueueDrainer(sessionName);
+    } else {
+      scheduleProcessAutomationDrain(sessionName);
+    }
   }
 }
 

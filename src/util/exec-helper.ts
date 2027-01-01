@@ -372,13 +372,16 @@ export function isProvenPreSpawnError(error: unknown): boolean {
 }
 
 /**
- * Execute a subprocess write operation and fire `onWriteMayHaveStarted` once
- * unless the failure is a proven OS pre-spawn error before any child started.
+ * Execute a subprocess write operation.
+ * - `onBeforeDispatch` runs synchronously immediately before `run()` is invoked (for final cancel/claim gates).
+ * - `onWriteMayHaveStarted` fires once after `run()` unless failure is a proven OS pre-spawn error.
  */
 export async function execWithPreWriteHook<T>(
   run: () => Promise<T>,
   onWriteMayHaveStarted?: () => void,
+  onBeforeDispatch?: () => void,
 ): Promise<T> {
+  onBeforeDispatch?.();
   try {
     const result = await run();
     onWriteMayHaveStarted?.();

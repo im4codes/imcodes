@@ -35,6 +35,7 @@ import { registerTempFile, removeTrackedTempFile } from '../store/temp-file-stor
 import type { ResolvedWinTargetPlan, WinLaunchSpec } from './win-launch.js';
 import { terminalStageTrace } from '../util/terminal-stage-trace.js';
 import { shellQuote } from '../util/shell-quote.js';
+import { sweepOrphanPtyFifos } from './tmux-orphan-fifos.js';
 import {
   execFileOffMain as execFile,
   execFileOffMainIdempotent as execFileRead,
@@ -223,11 +224,15 @@ async function tmuxRun(...args: string[]): Promise<string> {
   return tmuxRunWithHook(args);
 }
 
-async function tmuxRunWithHook(args: string[], onBeforeExecute?: () => void): Promise<string> {
+async function tmuxRunWithHook(
+  args: string[],
+  onBeforeExecute?: () => void,
+  onBeforeDispatch?: () => void,
+): Promise<string> {
   if (!isCoalescableTmuxRead(args)) {
     tmuxMutationGeneration += 1;
     try {
-      return await tmuxRunSpawn(args, true, onBeforeExecute);
+      return await tmuxRunSpawn(args, true, onBeforeExecute, onBeforeDispatch);
     } finally {
       tmuxMutationGeneration += 1;
     }
@@ -235,7 +240,7 @@ async function tmuxRunWithHook(args: string[], onBeforeExecute?: () => void): Pr
   const key = args.join('\0');
   const shared = tmuxReadsInFlight.get(key);
   if (shared && shared.generation === tmuxMutationGeneration) return shared.promise;
-  const entry = { generation: tmuxMutationGeneration, promise: tmuxRunSpawn(args, true, onBeforeExecute) };
+  const entry = { generation: tmuxMutationGeneration, promise: tmuxRunSpawn(args, true, onBeforeExecute, onBeforeDispatch) };
   tmuxReadsInFlight.set(key, entry);
   try {
     return await entry.promise;
@@ -244,7 +249,12 @@ async function tmuxRunWithHook(args: string[], onBeforeExecute?: () => void): Pr
   }
 }
 
-async function tmuxRunSpawn(args: string[], trim = true, onBeforeExecute?: () => void): Promise<string> {
+async function tmuxRunSpawn(
+  args: string[],
+  trim = true,
+  onBeforeExecute?: () => void,
+  onBeforeDispatch?: () => void,
+): Promise<string> {
   let lastError: unknown;
   // Preserve uncertainty across internal retries: once any attempt spawns (or
   // fails post-spawn/ambiguously), a later ENOENT/ensure failure must not
@@ -263,10 +273,12 @@ async function tmuxRunSpawn(args: string[], trim = true, onBeforeExecute?: () =>
       const { stdout } = await execWithPreWriteHook(
         () => (isCoalescableTmuxRead(args) ? execFileRead : execFile)('tmux', args),
         markUncertain,
+        onBeforeDispatch,
       );
       return trim ? stdout.trim() : stdout;
     } catch (error) {
       if (!isRecoverableTmuxServerError(error)) throw error;
+      if (onBeforeDispatch && getTmuxErrorText(error).includes('server exited unexpectedly')) throw error;
       lastError = error;
       // tmux exits when the last session dies. Under rapid create/kill loops,
       // a cached "server exists" assumption can race with the server shutting
@@ -284,12 +296,17 @@ async function tmuxRunSpawn(args: string[], trim = true, onBeforeExecute?: () =>
 // ── Raw send primitives (backend-dispatched) ────────────────────────────────────
 
 /** Send text literally to a session (no Enter). Backend-dispatched. */
-async function rawSendText(session: string, text: string, onBeforeFirstByte?: () => void): Promise<void> {
+async function rawSendText(
+  session: string,
+  text: string,
+  onBeforeFirstByte?: () => void,
+  onBeforeDispatch?: () => void,
+): Promise<void> {
   const backend = requireMultiplexerBackend();
   if (backend === 'wezterm') {
-    await weztermSendText(session, text, onBeforeFirstByte);
+    await weztermSendText(session, text, onBeforeFirstByte, onBeforeDispatch);
   } else {
-    await tmuxRunWithHook(['send-keys', '-t', session, '-l', '--', text], onBeforeFirstByte);
+    await tmuxRunWithHook(['send-keys', '-t', session, '-l', '--', text], onBeforeFirstByte, onBeforeDispatch);
   }
 }
 
@@ -437,6 +454,8 @@ export interface SendKeysOptions {
   verbatim?: boolean;
   /** Invoked immediately before writing the first byte/keystroke to the terminal backend. */
   onBeforeFirstByte?: () => void;
+  /** Invoked synchronously immediately before spawning the backend write subprocess (cancel/claim gate). */
+  onBeforeDispatch?: () => void;
 }
 
 /**
@@ -447,6 +466,7 @@ export async function tmuxPasteBuffer(
   session: string,
   text: string,
   onBeforeFirstByte?: () => void,
+  onBeforeDispatch?: () => void,
 ): Promise<void> {
   requireTmux('tmuxPasteBuffer');
   await ensureTmuxServer();
@@ -478,7 +498,7 @@ export async function tmuxPasteBuffer(
     proc.stdin.write(text, 'utf-8');
     proc.stdin.end();
   });
-  await tmuxRunWithHook(['paste-buffer', '-b', bufName, '-p', '-d', '-t', session], onBeforeFirstByte);
+  await tmuxRunWithHook(['paste-buffer', '-b', bufName, '-p', '-d', '-t', session], onBeforeFirstByte, onBeforeDispatch);
 }
 
 /**
@@ -499,6 +519,7 @@ export async function sendKeys(session: string, keys: string, opts?: SendKeysOpt
   if (backend === 'conpty') {
     const c = await conpty();
     const isLong = keys.length > 200 || keys.includes('\n');
+    opts?.onBeforeDispatch?.();
     opts?.onBeforeFirstByte?.();
     await c.conptySendText(session, keys);
     // Delay before Enter — small floor so the foreground app has time to
@@ -536,7 +557,7 @@ export async function sendKeys(session: string, keys: string, opts?: SendKeysOpt
       reason: 'sendKeys',
     });
     const instruction = `Read and execute all instructions in @${filePath}`;
-    await rawSendText(session, instruction, opts?.onBeforeFirstByte);
+    await rawSendText(session, instruction, opts?.onBeforeFirstByte, opts?.onBeforeDispatch);
     setTimeout(async () => {
       try { await fsp.unlink(filePath); } catch { /* already deleted */ }
       try { await removeTrackedTempFile(filePath); } catch { /* ignore */ }
@@ -544,9 +565,9 @@ export async function sendKeys(session: string, keys: string, opts?: SendKeysOpt
   } else {
     // Short text or verbatim send: deliver keys directly
     if (backend === 'tmux' && (keys.length > 2000 || keys.includes('\n'))) {
-      await tmuxPasteBuffer(session, keys, opts?.onBeforeFirstByte);
+      await tmuxPasteBuffer(session, keys, opts?.onBeforeFirstByte, opts?.onBeforeDispatch);
     } else {
-      await rawSendText(session, keys, opts?.onBeforeFirstByte);
+      await rawSendText(session, keys, opts?.onBeforeFirstByte, opts?.onBeforeDispatch);
     }
   }
 
@@ -1465,33 +1486,8 @@ export async function stopPipePaneStream(session: string): Promise<void> {
   await fsp.rmdir(info.dir).catch(() => {});
 }
 
-/** Liveness check: true if a process with `pid` exists (EPERM = alive but not ours). */
-function isPidAlive(pid: number): boolean {
-  if (!Number.isFinite(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
-}
-
-/**
- * Clean up FIFO temp dirs (`imcodes-pty-<pid>-<rand>`) left behind by PREVIOUS
- * daemon runs. This used to be scoped to the CURRENT process.pid, so dirs
- * orphaned by an earlier run (especially after an unclean SIGKILL) accumulated
- * in /tmp forever — 12+ per restart. Now we sweep every `imcodes-pty-*` dir
- * whose owning pid is no longer alive; dirs owned by a running process (this
- * daemon, or another live one on the box) are left untouched.
- */
 export async function cleanupOrphanFifos(): Promise<void> {
   const backend = resolveActiveBackend();
   if (backend === 'conpty' || backend === 'none') return;
-  const tmpDir = os.tmpdir();
-  try {
-    const entries = await fsp.readdir(tmpDir);
-    for (const entry of entries) {
-      const match = /^imcodes-pty-(\d+)-/.exec(entry);
-      if (!match) continue;
-      if (isPidAlive(Number(match[1]))) continue; // owner still running — keep it
-      await fsp.rm(path.join(tmpDir, entry), { recursive: true, force: true }).catch(() => {});
-    }
-  } catch {
-    // Best-effort cleanup
-  }
+  await sweepOrphanPtyFifos(os.tmpdir());
 }

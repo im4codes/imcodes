@@ -3785,8 +3785,8 @@
     }
   },
   "cron": {
-    "send_only_when_idle_help": "대상이 사용 중이면 이번 실행 건너뛰기 (모든 주기에서 기본 켜짐)",
-    "send_only_when_idle": "사용 중이면 추가하지 않기",
+    "send_only_when_idle_help": "대상이 사용 중이면 만료 없이 대기하고 유휴 상태가 되면 즉시 실행 (모든 주기 기본 켜짐, 변경 가능)",
+    "send_only_when_idle": "사용 중이면 대기 큐",
     "only_when_idle_badge": "유휴 시에만",
     "title": "예약 작업",
     "create": "새 작업",

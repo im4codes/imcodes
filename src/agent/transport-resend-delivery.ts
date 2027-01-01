@@ -1,3 +1,4 @@
+import { extractCronScheduleId } from '../../shared/cron-types.js';
 import {
   MEMORY_MCP_SEND_DELIVERY_MODES,
 } from '../../shared/memory-mcp-contracts.js';
@@ -69,9 +70,17 @@ function buildResendMetadata(
     ...(entry.collabMessageId ? { collabMessageId: entry.collabMessageId } : {}),
     ...(entry.quickCollabMirror ? { quickCollabMirror: entry.quickCollabMirror } : {}),
     ...(entry.quickCollabWakeupCoverage ? { quickCollabWakeupCoverage: entry.quickCollabWakeupCoverage } : {}),
-    ...(entry.nonEvictable || entry.preserveExistingOnFull ? { nonEvictable: true as const } : {}),
+    ...(entry.nonEvictable || entry.preserveExistingOnFull || entry.noExpiry ? { nonEvictable: true as const } : {}),
+    ...(entry.noExpiry ? { noExpiry: true as const } : {}),
+    ...(typeof entry.cronOrder === 'number' ? { cronOrder: entry.cronOrder } : {}),
+    ...(isCronResendEntry(entry) && entry.commandId ? { commandId: entry.commandId } : {}),
+    ...(entry.cronRun ? { cronRun: entry.cronRun } : {}),
     ...(ownership ? { queueHandoff: ownership } : {}),
   };
+}
+
+function isCronResendEntry(entry: ResendEntry): boolean {
+  return entry.noExpiry === true || Boolean(extractCronScheduleId(entry.commandId));
 }
 
 function buildAppendPrivateMetadata(
@@ -101,7 +110,11 @@ function buildAppendPrivateMetadata(
     ...(entry.askQuestionEventId ? { askQuestionEventId: entry.askQuestionEventId } : {}),
     ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
     ...(entry.askDeferredInternal ? { askDeferredInternal: true as const } : {}),
-    ...(entry.nonEvictable || entry.preserveExistingOnFull ? { nonEvictable: true as const } : {}),
+    ...(entry.nonEvictable || entry.preserveExistingOnFull || entry.noExpiry ? { nonEvictable: true as const } : {}),
+    ...(entry.noExpiry ? { noExpiry: true as const } : {}),
+    ...(typeof entry.cronOrder === 'number' ? { cronOrder: entry.cronOrder } : {}),
+    ...(isCronResendEntry(entry) && entry.commandId ? { commandId: entry.commandId } : {}),
+    ...(entry.cronRun ? { cronRun: entry.cronRun } : {}),
   };
   return Object.keys(metadata).length > 0 ? metadata : undefined;
 }

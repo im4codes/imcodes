@@ -176,30 +176,40 @@ describe('executeCronJob', () => {
     }));
   });
 
-  it('allows retried execution with the same executionId after skipped_busy, then dedupes replays once delivered', async () => {
+  it('queues busy process execution with zero skip and dedupes replays once durably queued', async () => {
     (getSession as ReturnType<typeof vi.fn>).mockReturnValue(makeSession());
     (detectStatusAsync as ReturnType<typeof vi.fn>)
       .mockResolvedValueOnce('streaming')
       .mockResolvedValueOnce('idle');
+    cronProcessSendMock.mockResolvedValueOnce('queued');
     const occurrence = makeMsg({
       executionId: 'exec-busy-then-idle',
       action: { type: 'command', command: 'review the codebase', onlyWhenIdle: true },
     });
 
-    // 1. Busy -> skipped_busy (does not consume ledger)
+    // 1. Busy -> enqueues with forceQueue + queue deliveryMode + canonical commandId (no skipped_busy drop)
     await executeCronJob(occurrence, mockServerLink);
-    expect(cronProcessSendMock).not.toHaveBeenCalled();
+    expect(cronProcessSendMock).toHaveBeenCalledTimes(1);
+    expect(cronProcessSendMock).toHaveBeenCalledWith(
+      'deck_myapp_brain',
+      'review the codebase',
+      expect.objectContaining({
+        commandId: 'cron:job-1:exec-busy-then-idle',
+        deliveryMode: 'queue',
+        forceQueue: true,
+        onTyped: expect.any(Function),
+        onSuperseded: expect.any(Function),
+      }),
+    );
     expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
       type: CRON_MSG.COMMAND_RESULT,
       executionId: 'exec-busy-then-idle',
-      status: 'skipped_busy',
+      status: 'dispatched',
+      ledgerState: 'delivered',
+      detail: expect.stringContaining('Queued for immediate delivery'),
     }));
 
-    // 2. Retried with SAME executionId once idle -> delivers once
-    await executeCronJob(occurrence, mockServerLink);
-    expect(cronProcessSendMock).toHaveBeenCalledTimes(1);
-
-    // 3. Replayed again after real delivery -> ignored as duplicate with ledgerState='delivered'
+    // 2. Replayed after durable enqueue -> ignored as duplicate with ledgerState='delivered'
     await executeCronJob(occurrence, mockServerLink);
     expect(cronProcessSendMock).toHaveBeenCalledTimes(1);
     expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
@@ -242,16 +252,17 @@ describe('executeCronJob', () => {
     (getTransportRuntime as ReturnType<typeof vi.fn>).mockReturnValue(mockRuntime);
     (getSession as ReturnType<typeof vi.fn>).mockReturnValue(makeSession({ runtimeType: 'transport' }));
 
+    // 2. Durably queued transport dispatch reports ledgerState='delivered' immediately -> replay dedupes without re-sending
     await executeCronJob(makeMsg({ executionId: 'exec-ledger-queued', action: { type: 'command', command: 'queued work', onlyWhenIdle: false } }), mockServerLink);
     expect(sendSpy).toHaveBeenCalledTimes(1);
-    expect(store.getCronDispatchRecord('job-1', 'exec-ledger-queued')?.state).toBe('accepted');
+    expect(store.getCronDispatchRecord('job-1', 'exec-ledger-queued')?.state).toBe('delivered');
 
     await executeCronJob(makeMsg({ executionId: 'exec-ledger-queued', action: { type: 'command', command: 'queued work', onlyWhenIdle: false } }), mockServerLink);
     expect(sendSpy).toHaveBeenCalledTimes(1);
     expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
       executionId: 'exec-ledger-queued',
       status: 'dispatched',
-      ledgerState: 'accepted',
+      ledgerState: 'delivered',
     }));
   });
 
@@ -297,7 +308,7 @@ describe('executeCronJob', () => {
     for (const [index, prompt] of prompts.entries()) {
       expect(prompt).toMatch(/^<imcodes-cron-control /);
       expect(prompt).toContain('\nInspect the current progress.\n</imcodes-cron-control>');
-      expect(prompt).toContain('"contractRef":"supervision_cron_control_v2"');
+      expect(prompt).toContain('"contractRef":"supervision_cron_control_v3"');
       expect(prompt).toContain('"scheduleId":"job-progress-1"');
       expect(prompt).toContain('"completionPolicy":"recurring"');
       expect(prompt).toContain(`"executionId":"run-${index + 1}"`);
@@ -307,9 +318,16 @@ describe('executeCronJob', () => {
       expect(prompt).not.toContain('This wrapped run is a user-authorized scheduled execution.');
     }
     expect(prompts[1]).not.toContain('"contractId"');
-    expect(prompts.join('\n').match(/supervision_cron_control_v2/g)).toHaveLength(2);
-    for (const call of cronProcessSendMock.mock.calls) {
+    expect(prompts.join('\n').match(/supervision_cron_control_v3/g)).toHaveLength(2);
+    for (const [index, call] of cronProcessSendMock.mock.calls.entries()) {
       expect(call[2]).toEqual({
+        commandId: `cron:job-progress-1:run-${index + 1}`,
+        cronOrder: expect.any(Number),
+        deliveryMode: 'queue',
+        onTyped: expect.any(Function),
+        onSuperseded: expect.any(Function),
+        onAborted: expect.any(Function),
+        onPreWriteError: expect.any(Function),
         userMessageMetadata: {
           allowDuplicate: true,
           memoryExcluded: true,
@@ -396,18 +414,30 @@ describe('executeCronJob', () => {
     );
   });
 
-  // 2. Command to streaming session — skips (busy)
-  it('skips command when session is streaming', async () => {
+  // 2. Command to streaming session — queues with forceQueue (no skip)
+  it('queues command with forceQueue when process session is streaming', async () => {
     (getSession as ReturnType<typeof vi.fn>).mockReturnValue(makeSession());
     (detectStatusAsync as ReturnType<typeof vi.fn>).mockResolvedValue('streaming');
+    cronProcessSendMock.mockResolvedValueOnce('queued');
 
     await executeCronJob(makeMsg(), mockServerLink);
 
     expect(sendKeys).not.toHaveBeenCalled();
-    expect(logger.info).toHaveBeenCalledWith(
-      expect.objectContaining({ status: 'streaming' }),
-      expect.stringContaining('busy'),
+    expect(cronProcessSendMock).toHaveBeenCalledWith(
+      'deck_myapp_brain',
+      'review the codebase',
+      expect.objectContaining({
+        commandId: 'cron:job-1:dispatch',
+        deliveryMode: 'queue',
+        forceQueue: true,
+      }),
     );
+    expect(mockServerLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: CRON_MSG.COMMAND_RESULT,
+      jobId: 'job-1',
+      status: 'dispatched',
+      ledgerState: 'delivered',
+    }));
   });
 
   // 3. Command to thinking session — skips (busy)
@@ -515,24 +545,53 @@ describe('executeCronJob', () => {
     }), mockServerLink);
 
     const [prompt, clientMessageId, attachments, preamble, metadata] = mockRuntime.send.mock.calls[0];
-    expect(prompt).toContain('"contractRef":"supervision_cron_control_v2"');
+    expect(prompt).toContain('"contractRef":"supervision_cron_control_v3"');
     expect(prompt).toContain('\nInspect transport progress.\n</imcodes-cron-control>');
     expect(clientMessageId).toBe('cron:job-registered-transport:run-transport-1:attempt:1');
     expect(metadata).toEqual({
       timelineCommitted: true,
       messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
-      deliveryMode: 'append',
+      commandId: 'cron:job-registered-transport:run-transport-1:attempt:1',
+      cronOrder: expect.any(Number),
+      deliveryMode: 'queue',
+      nonEvictable: true,
+      noExpiry: true,
+      cronRun: expect.objectContaining({
+        scheduleId: 'job-registered-transport',
+        contractId: 'supervision_cron_control_v3',
+        contractVersion: 3,
+      }),
     });
   });
 
-  it.each([undefined, true])('skips busy transport commands with idle-only %s without sending or cancelling', async (onlyWhenIdle) => {
-    const runtime = { providerSessionId: 'bound', getStatus: vi.fn(() => 'streaming'), send: vi.fn(), cancel: vi.fn() };
+  it.each([undefined, true])('queues busy transport commands with idle-only %s without cancelling and confirms durable queue receipt', async (onlyWhenIdle) => {
+    const runtime = {
+      providerSessionId: 'bound',
+      getStatus: vi.fn(() => 'streaming'),
+      send: vi.fn().mockResolvedValue('queued'),
+      cancel: vi.fn(),
+    };
     vi.mocked(getSession).mockReturnValue(makeSession({ runtimeType: 'transport', agentType: 'codex-sdk' }));
     vi.mocked(getTransportRuntime).mockReturnValue(runtime as any);
     await executeCronJob(makeMsg({ action: { type: 'command', command: 'daily check', onlyWhenIdle } }), mockServerLink);
-    expect(runtime.send).not.toHaveBeenCalled();
     expect(runtime.cancel).not.toHaveBeenCalled();
-    expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'skipped_busy' }));
+    expect(runtime.send).toHaveBeenCalledWith(
+      'daily check',
+      'cron:job-1:dispatch:attempt:1',
+      undefined,
+      undefined,
+      expect.objectContaining({
+        commandId: 'cron:job-1:dispatch:attempt:1',
+        deliveryMode: 'queue',
+        nonEvictable: true,
+        noExpiry: true,
+      }),
+    );
+    expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
+      status: 'dispatched',
+      ledgerState: 'delivered',
+      detail: expect.stringContaining('Queued for immediate delivery'),
+    }));
   });
 
   it('honors the explicit manual-command opt-out for process sessions too', async () => {
@@ -688,12 +747,19 @@ describe('executeCronJob', () => {
         'cron:job-cron-no-append-ask:run-cron-ask-1:attempt:1',
       ]);
 
-      // 3. Earlier Turn 1 / answer turn assistant.text + idle BEFORE transport.queue.delivery must NOT resolve the cron
+      // 3. Earlier Turn 1 / answer turn assistant.text + idle BEFORE transport.queue.delivery must NOT emit final reply or error
       timelineEmit('deck_myapp_brain', 'assistant.text', { text: 'earlier turn output' });
       timelineEmit('deck_myapp_brain', 'session.state', { state: 'idle' });
       expect(mockServerLink.send).not.toHaveBeenCalledWith(expect.objectContaining({
         jobId: 'job-cron-no-append-ask',
         type: CRON_MSG.COMMAND_RESULT,
+        detail: 'earlier turn output',
+      }));
+      expect(mockServerLink.send).toHaveBeenCalledWith(expect.objectContaining({
+        jobId: 'job-cron-no-append-ask',
+        type: CRON_MSG.COMMAND_RESULT,
+        status: 'dispatched',
+        ledgerState: 'delivered',
       }));
 
       // 4. Turn 1 completes -> runtime drains FIFO -> transport.queue.delivery fires -> cron turn completes with real output
@@ -714,7 +780,7 @@ describe('executeCronJob', () => {
       });
       completeCb?.('agy-cron-sess', { id: 'cron-done', role: 'assistant', text: 'cron real output', timestamp: Date.now() });
 
-      // 5. onlyWhenIdle: true still reports skipped_busy when pending question is active
+      // 5. onlyWhenIdle: true queues cleanly (no skipped_busy) when pending question is active
       expect(runtime.send('turn with pending ask for idle check', 'cron-idle-check-base')).toBe('sent');
       await Promise.resolve();
       await Promise.resolve();
@@ -727,8 +793,10 @@ describe('executeCronJob', () => {
       }), mockServerLink);
       expect(mockServerLink.send).toHaveBeenCalledWith(expect.objectContaining({
         jobId: 'job-cron-idle-only-ask',
-        status: 'skipped_busy',
+        status: 'dispatched',
+        ledgerState: 'delivered',
       }));
+      expect(runtime.pendingEntries.some((e) => e.clientMessageId === 'cron:job-cron-idle-only-ask:run-cron-ask-idle:attempt:1')).toBe(true);
 
       // 6. Queued cron cancelled from queue while waiting reports error without waiting forever
       await executeCronJob(makeMsg({
@@ -809,7 +877,7 @@ describe('executeCronJob', () => {
       );
       (getTransportRuntime as ReturnType<typeof vi.fn>).mockReturnValue(runtime);
 
-      // 1. onlyWhenIdle: true skips with pending_question even though status === 'idle'
+      // 1. onlyWhenIdle: true queues (no skipped_busy) even when idle with pending_question
       await executeCronJob(makeMsg({
         jobId: 'job-agy-idle-ask-skip',
         executionId: 'run-agy-skip',
@@ -817,10 +885,12 @@ describe('executeCronJob', () => {
       }), mockServerLink);
       expect(mockServerLink.send).toHaveBeenCalledWith(expect.objectContaining({
         jobId: 'job-agy-idle-ask-skip',
-        status: 'skipped_busy',
+        status: 'dispatched',
+        ledgerState: 'delivered',
       }));
+      expect(sendProviderMock).not.toHaveBeenCalled();
 
-      // 2. Self-managed cron with onlyWhenIdle: false queues via QUEUE (never APPEND, never cancel)
+      // 2. Self-managed cron with onlyWhenIdle: false also queues via QUEUE (never APPEND, never cancel) when native ask_question is open
       await executeCronJob(makeMsg({
         jobId: 'job-agy-idle-ask-queue',
         executionId: 'run-agy-queue',
@@ -830,18 +900,25 @@ describe('executeCronJob', () => {
       expect(cancelProviderMock).not.toHaveBeenCalled();
       expect(sendProviderMock).not.toHaveBeenCalled();
       expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toEqual([
+        'cron:job-agy-idle-ask-skip:run-agy-skip:attempt:1',
         'cron:job-agy-idle-ask-queue:run-agy-queue:attempt:1',
       ]);
 
-      // 3. Question clears and provider signals idle -> queued cron drains cleanly
+      // 3. Question clears and provider signals idle -> queued crons drain in separate turns (never merged)
       pendingNativeQ = false;
       statusCb?.('agy-idle-ask-sess', { status: null, label: null });
       await vi.advanceTimersByTimeAsync(0);
       await Promise.resolve();
       expect(sendProviderMock).toHaveBeenCalledTimes(1);
-      expect(JSON.stringify(sendProviderMock.mock.calls[0])).toContain('长任务巡检');
+      expect(JSON.stringify(sendProviderMock.mock.calls[0])).toContain('Inspect');
+      expect(JSON.stringify(sendProviderMock.mock.calls[0])).not.toContain('长任务巡检');
 
       completeCb?.('agy-idle-ask-sess', { id: 'm-cron-ok', role: 'assistant', text: 'ok', timestamp: Date.now() });
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.resolve();
+      expect(sendProviderMock).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(sendProviderMock.mock.calls[1])).toContain('长任务巡检');
+      completeCb?.('agy-idle-ask-sess', { id: 'm-cron-ok-2', role: 'assistant', text: 'ok-2', timestamp: Date.now() });
       await runtime.kill().catch(() => {});
     } finally {
       timelineEmit.mockReset();
@@ -939,51 +1016,21 @@ describe('executeCronJob', () => {
         action: { ...selfManagedAction('job-cron-nohandoff', 'Check without SQLite handoff.'), onlyWhenIdle: false },
       }), mockServerLink);
 
-      // Cron should have queued without queueHandoff, must NOT have completed yet, and must NOT cancel Turn 1.
+      // P0-4: SQLite enqueue failure for a cron entry must throw and report error
+      // without adding an unpersisted in-memory entry or confirming ledgerState: 'delivered'.
       expect(enqueueSpy).toHaveBeenCalledTimes(1);
       expect(provider.cancel).not.toHaveBeenCalled();
-      expect(runtime.pendingEntries).toHaveLength(1);
-      expect(runtime.pendingEntriesForResend[0].queueHandoff).toBeUndefined();
-      expect(mockServerLink.send).not.toHaveBeenCalledWith(expect.objectContaining({
-        status: expect.stringMatching(/^(success|error|skipped_busy)$/),
-      }));
-
-      // Close ask_question and complete Turn 1 so runtime drains via direct delivery (no queueHandoff).
-      pendingQ = false;
-      toolCb?.('agy-cron-nohandoff', { id: 'ask-nohandoff', name: 'ask_question', status: 'complete' });
-      completeCb?.('agy-cron-nohandoff', { id: 'turn-1-done', role: 'assistant', text: 'turn 1 complete', timestamp: Date.now() });
-
-      // Wait for Turn 2 (cron wakeup) to be dispatched to provider and emit transport.queue.delivery without queueHandoff
-      for (let i = 0; i < 50 && (provider.send as ReturnType<typeof vi.fn>).mock.calls.length < 2; i += 1) {
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      expect(provider.send).toHaveBeenCalledTimes(2);
-      await new Promise((r) => setTimeout(r, 10));
-      expect(timelineEmit).toHaveBeenCalledWith(
-        'deck_myapp_brain',
-        'transport.queue.delivery',
-        expect.objectContaining({
-          clientMessageId: 'cron:job-cron-nohandoff:run-cron-nohandoff-1:attempt:1',
-        }),
-        expect.any(Object),
-      );
-      expect(mockServerLink.send).not.toHaveBeenCalledWith(expect.objectContaining({
-        status: expect.stringMatching(/^(success|error)$/),
-      }));
-
-      completeCb?.('agy-cron-nohandoff', { id: 'cron-turn-done', role: 'assistant', text: 'cron ok', timestamp: Date.now() });
-      timelineEmit('deck_myapp_brain', 'assistant.text', { text: 'cron ok' });
-      timelineEmit('deck_myapp_brain', 'session.state', { state: 'idle' });
-
-      for (let i = 0; i < 50 && listeners.size > 0; i += 1) {
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      expect(mockServerLink.send).toHaveBeenCalledWith({
-        type: CRON_MSG.COMMAND_RESULT,
+      expect(runtime.pendingEntries).toHaveLength(0);
+      expect(mockServerLink.send).toHaveBeenCalledWith(expect.objectContaining({
         jobId: 'job-cron-nohandoff',
         executionId: 'run-cron-nohandoff-1',
-        detail: 'cron ok',
-      });
+        status: 'error',
+      }));
+      expect(mockServerLink.send).not.toHaveBeenCalledWith(expect.objectContaining({
+        jobId: 'job-cron-nohandoff',
+        executionId: 'run-cron-nohandoff-1',
+        ledgerState: 'delivered',
+      }));
       expect(listeners.size).toBe(0);
     } finally {
       enqueueSpy.mockRestore();
@@ -1286,6 +1333,13 @@ describe('executeCronJob', () => {
           type: CRON_MSG.COMMAND_RESULT,
           jobId: 'job-cron-snf',
           executionId: 'run-cron-snf-1',
+          status: 'dispatched',
+          ledgerState: 'delivered',
+        }),
+        expect.objectContaining({
+          type: CRON_MSG.COMMAND_RESULT,
+          jobId: 'job-cron-snf',
+          executionId: 'run-cron-snf-1',
           status: 'error',
           detail: expect.stringContaining('SESSION_NOT_FOUND'),
         }),
@@ -1332,6 +1386,13 @@ describe('executeCronJob', () => {
           type: CRON_MSG.COMMAND_RESULT,
           jobId: 'job-cron-pre-onerror',
           executionId: 'run-cron-pre-1',
+          status: 'dispatched',
+          ledgerState: 'delivered',
+        }),
+        expect.objectContaining({
+          type: CRON_MSG.COMMAND_RESULT,
+          jobId: 'job-cron-pre-onerror',
+          executionId: 'run-cron-pre-1',
           status: 'error',
           detail: expect.stringContaining('provider_error:PROVIDER_ERROR'),
         }),
@@ -1363,7 +1424,15 @@ describe('executeCronJob', () => {
       const connResults = mockServerLink.send.mock.calls
         .map((c) => c[0])
         .filter((m: any) => m?.type === CRON_MSG.COMMAND_RESULT && m?.jobId === 'job-cron-conn-lost');
-      expect(connResults).toEqual([]);
+      expect(connResults).toEqual([
+        expect.objectContaining({
+          type: CRON_MSG.COMMAND_RESULT,
+          jobId: 'job-cron-conn-lost',
+          executionId: 'run-cron-conn-1',
+          status: 'dispatched',
+          ledgerState: 'delivered',
+        }),
+      ]);
       expect(listeners.size).toBe(1);
       const connSnap = store.readSnapshot('deck_myapp_brain', 'verify-conn');
       expect(connSnap.pendingMessageEntries.map((e) => e.clientMessageId))
@@ -1424,7 +1493,7 @@ describe('executeCronJob', () => {
     );
   });
 
-  it('emits one durable cron card when a transport cron command is queued', async () => {
+  it('defers timeline cron card emission to transport runtime delivery when queued (no phantom card)', async () => {
     const mockRuntime = {
       providerSessionId: 'connected-provider-session',
       send: vi.fn().mockReturnValue('queued'),
@@ -1438,13 +1507,19 @@ describe('executeCronJob', () => {
 
     expect(mockRuntime.send).toHaveBeenCalledWith(
       'review the codebase', 'cron:job-1:dispatch:attempt:1', undefined, undefined,
-      expect.objectContaining({ timelineCommitted: true }),
+      expect.objectContaining({
+        timelineCommitted: true,
+        deliveryMode: 'queue',
+        nonEvictable: true,
+        noExpiry: true,
+        cronRun: expect.objectContaining({ scheduleId: 'job-1' }),
+      }),
     );
-    expect(timelineEmit).toHaveBeenCalledWith(
+    expect(timelineEmit).not.toHaveBeenCalledWith(
       'deck_myapp_brain',
       'user.message',
-      expect.objectContaining({ cronRun: expect.objectContaining({ scheduleId: 'job-1' }) }),
-      { source: 'daemon', confidence: 'high' },
+      expect.anything(),
+      expect.anything(),
     );
   });
 
@@ -2175,18 +2250,29 @@ describe('executeCronJob', () => {
     clearProcessSharedMachineAuthoritiesForTests();
   });
 
-  it('reports skipped_busy back to the server', async () => {
+  it('queues busy process command and confirms durable queued receipt back to the server', async () => {
     (getSession as ReturnType<typeof vi.fn>).mockReturnValue(makeSession());
     (detectStatusAsync as ReturnType<typeof vi.fn>).mockResolvedValue('thinking');
+    cronProcessSendMock.mockResolvedValueOnce('queued');
 
     await executeCronJob(makeMsg({ executionId: 'exec-3' }), mockServerLink);
 
+    expect(cronProcessSendMock).toHaveBeenCalledWith(
+      'deck_myapp_brain',
+      'review the codebase',
+      expect.objectContaining({
+        commandId: 'cron:job-1:exec-3',
+        deliveryMode: 'queue',
+        forceQueue: true,
+      }),
+    );
     expect(mockServerLink.send).toHaveBeenCalledWith({
       type: CRON_MSG.COMMAND_RESULT,
       jobId: 'job-1',
       executionId: 'exec-3',
-      status: 'skipped_busy',
-      detail: 'Cron target session is busy: deck_myapp_brain (thinking)',
+      status: 'dispatched',
+      ledgerState: 'delivered',
+      detail: 'Queued for immediate delivery when deck_myapp_brain becomes idle',
     });
   });
 

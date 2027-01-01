@@ -140,6 +140,48 @@ export const CRON_EXACT_SEND_CAPABILITY_V1 = 'cron_exact_send_v1';
 /** Static capability advertised by daemons whose durable ledger releases skipped_busy & reports accepted/delivered/failed states. */
 export const CRON_DELIVERY_LEDGER_CAPABILITY_V2 = 'cron_delivery_ledger_v2';
 
+/** Static capability advertised by daemons that understand supervision_cron_control_v3. */
+export const CRON_CONTROL_CAPABILITY_V3 = 'cron_control_v3';
+
+/** Canonical non-error detail recorded when a newer occurrence supersedes an older queued occurrence. */
+export const CRON_SUPERSEDED_DETAIL = 'Superseded by a newer queued occurrence of the same job';
+
+/** Extract the executionId segment from a canonical `cron:<jobId>:<executionId>[:attempt:<n>]` id. */
+export function extractCronExecutionId(commandId: string | null | undefined): string | undefined {
+  if (typeof commandId !== 'string') return undefined;
+  const match = /^cron:[^:]+:([^:]+)(?::attempt:\d+)?$/.exec(commandId.trim());
+  if (!match || !match[1] || match[1] === 'dispatch') return undefined;
+  return match[1];
+}
+
+/**
+ * Project a self-managed cron action for the connected daemon's contract capability.
+ * Persistent DB rows may already be migrated to v3; older daemons that have not
+ * advertised `CRON_CONTROL_CAPABILITY_V3` receive the exact legacy v2 payload.
+ */
+export function projectCronActionForDaemon(
+  action: CronAction,
+  supportsControlV3: boolean,
+): CronAction {
+  if (supportsControlV3) return action;
+  if (
+    action.type === 'command'
+    && action.selfManaged === true
+    && action.cronControl?.contractId === CRON_CONTROL_CONTRACT.contractId
+  ) {
+    return {
+      ...action,
+      cronControl: {
+        contractId: LEGACY_CRON_CONTROL_CONTRACT_V2.contractId,
+        version: LEGACY_CRON_CONTROL_CONTRACT_V2.version,
+        scheduleId: action.cronControl.scheduleId,
+        constraints: { ...LEGACY_CRON_CONTROL_CONTRACT_V2.constraints },
+      },
+    };
+  }
+  return action;
+}
+
 /** Fail-closed error code returned when managed enterprise accounts/shared daemons attempt local daemon cron operations in v1. */
 export const CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR = 'enterprise_cron_local_dispatch_disabled' as const;
 
@@ -197,8 +239,8 @@ export const LEGACY_CRON_CONTROL_CONTRACT_V1 = {
   },
 } as const;
 
-/** Registered immutable contract used by every self-managed cron schedule. */
-export const CRON_CONTROL_CONTRACT = {
+/** Exact v2 registration retained solely for in-place migration, rolling-upgrade skew, and historical timeline rendering. */
+export const LEGACY_CRON_CONTROL_CONTRACT_V2 = {
   contractId: 'supervision_cron_control_v2',
   version: 2,
   constraints: {
@@ -214,6 +256,42 @@ export const CRON_CONTROL_CONTRACT = {
     finalResponse: 'exactly_one',
   },
 } as const;
+
+/** Registered immutable contract used by every self-managed cron schedule. */
+export const CRON_CONTROL_CONTRACT = {
+  contractId: 'supervision_cron_control_v3',
+  version: 3,
+  constraints: {
+    authorization: 'user_authorized_scheduled_execution',
+    executeTaskBody: 'must_execute_authoritative_task_body_now',
+    scope: 'authoritative_task_body_only',
+    secrets: 'never_echo_secrets',
+    updateSelf: 'allow_parameter_tuning_never_disable_or_cancel_recurring',
+    cancelRecurring: 'explicit_user_request_only',
+    cancelUntilComplete: 'overall_goal_complete_only',
+    silent: 'first_non_empty_SILENT_stops_immediately_no_more_tools',
+    network: 'explicit_task_request_only',
+    finalResponse: 'exactly_one',
+  },
+} as const;
+
+/** Canonical commandId / clientMessageId for queued cron work. */
+export function buildCronCommandId(
+  jobId: string,
+  executionId?: string | null,
+  attempt?: number,
+): string {
+  const execPart = executionId?.trim() || 'dispatch';
+  return attempt !== undefined
+    ? `cron:${jobId.trim()}:${execPart}:attempt:${attempt}`
+    : `cron:${jobId.trim()}:${execPart}`;
+}
+
+/** Extract the cron schedule id from a canonical `cron:<scheduleId>:...` commandId. */
+export function extractCronScheduleId(commandId: string | undefined): string | undefined {
+  const match = typeof commandId === 'string' ? /^cron:([^:]+):/.exec(commandId.trim()) : null;
+  return match?.[1] || undefined;
+}
 
 export const CRON_RUN_TIMELINE = {
   PAYLOAD_KEY: 'cronRun',
@@ -700,20 +778,33 @@ function isExactLegacyV1Registration(
     && JSON.stringify(registration.constraints) === JSON.stringify(LEGACY_CRON_CONTROL_CONTRACT_V1.constraints);
 }
 
-/** Strict daemon-side validation. Missing registrations never degrade to legacy behavior. */
+function isExactLegacyV2Registration(
+  registration: CronControlRegistration,
+  scheduleId: string,
+): boolean {
+  return registration.contractId === LEGACY_CRON_CONTROL_CONTRACT_V2.contractId
+    && registration.version === LEGACY_CRON_CONTROL_CONTRACT_V2.version
+    && registration.scheduleId === scheduleId
+    && JSON.stringify(registration.constraints) === JSON.stringify(LEGACY_CRON_CONTROL_CONTRACT_V2.constraints);
+}
+
+/** Strict daemon-side validation. Accepts canonical v3 and exact legacy v2 for rolling-upgrade skew; missing or tampered registrations fail closed. */
 export function validateRegisteredCronControlAction(
   action: CronCommandAction,
   scheduleId: string,
 ): CronControlActionResult {
   if (!action.command.trim()) return { ok: false, reason: 'missing_authoritative_body' };
+  if (action.cronControl && isExactLegacyV2Registration(action.cronControl, scheduleId)) {
+    return { ok: true, action, migrated: false };
+  }
   const reason = validateRegistration(action.cronControl, scheduleId);
   return reason ? { ok: false, reason } : { ok: true, action, migrated: false };
 }
 
 /**
  * Server-side idempotent migration. A missing registration is added once to
- * the authoritative action JSON; any present-but-invalid registration fails
- * closed instead of being overwritten.
+ * the authoritative action JSON; exact v1 and v2 registrations migrate in-place
+ * to v3; any present-but-invalid registration fails closed instead of being overwritten.
  */
 export function registerCronControlAction(
   action: CronCommandAction,
@@ -728,7 +819,10 @@ export function registerCronControlAction(
   }
   if (!command.trim()) return { ok: false, reason: 'missing_authoritative_body' };
   if (action.cronControl) {
-    if (isExactLegacyV1Registration(action.cronControl, scheduleId)) {
+    if (
+      isExactLegacyV1Registration(action.cronControl, scheduleId)
+      || isExactLegacyV2Registration(action.cronControl, scheduleId)
+    ) {
       return {
         ok: true,
         action: { ...action, command, cronControl: canonicalCronControlRegistration(scheduleId) },
@@ -816,7 +910,13 @@ export function buildCronRunTimelineProjection(msg: CronDispatchMessage): CronRu
   };
 }
 
-/** Fail-closed reader for daemon-authored live and persisted timeline payloads. */
+const ACCEPTED_TIMELINE_CRON_CONTRACTS = [
+  CRON_CONTROL_CONTRACT,
+  LEGACY_CRON_CONTROL_CONTRACT_V2,
+  LEGACY_CRON_CONTROL_CONTRACT_V1,
+] as const;
+
+/** Fail-closed reader for daemon-authored live and persisted timeline payloads (v1/v2/v3). */
 export function readCronRunTimelineProjection(payload: unknown): CronRunTimelineProjection | undefined {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return undefined;
   const value = payload as Record<string, unknown>;
@@ -824,10 +924,13 @@ export function readCronRunTimelineProjection(payload: unknown): CronRunTimeline
   const name = boundedNonEmptyString(value.name, 256);
   const taskBody = boundedNonEmptyString(value.taskBody, 256 * 1024);
   if (!scheduleId || !name || !taskBody) return undefined;
-  if (value.contractId !== CRON_CONTROL_CONTRACT.contractId
-    || value.contractVersion !== CRON_CONTROL_CONTRACT.version
-    || value.status !== CRON_RUN_TIMELINE.STATUS.DISPATCHED
-    || JSON.stringify(value.constraints) !== JSON.stringify(CRON_CONTROL_CONTRACT.constraints)) return undefined;
+  if (value.status !== CRON_RUN_TIMELINE.STATUS.DISPATCHED) return undefined;
+  const matchedContract = ACCEPTED_TIMELINE_CRON_CONTRACTS.find((contract) => (
+    value.contractId === contract.contractId
+    && value.contractVersion === contract.version
+    && JSON.stringify(value.constraints) === JSON.stringify(contract.constraints)
+  ));
+  if (!matchedContract) return undefined;
   return {
     scheduleId,
     name,
@@ -838,9 +941,9 @@ export function readCronRunTimelineProjection(payload: unknown): CronRunTimeline
     ...(optionalTimestamp(value.previousRunAt) !== undefined ? { previousRunAt: optionalTimestamp(value.previousRunAt) } : {}),
     ...(optionalTimestamp(value.nextRunAt) !== undefined ? { nextRunAt: optionalTimestamp(value.nextRunAt) } : {}),
     taskBody,
-    contractId: CRON_CONTROL_CONTRACT.contractId,
-    contractVersion: CRON_CONTROL_CONTRACT.version,
-    constraints: { ...CRON_CONTROL_CONTRACT.constraints },
+    contractId: matchedContract.contractId,
+    contractVersion: matchedContract.version,
+    constraints: { ...matchedContract.constraints },
     status: CRON_RUN_TIMELINE.STATUS.DISPATCHED,
   };
 }
@@ -869,6 +972,8 @@ export interface CronDispatchMessage {
   nextRunAt?: number | null;
   /** Direct session name for sub-session targeting (e.g. deck_sub_xxx). When set, overrides targetRole. */
   targetSessionName?: string;
+  /** Original occurrence dispatch/creation timestamp (epoch ms) for deterministic ordering across async preChecks. */
+  dispatchedAt?: number;
   /** Authoritative single session name enforced at delivery for scoped shared cron send actions. */
   exactTargetSessionName?: string;
   /** Server-signed owner-turn authority for non-shared host-owner cron dispatches. */
