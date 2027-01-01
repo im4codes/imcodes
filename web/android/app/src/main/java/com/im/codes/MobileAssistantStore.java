@@ -112,6 +112,9 @@ public final class MobileAssistantStore {
     private static final String KEY_DEDUP_JSON = "dedup_json";
     private static final String KEY_SMS_FILTER_PREFIX = "sms_filter";
     private static final String KEY_SMS_LAST_SYNCED_ID_PREFIX = "sms_last_synced_id";
+    private static final String KEY_SMS_PUSH_DEDUP_PREFIX = "sms_push_dedup";
+    static final int MAX_SMS_PUSH_DEDUP_ENTRIES = 64;
+    static final long SMS_PUSH_DEDUP_TTL_MS = 24L * 3600L * 1000L;
 
     private static final Pattern SAFE_ID_PATTERN = Pattern.compile("^[A-Za-z0-9._:-]{1,128}$");
     private static final Pattern RAW_AUTHORITY_USERINFO_PATTERN = Pattern.compile("^(?:imcodes|https)://[^/?#]*@", Pattern.CASE_INSENSITIVE);
@@ -496,6 +499,8 @@ public final class MobileAssistantStore {
         removeSmsWatermarkForScopeLocked(nextScope);
         removeSmsFilterForScopeLocked(prevScope);
         removeSmsFilterForScopeLocked(nextScope);
+        removeSmsPushDedupForScopeLocked(prevScope);
+        removeSmsPushDedupForScopeLocked(nextScope);
         IN_FLIGHT_COMMANDS.clear();
         if (nextScope != null) {
             backing.putString(KEY_ACTIVE_SCOPE, nextScope);
@@ -824,6 +829,141 @@ public final class MobileAssistantStore {
         if (key != null) {
             backing.remove(key);
         }
+    }
+
+    private void removeSmsPushDedupForScopeLocked(@Nullable String scopeKey) {
+        String key = scopedKey(KEY_SMS_PUSH_DEDUP_PREFIX, scopeKey);
+        if (key != null) {
+            backing.remove(key);
+        }
+    }
+
+    /** Bounded, non-plaintext fingerprint of an ACKed direct {@code android_push} fallback SMS. */
+    static final class AckedPushFingerprint {
+        final String fingerprint;
+        final long messageTimestampMs;
+        final long ackedAtMs;
+        final String sourceMsgId;
+
+        AckedPushFingerprint(String fingerprint, long messageTimestampMs, long ackedAtMs, String sourceMsgId) {
+            this.fingerprint = fingerprint;
+            this.messageTimestampMs = messageTimestampMs;
+            this.ackedAtMs = ackedAtMs;
+            this.sourceMsgId = sourceMsgId;
+        }
+    }
+
+    List<AckedPushFingerprint> loadAckedPushFingerprints(
+            @Nullable String expectedScope,
+            long expectedGen,
+            long nowMs) {
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) return new ArrayList<>();
+            String active = resolveActiveScopeLocked();
+            if (expectedScope == null || expectedScope.isEmpty() || !expectedScope.equals(active)) {
+                return new ArrayList<>();
+            }
+            return readAckedPushFingerprintsLocked(expectedScope, nowMs);
+        }
+    }
+
+    boolean recordAckedPushFingerprints(
+            List<AckedPushFingerprint> additions,
+            @Nullable String expectedScope,
+            long expectedGen,
+            long nowMs) {
+        if (additions == null || additions.isEmpty()) return true;
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) return false;
+            String active = resolveActiveScopeLocked();
+            if (expectedScope == null || expectedScope.isEmpty() || !expectedScope.equals(active)) {
+                return false;
+            }
+            List<AckedPushFingerprint> merged = readAckedPushFingerprintsLocked(expectedScope, nowMs);
+            for (AckedPushFingerprint entry : additions) {
+                if (entry == null || entry.fingerprint == null || entry.fingerprint.isEmpty()) continue;
+                merged.add(entry);
+            }
+            writeAckedPushFingerprintsLocked(expectedScope, merged, nowMs);
+            return true;
+        }
+    }
+
+    boolean saveRemainingAckedPushFingerprints(
+            List<AckedPushFingerprint> remaining,
+            @Nullable String expectedScope,
+            long expectedGen,
+            long nowMs) {
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) return false;
+            String active = resolveActiveScopeLocked();
+            if (expectedScope == null || expectedScope.isEmpty() || !expectedScope.equals(active)) {
+                return false;
+            }
+            writeAckedPushFingerprintsLocked(expectedScope, remaining != null ? remaining : new ArrayList<>(), nowMs);
+            return true;
+        }
+    }
+
+    private List<AckedPushFingerprint> readAckedPushFingerprintsLocked(@Nullable String scopeKey, long nowMs) {
+        List<AckedPushFingerprint> out = new ArrayList<>();
+        String key = scopedKey(KEY_SMS_PUSH_DEDUP_PREFIX, scopeKey);
+        if (key == null) return out;
+        String raw = backing.getString(key, null);
+        if (raw == null || raw.trim().isEmpty()) return out;
+        try {
+            JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.optJSONObject(i);
+                if (obj == null) continue;
+                String fp = obj.optString("fp", "");
+                if (fp.isEmpty()) continue;
+                long ts = obj.optLong("ts", 0L);
+                long ackedAt = obj.optLong("ackedAt", 0L);
+                if (ackedAt > 0L && nowMs > ackedAt && (nowMs - ackedAt) > SMS_PUSH_DEDUP_TTL_MS) {
+                    continue;
+                }
+                String srcId = obj.optString("srcId", "");
+                out.add(new AckedPushFingerprint(fp, ts, ackedAt, srcId));
+            }
+        } catch (JSONException ignored) {
+        }
+        return out;
+    }
+
+    private void writeAckedPushFingerprintsLocked(
+            @Nullable String scopeKey,
+            List<AckedPushFingerprint> entries,
+            long nowMs) {
+        String key = scopedKey(KEY_SMS_PUSH_DEDUP_PREFIX, scopeKey);
+        if (key == null) return;
+        List<AckedPushFingerprint> live = new ArrayList<>();
+        for (AckedPushFingerprint entry : entries) {
+            if (entry == null || entry.fingerprint == null || entry.fingerprint.isEmpty()) continue;
+            if (entry.ackedAtMs > 0L && nowMs > entry.ackedAtMs && (nowMs - entry.ackedAtMs) > SMS_PUSH_DEDUP_TTL_MS) {
+                continue;
+            }
+            live.add(entry);
+        }
+        int start = Math.max(0, live.size() - MAX_SMS_PUSH_DEDUP_ENTRIES);
+        if (start >= live.size()) {
+            backing.remove(key);
+            return;
+        }
+        JSONArray arr = new JSONArray();
+        for (int i = start; i < live.size(); i++) {
+            AckedPushFingerprint entry = live.get(i);
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("fp", entry.fingerprint);
+                obj.put("ts", entry.messageTimestampMs);
+                obj.put("ackedAt", entry.ackedAtMs);
+                obj.put("srcId", entry.sourceMsgId);
+                arr.put(obj);
+            } catch (JSONException ignored) {
+            }
+        }
+        backing.putString(key, arr.toString());
     }
 
     /** Returns raw persisted SMS filter JSON for the active account, or {@code null} when unset. */

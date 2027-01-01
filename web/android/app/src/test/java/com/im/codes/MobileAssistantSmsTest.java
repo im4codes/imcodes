@@ -1028,4 +1028,219 @@ public class MobileAssistantSmsTest {
             assertEquals(0, sleepCount.get());
         }
     }
+
+    @Test
+    public void ackedFallbackPush_deduplicatesLateInboxRowOncePreservesSecondAndWipesOnFailureOrAccountSwitch() {
+        long baseTs = System.currentTimeMillis();
+        MobileAssistantSmsHelper.SmsMessageRecord pdu101 = MobileAssistantSmsHelper.reassembleMultipartSms(
+                Collections.singletonList(new MobileAssistantSmsHelper.SmsPduPart("+86 95555", "【招商银行】入账888元", baseTs))
+        ).get(0);
+
+        // 1. Exact auditor repro: fallback POST returns 200 -> late inbox row 101 arrives after restart -> ZERO duplicate POST, consumed cleanly.
+        {
+            InMemoryBacking backing = new InMemoryBacking();
+            MobileAssistantStore store1 = new MobileAssistantStore(backing);
+            assertTrue(store1.configureAuth("https://sms.example.com", "alice", "k-a"));
+            String scope = store1.getActiveScope();
+            long gen = store1.currentAccountGeneration();
+            store1.setCapabilityEnabled(MobileAssistantStore.CAP_SMS, true);
+            store1.setLastSyncedSmsId(100L);
+
+            FakeInboxSource inbox = new FakeInboxSource();
+            List<String> sentIds = new ArrayList<>();
+            MobileAssistantSmsHelper.SmsIngestTransport transport = (url, apiKey, jsonBody) -> {
+                try {
+                    JSONArray arr = new JSONObject(jsonBody).getJSONArray("messages");
+                    for (int i = 0; i < arr.length(); i++) {
+                        sentIds.add(arr.getJSONObject(i).getString("sourceMsgId"));
+                    }
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+                return new MobileAssistantBackgroundRunner.HttpResponse(200, "{\"accepted\":1,\"duplicates\":0}");
+            };
+
+            MobileAssistantSmsHelper.SmsSyncResult pushRes = MobileAssistantSmsHelper.handleIncomingPushWithRetry(
+                    store1, inbox, transport, "Pixel", Collections.singletonList(pdu101),
+                    scope, gen, () -> true, new long[] { 10L, 10L }, ms -> {}
+            );
+            assertTrue(pushRes.ok);
+            assertEquals(1, sentIds.size());
+            assertTrue(sentIds.get(0).startsWith("pdu:"));
+            assertEquals(100L, store1.getLastSyncedSmsId(scope, gen));
+            assertEquals(1, store1.loadAckedPushFingerprints(scope, gen, baseTs).size());
+
+            // Simulate process restart with a fresh store instance sharing the same persisted backing.
+            MobileAssistantStore store2 = new MobileAssistantStore(backing);
+            inbox.rows.add(sms(101, "95555", "【招商银行】入账888元", baseTs));
+            MobileAssistantSmsHelper.SmsSyncResult catchup = MobileAssistantSmsHelper.syncIncrementalToServer(
+                    store2, inbox, transport, MobileAssistantSmsHelper.SOURCE_ANDROID_PULL, "Pixel", scope, gen
+            );
+            assertTrue(catchup.ok);
+            assertEquals(1, sentIds.size()); // Still only the original pdu: POST; zero duplicate!
+            assertEquals(1, catchup.duplicates);
+            assertEquals(101L, catchup.lastSyncedSmsId);
+            assertEquals(101L, store2.getLastSyncedSmsId(scope, gen));
+            assertTrue(store2.loadAckedPushFingerprints(scope, gen, baseTs).isEmpty());
+        }
+
+        // 2. Failed fallback (HTTP 500) must NOT record fingerprint -> late inbox row 101 IS uploaded normally.
+        {
+            MobileAssistantStore store = new MobileAssistantStore(new InMemoryBacking());
+            assertTrue(store.configureAuth("https://sms.example.com", "alice", "k-a"));
+            String scope = store.getActiveScope();
+            long gen = store.currentAccountGeneration();
+            store.setCapabilityEnabled(MobileAssistantStore.CAP_SMS, true);
+            store.setLastSyncedSmsId(100L);
+
+            FakeInboxSource inbox = new FakeInboxSource();
+            AtomicInteger status = new AtomicInteger(500);
+            List<String> sentIds = new ArrayList<>();
+            MobileAssistantSmsHelper.SmsIngestTransport transport = (url, apiKey, jsonBody) -> {
+                int code = status.get();
+                if (code == 200) {
+                    try {
+                        JSONArray arr = new JSONObject(jsonBody).getJSONArray("messages");
+                        for (int i = 0; i < arr.length(); i++) {
+                            sentIds.add(arr.getJSONObject(i).getString("sourceMsgId"));
+                        }
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+                return new MobileAssistantBackgroundRunner.HttpResponse(code, code == 200 ? "{\"accepted\":1,\"duplicates\":0}" : "");
+            };
+
+            MobileAssistantSmsHelper.SmsSyncResult failRes = MobileAssistantSmsHelper.handleIncomingPushWithRetry(
+                    store, inbox, transport, "Pixel", Collections.singletonList(pdu101),
+                    scope, gen, () -> true, new long[] { 10L, 10L }, ms -> {}
+            );
+            assertFalse(failRes.ok);
+            assertTrue(store.loadAckedPushFingerprints(scope, gen, baseTs).isEmpty());
+
+            status.set(200);
+            inbox.rows.add(sms(101, "95555", "【招商银行】入账888元", baseTs));
+            MobileAssistantSmsHelper.SmsSyncResult retryRes = MobileAssistantSmsHelper.syncIncrementalToServer(
+                    store, inbox, transport, MobileAssistantSmsHelper.SOURCE_ANDROID_PULL, "Pixel", scope, gen
+            );
+            assertTrue(retryRes.ok);
+            assertEquals(Collections.singletonList("101"), sentIds);
+            assertEquals(101L, store.getLastSyncedSmsId(scope, gen));
+        }
+
+        // 3. One-to-one consumption: two identical independent notifications both survive (101 deduped, 102 uploaded).
+        {
+            MobileAssistantStore store = new MobileAssistantStore(new InMemoryBacking());
+            assertTrue(store.configureAuth("https://sms.example.com", "alice", "k-a"));
+            String scope = store.getActiveScope();
+            long gen = store.currentAccountGeneration();
+            store.setCapabilityEnabled(MobileAssistantStore.CAP_SMS, true);
+            store.setLastSyncedSmsId(100L);
+
+            FakeInboxSource inbox = new FakeInboxSource();
+            List<String> sentIds = new ArrayList<>();
+            MobileAssistantSmsHelper.SmsIngestTransport transport = (url, apiKey, jsonBody) -> {
+                try {
+                    JSONArray arr = new JSONObject(jsonBody).getJSONArray("messages");
+                    for (int i = 0; i < arr.length(); i++) {
+                        sentIds.add(arr.getJSONObject(i).getString("sourceMsgId"));
+                    }
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+                return new MobileAssistantBackgroundRunner.HttpResponse(200, "{\"accepted\":1,\"duplicates\":0}");
+            };
+
+            assertTrue(MobileAssistantSmsHelper.ingestPushMessages(
+                    store, transport, "Pixel", Collections.singletonList(pdu101), scope, gen
+            ).ok);
+            inbox.rows.add(sms(101, "95555", "【招商银行】入账888元", baseTs + 500L));
+            inbox.rows.add(sms(102, "95555", "【招商银行】入账888元", baseTs + 1_000L));
+
+            MobileAssistantSmsHelper.SmsSyncResult res = MobileAssistantSmsHelper.syncIncrementalToServer(
+                    store, inbox, transport, MobileAssistantSmsHelper.SOURCE_ANDROID_PULL, "Pixel", scope, gen
+            );
+            assertTrue(res.ok);
+            assertEquals(2, sentIds.size());
+            assertTrue(sentIds.get(0).startsWith("pdu:"));
+            assertEquals("102", sentIds.get(1));
+            assertEquals(1, res.duplicates);
+            assertEquals(102L, store.getLastSyncedSmsId(scope, gen));
+            assertTrue(store.loadAckedPushFingerprints(scope, gen, baseTs).isEmpty());
+        }
+
+        // 4. Batch HTTP 500 does NOT consume matched fingerprint; retry still dedups 101 and uploads 102 once.
+        {
+            MobileAssistantStore store = new MobileAssistantStore(new InMemoryBacking());
+            assertTrue(store.configureAuth("https://sms.example.com", "alice", "k-a"));
+            String scope = store.getActiveScope();
+            long gen = store.currentAccountGeneration();
+            store.setCapabilityEnabled(MobileAssistantStore.CAP_SMS, true);
+            store.setLastSyncedSmsId(100L);
+
+            FakeInboxSource inbox = new FakeInboxSource();
+            AtomicInteger status = new AtomicInteger(200);
+            List<String> sentIds = new ArrayList<>();
+            MobileAssistantSmsHelper.SmsIngestTransport transport = (url, apiKey, jsonBody) -> {
+                int code = status.get();
+                if (code == 200) {
+                    try {
+                        JSONArray arr = new JSONObject(jsonBody).getJSONArray("messages");
+                        for (int i = 0; i < arr.length(); i++) {
+                            sentIds.add(arr.getJSONObject(i).getString("sourceMsgId"));
+                        }
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+                return new MobileAssistantBackgroundRunner.HttpResponse(code, code == 200 ? "{\"accepted\":1,\"duplicates\":0}" : "");
+            };
+
+            assertTrue(MobileAssistantSmsHelper.ingestPushMessages(
+                    store, transport, "Pixel", Collections.singletonList(pdu101), scope, gen
+            ).ok);
+            inbox.rows.add(sms(101, "95555", "【招商银行】入账888元", baseTs));
+            inbox.rows.add(sms(102, "95555", "【招商银行】入账999元", baseTs + 500L));
+
+            status.set(500);
+            assertFalse(MobileAssistantSmsHelper.syncIncrementalToServer(
+                    store, inbox, transport, MobileAssistantSmsHelper.SOURCE_ANDROID_PULL, "Pixel", scope, gen
+            ).ok);
+            assertEquals(100L, store.getLastSyncedSmsId(scope, gen));
+            assertEquals(1, store.loadAckedPushFingerprints(scope, gen, baseTs).size());
+
+            status.set(200);
+            MobileAssistantSmsHelper.SmsSyncResult okRes = MobileAssistantSmsHelper.syncIncrementalToServer(
+                    store, inbox, transport, MobileAssistantSmsHelper.SOURCE_ANDROID_PULL, "Pixel", scope, gen
+            );
+            assertTrue(okRes.ok);
+            assertEquals(2, sentIds.size());
+            assertTrue(sentIds.get(0).startsWith("pdu:"));
+            assertEquals("102", sentIds.get(1));
+            assertEquals(1, okRes.duplicates);
+            assertTrue(store.loadAckedPushFingerprints(scope, gen, baseTs).isEmpty());
+        }
+
+        // 5. Account switch & clearAuth wipe persisted push fingerprints.
+        {
+            MobileAssistantStore store = new MobileAssistantStore(new InMemoryBacking());
+            assertTrue(store.configureAuth("https://sms.example.com", "alice", "k-a"));
+            String scopeA = store.getActiveScope();
+            long genA = store.currentAccountGeneration();
+            store.setCapabilityEnabled(MobileAssistantStore.CAP_SMS, true);
+            store.setLastSyncedSmsId(100L);
+            MobileAssistantSmsHelper.SmsIngestTransport ok = (u, k, b) ->
+                    new MobileAssistantBackgroundRunner.HttpResponse(200, "{\"accepted\":1,\"duplicates\":0}");
+            assertTrue(MobileAssistantSmsHelper.ingestPushMessages(
+                    store, ok, "Pixel", Collections.singletonList(pdu101), scopeA, genA
+            ).ok);
+            assertEquals(1, store.loadAckedPushFingerprints(scopeA, genA, baseTs).size());
+
+            assertTrue(store.configureAuth("https://sms.example.com", "bob", "k-b"));
+            String scopeB = store.getActiveScope();
+            long genB = store.currentAccountGeneration();
+            assertTrue(store.loadAckedPushFingerprints(scopeB, genB, baseTs).isEmpty());
+            assertTrue(store.loadAckedPushFingerprints(scopeA, genA, baseTs).isEmpty());
+        }
+    }
 }

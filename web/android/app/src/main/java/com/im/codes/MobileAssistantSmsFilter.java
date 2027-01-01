@@ -195,6 +195,25 @@ final class MobileAssistantSmsFilter {
      * using normalized sender equality, trimmed body equality, and a bounded
      * timestamp window to absorb carrier/device clock skew.
      */
+    /**
+     * Computes a non-reversible fingerprint for ACKed fallback push deduplication
+     * using the same normalized sender and trimmed full body semantics as
+     * {@link #recordMatchesPdu}. Never stores plaintext SMS content.
+     */
+    static String pushDedupFingerprint(@Nullable String sender, @Nullable String body) {
+        String normSender = normalizeSender(sender);
+        String trimmedBody = body != null ? body.trim() : "";
+        if (normSender.isEmpty()) return "";
+        return sha256Prefix(normSender + "\0" + trimmedBody, 24);
+    }
+
+    static boolean timestampsWithinMatchWindow(long tsA, long tsB) {
+        if (tsA > 0L && tsB > 0L) {
+            return Math.abs(tsA - tsB) <= PDU_INBOX_MATCH_WINDOW_MS;
+        }
+        return true;
+    }
+
     static boolean recordMatchesPdu(
             @Nullable MobileAssistantSmsHelper.SmsMessageRecord inboxRow,
             @Nullable MobileAssistantSmsHelper.SmsMessageRecord pdu) {
@@ -209,10 +228,7 @@ final class MobileAssistantSmsFilter {
         if (!rowBody.equals(pduBody)) {
             return false;
         }
-        if (inboxRow.receivedAtMs > 0L && pdu.receivedAtMs > 0L) {
-            return Math.abs(inboxRow.receivedAtMs - pdu.receivedAtMs) <= PDU_INBOX_MATCH_WINDOW_MS;
-        }
-        return true;
+        return timestampsWithinMatchWindow(inboxRow.receivedAtMs, pdu.receivedAtMs);
     }
 
     static MobileAssistantSmsHelper.SmsMessageRecord truncateRecordForWire(

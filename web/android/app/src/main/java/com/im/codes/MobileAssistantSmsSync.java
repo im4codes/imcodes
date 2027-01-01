@@ -396,11 +396,19 @@ final class MobileAssistantSmsSync {
                     break;
                 }
 
+                long nowMs = System.currentTimeMillis();
+                List<MobileAssistantStore.AckedPushFingerprint> ackedEntries =
+                        store.loadAckedPushFingerprints(expectedScope, expectedGen, nowMs);
+                boolean[] consumedAcked = new boolean[ackedEntries.size()];
+                boolean dedupModified = false;
+
                 MobileAssistantStore.SmsFilterSnapshot snapshot = store.getSmsFilterSnapshot(expectedScope, expectedGen);
                 List<MobileAssistantSmsHelper.SmsMessageRecord> toUpload = new ArrayList<>();
+                List<MobileAssistantSmsHelper.SmsMessageRecord> batchDeduped = new ArrayList<>();
                 List<MobileAssistantSmsHelper.SmsMessageRecord> batchFiltered = new ArrayList<>();
                 int batchFilteredOtp = 0;
                 int batchFilteredByFilter = 0;
+                int batchAckedPushDuplicates = 0;
                 long batchMaxId = lastId;
                 for (MobileAssistantSmsHelper.SmsMessageRecord msg : batch) {
                     if (msg == null || msg.id <= lastId) continue;
@@ -414,6 +422,15 @@ final class MobileAssistantSmsSync {
                     if (decision != MobileAssistantSmsHelper.FilterDecision.ALLOW) {
                         batchFilteredByFilter++;
                         batchFiltered.add(msg);
+                        continue;
+                    }
+                    int matchedIdx = findBestAckedPushMatch(msg, ackedEntries, consumedAcked);
+                    if (matchedIdx >= 0) {
+                        // Consume 1-to-1 so a second identical independent SMS is still uploaded.
+                        consumedAcked[matchedIdx] = true;
+                        dedupModified = true;
+                        batchAckedPushDuplicates++;
+                        batchDeduped.add(msg);
                         continue;
                     }
                     toUpload.add(msg);
@@ -443,8 +460,10 @@ final class MobileAssistantSmsSync {
                     }
                 }
 
+                totalDuplicates += batchAckedPushDuplicates;
                 totalFilteredOtp += batchFilteredOtp;
                 totalFilteredByFilter += batchFilteredByFilter;
+                syncedMessages.addAll(batchDeduped);
                 filteredMessages.addAll(batchFiltered);
 
                 long startBatchLastId = lastId;
@@ -453,6 +472,15 @@ final class MobileAssistantSmsSync {
                         return MobileAssistantSmsHelper.SmsSyncResult.error(MobileAssistantStore.ERROR_ACCOUNT_MISMATCH, "Account changed before watermark advance.", lastId);
                     }
                     lastId = batchMaxId;
+                }
+                if (dedupModified) {
+                    List<MobileAssistantStore.AckedPushFingerprint> remaining = new ArrayList<>();
+                    for (int i = 0; i < ackedEntries.size(); i++) {
+                        if (!consumedAcked[i]) {
+                            remaining.add(ackedEntries.get(i));
+                        }
+                    }
+                    store.saveRemainingAckedPushFingerprints(remaining, expectedScope, expectedGen, nowMs);
                 }
                 if (batch.size() < MobileAssistantSmsHelper.MAX_BATCH_LIMIT) {
                     break;
@@ -589,9 +617,29 @@ final class MobileAssistantSmsSync {
             );
         }
 
-        MobileAssistantSmsHelper.SmsSyncResult fallback = ingestPushMessages(
-                store, transport, deviceName, pending, expectedScope, expectedGen, permissionChecker
-        );
+        MobileAssistantSmsHelper.SmsSyncResult fallback;
+        synchronized (SYNC_LOCK) {
+            if (!permissionChecker.isGranted()) {
+                return MobileAssistantSmsHelper.SmsSyncResult.error(MobileAssistantStore.ERROR_PERMISSION_DENIED, "SMS permissions revoked.", -1L);
+            }
+            if (!store.isAccountMatching(expectedScope, expectedGen)
+                    || !store.isCapabilityEnabled(MobileAssistantStore.CAP_SMS, expectedScope, expectedGen)) {
+                return MobileAssistantSmsHelper.SmsSyncResult.error(MobileAssistantStore.ERROR_ACCOUNT_MISMATCH, "Account or capability changed.", -1L);
+            }
+            long watermark = store.getLastSyncedSmsId(expectedScope, expectedGen);
+            if (watermark >= 0L) {
+                removePdusAlreadyBehindWatermark(source, pending, watermark);
+            }
+            if (pending.isEmpty()) {
+                return MobileAssistantSmsHelper.SmsSyncResult.ok(
+                        false, false, totalAccepted, totalDuplicates, totalFilteredOtp, totalFilteredByFilter,
+                        watermark, null, null
+                );
+            }
+            fallback = ingestPushMessagesLocked(
+                    store, transport, deviceName, pending, expectedScope, expectedGen, permissionChecker
+            );
+        }
         if (!fallback.ok) {
             return fallback;
         }
@@ -691,6 +739,21 @@ final class MobileAssistantSmsSync {
             @Nullable String expectedScope,
             long expectedGen,
             MobileAssistantSmsHelper.SmsPermissionChecker permissionChecker) {
+        synchronized (SYNC_LOCK) {
+            return ingestPushMessagesLocked(
+                    store, transport, deviceName, messages, expectedScope, expectedGen, permissionChecker
+            );
+        }
+    }
+
+    private static MobileAssistantSmsHelper.SmsSyncResult ingestPushMessagesLocked(
+            MobileAssistantStore store,
+            MobileAssistantSmsHelper.SmsIngestTransport transport,
+            String deviceName,
+            @Nullable List<MobileAssistantSmsHelper.SmsMessageRecord> messages,
+            @Nullable String expectedScope,
+            long expectedGen,
+            MobileAssistantSmsHelper.SmsPermissionChecker permissionChecker) {
         if (!permissionChecker.isGranted()) {
             return MobileAssistantSmsHelper.SmsSyncResult.error(MobileAssistantStore.ERROR_PERMISSION_DENIED, "SMS permissions not granted.", -1L);
         }
@@ -738,12 +801,52 @@ final class MobileAssistantSmsSync {
         if (!post.ok) {
             return MobileAssistantSmsHelper.SmsSyncResult.error(post.errorCode, post.errorMessage, currentWatermark);
         }
+        if (!post.uploadedRecords.isEmpty()) {
+            // Persist non-plaintext fingerprints for ACKed fallback uploads only so a late
+            // inbox row for the same SMS is consumed once instead of duplicated on the server.
+            long nowMs = System.currentTimeMillis();
+            List<MobileAssistantStore.AckedPushFingerprint> additions = new ArrayList<>(post.uploadedRecords.size());
+            for (MobileAssistantSmsHelper.SmsMessageRecord rec : post.uploadedRecords) {
+                String fp = MobileAssistantSmsFilter.pushDedupFingerprint(rec.sender, rec.body);
+                if (!fp.isEmpty()) {
+                    additions.add(new MobileAssistantStore.AckedPushFingerprint(fp, rec.receivedAtMs, nowMs, rec.sourceMsgId));
+                }
+            }
+            store.recordAckedPushFingerprints(additions, expectedScope, expectedGen, nowMs);
+        }
         filtered.addAll(post.filteredRecords);
         return MobileAssistantSmsHelper.SmsSyncResult.ok(
                 false, false, post.accepted, post.duplicates,
                 filteredOtp + post.droppedOtp, filteredByFilter + post.droppedByFilter,
                 currentWatermark, post.uploadedRecords, filtered
         );
+    }
+
+    private static int findBestAckedPushMatch(
+            MobileAssistantSmsHelper.SmsMessageRecord inboxRow,
+            List<MobileAssistantStore.AckedPushFingerprint> entries,
+            boolean[] consumed) {
+        if (entries.isEmpty()) return -1;
+        String fp = MobileAssistantSmsFilter.pushDedupFingerprint(inboxRow.sender, inboxRow.body);
+        if (fp.isEmpty()) return -1;
+        int bestIdx = -1;
+        long bestDelta = Long.MAX_VALUE;
+        for (int i = 0; i < entries.size(); i++) {
+            if (consumed[i]) continue;
+            MobileAssistantStore.AckedPushFingerprint entry = entries.get(i);
+            if (!fp.equals(entry.fingerprint)) continue;
+            if (!MobileAssistantSmsFilter.timestampsWithinMatchWindow(inboxRow.receivedAtMs, entry.messageTimestampMs)) {
+                continue;
+            }
+            long delta = (inboxRow.receivedAtMs > 0L && entry.messageTimestampMs > 0L)
+                    ? Math.abs(inboxRow.receivedAtMs - entry.messageTimestampMs)
+                    : 0L;
+            if (delta < bestDelta) {
+                bestDelta = delta;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
     }
 
     public static MobileAssistantSmsHelper.SmsSyncResult ingestPushMessages(
