@@ -845,6 +845,8 @@
     "transport_send_queued": "已加入佇列，當前回覆結束後傳送",
     "transport_send_queued_collapsed": "共 {{count}} 則佇列訊息，僅顯示最後一則",
     "transport_send_queued_count": "{{count}} 則佇列",
+    "transport_send_failed_count": "{{count}} 則傳送失敗",
+    "transport_send_queued_and_failed_count": "{{queued}} 則佇列 · {{failed}} 則失敗",
     "transport_queue_append": "追加",
     "transport_queue_append_all": "全部追加",
     "transport_queue_append_all_confirm": "確認全部追加？",

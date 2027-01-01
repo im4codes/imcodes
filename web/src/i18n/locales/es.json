@@ -845,6 +845,8 @@
     "transport_send_queued": "En cola: se enviará cuando termine la respuesta actual",
     "transport_send_queued_collapsed": "{{count}} en cola · mostrando solo el último",
     "transport_send_queued_count": "{{count}} en cola",
+    "transport_send_failed_count": "{{count}} fallido(s)",
+    "transport_send_queued_and_failed_count": "{{queued}} en cola · {{failed}} fallido(s)",
     "transport_queue_append": "Añadir",
     "transport_queue_append_all": "Añadir todo",
     "transport_queue_append_all_confirm": "¿Confirmar añadir todo?",

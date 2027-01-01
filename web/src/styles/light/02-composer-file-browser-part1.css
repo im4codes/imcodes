@@ -141,6 +141,44 @@ html[data-theme="light"] .controls-queued-pill {
   color: #92400e;
 }
 
+html[data-theme="light"] .controls-queued-pill--failed {
+  background: #ffe4e6;
+  border-color: rgba(225, 29, 72, 0.38);
+  color: #9f1239;
+}
+
+html[data-theme="light"] .controls-queued-pill--failed::before {
+  background: #e11d48;
+}
+
+html[data-theme="light"] .controls-queued-pill--failed::after {
+  border-color: rgba(225, 29, 72, 0.45);
+}
+
+html[data-theme="light"] .controls-queued-pill--failed:hover {
+  color: #881337;
+  border-color: rgba(225, 29, 72, 0.62);
+}
+
+html[data-theme="light"] .controls-queued-pill--mixed {
+  background: linear-gradient(130deg, #fef3c7 0%, #ffe4e6 100%);
+  border-color: rgba(225, 29, 72, 0.36);
+  color: #9a3412;
+}
+
+html[data-theme="light"] .controls-queued-pill--mixed::before {
+  background: linear-gradient(135deg, #d97706 50%, #e11d48 50%);
+}
+
+html[data-theme="light"] .controls-queued-pill--mixed::after {
+  border-color: rgba(225, 29, 72, 0.38);
+}
+
+html[data-theme="light"] .controls-queued-pill--mixed:hover {
+  color: #7c2d12;
+  border-color: rgba(225, 29, 72, 0.56);
+}
+
 html[data-theme="light"] .controls-queued-list,
 html[data-theme="light"] .controls-queued-item {
   background: #ffffff;

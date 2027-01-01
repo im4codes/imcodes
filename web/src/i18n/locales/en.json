@@ -845,6 +845,8 @@
     "transport_send_queued": "Queued — will send after the current reply finishes",
     "transport_send_queued_collapsed": "{{count}} queued · showing latest only",
     "transport_send_queued_count": "{{count}} queued",
+    "transport_send_failed_count": "{{count}} failed",
+    "transport_send_queued_and_failed_count": "{{queued}} queued · {{failed}} failed",
     "transport_queue_append": "Append",
     "transport_queue_append_all": "Append all",
     "transport_queue_append_all_confirm": "Confirm append all?",

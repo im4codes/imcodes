@@ -145,6 +145,12 @@ export const createI18nMock = () => ({
       if (key === 'session.transport_send_queued_count') {
         return `${opts?.count ?? 0} queued`;
       }
+      if (key === 'session.transport_send_failed_count') {
+        return `${opts?.count ?? 0} failed`;
+      }
+      if (key === 'session.transport_send_queued_and_failed_count') {
+        return `${opts?.queued ?? 0} queued · ${opts?.failed ?? 0} failed`;
+      }
       if (key === 'share.actorLabel') {
         return `${String(opts?.name ?? '')} · ${String(opts?.role ?? '')}`;
       }

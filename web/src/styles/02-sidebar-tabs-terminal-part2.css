@@ -631,7 +631,8 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  max-width: max-content;
+  max-width: calc(100% - 16px);
+  min-width: 0;
   background: linear-gradient(130deg, rgba(15, 23, 42, 0.9), rgba(30, 41, 59, 0.9));
   border: 1px solid rgba(251, 191, 36, 0.45);
   border-radius: 999px;
@@ -644,6 +645,8 @@
   overflow: hidden;
   pointer-events: auto;
   font-family: inherit;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .controls-queued-pill::before {
   content: '';
@@ -668,6 +671,25 @@
 .controls-queued-pill:hover { color: #fde68a; border-color: rgba(251, 191, 36, 0.7); }
 .controls-queued-pill:hover::before { background: #fde68a; }
 .controls-queued-pill:hover::after { opacity: 0.78; }
+.controls-queued-pill--failed {
+  background: linear-gradient(130deg, rgba(69, 10, 10, 0.78), rgba(30, 41, 59, 0.92));
+  border-color: rgba(251, 113, 133, 0.52);
+  color: #fda4af;
+}
+.controls-queued-pill--failed::before { background: #fb7185; }
+.controls-queued-pill--failed::after { border-color: rgba(251, 113, 133, 0.58); }
+.controls-queued-pill--failed:hover { color: #fecdd3; border-color: rgba(251, 113, 133, 0.78); }
+.controls-queued-pill--failed:hover::before { background: #fecdd3; }
+.controls-queued-pill--mixed {
+  background: linear-gradient(130deg, rgba(69, 10, 10, 0.48), rgba(30, 41, 59, 0.92));
+  border-color: rgba(251, 113, 133, 0.48);
+  color: #fde68a;
+}
+.controls-queued-pill--mixed::before {
+  background: linear-gradient(135deg, #fbbf24 50%, #fb7185 50%);
+}
+.controls-queued-pill--mixed::after { border-color: rgba(251, 113, 133, 0.5); }
+.controls-queued-pill--mixed:hover { color: #fef3c7; border-color: rgba(251, 113, 133, 0.72); }
 .controls-queued-header {
   display: flex;
   align-items: center;

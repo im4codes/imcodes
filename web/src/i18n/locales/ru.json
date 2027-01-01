@@ -845,6 +845,8 @@
     "transport_send_queued": "Поставлено в очередь — будет отправлено после текущего ответа",
     "transport_send_queued_collapsed": "В очереди: {{count}} · показано только последнее",
     "transport_send_queued_count": "В очереди: {{count}}",
+    "transport_send_failed_count": "Ошибок: {{count}}",
+    "transport_send_queued_and_failed_count": "В очереди: {{queued}} · Ошибок: {{failed}}",
     "transport_queue_append": "Добавить",
     "transport_queue_append_all": "Добавить все",
     "transport_queue_append_all_confirm": "Подтвердить добавление всех?",

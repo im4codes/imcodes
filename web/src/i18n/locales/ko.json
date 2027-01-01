@@ -845,6 +845,8 @@
     "transport_send_queued": "대기열에 추가됨 — 현재 응답이 끝나면 전송됩니다",
     "transport_send_queued_collapsed": "{{count}}개 대기 중 · 마지막 메시지만 표시",
     "transport_send_queued_count": "{{count}}개 대기 중",
+    "transport_send_failed_count": "{{count}}개 전송 실패",
+    "transport_send_queued_and_failed_count": "{{queued}}개 대기 · {{failed}}개 실패",
     "transport_queue_append": "추가",
     "transport_queue_append_all": "모두 추가",
     "transport_queue_append_all_confirm": "모두 추가할까요?",

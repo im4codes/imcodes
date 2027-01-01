@@ -42,6 +42,7 @@ import {
 } from '@shared/cron-types.js';
 import type { DaemonUserNoticeCode } from '@shared/daemon-user-notices.js';
 import { localizeDaemonUserNoticeEvent, readAuthenticatedDaemonNoticeCode } from '../daemon-user-notice-i18n.js';
+import { isDaemonNoticeAssistantEvent, isSessionLifecycleBoundaryStateEvent } from '../lib/chat-timeline-boundaries.js';
 import { recordPerfRender } from '../perf-render-debug.js';
 import { localizeChatDownloadError } from '../chat-download-error.js';
 import { copyToClipboard } from '../util/clipboard.js';
@@ -2203,6 +2204,17 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
       const eventNoticeCode = event.payload.streaming === true || event.payload.pending === true
         ? null
         : readAuthenticatedDaemonNoticeCode(event);
+      if (isDaemonNoticeAssistantEvent(event, eventNoticeCode)) {
+        // Flush prior non-matching assistant prose and prior tools (even in
+        // Simple View) so authenticated daemon notices remain standalone and
+        // strictly ordered after earlier turns and lifecycle events.
+        if (pendingEventIds.length > 0 && pendingDaemonNoticeCode !== eventNoticeCode) {
+          flushPending();
+        }
+        flushTools();
+      } else if (pendingEventIds.length > 0 && pendingDaemonNoticeCode != null) {
+        flushPending();
+      }
       if (pendingEventIds.length === 0) {
         pendingKey = event.eventId;
         pendingFirstTs = event.ts;
@@ -2242,8 +2254,8 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
     } else if (event.type === 'assistant.thinking' && pendingTools.length > 0) {
       // Thinking events between tool calls — defer to render after the tool group
       deferredEvents.push(event);
-    } else if (event.type === 'session.state' && pendingTools.length > 0) {
-      // session.state hooks can fire between tool calls (e.g. CC notification hook).
+    } else if (event.type === 'session.state' && pendingTools.length > 0 && !isSessionLifecycleBoundaryStateEvent(event)) {
+      // Non-boundary session.state hooks can fire between tool calls (e.g. CC notification hook).
       // Defer: render after the tool group closes.
       deferredEvents.push(event);
     } else if (event.type === 'user.message'
@@ -2286,7 +2298,12 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
     } else {
       flushPending();
       const isAskQuestionEvent = event.type === 'ask.question' || isAskQuestionToolCallEvent(event);
-      if (showToolCalls || event.type === 'user.message' || isAskQuestionEvent) flushTools();
+      if (
+        showToolCalls
+        || event.type === 'user.message'
+        || isAskQuestionEvent
+        || isSessionLifecycleBoundaryStateEvent(event)
+      ) flushTools();
       // Flushing above is the grouping contract and still runs; only the
       // unrenderable item itself is withheld.
       if (isNeverRenderedTimelineEventType(event.type)) continue;
