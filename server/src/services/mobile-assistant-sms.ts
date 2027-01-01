@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { MOBILE_ASSISTANT_ERROR } from '../../../shared/mobile-assistant.js';
 import {
+  MOBILE_ASSISTANT_EVENT_CATEGORY,
   MOBILE_ASSISTANT_SMS_DEFAULT_FILTER_SCOPE,
   MOBILE_ASSISTANT_SMS_FILTER_REASON,
   MOBILE_ASSISTANT_SMS_LIMITS,
@@ -12,6 +13,8 @@ import {
   evaluateSmsFilter,
   isLikelyOtpSms,
   matchesSmsRuleFilter,
+  normalizeEventMetadata,
+  normalizeMobileAssistantEventCategory,
   normalizeSmsBatchItem,
   normalizeSmsFilterConfig,
   normalizeSmsOptionalDeviceId,
@@ -21,6 +24,7 @@ import {
   normalizeSmsSource,
   normalizeSmsTimestampMs,
   normalizeSmsWebhookPayload,
+  type MobileAssistantEventCategory,
   type MobileAssistantSmsFilterConfig,
   type MobileAssistantSmsFilterReason,
   type MobileAssistantSmsMessage,
@@ -83,6 +87,11 @@ export interface MobileAssistantSmsMessageRow {
   id: string;
   user_id: string;
   source: string;
+  category?: string | null;
+  title?: string | null;
+  app_name?: string | null;
+  package_name?: string | null;
+  metadata_json?: string | null;
   device_id: string | null;
   device_name: string | null;
   webhook_id: string | null;
@@ -118,8 +127,9 @@ const WEBHOOK_SELECT_COLUMNS = `
 `;
 
 const MESSAGE_SELECT_COLUMNS = `
-  seq, id, user_id, source, device_id, device_name, webhook_id,
-  source_msg_id, dedup_hash, sender, body, received_at, created_at
+  seq, id, user_id, source, category, title, app_name, package_name, metadata_json,
+  device_id, device_name, webhook_id, source_msg_id, dedup_hash, sender, body,
+  received_at, created_at
 `;
 
 // Bounded in-memory per-token-hash fixed-window rate limiter (60 req/min).
@@ -211,13 +221,29 @@ function toWebhookSummary(row: MobileAssistantSmsWebhookRow): MobileAssistantSms
   };
 }
 
+function parseMetadataJson(
+  raw: string | null | undefined,
+): Record<string, string | number | boolean | null> | null {
+  if (!raw) return null;
+  const parsed = normalizeEventMetadata(raw);
+  return parsed.ok ? parsed.value : null;
+}
+
 function toSmsMessage(row: MobileAssistantSmsMessageRow): MobileAssistantSmsMessage {
   const source: MobileAssistantSmsSource =
     normalizeSmsSource(row.source) ?? MOBILE_ASSISTANT_SMS_SOURCE.WEBHOOK;
+  const category: MobileAssistantEventCategory =
+    normalizeMobileAssistantEventCategory(row.category) ?? MOBILE_ASSISTANT_EVENT_CATEGORY.SMS;
+  const metadata = parseMetadataJson(row.metadata_json);
   return {
     seq: Math.round(toFiniteNumber(row.seq, 0)),
     id: row.id,
     source,
+    category,
+    ...(row.title ? { title: row.title } : {}),
+    ...(row.app_name ? { appName: row.app_name } : {}),
+    ...(row.package_name ? { packageName: row.package_name } : {}),
+    ...(metadata ? { metadata } : {}),
     deviceId: row.device_id ?? null,
     deviceName: row.device_name ?? null,
     webhookId: row.webhook_id ?? null,
@@ -566,7 +592,7 @@ export async function deleteSmsWebhook(
 
 const SMS_USER_WRITE_LOCK_PREFIX = 'imcodes:mobile-sms-write:';
 
-function withSmsTransaction<T>(db: Database, fn: (tx: Database) => Promise<T>): Promise<T> {
+export function withSmsTransaction<T>(db: Database, fn: (tx: Database) => Promise<T>): Promise<T> {
   return typeof db.transaction === 'function' ? db.transaction(fn) : fn(db);
 }
 
@@ -575,7 +601,7 @@ function withSmsTransaction<T>(db: Database, fn: (tx: Database) => Promise<T>): 
  * always matches visibility order across concurrent attachment uploads, JSON batches,
  * webhooks, and live sync backfills (prevents `afterSeq` cursor skips).
  */
-async function acquireUserSmsWriteLock(tx: Database, userId: string): Promise<void> {
+export async function acquireUserSmsWriteLock(tx: Database, userId: string): Promise<void> {
   await tx.queryOne(
     'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
     [`${SMS_USER_WRITE_LOCK_PREFIX}${userId}`],
@@ -639,6 +665,7 @@ export async function ingestSmsItems(input: {
     otp: 0,
     deny_sender: 0,
     deny_keyword: 0,
+    deny_app: 0,
     whitelist_miss: 0,
   };
   const attachedFiles = input.items.length === 1 ? (input.attachments ?? []) : [];
@@ -651,7 +678,17 @@ export async function ingestSmsItems(input: {
   let filteredByRule = 0;
 
   for (const item of input.items) {
-    const decision = evaluateSmsFilter(input.filterConfig, item.sender, item.body, attachmentFilenames);
+    const decision = evaluateSmsFilter(
+      input.filterConfig,
+      item.sender,
+      item.body,
+      attachmentFilenames,
+      {
+        appName: item.appName ?? null,
+        packageName: item.packageName ?? null,
+        title: item.title ?? null,
+      },
+    );
     if (!decision.allow) {
       if (decision.reason === MOBILE_ASSISTANT_SMS_FILTER_REASON.OTP) {
         filteredOtp += 1;
@@ -685,25 +722,35 @@ export async function ingestSmsItems(input: {
         let localDeduped = 0;
 
         for (const item of allowedItems) {
+          const itemCategory: MobileAssistantEventCategory =
+            item.category
+            ?? (input.source === MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_NOTIFICATION
+              ? MOBILE_ASSISTANT_EVENT_CATEGORY.APP_NOTIFICATION
+              : MOBILE_ASSISTANT_EVENT_CATEGORY.SMS);
           const dedupKey = computeSmsDedupKey({
             source: input.source,
+            category: itemCategory,
             deviceId: input.deviceId ?? null,
             webhookId: input.webhookId ?? null,
             sourceMsgId: item.sourceMsgId,
             sender: item.sender,
             body: item.body,
+            title: item.title ?? null,
+            appName: item.appName ?? null,
+            packageName: item.packageName ?? null,
+            metadata: item.metadata ?? null,
             receivedAt: item.receivedAt,
             ...(attachmentSha256s.length > 0 ? { attachmentSha256s } : {}),
           });
           const dedupHash = hashSmsDedupKey(dedupKey);
           const id = `msg_${crypto.randomBytes(12).toString('hex')}`;
           const resolvedDeviceName = item.deviceName ?? input.deviceName ?? null;
-
           const inserted = await tx.queryOne<MobileAssistantSmsMessageRow>(
             `INSERT INTO mobile_assistant_sms_messages (
                id, user_id, source, device_id, device_name, webhook_id,
-               source_msg_id, dedup_hash, sender, body, received_at, created_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+               source_msg_id, dedup_hash, sender, body, received_at, created_at,
+               category, title, app_name, package_name, metadata_json
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
              ON CONFLICT (user_id, dedup_hash) DO NOTHING
              RETURNING ${MESSAGE_SELECT_COLUMNS}`,
             [
@@ -719,6 +766,11 @@ export async function ingestSmsItems(input: {
               item.body,
               item.receivedAt,
               now,
+              itemCategory,
+              item.title ?? null,
+              item.appName ?? null,
+              item.packageName ?? null,
+              item.metadata ? JSON.stringify(item.metadata) : null,
             ],
           );
           if (!inserted) {
@@ -901,9 +953,10 @@ export async function ingestAndroidSmsBatch(
     !rawSource
     || (rawSource !== MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_PUSH
       && rawSource !== MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_PULL
+      && rawSource !== MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_NOTIFICATION
       && rawSource !== MOBILE_ASSISTANT_SMS_SOURCE.IOS_SHORTCUT)
   ) {
-    return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'source must be android_push, android_pull, or ios_shortcut' };
+    return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'source must be android_push, android_pull, android_notification, or ios_shortcut' };
   }
 
   const deviceField = normalizeSmsOptionalDeviceId(body.deviceId);
@@ -994,6 +1047,7 @@ export async function ingestAndroidSmsBatch(
 
 export interface ListSmsMessagesQuery {
   source: MobileAssistantSmsReadSource;
+  category?: MobileAssistantEventCategory | null;
   deviceId?: string | null;
   sender?: string | null;
   query?: string | null;
@@ -1019,11 +1073,16 @@ export async function listSmsMessages(
   if (params.source === MOBILE_ASSISTANT_SMS_READ_SOURCE.DEVICE) {
     const p1 = pushParam(MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_PUSH);
     const p2 = pushParam(MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_PULL);
-    conditions.push(`source IN (${p1}, ${p2})`);
+    const p3 = pushParam(MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_NOTIFICATION);
+    conditions.push(`source IN (${p1}, ${p2}, ${p3})`);
   } else if (params.source === MOBILE_ASSISTANT_SMS_READ_SOURCE.CLOUD) {
     const p1 = pushParam(MOBILE_ASSISTANT_SMS_SOURCE.IOS_SHORTCUT);
     const p2 = pushParam(MOBILE_ASSISTANT_SMS_SOURCE.WEBHOOK);
     conditions.push(`source IN (${p1}, ${p2})`);
+  }
+  if (params.category) {
+    const p = pushParam(params.category);
+    conditions.push(`category = ${p}`);
   }
 
   if (params.deviceId) {
@@ -1092,7 +1151,7 @@ export async function listSmsMessages(
         scanBeforeSeq = msg.seq;
       }
 
-      if (!params.includeOtp && isLikelyOtpSms(msg.sender, msg.body)) continue;
+      if (!params.includeOtp && isLikelyOtpSms(msg.sender, msg.title ? `${msg.title}\n${msg.body}` : msg.body)) continue;
       if (
         params.sender
         && !matchesSmsRuleFilter(
@@ -1111,7 +1170,13 @@ export async function listSmsMessages(
       if (params.query) {
         const q = params.query.toLowerCase();
         const attMatch = (msg.attachments ?? []).some((att) => att.filename.toLowerCase().includes(q));
-        if (!msg.sender.toLowerCase().includes(q) && !msg.body.toLowerCase().includes(q) && !attMatch) continue;
+        if (
+          !msg.sender.toLowerCase().includes(q)
+          && !msg.body.toLowerCase().includes(q)
+          && !(msg.title ?? '').toLowerCase().includes(q)
+          && !(msg.appName ?? '').toLowerCase().includes(q)
+          && !attMatch
+        ) continue;
       }
 
       filtered.push(msg);
@@ -1233,6 +1298,7 @@ export function normalizeLivePulledSmsMessages(
 
 export function parseSmsReadQueryParams(q: {
   source?: string;
+  category?: string;
   deviceId?: string;
   sender?: string;
   query?: string;
@@ -1243,6 +1309,14 @@ export function parseSmsReadQueryParams(q: {
   includeOtp?: string;
 }): SmsServiceResult<ListSmsMessagesQuery> {
   const source = normalizeSmsReadSource(q.source);
+  let category: MobileAssistantEventCategory | null = null;
+  if (q.category !== undefined && q.category !== '') {
+    const parsedCat = normalizeMobileAssistantEventCategory(q.category);
+    if (!parsedCat) {
+      return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'invalid category' };
+    }
+    category = parsedCat;
+  }
   const deviceField = normalizeSmsOptionalDeviceId(q.deviceId);
   if (!deviceField.ok) {
     return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'invalid deviceId' };
@@ -1287,6 +1361,7 @@ export function parseSmsReadQueryParams(q: {
     ok: true,
     value: {
       source,
+      category,
       deviceId: deviceField.value ?? null,
       sender: sender ?? null,
       query: query ?? null,

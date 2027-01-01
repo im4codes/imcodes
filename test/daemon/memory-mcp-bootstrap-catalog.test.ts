@@ -140,11 +140,10 @@ describe('memory MCP bootstrap catalog', () => {
     expect(brief?.description).toContain('verified Proven files/logs, step-by-step Plan');
     expect(brief?.description).toContain('"- [ ][ ]"');
     expect(brief?.description).toContain('required when audited');
-    // Measured after combining lazy `group:org-units` (`org_units_manage` + `provision_department`),
-    // lazy `group:advisory-council` (`advisory_council_manage` two-layer identity + `targetSession`),
-    // and lazy `group:port-forwarding` (`local_preview_bookmarks_manage`).
-    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(108_200);
-    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(94_200);
+    // Measured after adding lazy `mobile_action_trigger` (+ `category` on `mobile_sms_read`)
+    // to `group:mobile-assistant`: 108,831 raw / 94,863 authored (bootstrap 34,116 <= 35,000).
+    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(109_200);
+    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(95_200);
     const cronCreateSelfCatalog = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF) as {
       description?: string;
       inputSchema?: { properties?: { preCheck?: { description?: string; properties?: Record<string, { description?: string }> } } };

@@ -89,7 +89,7 @@ describe('shared/mobile-assistant contract', () => {
     expect(normalizePlatform('other')).toBe('other');
     expect(normalizePlatform('windows')).toBeNull();
 
-    // Backward skew: older 5-key payloads omitting `sms` normalize safely to `sms: false`.
+    // Backward skew: older 5-key payloads omitting newer keys normalize safely to false.
     expect(normalizeCapabilities({ location: true, alarm: true })).toEqual({
       location: true,
       backgroundLocation: false,
@@ -97,6 +97,8 @@ describe('shared/mobile-assistant contract', () => {
       calendar: false,
       reminders: false,
       sms: false,
+      appNotifications: false,
+      actions: false,
     });
     expect(normalizeCapabilities({
       location: true,
@@ -111,6 +113,8 @@ describe('shared/mobile-assistant contract', () => {
       calendar: true,
       reminders: true,
       sms: false,
+      appNotifications: false,
+      actions: false,
     });
     expect(normalizeCapabilities({ location: 'yes' })).toBeNull();
 

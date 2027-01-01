@@ -21,10 +21,19 @@ import {
 import {
   MOBILE_ASSISTANT_SMS_API_PATH,
   MOBILE_ASSISTANT_SMS_LIMITS,
+  MOBILE_ASSISTANT_EVENT_CATEGORY_LIST,
   MOBILE_ASSISTANT_SMS_READ_SOURCE_LIST,
   clampSmsAttachmentFilename,
   normalizeSmsAttachmentId,
 } from '../../shared/mobile-assistant-sms.js';
+import {
+  MOBILE_ASSISTANT_ACTION_API_PATH,
+  MOBILE_ASSISTANT_ACTION_DELIVERY_LIST,
+  MOBILE_ASSISTANT_ACTION_LIMITS,
+  MOBILE_ASSISTANT_ACTION_STATUS_LIST,
+  MOBILE_ASSISTANT_ACTION_TYPE_LIST,
+  normalizeMobileAssistantActionId,
+} from '../../shared/mobile-assistant-actions.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
@@ -87,7 +96,8 @@ const descriptions: Readonly<Record<MobileAssistantMcpToolName, string>> = {
   [MOBILE_ASSISTANT_MCP_TOOLS.LOCATION_GET]: 'Get phone location (cached on timeout).',
   [MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]: 'User loud alarm/timer (not AI cron).',
   [MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]: 'User calendar/reminders (not AI cron).',
-  [MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ]: 'Read SMS inbox or download attachment.',
+  [MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ]: 'Read inbox or download attachment.',
+  [MOBILE_ASSISTANT_MCP_TOOLS.ACTION_TRIGGER]: 'Trigger authorized phone action (push_tap/queue).',
 };
 
 const commonFields = {
@@ -137,6 +147,7 @@ const schemas: Record<MobileAssistantMcpToolName, z.ZodTypeAny> = {
   [MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ]: z.strictObject({
     ...commonFields,
     source: z.enum(MOBILE_ASSISTANT_SMS_READ_SOURCE_LIST as readonly ['all', 'cloud', 'device']).optional(),
+    category: z.enum(MOBILE_ASSISTANT_EVENT_CATEGORY_LIST as readonly ['sms', 'email', 'transaction', 'app_notification', 'shortcut_event', 'webhook']).optional(),
     sender: z.string().min(1).max(MOBILE_ASSISTANT_SMS_LIMITS.MAX_SENDER_CHARS).optional(),
     query: z.string().min(1).max(MOBILE_ASSISTANT_SMS_LIMITS.MAX_QUERY_CHARS).optional(),
     sinceMs: z.number().int().nonnegative().optional(),
@@ -145,6 +156,37 @@ const schemas: Record<MobileAssistantMcpToolName, z.ZodTypeAny> = {
     limit: z.number().int().min(1).max(MOBILE_ASSISTANT_SMS_LIMITS.MAX_LIST_LIMIT).optional(),
     syncLive: z.boolean().optional(),
     attachmentId: z.string().min(1).max(MOBILE_ASSISTANT_SMS_LIMITS.MAX_ID_CHARS).optional(),
+  }),
+  [MOBILE_ASSISTANT_MCP_TOOLS.ACTION_TRIGGER]: z.strictObject({
+    action: z.enum(['trigger', 'list', 'cancel', 'settings'] as const),
+    id: z.string().min(1).max(MOBILE_ASSISTANT_ACTION_LIMITS.MAX_ID_CHARS).optional(),
+    deviceId: commonFields.deviceId,
+    actionType: z.enum(MOBILE_ASSISTANT_ACTION_TYPE_LIST as readonly [
+      'run_shortcut',
+      'open_navigation',
+      'dial_phone',
+      'compose_sms',
+      'compose_email',
+      'open_url',
+      'copy_clipboard',
+      'android_broadcast',
+    ]).optional(),
+    delivery: z.enum(MOBILE_ASSISTANT_ACTION_DELIVERY_LIST as readonly ['push_tap', 'queue']).optional(),
+    title: z.string().min(1).max(MOBILE_ASSISTANT_ACTION_LIMITS.MAX_TITLE_CHARS).optional(),
+    body: z.string().max(MOBILE_ASSISTANT_ACTION_LIMITS.MAX_BODY_CHARS).optional(),
+    payload: z.record(z.string(), z.unknown()).optional(),
+    tag: z.string().min(1).max(MOBILE_ASSISTANT_ACTION_LIMITS.MAX_TAG_CHARS).optional(),
+    ttlSeconds: z.number().int().min(MOBILE_ASSISTANT_ACTION_LIMITS.MIN_TTL_SECONDS).max(MOBILE_ASSISTANT_ACTION_LIMITS.MAX_TTL_SECONDS).optional(),
+    status: z.enum(MOBILE_ASSISTANT_ACTION_STATUS_LIST as readonly [
+      'pending',
+      'queued',
+      'claimed',
+      'executed',
+      'failed',
+      'cancelled',
+      'expired',
+    ]).optional(),
+    limit: z.number().int().min(1).max(MOBILE_ASSISTANT_ACTION_LIMITS.MAX_LIST_LIMIT).optional(),
   }),
 };
 
@@ -640,6 +682,7 @@ export function createMobileAssistantMcpToolHandlers(
       }
       const params = new URLSearchParams();
       if (typeof args.source === 'string') params.set('source', args.source);
+      if (typeof args.category === 'string') params.set('category', args.category);
       if (typeof args.deviceId === 'string') params.set('deviceId', args.deviceId);
       if (typeof args.sender === 'string') params.set('sender', args.sender);
       if (typeof args.query === 'string') params.set('query', args.query);
@@ -652,6 +695,40 @@ export function createMobileAssistantMcpToolHandlers(
       const qs = params.toString();
       const path = qs ? `${MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES}?${qs}` : MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES;
       return mobileAssistantHttpRequest('GET', path, undefined, options, timeoutMs);
+    },
+
+    [MOBILE_ASSISTANT_MCP_TOOLS.ACTION_TRIGGER]: async (input) => {
+      const args = asRecord(input);
+      switch (args.action) {
+        case 'settings':
+          return mobileAssistantHttpRequest('GET', MOBILE_ASSISTANT_ACTION_API_PATH.SETTINGS, undefined, options);
+        case 'list': {
+          const params = new URLSearchParams();
+          if (typeof args.status === 'string') params.set('status', args.status);
+          if (typeof args.deviceId === 'string') params.set('deviceId', args.deviceId);
+          if (typeof args.limit === 'number') params.set('limit', String(Math.trunc(args.limit)));
+          const qs = params.toString();
+          const reqPath = qs ? `${MOBILE_ASSISTANT_ACTION_API_PATH.LIST}?${qs}` : MOBILE_ASSISTANT_ACTION_API_PATH.LIST;
+          return mobileAssistantHttpRequest('GET', reqPath, undefined, options);
+        }
+        case 'cancel': {
+          const actionId = normalizeMobileAssistantActionId(args.id);
+          if (!actionId) {
+            return { status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED, message: 'invalid action id' };
+          }
+          return mobileAssistantHttpRequest('POST', MOBILE_ASSISTANT_ACTION_API_PATH.cancel(actionId), {}, options);
+        }
+        case 'trigger': {
+          const body = {
+            ...pickDefined(args, ['actionType', 'delivery', 'title', 'body', 'payload', 'deviceId', 'tag', 'ttlSeconds']),
+            ...(caller.serverId ? { originServerId: caller.serverId } : {}),
+            ...(caller.sessionName ? { originSessionName: caller.sessionName } : {}),
+          };
+          return mobileAssistantHttpRequest('POST', MOBILE_ASSISTANT_ACTION_API_PATH.TRIGGER, body, options);
+        }
+        default:
+          return { status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED, message: 'invalid mobile action operation' };
+      }
     },
   };
 

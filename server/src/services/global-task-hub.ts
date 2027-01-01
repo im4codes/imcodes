@@ -486,10 +486,15 @@ const EXACT_PUSH_STREAM_DATA_KEYS = new Set([
   'userId',
   'serverOrigin',
   'replyAuth',
+  'actionId',
+  'actionType',
+  'deviceId',
+  'expiresAt',
 ]);
 const ALLOWED_PUSH_STREAM_DATA_KEYS = new Set([
   ...EXACT_PUSH_STREAM_DATA_KEYS,
   'serverName',
+  'tag',
   'recommendedAnswer',
   'recommendedLabel',
 ]);
@@ -2524,6 +2529,14 @@ export class GlobalTaskHub {
         ts: parsed.ts,
       });
     }
+  }
+
+  hasPushStreamTargetForDevice(userId: string, deviceId: string): boolean {
+    if (!userId || !deviceId) return false;
+    // When PG pubsub is active another pod may hold the matching device SSE stream;
+    // every pod's PushStreamHub.publish filters strictly by sub.deviceId.
+    if (this.pgListening) return true;
+    return this.pushStreamTarget.hasSubscribers(userId, deviceId);
   }
 
   async notifyPushStream(

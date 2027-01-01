@@ -96,7 +96,7 @@ function buildWebhookUrl(c: RouteContext, token: string): string {
 
 const MULTIPART_FILE_FIELD_NAMES = new Set(['attachments', 'attachment', 'files', 'file']);
 
-function isMultipartContentType(header: string | undefined): boolean {
+export function isMultipartContentType(header: string | undefined): boolean {
   return (header ?? '').trim().toLowerCase().startsWith('multipart/form-data');
 }
 
@@ -116,7 +116,7 @@ function parseFormBoolean(value: string | undefined): boolean | undefined {
   return undefined;
 }
 
-function readFormTextField(formData: FormData, ...keys: string[]): string | undefined {
+export function readFormTextField(formData: FormData, ...keys: string[]): string | undefined {
   for (const key of keys) {
     const val = formData.get(key);
     if (typeof val === 'string') return val;
@@ -124,7 +124,7 @@ function readFormTextField(formData: FormData, ...keys: string[]): string | unde
   return undefined;
 }
 
-async function parseBoundedSmsMultipart(
+export async function parseBoundedSmsMultipart(
   c: RouteContext,
 ): Promise<
   | { ok: true; formData: FormData; attachments: PendingSmsAttachment[] }
@@ -245,6 +245,11 @@ function buildFlatSmsPayloadFromForm(formData: FormData): Record<string, unknown
   assign('deviceName', 'deviceName', 'device_name');
   assign('sourceMsgId', 'sourceMsgId', 'source_msg_id', 'messageId', 'message_id');
   assign('source', 'source');
+  assign('category', 'category');
+  assign('title', 'title');
+  assign('appName', 'appName', 'app_name');
+  assign('packageName', 'packageName', 'package_name');
+  assign('metadata', 'metadata');
   return out;
 }
 
@@ -587,6 +592,7 @@ mobileAssistantSmsRoutes.get(MOBILE_ASSISTANT_SMS_SUBPATH.MESSAGES, requireAuth(
   const parsedQuery = parseSmsReadQueryParams({
     source: c.req.query('source'),
     deviceId: c.req.query('deviceId'),
+    category: c.req.query('category'),
     sender: c.req.query('sender'),
     query: c.req.query('query'),
     sinceMs: c.req.query('sinceMs'),

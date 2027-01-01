@@ -10,10 +10,12 @@ import {
   isLikelyOtpSms,
   matchSmsDispatchRules,
   normalizeSmsOptionalDeviceId,
-  normalizeSmsOptionalText,
   normalizeSmsRequiredText,
+  normalizeSmsRuleCategories,
   normalizeSmsServerId,
   normalizeSmsSessionName,
+  validateSmsOptionalText,
+  type MobileAssistantEventCategory,
   type MobileAssistantSmsMessage,
   type MobileAssistantSmsRule,
   type MobileAssistantSmsRuleStatus,
@@ -30,6 +32,9 @@ export interface MobileAssistantSmsRuleRow {
   enabled: boolean;
   device_id: string | null;
   webhook_id: string | null;
+  categories_json?: string | null;
+  title_contains?: string | null;
+  app_contains?: string | null;
   sender_contains: string | null;
   body_contains: string | null;
   skip_otp: boolean;
@@ -48,9 +53,10 @@ export type SmsRuleServiceResult<T> =
   | { ok: false; status: 400 | 403 | 404 | 413 | 429; errorCode: MobileAssistantErrorCode; error: string };
 
 const RULE_SELECT_COLUMNS = `
-  id, user_id, name, enabled, device_id, webhook_id, sender_contains,
-  body_contains, skip_otp, target_server_id, target_session_name, prompt,
-  last_triggered_at, last_status, trigger_count, created_at, updated_at
+  id, user_id, name, enabled, device_id, webhook_id,
+  categories_json, title_contains, app_contains,
+  sender_contains, body_contains, skip_otp, target_server_id, target_session_name,
+  prompt, last_triggered_at, last_status, trigger_count, created_at, updated_at
 `;
 
 function toFiniteNumber(value: number | string | null | undefined, fallback = 0): number {
@@ -65,13 +71,27 @@ function toNullableNumber(value: number | string | null | undefined): number | n
   return Number.isFinite(num) ? num : null;
 }
 
+function parseCategoriesJson(raw: string | null | undefined): MobileAssistantEventCategory[] | null {
+  if (!raw) return null;
+  try {
+    const parsed = normalizeSmsRuleCategories(JSON.parse(raw));
+    return parsed.ok ? parsed.value : null;
+  } catch {
+    return null;
+  }
+}
+
 function toSmsRule(row: MobileAssistantSmsRuleRow): MobileAssistantSmsRule {
+  const categories = parseCategoriesJson(row.categories_json);
   return {
     id: row.id,
     name: row.name,
     enabled: Boolean(row.enabled),
     deviceId: row.device_id ?? null,
     webhookId: row.webhook_id ?? null,
+    ...(categories ? { categories } : {}),
+    ...(row.title_contains ? { titleContains: row.title_contains } : {}),
+    ...(row.app_contains ? { appContains: row.app_contains } : {}),
     senderContains: row.sender_contains ?? null,
     bodyContains: row.body_contains ?? null,
     skipOtp: Boolean(row.skip_otp),
@@ -162,7 +182,8 @@ export async function dispatchMatchingSmsRules(
     if (matching.length === 0) continue;
 
     for (const msg of matching) {
-      if (rule.skipOtp && isLikelyOtpSms(msg.sender, msg.body)) {
+      const otpBody = msg.title ? `${msg.title}\n${msg.body}` : msg.body;
+      if (rule.skipOtp && isLikelyOtpSms(msg.sender, otpBody)) {
         await db.execute(
           `UPDATE mobile_assistant_sms_rules
               SET last_status = $3, updated_at = $4
@@ -197,6 +218,10 @@ export async function dispatchMatchingSmsRules(
         message: {
           ruleName: rule.name,
           source: msg.source,
+          category: msg.category ?? null,
+          title: msg.title ?? null,
+          appName: msg.appName ?? null,
+          packageName: msg.packageName ?? null,
           deviceName: msg.deviceName,
           sender: msg.sender,
           body: msg.body,
@@ -267,8 +292,30 @@ export async function createSmsRule(
   const webhookId = body.webhookId !== undefined && body.webhookId !== null && body.webhookId !== ''
     ? normalizeSmsRequiredText(body.webhookId, MOBILE_ASSISTANT_SMS_LIMITS.MAX_ID_CHARS)
     : null;
-  const senderContains = normalizeSmsOptionalText(body.senderContains, MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS);
-  const bodyContains = normalizeSmsOptionalText(body.bodyContains, MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS);
+  const categoriesCheck = normalizeSmsRuleCategories(body.categories);
+  if (!categoriesCheck.ok) {
+    return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: categoriesCheck.error };
+  }
+  const titleContainsCheck = validateSmsOptionalText(body.titleContains, 'titleContains', MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS);
+  if (!titleContainsCheck.ok) {
+    return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: titleContainsCheck.error };
+  }
+  const appContainsCheck = validateSmsOptionalText(body.appContains, 'appContains', MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS);
+  if (!appContainsCheck.ok) {
+    return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: appContainsCheck.error };
+  }
+  const senderContainsCheck = validateSmsOptionalText(body.senderContains, 'senderContains', MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS);
+  if (!senderContainsCheck.ok) {
+    return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: senderContainsCheck.error };
+  }
+  const bodyContainsCheck = validateSmsOptionalText(body.bodyContains, 'bodyContains', MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS);
+  if (!bodyContainsCheck.ok) {
+    return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: bodyContainsCheck.error };
+  }
+  const titleContains = titleContainsCheck.value;
+  const appContains = appContainsCheck.value;
+  const senderContains = senderContainsCheck.value;
+  const bodyContains = bodyContainsCheck.value;
 
   if (!name) return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'valid name is required' };
   if (!targetServerId || !targetSessionName) {
@@ -311,8 +358,9 @@ export async function createSmsRule(
     `INSERT INTO mobile_assistant_sms_rules (
        id, user_id, name, enabled, device_id, webhook_id, sender_contains,
        body_contains, skip_otp, target_server_id, target_session_name, prompt,
-       last_triggered_at, last_status, trigger_count, created_at, updated_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULL, NULL, 0, $13, $13)`,
+       last_triggered_at, last_status, trigger_count, created_at, updated_at,
+       categories_json, title_contains, app_contains
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULL, NULL, 0, $13, $13, $14, $15, $16)`,
     [
       id,
       userId,
@@ -327,6 +375,9 @@ export async function createSmsRule(
       targetSessionName,
       prompt,
       now,
+      categoriesCheck.value ? JSON.stringify(categoriesCheck.value) : null,
+      titleContains ?? null,
+      appContains ?? null,
     ],
   );
 
@@ -363,6 +414,9 @@ export async function updateSmsRule(
   let nextEnabled = Boolean(existing.enabled);
   let nextDeviceId = existing.device_id ?? null;
   let nextWebhookId = existing.webhook_id ?? null;
+  let nextCategoriesJson = existing.categories_json ?? null;
+  let nextTitleContains = existing.title_contains ?? null;
+  let nextAppContains = existing.app_contains ?? null;
   let nextSenderContains = existing.sender_contains ?? null;
   let nextBodyContains = existing.body_contains ?? null;
   let nextSkipOtp = Boolean(existing.skip_otp);
@@ -405,11 +459,40 @@ export async function updateSmsRule(
       nextWebhookId = val;
     }
   }
+  if (body.categories !== undefined) {
+    const parsedCats = normalizeSmsRuleCategories(body.categories);
+    if (!parsedCats.ok) {
+      return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: parsedCats.error };
+    }
+    nextCategoriesJson = parsedCats.value ? JSON.stringify(parsedCats.value) : null;
+  }
+  if (body.titleContains !== undefined) {
+    const parsedTitle = validateSmsOptionalText(body.titleContains, 'titleContains', MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS);
+    if (!parsedTitle.ok) {
+      return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: parsedTitle.error };
+    }
+    nextTitleContains = parsedTitle.value ?? null;
+  }
+  if (body.appContains !== undefined) {
+    const parsedApp = validateSmsOptionalText(body.appContains, 'appContains', MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS);
+    if (!parsedApp.ok) {
+      return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: parsedApp.error };
+    }
+    nextAppContains = parsedApp.value ?? null;
+  }
   if (body.senderContains !== undefined) {
-    nextSenderContains = normalizeSmsOptionalText(body.senderContains, MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS) ?? null;
+    const parsedSender = validateSmsOptionalText(body.senderContains, 'senderContains', MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS);
+    if (!parsedSender.ok) {
+      return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: parsedSender.error };
+    }
+    nextSenderContains = parsedSender.value ?? null;
   }
   if (body.bodyContains !== undefined) {
-    nextBodyContains = normalizeSmsOptionalText(body.bodyContains, MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS) ?? null;
+    const parsedBody = validateSmsOptionalText(body.bodyContains, 'bodyContains', MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS);
+    if (!parsedBody.ok) {
+      return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: parsedBody.error };
+    }
+    nextBodyContains = parsedBody.value ?? null;
   }
   if (body.targetServerId !== undefined) {
     const val = normalizeSmsServerId(body.targetServerId);
@@ -446,7 +529,10 @@ export async function updateSmsRule(
             target_server_id = $10,
             target_session_name = $11,
             prompt = $12,
-            updated_at = $13
+            updated_at = $13,
+            categories_json = $14,
+            title_contains = $15,
+            app_contains = $16
       WHERE id = $1 AND user_id = $2
       RETURNING ${RULE_SELECT_COLUMNS}`,
     [
@@ -463,6 +549,9 @@ export async function updateSmsRule(
       nextSessionName,
       nextPrompt,
       now,
+      nextCategoriesJson,
+      nextTitleContains,
+      nextAppContains,
     ],
   );
   if (!updated) {

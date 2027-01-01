@@ -9593,7 +9593,7 @@
     },
     {
       "name": "mobile_sms_read",
-      "description": "Read SMS inbox or download attachment.",
+      "description": "Read inbox or download attachment.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -9613,6 +9613,17 @@
               "all",
               "cloud",
               "device"
+            ]
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "sms",
+              "email",
+              "transaction",
+              "app_notification",
+              "shortcut_event",
+              "webhook"
             ]
           },
           "sender": {
@@ -9654,6 +9665,105 @@
             "maxLength": 128
           }
         },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "mobile_action_trigger",
+      "description": "Trigger authorized phone action (push_tap/queue).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "trigger",
+              "list",
+              "cancel",
+              "settings"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "deviceId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "actionType": {
+            "type": "string",
+            "enum": [
+              "run_shortcut",
+              "open_navigation",
+              "dial_phone",
+              "compose_sms",
+              "compose_email",
+              "open_url",
+              "copy_clipboard",
+              "android_broadcast"
+            ]
+          },
+          "delivery": {
+            "type": "string",
+            "enum": [
+              "push_tap",
+              "queue"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "body": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "payload": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          },
+          "tag": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "ttlSeconds": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 604800
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "queued",
+              "claimed",
+              "executed",
+              "failed",
+              "cancelled",
+              "expired"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "action"
+        ],
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false
       },

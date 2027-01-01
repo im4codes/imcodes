@@ -38,6 +38,8 @@ export const MOBILE_ASSISTANT_CAPABILITY = Object.freeze({
   CALENDAR: 'calendar',
   REMINDERS: 'reminders',
   SMS: 'sms',
+  APP_NOTIFICATIONS: 'appNotifications',
+  ACTIONS: 'actions',
 } as const);
 
 export type MobileAssistantCapability =
@@ -50,6 +52,8 @@ export const MOBILE_ASSISTANT_CAPABILITY_LIST: readonly MobileAssistantCapabilit
   MOBILE_ASSISTANT_CAPABILITY.CALENDAR,
   MOBILE_ASSISTANT_CAPABILITY.REMINDERS,
   MOBILE_ASSISTANT_CAPABILITY.SMS,
+  MOBILE_ASSISTANT_CAPABILITY.APP_NOTIFICATIONS,
+  MOBILE_ASSISTANT_CAPABILITY.ACTIONS,
 ]);
 
 export type MobileAssistantCapabilities = Record<MobileAssistantCapability, boolean>;
@@ -164,6 +168,7 @@ export const MOBILE_ASSISTANT_MCP_TOOLS = Object.freeze({
   ALARM_MANAGE: 'mobile_alarm_manage',
   CALENDAR_MANAGE: 'mobile_calendar_manage',
   SMS_READ: 'mobile_sms_read',
+  ACTION_TRIGGER: 'mobile_action_trigger',
 } as const);
 
 export type MobileAssistantMcpToolName =
@@ -175,6 +180,7 @@ export const MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST: readonly MobileAssistantMcpToo
   MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE,
   MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE,
   MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ,
+  MOBILE_ASSISTANT_MCP_TOOLS.ACTION_TRIGGER,
 ]);
 
 export const MOBILE_ASSISTANT_ALARM_ACTION = Object.freeze({
@@ -559,6 +565,8 @@ export function emptyMobileAssistantCapabilities(): MobileAssistantCapabilities 
     calendar: false,
     reminders: false,
     sms: false,
+    appNotifications: false,
+    actions: false,
   };
 }
 
@@ -645,7 +653,7 @@ export function validateIsoTimestamp(value: unknown): string | null {
 
 /** Permanent personal mobile assistant guidance injected into managed session system prompts. */
 export const MOBILE_ASSISTANT_SYSTEM_GUIDANCE =
-  'Personal mobile assistant (discover via `mcp_tool_search` `group:mobile-assistant` if hidden): for timed reminders, schedules, or external coordination, distinguish and combine as needed: `cron_create`/`cron_create_self` for work the AI executes (checks, monitoring, summaries, reports); `mobile_calendar_manage` (events & reminders) for things the user personally attends, reviews, follows up on, or coordinates externally (meetings, calls, errands, deadlines); `mobile_alarm_manage` (loud alarm/countdown) for time-critical alerts the user must not miss (wake-ups, timers, urgent deadlines). Calendar/reminder/alarm creates auto-attach a deep link back to this session. Combine them when helpful (e.g. cron prepares a brief + calendar/alarm alerts the user). Use `mobile_assistant_status`/`mobile_location_get`/`mobile_sms_read` for connected phones, location, and SMS inbox.';
+  'Personal mobile assistant (discover via `mcp_tool_search` `group:mobile-assistant` if hidden): for timed reminders, schedules, or external coordination, distinguish and combine as needed: `cron_create`/`cron_create_self` for work the AI executes (checks, monitoring, summaries, reports); `mobile_calendar_manage` (events & reminders) for things the user personally attends, reviews, follows up on, or coordinates externally (meetings, calls, errands, deadlines); `mobile_alarm_manage` (loud alarm/countdown) for time-critical alerts the user must not miss (wake-ups, timers, urgent deadlines). Calendar/reminder/alarm creates auto-attach a deep link back to this session. Combine them when helpful (e.g. cron prepares a brief + calendar/alarm alerts the user). Use `mobile_assistant_status`/`mobile_location_get`/`mobile_sms_read` for connected phones, location, and multi-source inbox, and `mobile_action_trigger` for authorized push-tap or automation-queue phone actions.';
 
 export type ValidateCommandPayloadResult =
   | { ok: true; payload: Record<string, unknown> }

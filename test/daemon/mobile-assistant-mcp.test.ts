@@ -394,4 +394,76 @@ describe('mobile-assistant MCP tools', () => {
       await fs.rm(tmpHome, { recursive: true, force: true });
     }
   });
+
+  it('supports mobile_action_trigger and category query param on mobile_sms_read', async () => {
+    const calls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+    const fakeFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+      calls.push({ url, method, body });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const handlers = createMobileAssistantMcpToolHandlers(
+      { sessionName: 'deck_test_brain', serverId: 'srv-1', transport: 'stdio' },
+      {
+        mobileAssistantClientOptions: {
+          endpoint: { serverId: 'srv-1', workerUrl: 'https://example.invalid', token: 'tok-123' },
+          fetchImpl: fakeFetch as unknown as typeof fetch,
+        },
+      },
+    );
+
+    const smsRes = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ]({
+      category: 'transaction',
+      limit: 5,
+    });
+    expect(smsRes.status).toBe('ok');
+    expect(calls[0]?.url).toContain('category=transaction');
+
+    await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ACTION_TRIGGER]({ action: 'settings' });
+    expect(calls[1]?.url).toContain('/api/mobile-assistant/actions/settings');
+    expect(calls[1]?.method).toBe('GET');
+
+    await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ACTION_TRIGGER]({
+      action: 'trigger',
+      actionType: 'run_shortcut',
+      delivery: 'queue',
+      title: 'Run Brief',
+      payload: { shortcutName: 'Morning Brief' },
+    });
+    expect(calls[2]?.url).toContain('/api/mobile-assistant/actions/trigger');
+    expect(calls[2]?.method).toBe('POST');
+    expect(calls[2]?.body).toMatchObject({
+      actionType: 'run_shortcut',
+      delivery: 'queue',
+      title: 'Run Brief',
+      originServerId: 'srv-1',
+      originSessionName: 'deck_test_brain',
+    });
+
+    await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ACTION_TRIGGER]({
+      action: 'list',
+      status: 'queued',
+      limit: 10,
+    });
+    expect(calls[3]?.url).toContain('/api/mobile-assistant/actions?status=queued&limit=10');
+
+    await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ACTION_TRIGGER]({
+      action: 'cancel',
+      id: 'mact_123',
+    });
+    expect(calls[4]?.url).toContain('/api/mobile-assistant/actions/mact_123/cancel');
+    expect(calls[4]?.method).toBe('POST');
+
+    const badCancel = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ACTION_TRIGGER]({
+      action: 'cancel',
+      id: '../bad',
+    });
+    expect(badCancel.status).toBe('error');
+  });
 });

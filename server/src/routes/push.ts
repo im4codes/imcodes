@@ -327,6 +327,22 @@ pushRoutes.get('/stream', async (c) => {
     return c.json({ error: state.error }, state.status);
   }
   const credential: PushStreamCredential = { kind: 'api_key', keyId };
+  const rawDeviceId = c.req.query('deviceId') ?? c.req.header('x-imcodes-device-id');
+  let boundDeviceId: string | undefined;
+  if (rawDeviceId !== undefined && rawDeviceId.trim() !== '') {
+    const normalized = normalizeDeviceId(rawDeviceId);
+    if (!normalized) {
+      return c.json({ error: 'invalid deviceId' }, 400);
+    }
+    const owned = await c.env.DB.queryOne<{ device_id: string }>(
+      'SELECT device_id FROM mobile_assistant_devices WHERE user_id = $1 AND device_id = $2',
+      [userId, normalized],
+    );
+    if (!owned) {
+      return c.json({ error: 'device not registered' }, 404);
+    }
+    boundDeviceId = normalized;
+  }
 
   const encoder = new TextEncoder();
   const signal = c.req.raw.signal;
@@ -395,6 +411,7 @@ pushRoutes.get('/stream', async (c) => {
         close: cleanup,
         credential,
         sessionEpoch: state.sessionEpoch,
+        ...(boundDeviceId ? { deviceId: boundDeviceId } : {}),
       });
 
       signal.addEventListener('abort', onAbort, { once: true });
@@ -2877,6 +2894,38 @@ export function buildMobileAssistantWakeApnsBody(payload: MobileAssistantWakeApn
     ...(payload.userId ? { userId: payload.userId } : {}),
     ...(payload.serverOrigin ? { serverOrigin: payload.serverOrigin } : {}),
   });
+}
+
+export async function sendApnsAlertPayload(
+  deviceToken: string,
+  jsonBody: string,
+  env: Env,
+  bundleIdOverride?: string,
+): Promise<void> {
+  if (!isValidApnsDeviceToken(deviceToken)) {
+    throw new PushError('Invalid APNs device token', false);
+  }
+  if (Buffer.byteLength(jsonBody, 'utf8') > APNS_MAX_PAYLOAD_BYTES) {
+    throw new PushError('APNs alert payload exceeds maximum size', false);
+  }
+  const jwt = await getApnsJwt(env);
+  const validOverride = bundleIdOverride
+    ? normalizeAndValidateLiveActivityBundleId(bundleIdOverride, env.APNS_BUNDLE_ID)
+    : null;
+  const bundleId = validOverride ?? env.APNS_BUNDLE_ID ?? 'app.imcodes';
+  await sendApnsWithSandboxFallback(deviceToken, (host) =>
+    sendApnsRawToHost(
+      host,
+      deviceToken,
+      jwt,
+      {
+        topic: bundleId,
+        pushType: APNS_PUSH_TYPE_ALERT,
+        priority: '10',
+      },
+      jsonBody,
+    ),
+  );
 }
 
 export async function sendApnsMobileAssistantWakePush(

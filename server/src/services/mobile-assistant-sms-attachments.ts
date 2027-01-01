@@ -43,6 +43,8 @@ export interface RawSmsAttachmentFile {
 }
 
 export interface PendingSmsAttachment {
+  /** Optional pre-generated attachment ID so callers can pre-check byte envelopes before writing blobs. */
+  id?: string;
   filename: string;
   mimeType: string;
   sizeBytes: number;
@@ -263,7 +265,7 @@ export async function persistMessageAttachments(input: {
 
   try {
     for (const att of input.attachments) {
-      const id = generateSmsAttachmentId();
+      const id = att.id ?? generateSmsAttachmentId();
       const key = buildSmsAttachmentBlobKey(input.userId, id);
       const written = await input.blobStorage.write({
         key,

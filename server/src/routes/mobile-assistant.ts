@@ -33,7 +33,9 @@ import {
 } from '../services/mobile-assistant-hub.js';
 import { invokeMobileAssistantDeviceCommand } from '../services/mobile-assistant-invoke.js';
 import { evaluateMobileAssistantGeofences } from '../services/mobile-assistant-geofences.js';
+import { mobileAssistantActionsRoutes } from './mobile-assistant-actions.js';
 import { mobileAssistantGeofenceRoutes } from './mobile-assistant-geofences.js';
+import { mobileAssistantShortcutsRoutes } from './mobile-assistant-shortcuts.js';
 import { mobileAssistantSmsRoutes } from './mobile-assistant-sms.js';
 import logger from '../util/logger.js';
 import { dispatchMobileAssistantWakePush, isValidApnsDeviceToken } from './push.js';
@@ -45,6 +47,8 @@ export const mobileAssistantRoutes = new Hono<{
 
 mobileAssistantRoutes.route('/', mobileAssistantGeofenceRoutes);
 mobileAssistantRoutes.route('/', mobileAssistantSmsRoutes);
+mobileAssistantRoutes.route('/', mobileAssistantActionsRoutes);
+mobileAssistantRoutes.route('/', mobileAssistantShortcutsRoutes);
 
 interface DeviceRow {
   user_id: string;

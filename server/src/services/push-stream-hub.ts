@@ -4,6 +4,8 @@
  * directly to connected subscribers on the same instance.
  */
 
+import { MOBILE_ASSISTANT_ACTION_PUSH_TYPE } from '../../../shared/mobile-assistant-actions.js';
+
 export const MAX_PUSH_STREAMS_PER_USER = 5;
 export const PUSH_STREAM_KEEPALIVE_MS = 30_000;
 export const PUSH_STREAM_MAX_BUFFERED_CHUNKS = 16;
@@ -27,6 +29,7 @@ export interface PushStreamSubscription {
   close: () => void;
   credential?: PushStreamCredential;
   sessionEpoch?: number;
+  deviceId?: string;
 }
 
 function sanitizeSseId(id: string): string {
@@ -79,9 +82,14 @@ export class PushStreamHub {
     };
   }
 
-  hasSubscribers(userId: string): boolean {
+  hasSubscribers(userId: string, deviceId?: string): boolean {
     const subs = this.subscribers.get(userId);
-    return !!subs && subs.size > 0;
+    if (!subs || subs.size === 0) return false;
+    if (!deviceId) return true;
+    for (const sub of subs) {
+      if (sub.deviceId === deviceId) return true;
+    }
+    return false;
   }
 
   subscriberCount(userId: string): number {
@@ -92,9 +100,14 @@ export class PushStreamHub {
     const subs = this.subscribers.get(userId);
     if (!subs || subs.size === 0) return 0;
 
+    const targetDeviceId = event.data?.type === MOBILE_ASSISTANT_ACTION_PUSH_TYPE
+      ? (event.data.deviceId?.trim() || '')
+      : '';
     const frame = formatPushSseEvent(event);
     let delivered = 0;
     for (const sub of [...subs]) {
+      // Targeted reverse actions must only reach SSE subscriptions bound to that exact device.
+      if (targetDeviceId && sub.deviceId !== targetDeviceId) continue;
       let ok = false;
       try {
         ok = sub.send(frame);

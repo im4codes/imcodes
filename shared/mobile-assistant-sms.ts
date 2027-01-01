@@ -66,6 +66,7 @@ export const MOBILE_ASSISTANT_SMS_FILTER_REASON = Object.freeze({
   OTP: 'otp',
   DENY_SENDER: 'deny_sender',
   DENY_KEYWORD: 'deny_keyword',
+  DENY_APP: 'deny_app',
   WHITELIST_MISS: 'whitelist_miss',
 } as const);
 
@@ -77,6 +78,7 @@ export const MOBILE_ASSISTANT_SMS_DEFAULT_FILTER_SCOPE = 'default' as const;
 export const MOBILE_ASSISTANT_SMS_SOURCE = Object.freeze({
   ANDROID_PUSH: 'android_push',
   ANDROID_PULL: 'android_pull',
+  ANDROID_NOTIFICATION: 'android_notification',
   IOS_SHORTCUT: 'ios_shortcut',
   WEBHOOK: 'webhook',
 } as const);
@@ -87,8 +89,30 @@ export type MobileAssistantSmsSource =
 export const MOBILE_ASSISTANT_SMS_SOURCE_LIST: readonly MobileAssistantSmsSource[] = Object.freeze([
   MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_PUSH,
   MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_PULL,
+  MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_NOTIFICATION,
   MOBILE_ASSISTANT_SMS_SOURCE.IOS_SHORTCUT,
   MOBILE_ASSISTANT_SMS_SOURCE.WEBHOOK,
+]);
+
+export const MOBILE_ASSISTANT_EVENT_CATEGORY = Object.freeze({
+  SMS: 'sms',
+  EMAIL: 'email',
+  TRANSACTION: 'transaction',
+  APP_NOTIFICATION: 'app_notification',
+  SHORTCUT_EVENT: 'shortcut_event',
+  WEBHOOK: 'webhook',
+} as const);
+
+export type MobileAssistantEventCategory =
+  (typeof MOBILE_ASSISTANT_EVENT_CATEGORY)[keyof typeof MOBILE_ASSISTANT_EVENT_CATEGORY];
+
+export const MOBILE_ASSISTANT_EVENT_CATEGORY_LIST: readonly MobileAssistantEventCategory[] = Object.freeze([
+  MOBILE_ASSISTANT_EVENT_CATEGORY.SMS,
+  MOBILE_ASSISTANT_EVENT_CATEGORY.EMAIL,
+  MOBILE_ASSISTANT_EVENT_CATEGORY.TRANSACTION,
+  MOBILE_ASSISTANT_EVENT_CATEGORY.APP_NOTIFICATION,
+  MOBILE_ASSISTANT_EVENT_CATEGORY.SHORTCUT_EVENT,
+  MOBILE_ASSISTANT_EVENT_CATEGORY.WEBHOOK,
 ]);
 
 export const MOBILE_ASSISTANT_SMS_READ_SOURCE = Object.freeze({
@@ -140,6 +164,10 @@ export const MOBILE_ASSISTANT_SMS_LIMITS = Object.freeze({
   MAX_INGEST_BATCH: 100,
   MAX_BODY_CHARS: 2_000,
   MAX_SENDER_CHARS: 128,
+  MAX_TITLE_CHARS: 200,
+  MAX_APP_NAME_CHARS: 128,
+  MAX_PACKAGE_NAME_CHARS: 128,
+  MAX_METADATA_BYTES: 2_048,
   MAX_SOURCE_MSG_ID_CHARS: 128,
   MAX_DEVICE_LABEL_CHARS: 120,
   MAX_WEBHOOK_NAME_CHARS: 80,
@@ -176,6 +204,8 @@ export interface MobileAssistantSmsFilterConfig {
   allowKeywords: string[];
   denySenders: string[];
   denyKeywords: string[];
+  allowApps?: string[];
+  denyApps?: string[];
 }
 
 export interface MobileAssistantSmsFilterResult {
@@ -212,6 +242,11 @@ export interface MobileAssistantSmsMessage {
   seq: number;
   id: string;
   source: MobileAssistantSmsSource;
+  category?: MobileAssistantEventCategory;
+  title?: string | null;
+  appName?: string | null;
+  packageName?: string | null;
+  metadata?: Record<string, string | number | boolean | null> | null;
   deviceId: string | null;
   deviceName: string | null;
   webhookId: string | null;
@@ -229,6 +264,9 @@ export interface MobileAssistantSmsRule {
   enabled: boolean;
   deviceId: string | null;
   webhookId: string | null;
+  categories?: MobileAssistantEventCategory[] | null;
+  titleContains?: string | null;
+  appContains?: string | null;
   senderContains: string | null;
   bodyContains: string | null;
   skipOtp: boolean;
@@ -248,9 +286,15 @@ export interface NormalizedSmsIngestItem {
   body: string;
   receivedAt: number;
   deviceName: string | null;
+  category?: MobileAssistantEventCategory;
+  title?: string | null;
+  appName?: string | null;
+  packageName?: string | null;
+  metadata?: Record<string, string | number | boolean | null> | null;
 }
 
 const SOURCE_SET: ReadonlySet<string> = new Set(MOBILE_ASSISTANT_SMS_SOURCE_LIST);
+const EVENT_CATEGORY_SET: ReadonlySet<string> = new Set(MOBILE_ASSISTANT_EVENT_CATEGORY_LIST);
 const READ_SOURCE_SET: ReadonlySet<string> = new Set(MOBILE_ASSISTANT_SMS_READ_SOURCE_LIST);
 const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const SAFE_ATTACHMENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
@@ -321,6 +365,8 @@ export function defaultMobileAssistantSmsFilterConfig(): MobileAssistantSmsFilte
     allowKeywords: [],
     denySenders: [],
     denyKeywords: [],
+    allowApps: [],
+    denyApps: [],
   };
 }
 
@@ -478,6 +524,10 @@ export function normalizeSmsFilterConfig(
   if (!denySenders.ok) return denySenders;
   const denyKeywords = normalizeFilterEntryList(raw.denyKeywords, 'denyKeywords', options);
   if (!denyKeywords.ok) return denyKeywords;
+  const allowApps = normalizeFilterEntryList(raw.allowApps, 'allowApps', options);
+  if (!allowApps.ok) return allowApps;
+  const denyApps = normalizeFilterEntryList(raw.denyApps, 'denyApps', options);
+  if (!denyApps.ok) return denyApps;
 
   return {
     ok: true,
@@ -488,6 +538,8 @@ export function normalizeSmsFilterConfig(
       allowKeywords: allowKeywords.value,
       denySenders: denySenders.value,
       denyKeywords: denyKeywords.value,
+      allowApps: allowApps.value,
+      denyApps: denyApps.value,
     },
   };
 }
@@ -526,11 +578,29 @@ function joinSmsKeywordText(
   return body ? `${body}\n${names.join('\n')}` : names.join('\n');
 }
 
+function matchesAnyApp(
+  appName: string | null | undefined,
+  packageName: string | null | undefined,
+  patterns: readonly string[] | undefined,
+): boolean {
+  if (!patterns || patterns.length === 0) return false;
+  const candidates = [appName, packageName]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.trim().toLowerCase());
+  if (candidates.length === 0) return false;
+  for (const rawPattern of patterns) {
+    const needle = rawPattern.trim().toLowerCase();
+    if (!needle) continue;
+    if (candidates.some((c) => c === needle || c.includes(needle))) return true;
+  }
+  return false;
+}
+
 /**
- * Evaluate the unified SMS filter policy with strict precedence:
+ * Evaluate the unified SMS/event filter policy with strict precedence:
  *   1. `blockOtp` (always blocks detected login/2FA/payment OTPs first, inspecting sender + body only)
- *   2. `denySenders` / `denyKeywords` (blacklist always overrides whitelist; checks body + attachment filenames)
- *   3. `whitelist` mode requires matching `allowSenders` OR `allowKeywords`
+ *   2. `denySenders` / `denyKeywords` / `denyApps` (blacklist always overrides whitelist; checks body + attachment filenames)
+ *   3. `whitelist` mode requires matching `allowSenders`, `allowKeywords`, OR `allowApps`
  *      (empty whitelist fails closed; keyword matching checks body + attachment filenames)
  *   4. Otherwise allow.
  */
@@ -539,24 +609,34 @@ export function evaluateSmsFilter(
   sender: string,
   body: string,
   attachmentFilenames?: readonly string[],
+  appContext?: { appName?: string | null; packageName?: string | null; title?: string | null },
 ): MobileAssistantSmsFilterResult {
-  if (config.blockOtp && isLikelyOtpSms(sender, body)) {
+  const otpText = appContext?.title ? `${appContext.title}\n${body}` : body;
+  if (config.blockOtp && isLikelyOtpSms(sender, otpText)) {
     return { allow: false, reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.OTP };
   }
   if (matchesAnySender(sender, config.denySenders)) {
     return { allow: false, reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.DENY_SENDER };
   }
-  const keywordText = joinSmsKeywordText(body, attachmentFilenames);
+  const keywordText = joinSmsKeywordText(otpText, attachmentFilenames);
   if (matchesAnyKeyword(keywordText, config.denyKeywords)) {
     return { allow: false, reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.DENY_KEYWORD };
   }
+  if (matchesAnyApp(appContext?.appName, appContext?.packageName, config.denyApps)) {
+    return { allow: false, reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.DENY_APP };
+  }
   if (config.filterMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST) {
-    if (config.allowSenders.length === 0 && config.allowKeywords.length === 0) {
+    const hasAnyAllow =
+      config.allowSenders.length > 0
+      || config.allowKeywords.length > 0
+      || (config.allowApps?.length ?? 0) > 0;
+    if (!hasAnyAllow) {
       return { allow: false, reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.WHITELIST_MISS };
     }
     if (
       !matchesAnySender(sender, config.allowSenders)
       && !matchesAnyKeyword(keywordText, config.allowKeywords)
+      && !matchesAnyApp(appContext?.appName, appContext?.packageName, config.allowApps)
     ) {
       return { allow: false, reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.WHITELIST_MISS };
     }
@@ -621,6 +701,63 @@ export function normalizeSmsSource(value: unknown): MobileAssistantSmsSource | n
   return SOURCE_SET.has(trimmed) ? (trimmed as MobileAssistantSmsSource) : null;
 }
 
+export function normalizeMobileAssistantEventCategory(value: unknown): MobileAssistantEventCategory | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().toLowerCase();
+  return EVENT_CATEGORY_SET.has(trimmed) ? (trimmed as MobileAssistantEventCategory) : null;
+}
+
+export function normalizeEventMetadata(
+  raw: unknown,
+): { ok: true; value: Record<string, string | number | boolean | null> | null } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: null };
+  let obj: unknown = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return { ok: true, value: null };
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return { ok: false, error: 'metadata must be a valid JSON object' };
+    }
+  }
+  if (!isPlainRecord(obj)) {
+    return { ok: false, error: 'metadata must be a plain object' };
+  }
+  const out: Record<string, string | number | boolean | null> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (!k || k.length > 64) return { ok: false, error: 'invalid metadata key' };
+    if (v === null || typeof v === 'boolean' || typeof v === 'string') {
+      out[k] = v;
+    } else if (typeof v === 'number' && Number.isFinite(v)) {
+      out[k] = v;
+    } else {
+      return { ok: false, error: 'metadata values must be scalar primitives' };
+    }
+  }
+  if (utf8Encoder.encode(JSON.stringify(out)).byteLength > MOBILE_ASSISTANT_SMS_LIMITS.MAX_METADATA_BYTES) {
+    return { ok: false, error: `metadata exceeds max ${MOBILE_ASSISTANT_SMS_LIMITS.MAX_METADATA_BYTES} bytes` };
+  }
+  return { ok: true, value: out };
+}
+
+export function normalizeSmsRuleCategories(
+  raw: unknown,
+): { ok: true; value: MobileAssistantEventCategory[] | null } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: null };
+  const list = typeof raw === 'string' ? parseSmsMatchTokens(raw) : raw;
+  if (!Array.isArray(list)) {
+    return { ok: false, error: 'categories must be an array of valid event categories' };
+  }
+  const out: MobileAssistantEventCategory[] = [];
+  for (const entry of list) {
+    const cat = normalizeMobileAssistantEventCategory(entry);
+    if (!cat) return { ok: false, error: `invalid event category: ${String(entry)}` };
+    if (!out.includes(cat)) out.push(cat);
+  }
+  return { ok: true, value: out.length > 0 ? out : null };
+}
+
 export function normalizeSmsReadSource(value: unknown): MobileAssistantSmsReadSource {
   if (typeof value !== 'string') return MOBILE_ASSISTANT_SMS_READ_SOURCE.ALL;
   const trimmed = value.trim().toLowerCase();
@@ -663,13 +800,32 @@ export function normalizeSmsTimestampMs(value: unknown, fallbackMs: number): num
   return Math.trunc(fallbackMs);
 }
 
-export function normalizeSmsOptionalText(value: unknown, maxLen: number): string | null | undefined {
-  if (value === undefined) return undefined;
-  if (value === null) return null;
-  if (typeof value !== 'string') return undefined;
+export type SmsOptionalTextResult =
+  | { ok: true; value: string | null | undefined }
+  | { ok: false; error: string };
+
+export function validateSmsOptionalText(
+  value: unknown,
+  fieldName: string,
+  maxLen: number,
+): SmsOptionalTextResult {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (value === null) return { ok: true, value: null };
+  if (typeof value !== 'string') {
+    return { ok: false, error: `${fieldName} must be a string or null` };
+  }
   const trimmed = value.trim();
-  if (!trimmed) return null;
-  return trimmed.length <= maxLen ? trimmed : null;
+  if (!trimmed) return { ok: true, value: null };
+  if (trimmed.length > maxLen) {
+    return { ok: false, error: `${fieldName} exceeds max ${maxLen} characters` };
+  }
+  return { ok: true, value: trimmed };
+}
+
+export function normalizeSmsOptionalText(value: unknown, maxLen: number): string | null | undefined {
+  const result = validateSmsOptionalText(value, 'field', maxLen);
+  if (!result.ok) return typeof value === 'string' ? null : undefined;
+  return result.value;
 }
 
 export function normalizeSmsRequiredText(value: unknown, maxLen: number): string | null {
@@ -712,17 +868,39 @@ export function clampSmsListLimit(value: unknown): number {
   return rounded;
 }
 
+function canonicalizeEventMetadata(
+  metadata: Record<string, string | number | boolean | null> | null | undefined,
+): string {
+  if (!metadata) return '';
+  const keys = Object.keys(metadata).sort();
+  if (keys.length === 0) return '';
+  const ordered: Record<string, string | number | boolean | null> = {};
+  for (const k of keys) ordered[k] = metadata[k];
+  return JSON.stringify(ordered);
+}
+
 /**
  * Build a deterministic deduplication key across push/pull and webhook retries.
  * Server persists SHA-256(key) under `UNIQUE (user_id, dedup_hash)`.
+ *
+ * Legacy SMS events (category omitted/'sms', non-notification source, no
+ * title/app/package/metadata) keep the exact historical key format so
+ * `android_push` and `android_pull` continue collapsing identically.
+ * Multi-source or enriched events include category/source/app/title/metadata
+ * so distinct transactions or notifications never collide.
  */
 export function computeSmsDedupKey(input: {
   source: MobileAssistantSmsSource;
+  category?: MobileAssistantEventCategory | null;
   deviceId?: string | null;
   webhookId?: string | null;
   sourceMsgId?: string | null;
   sender: string;
   body: string;
+  title?: string | null;
+  appName?: string | null;
+  packageName?: string | null;
+  metadata?: Record<string, string | number | boolean | null> | null;
   receivedAt: number;
   attachmentSha256s?: readonly string[];
 }): string {
@@ -732,21 +910,55 @@ export function computeSmsDedupKey(input: {
     .sort();
   const attSuffix = attDigests.length > 0 ? `\0att:${attDigests.join(',')}` : '';
 
+  const category = input.category ?? null;
+  const titleNorm = (input.title ?? '').replace(/\r\n?/g, '\n').trim().replace(/[ \t]+/g, ' ');
+  const appNorm = (input.appName ?? '').trim().toLowerCase();
+  const pkgNorm = (input.packageName ?? '').trim().toLowerCase();
+  const metaNorm = canonicalizeEventMetadata(input.metadata);
+  const isLegacySms =
+    (!category || category === MOBILE_ASSISTANT_EVENT_CATEGORY.SMS)
+    && input.source !== MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_NOTIFICATION
+    && !titleNorm
+    && !appNorm
+    && !pkgNorm
+    && !metaNorm;
+
   const sourceMsgId = input.sourceMsgId?.trim() || '';
   const deviceId = input.deviceId?.trim() || '';
-  if (sourceMsgId) {
-    // Collapse android_push and android_pull of the same device SMS into one row.
-    if (deviceId) {
-      return `dev:${deviceId}:${sourceMsgId}${attSuffix}`;
+  if (isLegacySms) {
+    if (sourceMsgId) {
+      // Collapse android_push and android_pull of the same device SMS into one row.
+      if (deviceId) {
+        return `dev:${deviceId}:${sourceMsgId}${attSuffix}`;
+      }
+      return `src:${input.source}:${sourceMsgId}${attSuffix}`;
     }
-    return `src:${input.source}:${sourceMsgId}${attSuffix}`;
+    const webhookId = input.webhookId?.trim() || '';
+    const senderNorm = input.sender.trim().replace(/\s+/g, ' ').toLowerCase();
+    const bodyNorm = input.body.replace(/\r\n?/g, '\n').trim().replace(/[ \t]+/g, ' ');
+    const bucket = Math.floor(Math.max(0, input.receivedAt) / MOBILE_ASSISTANT_SMS_LIMITS.WEBHOOK_DEDUP_BUCKET_MS);
+    const scope = webhookId ? `wh:${webhookId}` : deviceId ? `dev:${deviceId}` : `src:${input.source}`;
+    return `${scope}:${bucket}:${senderNorm}\0${bodyNorm}${attSuffix}`;
   }
-  const webhookId = input.webhookId?.trim() || '';
+
+  const effectiveCategory = category
+    ?? (input.source === MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_NOTIFICATION
+      ? MOBILE_ASSISTANT_EVENT_CATEGORY.APP_NOTIFICATION
+      : MOBILE_ASSISTANT_EVENT_CATEGORY.SMS);
+  const appScope = pkgNorm || appNorm;
   const senderNorm = input.sender.trim().replace(/\s+/g, ' ').toLowerCase();
   const bodyNorm = input.body.replace(/\r\n?/g, '\n').trim().replace(/[ \t]+/g, ' ');
+  if (sourceMsgId) {
+    // Namespace multi-source IDs by source, category, app, sender, title, body,
+    // and canonical metadata so reused notification IDs with distinct payloads
+    // never collide while retries with reordered metadata keys still deduplicate.
+    const ownerScope = deviceId ? `dev:${deviceId}` : input.webhookId?.trim() ? `wh:${input.webhookId.trim()}` : `src:${input.source}`;
+    return `evt:${ownerScope}:${input.source}:${effectiveCategory}:${appScope}:${sourceMsgId}\0${senderNorm}\0${titleNorm}\0${bodyNorm}\0${metaNorm}${attSuffix}`;
+  }
+  const webhookId = input.webhookId?.trim() || '';
   const bucket = Math.floor(Math.max(0, input.receivedAt) / MOBILE_ASSISTANT_SMS_LIMITS.WEBHOOK_DEDUP_BUCKET_MS);
   const scope = webhookId ? `wh:${webhookId}` : deviceId ? `dev:${deviceId}` : `src:${input.source}`;
-  return `${scope}:${bucket}:${senderNorm}\0${bodyNorm}${attSuffix}`;
+  return `evt:${scope}:${input.source}:${effectiveCategory}:${bucket}:${appScope}\0${senderNorm}\0${titleNorm}\0${bodyNorm}\0${metaNorm}${attSuffix}`;
 }
 
 export interface NormalizeSmsPayloadOptions {
@@ -813,6 +1025,50 @@ export function normalizeSmsWebhookPayload(
     }
     sourceMsgId = trimmed || null;
   }
+  const rawCategory = raw.category;
+  const rawTitle = raw.title;
+  const rawAppName = raw.appName ?? raw.app_name;
+  const rawPackageName = raw.packageName ?? raw.package_name;
+  const rawMetadata = raw.metadata;
+
+  let category: MobileAssistantEventCategory | undefined;
+  if (rawCategory !== undefined && rawCategory !== null && rawCategory !== '') {
+    const parsedCat = normalizeMobileAssistantEventCategory(rawCategory);
+    if (!parsedCat) {
+      return { ok: false, error: 'invalid category' };
+    }
+    category = parsedCat;
+  }
+  let title: string | null | undefined;
+  if (rawTitle !== undefined && rawTitle !== null) {
+    if (typeof rawTitle !== 'string') return { ok: false, error: 'invalid title' };
+    const trimmed = rawTitle.trim();
+    if (trimmed.length > MOBILE_ASSISTANT_SMS_LIMITS.MAX_TITLE_CHARS) {
+      return { ok: false, error: 'title too long' };
+    }
+    title = trimmed || null;
+  }
+  let appName: string | null | undefined;
+  if (rawAppName !== undefined && rawAppName !== null) {
+    if (typeof rawAppName !== 'string') return { ok: false, error: 'invalid appName' };
+    const trimmed = rawAppName.trim();
+    if (trimmed.length > MOBILE_ASSISTANT_SMS_LIMITS.MAX_APP_NAME_CHARS) {
+      return { ok: false, error: 'appName too long' };
+    }
+    appName = trimmed || null;
+  }
+  let packageName: string | null | undefined;
+  if (rawPackageName !== undefined && rawPackageName !== null) {
+    if (typeof rawPackageName !== 'string') return { ok: false, error: 'invalid packageName' };
+    const trimmed = rawPackageName.trim();
+    if (trimmed.length > MOBILE_ASSISTANT_SMS_LIMITS.MAX_PACKAGE_NAME_CHARS) {
+      return { ok: false, error: 'packageName too long' };
+    }
+    packageName = trimmed || null;
+  }
+  const metaCheck = normalizeEventMetadata(rawMetadata);
+  if (!metaCheck.ok) return metaCheck;
+
   const receivedAt = normalizeSmsTimestampMs(rawTs, fallbackNowMs);
   return {
     ok: true,
@@ -822,6 +1078,11 @@ export function normalizeSmsWebhookPayload(
       body,
       receivedAt,
       deviceName,
+      ...(category !== undefined ? { category } : {}),
+      ...(title !== undefined ? { title } : {}),
+      ...(appName !== undefined ? { appName } : {}),
+      ...(packageName !== undefined ? { packageName } : {}),
+      ...(metaCheck.value !== null ? { metadata: metaCheck.value } : {}),
     },
   };
 }
@@ -843,15 +1104,35 @@ export function splitSmsRulePatterns(raw: string | null | undefined): string[] {
 }
 
 type SmsRuleMatchableMessage = Pick<MobileAssistantSmsMessage, 'deviceId' | 'webhookId' | 'sender' | 'body'> & {
+  category?: MobileAssistantEventCategory | null;
+  title?: string | null;
+  appName?: string | null;
+  packageName?: string | null;
   attachments?: readonly Pick<MobileAssistantSmsAttachment, 'filename'>[];
 };
 
 export function matchesSmsRuleFilter(
-  rule: Pick<MobileAssistantSmsRule, 'deviceId' | 'webhookId' | 'senderContains' | 'bodyContains' | 'skipOtp'>,
+  rule: Pick<MobileAssistantSmsRule, 'deviceId' | 'webhookId' | 'senderContains' | 'bodyContains' | 'skipOtp'> & {
+    categories?: readonly MobileAssistantEventCategory[] | null;
+    titleContains?: string | null;
+    appContains?: string | null;
+  },
   msg: SmsRuleMatchableMessage,
 ): boolean {
   if (rule.deviceId && rule.deviceId !== msg.deviceId) return false;
   if (rule.webhookId && rule.webhookId !== msg.webhookId) return false;
+  if (rule.categories && rule.categories.length > 0) {
+    const msgCategory = msg.category ?? MOBILE_ASSISTANT_EVENT_CATEGORY.SMS;
+    if (!rule.categories.includes(msgCategory)) return false;
+  }
+  const titlePatterns = parseSmsMatchTokens(rule.titleContains);
+  if (titlePatterns.length > 0 && !matchesAnyKeyword(msg.title ?? '', titlePatterns)) {
+    return false;
+  }
+  const appPatterns = parseSmsMatchTokens(rule.appContains);
+  if (appPatterns.length > 0 && !matchesAnyApp(msg.appName, msg.packageName, appPatterns)) {
+    return false;
+  }
   const senderPatterns = parseSmsMatchTokens(rule.senderContains);
   if (senderPatterns.length > 0 && !matchesAnySender(msg.sender, senderPatterns)) {
     return false;
@@ -864,17 +1145,22 @@ export function matchesSmsRuleFilter(
     );
     if (!matchesAnyKeyword(haystack, bodyPatterns)) return false;
   }
-  if (rule.skipOtp && isLikelyOtpSms(msg.sender, msg.body)) return false;
+  const otpBody = msg.title ? `${msg.title}\n${msg.body}` : msg.body;
+  if (rule.skipOtp && isLikelyOtpSms(msg.sender, otpBody)) return false;
   return true;
 }
 
 /**
- * Filter a list of dispatch rules to those matching an ingested SMS message.
- * Uses `parseSmsMatchTokens` for both `senderContains` and `bodyContains`
- * (OR within each field, AND across fields when both are non-empty).
+ * Filter a list of dispatch rules to those matching an ingested SMS/event message.
+ * Uses `parseSmsMatchTokens` for string pattern fields (OR within each field,
+ * AND across fields when multiple are non-empty).
  */
 export function matchSmsDispatchRules<
-  T extends Pick<MobileAssistantSmsRule, 'enabled' | 'deviceId' | 'webhookId' | 'senderContains' | 'bodyContains' | 'skipOtp'>,
+  T extends Pick<MobileAssistantSmsRule, 'enabled' | 'deviceId' | 'webhookId' | 'senderContains' | 'bodyContains' | 'skipOtp'> & {
+    categories?: readonly MobileAssistantEventCategory[] | null;
+    titleContains?: string | null;
+    appContains?: string | null;
+  },
 >(
   rules: readonly T[],
   msg: SmsRuleMatchableMessage,
@@ -899,6 +1185,10 @@ export type SmsRuleTriggerAttachmentSummary = Pick<
 export interface SmsRuleTriggerMessageInput {
   ruleName: string;
   source: MobileAssistantSmsSource;
+  category?: MobileAssistantEventCategory | null;
+  title?: string | null;
+  appName?: string | null;
+  packageName?: string | null;
   deviceName: string | null;
   sender: string;
   body: string;
@@ -915,9 +1205,16 @@ export function formatSmsRuleTriggerMessage(
   const attachments = input.attachments ?? [];
   const totalAttachments = attachments.length + omittedAttachmentCount;
   const displayBody = input.body || (totalAttachments > 0 ? '(attachment only)' : '');
+  const category = input.category ?? MOBILE_ASSISTANT_EVENT_CATEGORY.SMS;
+  const appLabel = [input.appName, input.packageName && input.packageName !== input.appName ? `(${input.packageName})` : '']
+    .filter(Boolean)
+    .join(' ');
   const lines = [
     `[SMS Rule Trigger: ${input.ruleName}]`,
     `Source: ${input.source}`,
+    ...(category !== MOBILE_ASSISTANT_EVENT_CATEGORY.SMS ? [`Category: ${category}`] : []),
+    ...(appLabel ? [`App: ${appLabel}`] : []),
+    ...(input.title ? [`Title: ${input.title}`] : []),
     ...(input.deviceName ? [`Device: ${input.deviceName}`] : []),
     `From: ${input.sender}`,
     `Time: ${iso}`,

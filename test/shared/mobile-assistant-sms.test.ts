@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  MOBILE_ASSISTANT_EVENT_CATEGORY,
   MOBILE_ASSISTANT_SMS_API_PATH,
   MOBILE_ASSISTANT_SMS_CLUSTER_MAX_ENVELOPE_BYTES,
   MOBILE_ASSISTANT_SMS_FILTER_MODE,
@@ -20,6 +21,7 @@ import {
   normalizeSmsWebhookPayload,
   parseSmsMatchTokens,
   splitSmsRulePatterns,
+  validateSmsOptionalText,
 } from '../../shared/mobile-assistant-sms.js';
 import { matchDaemonTokenRoute } from '../../shared/daemon-token-routes.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
@@ -479,5 +481,53 @@ describe('shared/mobile-assistant-sms contract', () => {
     expect(matchDaemonTokenRoute('GET', downloadPath, NODE_ROLE.FULL)).toBeDefined();
     expect(matchDaemonTokenRoute('GET', downloadPath, NODE_ROLE.CONTROLLED)).toBeUndefined();
     expect(matchDaemonTokenRoute('DELETE', downloadPath, NODE_ROLE.FULL)).toBeUndefined();
+  });
+
+  it('distinguishes reused sourceMsgId notifications by canonical metadata and validates optional rule text strictly', () => {
+    const k1 = computeSmsDedupKey({
+      source: MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_NOTIFICATION,
+      category: MOBILE_ASSISTANT_EVENT_CATEGORY.TRANSACTION,
+      deviceId: 'dev-1',
+      sourceMsgId: '42',
+      appName: 'Alipay',
+      sender: 'Alipay',
+      title: 'Paid',
+      body: 'Order paid',
+      metadata: { amount: 100, merchant: 'A' },
+      receivedAt: 1_700_000_000_000,
+    });
+    const k2 = computeSmsDedupKey({
+      source: MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_NOTIFICATION,
+      category: MOBILE_ASSISTANT_EVENT_CATEGORY.TRANSACTION,
+      deviceId: 'dev-1',
+      sourceMsgId: '42',
+      appName: 'Alipay',
+      sender: 'Alipay',
+      title: 'Paid',
+      body: 'Order paid',
+      metadata: { amount: 200, merchant: 'A' },
+      receivedAt: 1_700_000_000_000,
+    });
+    const k1Retry = computeSmsDedupKey({
+      source: MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_NOTIFICATION,
+      category: MOBILE_ASSISTANT_EVENT_CATEGORY.TRANSACTION,
+      deviceId: 'dev-1',
+      sourceMsgId: '42',
+      appName: 'Alipay',
+      sender: 'Alipay',
+      title: 'Paid',
+      body: 'Order paid',
+      metadata: { merchant: 'A', amount: 100 },
+      receivedAt: 1_700_000_000_000,
+    });
+    expect(k1).not.toBe(k2);
+    expect(k1).toBe(k1Retry);
+
+    expect(validateSmsOptionalText(undefined, 'titleContains', 10)).toEqual({ ok: true, value: undefined });
+    expect(validateSmsOptionalText(null, 'titleContains', 10)).toEqual({ ok: true, value: null });
+    expect(validateSmsOptionalText('   ', 'titleContains', 10)).toEqual({ ok: true, value: null });
+    expect(validateSmsOptionalText(' ok ', 'titleContains', 10)).toEqual({ ok: true, value: 'ok' });
+    expect(validateSmsOptionalText('12345678901', 'titleContains', 10).ok).toBe(false);
+    expect(validateSmsOptionalText(42, 'titleContains', 10).ok).toBe(false);
   });
 });
