@@ -11,6 +11,7 @@ import {
 import type { AgentMessage, MessageDelta } from '../../shared/agent-message.js';
 import type { CrossVendorHandoffPack } from '../../shared/cross-vendor-handoff.js';
 import type { TimelineEvent } from '../../src/daemon/timeline-event.js';
+import { TIMELINE_MESSAGES } from '../../shared/timeline-protocol.js';
 import { resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
 import { resetContextStoreClientForTests } from '../../src/store/context-store-worker-client.js';
 
@@ -386,14 +387,14 @@ describe('timeline.history_request live usage isolation and empty-substantive ov
     } as any;
 
     void handleWebCommand({
-      type: 'timeline.history_request',
+      type: TIMELINE_MESSAGES.HISTORY_REQUEST,
       requestId: 'req-stale-epoch',
       sessionName,
       limit: 50,
       cursor: { direction: 'newer', epoch: 1, afterSeq: 10 },
     }, serverLink);
     void handleWebCommand({
-      type: 'timeline.history_request',
+      type: TIMELINE_MESSAGES.HISTORY_REQUEST,
       requestId: 'req-latest',
       sessionName,
       limit: 50,
@@ -435,7 +436,7 @@ describe('timeline.history_request live usage isolation and empty-substantive ov
     } as any;
 
     void handleWebCommand({
-      type: 'timeline.history_request',
+      type: TIMELINE_MESSAGES.HISTORY_REQUEST,
       requestId: 'req-usage-only',
       sessionName,
       limit: 50,

@@ -10354,7 +10354,7 @@ async function buildTimelineHistoryOnMain(params: TimelineHistoryRequestParams):
   });
   if (usageFallbackError) return usageFallbackError;
   const liveUsageEvent = (!isIncognitoSessionName(params.sessionName) && !isIncognitoSession(getSession(params.sessionName)))
-    ? timelineEmitter.getLatestLiveUsageEvent(params.sessionName)
+    ? timelineEmitter.getLatestLiveUsageEvent?.(params.sessionName) ?? null
     : null;
   const preferredLiveUsage = resolvePreferredLiveUsageEvent({
     preserveTextFloor,
@@ -10498,7 +10498,7 @@ async function buildTimelineHistoryWithWorker(params: TimelineHistoryRequestPara
   // objective here.
   const historyTypes = timelineHistoryTypesForFilter(params.contentFilter);
   const liveUsageEvent = (!isIncognitoSessionName(params.sessionName) && !isIncognitoSession(getSession(params.sessionName)))
-    ? timelineEmitter.getLatestLiveUsageEvent(params.sessionName)
+    ? timelineEmitter.getLatestLiveUsageEvent?.(params.sessionName) ?? null
     : null;
   const preferredLiveUsage = resolvePreferredLiveUsageEvent({
     preserveTextFloor,
