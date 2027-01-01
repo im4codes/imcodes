@@ -1,3 +1,4 @@
+import './lib/ensure-random-uuid.js';
 import { render } from 'preact';
 import { marked } from 'marked';
 import { App } from './app.js';

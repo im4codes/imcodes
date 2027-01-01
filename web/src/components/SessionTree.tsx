@@ -67,6 +67,8 @@ interface Props {
   onNewSubSession?: () => void;
   /** Optional override to open the org-units manager modal. */
   onOpenOrgManager?: () => void;
+  /** Optional override to open the OPC 2.0 hub (e.g. closing mobile drawer after opening). */
+  onOpenOpcHub?: () => void;
   /** Active account user ID for scoping org-units store. */
   accountUserId?: string | null;
   /** When set (together with onResizeHeight), the tree renders as a fixed-height,
@@ -286,6 +288,7 @@ function SessionTreeInner({
   onNewSession,
   onNewSubSession,
   onOpenOrgManager,
+  onOpenOpcHub,
   accountUserId,
   height,
   onResizeHeight,
@@ -387,6 +390,11 @@ function SessionTreeInner({
   const hasSubs = subSessions.length > 0 || directSubs.length > 0;
   const showProHeaderBtn = nativeProSupported || proUnlocked;
 
+  const handleOpenOpcHub = () => {
+    if (onOpenOpcHub) onOpenOpcHub();
+    else openOpcHub();
+  };
+
   if (sessions.length === 0 && directSubs.length === 0) {
     return (
       <div class="session-tree-empty">
@@ -395,7 +403,7 @@ function SessionTreeInner({
             type="button"
             class="session-tree-org-btn is-opc-hub"
             data-testid="session-tree-opc-hub-btn"
-            onClick={() => openOpcHub()}
+            onClick={handleOpenOpcHub}
             title={t('opcHub.title')}
           >
             {t('opcHub.sidebarEntry')}
@@ -425,8 +433,7 @@ function SessionTreeInner({
             {allCollapsed ? '▸' : '▾'} {allCollapsed ? t('sidebar.expand_all', 'Expand all') : t('sidebar.collapse_all', 'Collapse all')}
           </button>
         )}
-        {(showProHeaderBtn || onNewSession || hasOrgUnits || onOpenOrgManager) && (
-          <div class="session-tree-header-actions">
+        <div class="session-tree-header-actions">
             {hasOrgUnits && (
               <button
                 type="button"
@@ -449,7 +456,7 @@ function SessionTreeInner({
               type="button"
               class="session-tree-org-btn is-opc-hub"
               data-testid="session-tree-opc-hub-btn"
-              onClick={() => openOpcHub()}
+              onClick={handleOpenOpcHub}
               title={t('opcHub.title')}
             >
               {t('opcHub.sidebarEntry')}
@@ -489,8 +496,7 @@ function SessionTreeInner({
             {onNewSession && (
               <button type="button" class="session-tree-add-btn" data-onboarding="new-main-session" onClick={onNewSession} title={t('session.new_session', 'New session')}>+</button>
             )}
-          </div>
-        )}
+        </div>
       </div>
 
       <div class="session-tree-scroll">

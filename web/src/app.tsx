@@ -343,7 +343,7 @@ import {
 import { NewSessionDialog } from './components/NewSessionDialog.js';
 import { extractSessionOrgProjectKeys } from '@shared/org-units.js';
 import { OrgUnitsModalsHost } from './components/OrgUnitsModalsHost.js';
-import { closeOrgUnitsModals } from './stores/org-units-modal-store.js';
+import { closeOrgUnitsModals, openOpcHub } from './stores/org-units-modal-store.js';
 import { pinOpcPrimaryTargets, registerOpcAppBridge, removeOpcOwnerAlert, upsertOpcOwnerAlert } from './stores/opc-hub-store.js';
 import { SubSessionBar, SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY, SUBSESSION_BAR_COLLAPSED_STORAGE_KEY } from './components/SubSessionBar.js';
 import { SubSessionRenameDialog } from './components/SubSessionRenameDialog.js';
@@ -31040,7 +31040,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 )}
               </div>
               {/* Session tree — collapsible via sidebar toggle */}
-              {selectedServerId && !mobileHideTabBar && <SessionTree
+              {!mobileHideTabBar && <SessionTree
                 serverId={selectedServerId}
                 accountUserId={auth?.userId ?? null}
                 sessions={visibleMainSessions}
@@ -31055,6 +31055,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 proUnlocked={nativeProUnlocked}
                 nativeProSupported={hasNativeProPlugin()}
                 onOpenPro={handleOpenMobileDrawerPro}
+                onOpenOpcHub={() => { openOpcHub(); closeSidebar(); }}
                 onSelectSession={(name) => {
                   selectMainSessionTab(name);
                   closeSidebar();

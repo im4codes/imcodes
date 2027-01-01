@@ -28,6 +28,10 @@ vi.mock('../../src/components/IdleFlashLayer.js', () => ({
   IdleFlashLayer: () => null,
 }));
 
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as orgUnitsModalStore from '../../src/stores/org-units-modal-store.js';
 import { SessionTree } from '../../src/components/SessionTree.js';
 import { revealExecutionCloneGroup } from '../../src/execution-clone-ui.js';
 
@@ -594,5 +598,68 @@ describe('SessionTree', () => {
     expect(badgeBtn.className).toContain('is-pro-unlocked');
     fireEvent.click(badgeBtn);
     expect(onOpenPro).toHaveBeenCalledTimes(2);
+  });
+
+  it('renders OPC 2.0 entry when serverId=null with empty sessions and invokes onOpenOpcHub or default openOpcHub', () => {
+    const openSpy = vi.spyOn(orgUnitsModalStore, 'openOpcHub').mockImplementation(() => {});
+    const onOpenOpcHub = vi.fn();
+    try {
+      // Empty state with serverId=null + explicit override
+      const { rerender } = render(
+        <SessionTree
+          serverId={null}
+          sessions={[]}
+          subSessions={[]}
+          activeSession={null}
+          unreadCounts={new Map()}
+          onSelectSession={vi.fn()}
+          onSelectSubSession={vi.fn()}
+          onOpenOpcHub={onOpenOpcHub}
+        />,
+      );
+      const emptyBtn = screen.getByTestId('session-tree-opc-hub-btn');
+      fireEvent.click(emptyBtn);
+      expect(onOpenOpcHub).toHaveBeenCalledTimes(1);
+      expect(openSpy).not.toHaveBeenCalled();
+
+      // Empty state default fallback calls store openOpcHub
+      rerender(
+        <SessionTree
+          serverId={null}
+          sessions={[]}
+          subSessions={[]}
+          activeSession={null}
+          unreadCounts={new Map()}
+          onSelectSession={vi.fn()}
+          onSelectSubSession={vi.fn()}
+        />,
+      );
+      fireEvent.click(screen.getByTestId('session-tree-opc-hub-btn'));
+      expect(openSpy).toHaveBeenCalledTimes(1);
+
+      // Populated header calls override
+      rerender(
+        <SessionTree
+          serverId="srv-1"
+          sessions={sessions}
+          subSessions={subSessions}
+          activeSession="deck_main_brain"
+          unreadCounts={new Map()}
+          onSelectSession={vi.fn()}
+          onSelectSubSession={vi.fn()}
+          onOpenOpcHub={onOpenOpcHub}
+        />,
+      );
+      fireEvent.click(screen.getByTestId('session-tree-opc-hub-btn'));
+      expect(onOpenOpcHub).toHaveBeenCalledTimes(2);
+
+      // Mobile drawer in app.tsx must not gate <SessionTree behind selectedServerId &&
+      const appPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../src/app.tsx');
+      const appSrc = readFileSync(appPath, 'utf8');
+      expect(appSrc).not.toMatch(/selectedServerId\s*&&\s*!mobileHideTabBar\s*&&\s*<SessionTree/);
+      expect(appSrc).toContain('onOpenOpcHub={() => { openOpcHub(); closeSidebar(); }}');
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 });

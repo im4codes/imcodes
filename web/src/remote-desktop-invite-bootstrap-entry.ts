@@ -1,3 +1,4 @@
+import './lib/ensure-random-uuid.js';
 import {
   bootstrapRemoteDesktopInvite,
   type RemoteDesktopInviteBootstrapResult,
