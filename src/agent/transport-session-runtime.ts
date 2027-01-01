@@ -8229,19 +8229,20 @@ export class TransportSessionRuntime implements SessionRuntime {
           );
       summarySyncReservation = memoryRecallResult.summaryReservation;
       const memoryRecall = memoryRecallResult.artifact;
-      const pendingFallbackNote = !this._pendingHandoff && this._pendingHandoffFallbackNote
+      const renderedHandoffPack = !suppressTurnContext ? this._pendingHandoff : null;
+      const pendingFallbackNote = !suppressTurnContext && !renderedHandoffPack && this._pendingHandoffFallbackNote
         ? this._pendingHandoffFallbackNote
         : null;
-      const renderedPackText = this._pendingHandoff
-        ? (this._deliveredHandoffFallbackNote && this._pendingHandoff.text.endsWith(this._deliveredHandoffFallbackNote)
-            ? this._pendingHandoff.text.slice(0, this._pendingHandoff.text.length - this._deliveredHandoffFallbackNote.length).trimEnd()
-            : this._pendingHandoff.text)
+      const renderedPackText = renderedHandoffPack
+        ? (this._deliveredHandoffFallbackNote && renderedHandoffPack.text.endsWith(this._deliveredHandoffFallbackNote)
+            ? renderedHandoffPack.text.slice(0, renderedHandoffPack.text.length - this._deliveredHandoffFallbackNote.length).trimEnd()
+            : renderedHandoffPack.text)
         : '';
-      const droppedDuplicateNoteOnlyPack = Boolean(this._pendingHandoff && !renderedPackText && this._deliveredHandoffFallbackNote);
+      const droppedDuplicateNoteOnlyPack = Boolean(renderedHandoffPack && !renderedPackText && this._deliveredHandoffFallbackNote);
       const fallbackNoteAlreadyInMessage = Boolean(pendingFallbackNote && message.includes(pendingFallbackNote));
       const handoffPreamble = !suppressTurnContext
-        ? (this._pendingHandoff && renderedPackText
-            ? `[${this._pendingHandoff.sourceAgentType} handoff — ${this._pendingHandoff.cutoff.ts}]\n${renderedPackText}`
+        ? (renderedHandoffPack && renderedPackText
+            ? `[${renderedHandoffPack.sourceAgentType} handoff — ${renderedHandoffPack.cutoff.ts}]\n${renderedPackText}`
             : (pendingFallbackNote && !fallbackNoteAlreadyInMessage ? pendingFallbackNote : undefined))
         : undefined;
       const baseMessagePreamble = suppressTurnContext
@@ -8504,7 +8505,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       // Provider acceptance is the durability boundary for a one-shot handoff.
       // STOP may race with an already accepted send, so consume it before the
       // cancellation branch to prevent duplicate injection on the next retry.
-      if ((handoffPreamble || droppedDuplicateNoteOnlyPack) && this._pendingHandoff) {
+      if (renderedHandoffPack && (handoffPreamble || droppedDuplicateNoteOnlyPack) && this._pendingHandoff === renderedHandoffPack) {
         this._pendingHandoff = null;
         this._pendingHandoffFallbackNote = null;
         this._deliveredHandoffFallbackNote = null;
@@ -8513,7 +8514,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         } catch (err) {
           logger.warn({ err, sessionKey: this.sessionKey }, 'failed to persist consumed cross-vendor handoff');
         }
-      } else if ((handoffPreamble || fallbackNoteAlreadyInMessage) && pendingFallbackNote && this._pendingHandoffFallbackNote === pendingFallbackNote) {
+      } else if (!renderedHandoffPack && pendingFallbackNote && (handoffPreamble || fallbackNoteAlreadyInMessage) && this._pendingHandoffFallbackNote === pendingFallbackNote) {
         this._pendingHandoffFallbackNote = null;
         this._deliveredHandoffFallbackNote = pendingFallbackNote;
       }

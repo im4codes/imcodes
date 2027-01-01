@@ -208,6 +208,116 @@ describe('AGY watchdog handoff fallback note race handling', () => {
     expect(runtime.hasPendingHandoff()).toBe(false);
     h.complete('done-2');
   });
+
+  it('preserves a late full pack that arrives while a fallback-note turn is in flight before provider acceptance', async () => {
+    const h = makeTransportHarness();
+    const sessionName = 'deck_agy_r3_inflight_pack_brain';
+    runtime = new TransportSessionRuntime(h.provider, sessionName);
+    await runtime.initialize({ sessionKey: sessionName });
+
+    const note = 'Watchdog recovery note: stalled after 12 minute(s) without output.';
+    let resolvePack!: (pack: CrossVendorHandoffPack | undefined) => void;
+    const slowPack = new Promise<CrossVendorHandoffPack | undefined>((resolve) => { resolvePack = resolve; });
+    const consumed = vi.fn();
+    let releaseFirstSend!: () => void;
+    const firstSendGate = new Promise<void>((resolve) => { releaseFirstSend = resolve; });
+
+    const originalSend = h.provider.send;
+    vi.spyOn(h.provider, 'send').mockImplementation(async (sid, payload) => {
+      await originalSend(sid, payload);
+      if (h.sentContexts.length === 1) await firstSendGate;
+    });
+
+    runtime.setPendingHandoffReady(slowPack, 20);
+    runtime.setPendingHandoffFallbackNote(note);
+    runtime.setPendingHandoffConsumedHandler(consumed);
+
+    expect(runtime.send('first msg', 'r3-inflight-1')).toBe('sent');
+    await vi.waitFor(() => expect(h.sentContexts).toHaveLength(1), { timeout: 2_000 });
+    expect(h.sentContexts[0]!.messagePreamble).toContain(note);
+    expect(h.sentContexts[0]!.messagePreamble).not.toContain('Prior context summary');
+
+    // Full pack arrives AFTER turn 1 rendered the fallback note, BEFORE turn 1 send resolves.
+    const latePack: CrossVendorHandoffPack = {
+      text: `Prior context summary\n\n${note}`,
+      sourceAgentType: 'agy-sdk',
+      sourceRuntimeType: 'transport',
+      cutoff: { epoch: 2, seq: 7, ts: 700 },
+      createdAt: 800,
+      tokenCount: 24,
+    };
+    resolvePack(latePack);
+    runtime.setPendingHandoff(latePack);
+
+    // Release turn 1 provider acceptance — must NOT consume the unsent latePack.
+    releaseFirstSend();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(consumed).toHaveBeenCalledTimes(0);
+    expect(runtime.hasPendingHandoff()).toBe(true);
+    h.complete('done-1');
+
+    // Turn 2 must deliver the preserved summary without duplicating the note, and only then consume.
+    expect(runtime.send('second msg', 'r3-inflight-2')).toBe('sent');
+    await vi.waitFor(() => expect(h.sentContexts).toHaveLength(2), { timeout: 2_000 });
+    expect(h.sentContexts[1]!.messagePreamble).toContain('Prior context summary');
+    expect(h.sentContexts[1]!.messagePreamble).not.toContain(note);
+    await vi.waitFor(() => expect(consumed).toHaveBeenCalledTimes(1), { timeout: 2_000 });
+    expect(runtime.hasPendingHandoff()).toBe(false);
+    h.complete('done-2');
+  });
+
+  it('does not consume a newer pending pack that replaces an earlier pack while turn 1 is in flight', async () => {
+    const h = makeTransportHarness();
+    const sessionName = 'deck_agy_r3_replace_pack_brain';
+    runtime = new TransportSessionRuntime(h.provider, sessionName);
+    await runtime.initialize({ sessionKey: sessionName });
+
+    const packA: CrossVendorHandoffPack = {
+      text: 'Summary A',
+      sourceAgentType: 'agy-sdk',
+      sourceRuntimeType: 'transport',
+      cutoff: { epoch: 2, seq: 1, ts: 100 },
+      createdAt: 100,
+      tokenCount: 5,
+    };
+    const packB: CrossVendorHandoffPack = {
+      text: 'Summary B',
+      sourceAgentType: 'agy-sdk',
+      sourceRuntimeType: 'transport',
+      cutoff: { epoch: 2, seq: 2, ts: 200 },
+      createdAt: 200,
+      tokenCount: 5,
+    };
+    const consumed = vi.fn();
+    let releaseFirstSend!: () => void;
+    const firstSendGate = new Promise<void>((resolve) => { releaseFirstSend = resolve; });
+
+    const originalSend = h.provider.send;
+    vi.spyOn(h.provider, 'send').mockImplementation(async (sid, payload) => {
+      await originalSend(sid, payload);
+      if (h.sentContexts.length === 1) await firstSendGate;
+    });
+
+    runtime.setPendingHandoff(packA);
+    runtime.setPendingHandoffConsumedHandler(consumed);
+
+    expect(runtime.send('first msg', 'r3-rep-1')).toBe('sent');
+    await vi.waitFor(() => expect(h.sentContexts).toHaveLength(1), { timeout: 2_000 });
+    expect(h.sentContexts[0]!.messagePreamble).toContain('Summary A');
+
+    runtime.setPendingHandoff(packB);
+    releaseFirstSend();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(consumed).toHaveBeenCalledTimes(0);
+    expect(runtime.hasPendingHandoff()).toBe(true);
+    h.complete('done-1');
+
+    expect(runtime.send('second msg', 'r3-rep-2')).toBe('sent');
+    await vi.waitFor(() => expect(h.sentContexts).toHaveLength(2), { timeout: 2_000 });
+    expect(h.sentContexts[1]!.messagePreamble).toContain('Summary B');
+    await vi.waitFor(() => expect(consumed).toHaveBeenCalledTimes(1), { timeout: 2_000 });
+    h.complete('done-2');
+  });
 });
 
 describe('timeline.history_request live usage isolation and empty-substantive overlay', () => {
