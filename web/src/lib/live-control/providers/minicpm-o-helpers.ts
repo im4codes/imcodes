@@ -142,6 +142,11 @@ export function readNonNegativeNumber(extra: Record<string, unknown> | null | un
   return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : fallback;
 }
 
+export function readUnitIndex(msg: Record<string, unknown>): number | null {
+  const val = msg.unit_index;
+  return typeof val === 'number' && Number.isInteger(val) && val >= 0 ? val : null;
+}
+
 export function base64ToFloat32(base64: string): Float32Array {
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);

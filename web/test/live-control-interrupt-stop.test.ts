@@ -725,4 +725,136 @@ describe('Live Control interrupt and emergencyStop safety', () => {
 
     await provider.disconnect();
   });
+
+  it('MiniCPM-o drops stale post-listen unit_index frames (act02_trace counterexample) and resets cutoff on new WS leg', async () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    const onStateChange = vi.fn();
+    const onTranscript = vi.fn();
+    const onAudioChunk = vi.fn();
+    const provider = new MiniCpmOLiveControlProvider({
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    const connectPromise = provider.connect({
+      config: {
+        providerType: 'minicpm-o',
+        endpointUrl: 'ws://127.0.0.1:8080/v1/realtime',
+        extraConfig: { rollKvThreshold: 100, rollingBackoffMs: 10, rollingReleaseDelayMs: 0 },
+      },
+      visionSource: { captureFrame: vi.fn().mockResolvedValue(null) },
+      executor: { executeTool: vi.fn() },
+      tools: [],
+      events: { onStateChange, onTranscript, onAudioChunk },
+    });
+
+    const ws1 = sockets[0]!;
+    ws1.emit('open', {});
+    ws1.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
+    await connectPromise;
+    onStateChange.mockClear();
+    onTranscript.mockClear();
+    onAudioChunk.mockClear();
+
+    // Replicate act02_trace.json: unit 15 plays, unit 19 triggers native listen barge-in.
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', unit_index: 15, delta: '好的我看看', audio_base64: 'VDE1', sample_rate: 24000 }) });
+    expect(onAudioChunk).toHaveBeenCalledTimes(1);
+    expect(onTranscript).toHaveBeenCalledWith('assistant', '好的我看看', false);
+
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.end', unit_index: 19, reason: 'listen', full_text: '' }) });
+    expect(onStateChange).toHaveBeenCalledWith('connected', 'interrupted');
+
+    onStateChange.mockClear();
+    onTranscript.mockClear();
+    onAudioChunk.mockClear();
+
+    // Delayed unit 17 (17 <= 19) and equal unit 19 (19 <= 19) across all spoken/output/end/done shapes MUST drop.
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', unit_index: 17, delta: '迟到字幕', audio_base64: 'TEFURTE3', sample_rate: 24000 }) });
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta.audio', unit_index: 17, audio_base64: 'TEFURTE3QQ==', sample_rate: 24000 }) });
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.output.delta', unit_index: 17, kind: 'text', delta: '迟到文本' }) });
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.output.delta', unit_index: 17, kind: 'audio', audio_base64: 'TEFURU9VVA==', sample_rate: 24000 }) });
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.end', unit_index: 17, reason: 'turn_eos', full_text: '迟到结尾' }) });
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.done', unit_index: 17, text: '迟到完成' }) });
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.done', unit_index: 17, text: '迟到done' }) });
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', unit_index: 19, delta: '同unit迟到', audio_base64: 'TEFURTE5', sample_rate: 24000 }) });
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.unit.committed', unit_index: 17, text: '迟到提交' }) });
+
+    expect(onAudioChunk).not.toHaveBeenCalled();
+    expect(onTranscript).not.toHaveBeenCalled();
+    expect(onStateChange).not.toHaveBeenCalled();
+
+    // Legitimate newer turn (unit_index 24 > 19) plays normally; stale end (unit 17) must NOT interrupt it.
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', unit_index: 24, delta: '新回合', audio_base64: 'TkVXMJQ=', sample_rate: 24000 }) });
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.end', unit_index: 17, reason: 'turn_eos', full_text: '旧结尾' }) });
+    expect(onAudioChunk).toHaveBeenCalledTimes(1);
+    expect(onAudioChunk).toHaveBeenCalledWith('TkVXMJQ=', 24000);
+    expect(onTranscript).toHaveBeenCalledWith('assistant', '新回合', false);
+    expect(onTranscript).not.toHaveBeenCalledWith('assistant', '旧结尾', true);
+
+    // Version skew: frames without unit_index or invalid non-integer unit_index are NOT dropped.
+    onAudioChunk.mockClear();
+    onTranscript.mockClear();
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: '无序号', audio_base64: 'Tk9JRA==', sample_rate: 24000 }) });
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', unit_index: 1.5, delta: '小数', audio_base64: 'RkxPQVQ=', sample_rate: 24000 }) });
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', unit_index: '17', delta: '字符串', audio_base64: 'U1RS', sample_rate: 24000 }) });
+    expect(onAudioChunk).toHaveBeenCalledTimes(3);
+
+    // Idle (!wasActive) listen frames across response.listen and response.output.delta(kind='listen')
+    // still advance the cutoff monotonically; an older unit_index never moves it backward.
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.end', unit_index: 24, reason: 'turn_eos', full_text: '新回合' }) });
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.listen', unit_index: 30 }) });
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.output.delta', kind: 'listen', unit_index: 28 }) });
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.output.delta', kind: 'listen', unit_index: 32 }) });
+    onAudioChunk.mockClear();
+    onTranscript.mockClear();
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', unit_index: 29, delta: '旧29', audio_base64: 'TDI5', sample_rate: 24000 }) });
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', unit_index: 32, delta: '同32', audio_base64: 'TDMy', sample_rate: 24000 }) });
+    expect(onAudioChunk).not.toHaveBeenCalled();
+    expect(onTranscript).not.toHaveBeenCalled();
+
+    // Rolling reconnect (new WS leg) resets listenCutoffUnitIndex to -1 so unit_index=0 plays normally.
+    // response.unit.metrics with kv_cache_length >= rollKvThreshold (100) triggers rolling reconnect.
+    ws1.emit('message', { data: JSON.stringify({ type: 'response.unit.metrics', metrics: { kv_cache_length: 150 } }) });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(sockets.length).toBe(2);
+    const ws2 = sockets[1]!;
+    ws2.emit('open', {});
+    ws2.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
+    await flushMicrotasks();
+
+    onAudioChunk.mockClear();
+    onTranscript.mockClear();
+    ws2.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', unit_index: 0, delta: '新连接首帧', audio_base64: 'TEVHMlUw', sample_rate: 24000 }) });
+    ws2.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', unit_index: 1, delta: '第二帧', audio_base64: 'TEVHMlUx', sample_rate: 24000 }) });
+    expect(onAudioChunk).toHaveBeenCalledTimes(2);
+    expect(onAudioChunk).toHaveBeenNthCalledWith(1, 'TEVHMlUw', 24000);
+    expect(onTranscript).toHaveBeenCalledWith('assistant', '新连接首帧', false);
+
+    // Disconnect also resets cutoff so a subsequent fresh connect() starts cleanly from unit_index=0.
+    ws2.emit('message', { data: JSON.stringify({ type: 'response.listen', unit_index: 10 }) });
+    await provider.disconnect();
+    const connect2 = provider.connect({
+      config: {
+        providerType: 'minicpm-o',
+        endpointUrl: 'ws://127.0.0.1:8080/v1/realtime',
+      },
+      visionSource: { captureFrame: vi.fn().mockResolvedValue(null) },
+      executor: { executeTool: vi.fn() },
+      tools: [],
+      events: { onStateChange, onTranscript, onAudioChunk },
+    });
+    const ws3 = sockets[2]!;
+    ws3.emit('open', {});
+    ws3.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
+    await connect2;
+    onAudioChunk.mockClear();
+    ws3.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', unit_index: 0, delta: '重连首帧', audio_base64: 'V0szVTA=', sample_rate: 24000 }) });
+    expect(onAudioChunk).toHaveBeenCalledWith('V0szVTA=', 24000);
+
+    await provider.disconnect();
+  });
 });

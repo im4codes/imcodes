@@ -78,6 +78,7 @@ import {
   parseJsonSafe,
   readNonNegativeNumber,
   readPositiveNumber,
+  readUnitIndex,
 } from './minicpm-o-helpers.js';
 
 export class MiniCpmOLiveControlProvider implements LiveControlProvider {
@@ -100,6 +101,9 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   // so native listen barge-in still cuts off queued audio arriving around turn_eos while idle
   // listen heartbeats remain silent no-ops.
   private spokenOrAudioActive = false;
+  // Monotonic per-WS-leg unit_index watermark set by native listen signals so late
+  // async TTS/text chunks from older units (<= watermark) cannot restart playback.
+  private listenCutoffUnitIndex = -1;
   private rollingInFlight = false;
   private rollingReason: 'threshold' | 'context_full' | 'retry' | 'interrupt' | 'mode_switch' | 'unexpected_close' | 'liveness_timeout' | null = null;
   private rollingSeq = 0;
@@ -412,6 +416,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.connected = true;
     this.assistantSpeaking = false;
     this.spokenOrAudioActive = false;
+    this.listenCutoffUnitIndex = -1;
     this.transcriptSanitizer.reset();
     this.unitSeq = 0;
     this.legMetricsReceived = 0;
@@ -740,7 +745,18 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     }
   }
 
-  private handleNativeListenBargeIn(rawText = ''): void {
+  private isStalePostListenUnit(msg: Record<string, unknown>): boolean {
+    if (this.listenCutoffUnitIndex < 0) return false;
+    const unitIndex = readUnitIndex(msg);
+    return unitIndex !== null && unitIndex <= this.listenCutoffUnitIndex;
+  }
+
+  private handleNativeListenBargeIn(rawText = '', unitIndex: number | null = null): void {
+    // Advance cutoff monotonically BEFORE checking wasActive so idle listen frames
+    // still drop delayed async TTS frames from older units.
+    if (unitIndex !== null) {
+      this.listenCutoffUnitIndex = Math.max(this.listenCutoffUnitIndex, unitIndex);
+    }
     const wasActive = this.assistantSpeaking || this.spokenOrAudioActive;
     if (!wasActive) {
       this.maybeTriggerRollingReconnect();
@@ -828,6 +844,9 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     }
 
     if (type === 'response.spoken.delta') {
+      if (this.isStalePostListenUnit(msg)) {
+        return;
+      }
       const stepsText = extractStepsText(msg.steps, SPOKEN_STEP_KINDS);
       const rawDelta = stepsText.length > 0
         ? stepsText
@@ -851,6 +870,9 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     }
 
     if (type === 'response.spoken.delta.audio') {
+      if (this.isStalePostListenUnit(msg)) {
+        return;
+      }
       const audio = typeof msg.audio_base64 === 'string'
         ? msg.audio_base64
         : (typeof msg.audio === 'string' ? msg.audio : '');
@@ -865,7 +887,10 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     if (type === 'response.output.delta') {
       const kind = typeof msg.kind === 'string' ? msg.kind : '';
       if (kind === 'listen') {
-        this.handleNativeListenBargeIn();
+        this.handleNativeListenBargeIn('', readUnitIndex(msg));
+        return;
+      }
+      if (this.isStalePostListenUnit(msg)) {
         return;
       }
       if (kind === 'text') {
@@ -891,7 +916,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     }
 
     if (type === 'response.listen') {
-      this.handleNativeListenBargeIn();
+      this.handleNativeListenBargeIn('', readUnitIndex(msg));
       return;
     }
 
@@ -900,18 +925,22 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         ? (typeof msg.full_text === 'string' ? msg.full_text : (typeof msg.text === 'string' ? msg.text : ''))
         : (typeof msg.text === 'string' ? msg.text : '');
       if (type === 'response.spoken.end' && msg.reason === 'listen') {
-        this.handleNativeListenBargeIn(rawText);
+        this.handleNativeListenBargeIn(rawText, readUnitIndex(msg));
         return;
       }
       if (type === 'response.unit.committed') {
         this.legMetricsReceived += 1;
         this.markLegProgress();
-        if (rawText) {
+        if (rawText && !this.isStalePostListenUnit(msg)) {
           const cleanCommitted = sanitizeAssistantTranscriptText(rawText);
           if (cleanCommitted.length > 0) {
             this.events?.onTranscript?.('assistant', cleanCommitted, true);
           }
         }
+        this.maybeTriggerRollingReconnect();
+        return;
+      }
+      if (this.isStalePostListenUnit(msg)) {
         this.maybeTriggerRollingReconnect();
         return;
       }
@@ -1049,6 +1078,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.initSent = false;
     this.assistantSpeaking = false;
     this.spokenOrAudioActive = false;
+    this.listenCutoffUnitIndex = -1;
     this.transcriptSanitizer.reset();
     this.unitSeq = 0;
     this.legMetricsReceived = 0;
@@ -1353,6 +1383,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.sessionReady = false;
     this.clearAssistantSpeaking();
     this.spokenOrAudioActive = false;
+    this.listenCutoffUnitIndex = -1;
     this.transcriptSanitizer.reset();
     this.stopUnitClock();
     this.bufferedAudio = [];
