@@ -382,19 +382,36 @@ export function parseSmsMatchTokens(
 function normalizeFilterEntryList(
   raw: unknown,
   fieldName: string,
+  options?: { preserveArrayEntries?: boolean },
 ): { ok: true; value: string[] } | { ok: false; error: string } {
   if (raw === undefined || raw === null) return { ok: true, value: [] };
   if (typeof raw !== 'string' && !Array.isArray(raw)) {
     return { ok: false, error: `${fieldName} must be a string or array of strings` };
   }
+  let tokens: string[];
   if (Array.isArray(raw)) {
     for (const item of raw) {
       if (typeof item !== 'string') {
         return { ok: false, error: `${fieldName} entries must be strings` };
       }
     }
+    if (options?.preserveArrayEntries) {
+      const seen = new Set<string>();
+      tokens = [];
+      for (const item of raw) {
+        const trimmed = item.trim();
+        if (!trimmed) continue;
+        const dedupKey = trimmed.toLowerCase();
+        if (seen.has(dedupKey)) continue;
+        seen.add(dedupKey);
+        tokens.push(trimmed);
+      }
+    } else {
+      tokens = parseSmsMatchTokens(raw);
+    }
+  } else {
+    tokens = parseSmsMatchTokens(raw);
   }
-  const tokens = parseSmsMatchTokens(raw as string | readonly string[]);
   if (tokens.length > MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_ENTRIES) {
     return { ok: false, error: `${fieldName} exceeds max ${MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_ENTRIES} entries` };
   }
@@ -408,6 +425,7 @@ function normalizeFilterEntryList(
 
 export function normalizeSmsFilterConfig(
   raw: unknown,
+  options?: { preserveArrayEntries?: boolean },
 ): { ok: true; value: MobileAssistantSmsFilterConfig } | { ok: false; error: string } {
   if (!isPlainRecord(raw)) {
     return { ok: false, error: 'filter config must be an object' };
@@ -430,13 +448,13 @@ export function normalizeSmsFilterConfig(
     }
     blockOtp = raw.blockOtp;
   }
-  const allowSenders = normalizeFilterEntryList(raw.allowSenders, 'allowSenders');
+  const allowSenders = normalizeFilterEntryList(raw.allowSenders, 'allowSenders', options);
   if (!allowSenders.ok) return allowSenders;
-  const allowKeywords = normalizeFilterEntryList(raw.allowKeywords, 'allowKeywords');
+  const allowKeywords = normalizeFilterEntryList(raw.allowKeywords, 'allowKeywords', options);
   if (!allowKeywords.ok) return allowKeywords;
-  const denySenders = normalizeFilterEntryList(raw.denySenders, 'denySenders');
+  const denySenders = normalizeFilterEntryList(raw.denySenders, 'denySenders', options);
   if (!denySenders.ok) return denySenders;
-  const denyKeywords = normalizeFilterEntryList(raw.denyKeywords, 'denyKeywords');
+  const denyKeywords = normalizeFilterEntryList(raw.denyKeywords, 'denyKeywords', options);
   if (!denyKeywords.ok) return denyKeywords;
 
   return {

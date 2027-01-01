@@ -177,7 +177,8 @@ function parseFilterConfigJson(raw: string | null | undefined): MobileAssistantS
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as unknown;
-    const normalized = normalizeSmsFilterConfig(parsed);
+    // Persisted JSON arrays are already tokenized; preserve complete phrases without re-splitting.
+    const normalized = normalizeSmsFilterConfig(parsed, { preserveArrayEntries: true });
     return normalized.ok ? normalized.value : null;
   } catch {
     return null;

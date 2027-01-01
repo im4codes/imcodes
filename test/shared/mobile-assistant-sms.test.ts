@@ -241,6 +241,48 @@ describe('shared/mobile-assistant-sms contract', () => {
       expect(strCfg.value.allowKeywords).toEqual(['入账', '支出', 'bank alert']);
       expect(strCfg.value.denySenders).toEqual(['10690000', '10691111']);
       expect(strCfg.value.denyKeywords).toEqual(['广告', '营销']);
+
+      // Re-reading persisted JSON with preserveArrayEntries MUST NOT re-split quoted phrases.
+      const reloaded = normalizeSmsFilterConfig(JSON.parse(JSON.stringify(strCfg.value)), {
+        preserveArrayEntries: true,
+      });
+      expect(reloaded.ok).toBe(true);
+      if (reloaded.ok) {
+        expect(reloaded.value.allowKeywords).toEqual(['入账', '支出', 'bank alert']);
+        expect(evaluateSmsFilter(reloaded.value, 'Shop', 'sale alert today')).toEqual({
+          allow: false,
+          reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.WHITELIST_MISS,
+        });
+        expect(evaluateSmsFilter(reloaded.value, 'Shop', 'Your bank alert arrived')).toEqual({
+          allow: true,
+          reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.OK,
+        });
+      }
+    }
+
+    // Blacklist quoted phrase: single word passes, full phrase blocked after persistence round-trip.
+    const denyPhraseCfg = normalizeSmsFilterConfig({
+      filterMode: 'blacklist',
+      blockOtp: true,
+      denyKeywords: '"free gift"',
+    });
+    expect(denyPhraseCfg.ok).toBe(true);
+    if (denyPhraseCfg.ok) {
+      const reloadedDeny = normalizeSmsFilterConfig(JSON.parse(JSON.stringify(denyPhraseCfg.value)), {
+        preserveArrayEntries: true,
+      });
+      expect(reloadedDeny.ok).toBe(true);
+      if (reloadedDeny.ok) {
+        expect(reloadedDeny.value.denyKeywords).toEqual(['free gift']);
+        expect(evaluateSmsFilter(reloadedDeny.value, 'Shop', 'gift box shipped')).toEqual({
+          allow: true,
+          reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.OK,
+        });
+        expect(evaluateSmsFilter(reloadedDeny.value, 'Shop', 'claim free gift now')).toEqual({
+          allow: false,
+          reason: MOBILE_ASSISTANT_SMS_FILTER_REASON.DENY_KEYWORD,
+        });
+      }
     }
 
     // Space/comma/mixed rule matching: OR within field, AND across fields, empty matches all.

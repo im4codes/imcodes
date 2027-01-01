@@ -1108,4 +1108,134 @@ describe('mobile-assistant SMS routes & service', () => {
     const withOtpBody = await withOtp.json() as { messages: Array<{ seq: number }> };
     expect(withOtpBody.messages.map((m) => m.seq)).toEqual([120, 119]);
   });
+
+  it('preserves quoted multi-word phrases across DB save/reload for default, device, and webhook filters', async () => {
+    const db = createFakeSmsDb();
+    const app = createTestApp(db);
+    const alice = await authHeader('u-alice');
+    db.devices.set('u-alice:dev-q', {
+      user_id: 'u-alice',
+      device_id: 'dev-q',
+      platform: 'android',
+      device_name: 'Pixel Q',
+      os_version: '16',
+      capabilities_json: JSON.stringify({ sms: true }),
+      push_token: null,
+      push_bundle_id: null,
+      cached_location_json: null,
+      cached_location_at: null,
+      last_seen_at: Date.now(),
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    });
+
+    // 1. Default whitelist filter with quoted phrase "bank alert".
+    const putDef = await app.request(MOBILE_ASSISTANT_SMS_API_PATH.FILTER, {
+      method: 'PUT',
+      headers: { ...alice, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        filterMode: 'whitelist',
+        blockOtp: true,
+        allowKeywords: '"bank alert"',
+      }),
+    });
+    expect(putDef.status).toBe(200);
+    const getDef = await (await app.request(MOBILE_ASSISTANT_SMS_API_PATH.FILTER, { headers: alice })).json() as {
+      defaultConfig: { allowKeywords: string[] };
+    };
+    expect(getDef.defaultConfig.allowKeywords).toEqual(['bank alert']);
+
+    // Default inherited webhook rejects single word "sale alert", accepts full phrase "bank alert".
+    const whCreate = await app.request(MOBILE_ASSISTANT_SMS_API_PATH.WEBHOOKS, {
+      method: 'POST',
+      headers: { ...alice, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Phrase Inherit' }),
+    });
+    const wh = await whCreate.json() as { webhook: { id: string }; token: string };
+
+    expect(await (await app.request(MOBILE_ASSISTANT_SMS_API_PATH.webhookIngest(wh.token), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sender: 'Shop', body: 'sale alert today' }),
+    })).json()).toMatchObject({ ok: true, accepted: 0, filteredReasons: { whitelist_miss: 1 } });
+
+    expect(await (await app.request(MOBILE_ASSISTANT_SMS_API_PATH.webhookIngest(wh.token), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sender: 'Bank', body: 'Your bank alert arrived' }),
+    })).json()).toMatchObject({ ok: true, accepted: 1 });
+
+    // 2. Per-device blacklist override with quoted phrase "free gift".
+    const putDev = await app.request(MOBILE_ASSISTANT_SMS_API_PATH.FILTER, {
+      method: 'PUT',
+      headers: { ...alice, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: 'dev-q',
+        filterMode: 'blacklist',
+        blockOtp: true,
+        denyKeywords: '"free gift"',
+      }),
+    });
+    expect(putDev.status).toBe(200);
+    const getDev = await (await app.request(`${MOBILE_ASSISTANT_SMS_API_PATH.FILTER}?deviceId=dev-q`, { headers: alice })).json() as {
+      deviceConfig: { denyKeywords: string[] };
+    };
+    expect(getDev.deviceConfig.denyKeywords).toEqual(['free gift']);
+
+    const devIngest = await app.request(MOBILE_ASSISTANT_SMS_API_PATH.INGEST, {
+      method: 'POST',
+      headers: { ...alice, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: 'dev-q',
+        source: MOBILE_ASSISTANT_SMS_SOURCE.ANDROID_PUSH,
+        messages: [
+          { sourceMsgId: 'q1', sender: 'Shop', body: 'gift box delivered' },
+          { sourceMsgId: 'q2', sender: 'Promo', body: 'claim free gift now' },
+        ],
+      }),
+    });
+    expect(await devIngest.json()).toMatchObject({
+      ok: true,
+      accepted: 1,
+      filteredByFilter: 1,
+      filteredReasons: { deny_keyword: 1 },
+    });
+
+    // 3. Webhook-specific whitelist override with quoted phrase + blockOtp-only PATCH must preserve phrase.
+    const patchWh = await app.request(MOBILE_ASSISTANT_SMS_API_PATH.webhookById(wh.webhook.id), {
+      method: 'PATCH',
+      headers: { ...alice, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        filterConfig: {
+          filterMode: 'whitelist',
+          blockOtp: true,
+          allowKeywords: '"wire transfer"',
+        },
+      }),
+    });
+    expect(patchWh.status).toBe(200);
+    await app.request(MOBILE_ASSISTANT_SMS_API_PATH.webhookById(wh.webhook.id), {
+      method: 'PATCH',
+      headers: { ...alice, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ blockOtp: false }),
+    });
+    const listWh = await (await app.request(MOBILE_ASSISTANT_SMS_API_PATH.WEBHOOKS, { headers: alice })).json() as {
+      webhooks: Array<{ id: string; filterConfig: { allowKeywords: string[]; blockOtp: boolean } }>;
+    };
+    const updatedWh = listWh.webhooks.find((w) => w.id === wh.webhook.id)!;
+    expect(updatedWh.filterConfig.allowKeywords).toEqual(['wire transfer']);
+    expect(updatedWh.filterConfig.blockOtp).toBe(false);
+
+    expect(await (await app.request(MOBILE_ASSISTANT_SMS_API_PATH.webhookIngest(wh.token), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sender: 'Shop', body: 'transfer complete' }),
+    })).json()).toMatchObject({ ok: true, accepted: 0, filteredReasons: { whitelist_miss: 1 } });
+
+    expect(await (await app.request(MOBILE_ASSISTANT_SMS_API_PATH.webhookIngest(wh.token), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sender: 'Bank', body: 'Incoming wire transfer received' }),
+    })).json()).toMatchObject({ ok: true, accepted: 1 });
+  });
 });
