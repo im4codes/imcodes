@@ -179,27 +179,40 @@ function stripTrailingOrphanValue(text: string): string {
 }
 
 /**
- * Identify a trailing standalone hex/ID-like prefix that may continue into a
- * leaked tool parameter ID across deltas, without delaying ordinary words or
- * short numeric prose (e.g. "3 < 5", "10", "done", "facade").
+ * Identify a trailing standalone value prefix that may continue into a leaked
+ * tool parameter value across deltas (digit-bearing hex/numeric IDs from the
+ * first digit, >=8-char pure hex tokens, or exact literal scalars like `true`),
+ * while keeping ordinary English/CJK prose immediate.
  */
 function findTrailingSuspiciousIdStart(text: string): number {
-  let end = text.length;
+  const end = text.length;
   if (end === 0) return -1;
+
   let start = end;
   let hasDigit = false;
-  let hasHexAlpha = false;
   while (start > 0) {
     const code = text.charCodeAt(start - 1);
-    if (!isHexChar(code)) break;
+    if (!isAsciiWordChar(code)) break;
     if (isAsciiDigit(code)) hasDigit = true;
-    else hasHexAlpha = true;
     start -= 1;
   }
   const len = end - start;
   if (len === 0) return -1;
-  if (start > 0 && isAsciiWordChar(text.charCodeAt(start - 1))) return -1;
-  if ((len >= 2 && hasDigit && hasHexAlpha) || (len >= 4 && hasDigit) || len >= 8) {
+
+  const token = text.slice(start);
+  if (LITERAL_ORPHAN_VALUES.has(token.toLowerCase())) {
+    return start;
+  }
+
+  let allHex = true;
+  for (let i = 0; i < token.length; i += 1) {
+    if (!isHexChar(token.charCodeAt(i))) {
+      allHex = false;
+      break;
+    }
+  }
+  if (!allHex) return -1;
+  if (hasDigit || len >= 8) {
     return start;
   }
   return -1;

@@ -1035,11 +1035,49 @@ describe('Live Control provider registry & drivers', () => {
     const s13 = new AssistantTranscriptStreamSanitizer();
     expect(s13.pushDelta('<param name="x" />Hi<param>y</param>')).toBe('Hi');
 
-    // Ordinary short English words and short numeric prose remain immediate (no buffering lag).
+    // Ordinary short English words remain immediate; digit-bearing IDs and exact scalar literals
+    // buffer for 1 delta and flush intact on the next non-closing delta or finish().
     const s14 = new AssistantTranscriptStreamSanitizer();
     expect(s14.pushDelta('done')).toBe('done');
     expect(s14.pushDelta(' facade')).toBe(' facade');
-    expect(s14.pushDelta(' 10')).toBe(' 10');
+    expect(s14.pushDelta(' 10')).toBe(' ');
+    expect(s14.pushDelta(' items')).toBe('10 items');
+    expect(s14.pushDelta('true')).toBe('');
+    expect(s14.pushDelta(' story')).toBe('true story');
+
+    // Audit Round 2 P0 counterexamples: first-digit splits, EVERY 2-way split,
+    // char-by-char streaming, mixed chunks, and split literal scalars (`true`, `false`, `null`).
+    const realRepro = '7b4586da72c6a7</param><param name="include_ui_tree">';
+    for (let cut = 1; cut < realRepro.length; cut += 1) {
+      const s = new AssistantTranscriptStreamSanitizer();
+      const got = s.pushDelta(realRepro.slice(0, cut)) + s.pushDelta(realRepro.slice(cut)) + s.finish();
+      expect(got, `2-way split at ${cut}`).toBe('');
+    }
+    const charByChar = new AssistantTranscriptStreamSanitizer();
+    let charOut = '';
+    for (const ch of realRepro) charOut += charByChar.pushDelta(ch);
+    charOut += charByChar.finish();
+    expect(charOut).toBe('');
+
+    const mixedRepro = ['7', 'b45', '86da', '72c6a7', '<', '/pa', 'ram>', '<param name="include_ui_tree">'];
+    const sMixed = new AssistantTranscriptStreamSanitizer();
+    expect(mixedRepro.map((d) => sMixed.pushDelta(d)).join('') + sMixed.finish()).toBe('');
+
+    for (const scalar of ['true', 'false', 'null', 'undefined']) {
+      const sScalar = new AssistantTranscriptStreamSanitizer();
+      expect(sScalar.pushDelta(scalar) + sScalar.pushDelta('</param>') + sScalar.finish()).toBe('');
+      const sScalarPartial = new AssistantTranscriptStreamSanitizer();
+      expect(sScalarPartial.pushDelta(scalar) + sScalarPartial.pushDelta('</par') + sScalarPartial.finish()).toBe('');
+    }
+
+    // Positive prose, math, and SHA preservation across every 2-way split.
+    for (const validSample of ['3 < 5 && 10 > 2', 'commit 7b4586da72c6a7 pushed', 'Done. true story']) {
+      for (let cut = 1; cut < validSample.length; cut += 1) {
+        const s = new AssistantTranscriptStreamSanitizer();
+        const got = s.pushDelta(validSample.slice(0, cut)) + s.pushDelta(validSample.slice(cut)) + s.finish();
+        expect(got, `valid split "${validSample}" at ${cut}`).toBe(validSample);
+      }
+    }
 
     // Linear-time guard: long continuous ASCII without '<' must never backtrack quadratically.
     const longAscii = 'a'.repeat(8192);
@@ -1111,6 +1149,34 @@ describe('Live Control provider registry & drivers', () => {
       expect(liveControlFleetRegistry.getState().transcript).toEqual([
         expect.objectContaining({ role: 'assistant', text: 'commit 7b4586da72c6a7 done', final: true }),
       ]);
+
+      // 5. First-digit split, char-by-char repro, and split `true` + empty spoken.end leave zero transcript leakage.
+      for (const chunks of [
+        ['7', 'b4586da72c6a7</param><param name="include_ui_tree">'],
+        Array.from('7b4586da72c6a7</param><param name="include_ui_tree">'),
+        ['true', '</param>'],
+      ]) {
+        liveControlFleetRegistry.resetAccountState();
+        transcriptCalls.length = 0;
+        for (const chunk of chunks) {
+          ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: chunk }) });
+        }
+        ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.end', full_text: '' }) });
+        expect(liveControlFleetRegistry.getState().transcript).toEqual([]);
+        expect(transcriptCalls.at(-1)).toEqual(['assistant', '', true]);
+      }
+
+      // 6. Valid numeric/math/SHA streamed char-by-char with empty spoken.end preserves full text.
+      for (const valid of ['3 < 5', 'commit 7b4586da72c6a7', 'Done. true story']) {
+        liveControlFleetRegistry.resetAccountState();
+        for (const ch of valid) {
+          ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: ch }) });
+        }
+        ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.end', full_text: '' }) });
+        expect(liveControlFleetRegistry.getState().transcript).toEqual([
+          expect.objectContaining({ role: 'assistant', text: valid, final: true }),
+        ]);
+      }
 
       await provider.disconnect();
       liveControlFleetRegistry.resetAccountState();
