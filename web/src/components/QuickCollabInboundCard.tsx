@@ -59,13 +59,18 @@ export function QuickCollabInboundCard({
     serverName: message.fromServerName,
     requireOnline: true,
   };
+  const subFallbackLabel = t('quick_collab_approval.kind_sub');
   const visibleFromAlias = resolveQuickCollabMainSessionDisplayName(
     message.fromSessionKey,
     message.fromSessionAlias,
+    null,
+    subFallbackLabel,
   );
   const visibleToAlias = resolveQuickCollabMainSessionDisplayName(
     message.toAlias,
     message.toAlias,
+    null,
+    subFallbackLabel,
   );
   const jumpDisplayLabel = [
     message.fromServerName,

@@ -11,11 +11,15 @@ import {
   type QuickCollabCandidateSession,
   type QuickCollabCandidatesResponse,
 } from '@shared/quick-collab-agents.js';
+import {
+  decodeSanitizedProjectSlug,
+  extractRawMainSessionProjectSlug,
+  formatReadableSessionDisplayName,
+  isRawSessionNameToken,
+} from '@shared/sanitize-project-name.js';
 import { isWorkerSessionName } from '@shared/session-scope.js';
 import type { WorkPlanSessionOption } from '../api/work-plans.js';
 import { formatWorkReportOriginLabel } from './work-report-origin.js';
-
-const RAW_MAIN_SESSION_KEY_RE = /^deck_(.+)_brain$/;
 
 export function isLegacyWorkerSessionKey(sessionKey: string | null | undefined): boolean {
   const key = sessionKey?.trim() ?? '';
@@ -147,17 +151,14 @@ export function formatMainDisplayLabel(
   sessionKey: string | null | undefined,
   sessionLabel?: string | null,
   projectName?: string | null,
+  subFallbackLabel?: string,
 ): string {
-  const cleanLabel = sessionLabel?.trim();
-  if (cleanLabel && !isQuickCollabSubSessionKey(cleanLabel) && !RAW_MAIN_SESSION_KEY_RE.test(cleanLabel)) {
-    return cleanLabel;
-  }
-  const cleanProject = projectName?.trim();
-  if (cleanProject) return cleanProject;
-  const cleanKey = sessionKey?.trim() ?? '';
-  const match = !isQuickCollabSubSessionKey(cleanKey) ? RAW_MAIN_SESSION_KEY_RE.exec(cleanKey) : null;
-  if (match?.[1]) return match[1];
-  return cleanKey;
+  return formatReadableSessionDisplayName({
+    sessionName: sessionKey,
+    label: sessionLabel,
+    projectName,
+    subFallbackLabel,
+  });
 }
 
 export function formatDisplayDefaultName(input: {
@@ -178,7 +179,7 @@ export function formatDisplayDefaultName(input: {
     cleanDisplaySegment(input.sessionLabel),
     cleanDisplaySegment(input.parentSession),
     cleanDisplaySegment(input.sessionKey),
-  ].filter((v) => Boolean(v) && !isQuickCollabSubSessionKey(v) && RAW_MAIN_SESSION_KEY_RE.test(v));
+  ].filter((v) => Boolean(v) && !isQuickCollabSubSessionKey(v) && isRawSessionNameToken(v));
   const humanMain = cleanDisplaySegment(
     formatMainDisplayLabel(input.parentSession ?? input.sessionKey, input.sessionLabel, input.projectName),
   );
@@ -202,9 +203,12 @@ export function formatDisplayDefaultName(input: {
     if (!matchedPrefix) {
       const parts = raw.split(':');
       if (parts.length >= 2) {
-        const match = !isQuickCollabSubSessionKey(parts[1]!) ? RAW_MAIN_SESSION_KEY_RE.exec(parts[1]!) : null;
-        if (match?.[1]) {
-          const replacement = cleanDisplaySegment(input.projectName) || match[1];
+        const rawSlug = !isQuickCollabSubSessionKey(parts[1]!) ? extractRawMainSessionProjectSlug(parts[1]!) : null;
+        if (rawSlug) {
+          const decodedProject = input.projectName && input.projectName.trim() !== 'unknown-project'
+            ? decodeSanitizedProjectSlug(input.projectName)
+            : '';
+          const replacement = cleanDisplaySegment(decodedProject || decodeSanitizedProjectSlug(rawSlug)) || rawSlug;
           if (replacement) {
             parts[1] = replacement;
             result = parts.join(':');
@@ -222,9 +226,12 @@ export function formatDisplayDefaultName(input: {
   } else {
     const parts = raw.split(':');
     if (parts.length >= 2) {
-      const match = !isQuickCollabSubSessionKey(parts[1]!) ? RAW_MAIN_SESSION_KEY_RE.exec(parts[1]!) : null;
-      if (match?.[1]) {
-        const replacement = cleanDisplaySegment(input.projectName) || match[1];
+      const rawSlug = !isQuickCollabSubSessionKey(parts[1]!) ? extractRawMainSessionProjectSlug(parts[1]!) : null;
+      if (rawSlug) {
+        const decodedProject = input.projectName && input.projectName.trim() !== 'unknown-project'
+          ? decodeSanitizedProjectSlug(input.projectName)
+          : '';
+        const replacement = cleanDisplaySegment(decodedProject || decodeSanitizedProjectSlug(rawSlug)) || rawSlug;
         if (replacement) {
           parts[1] = replacement;
           result = parts.join(':');
@@ -250,7 +257,7 @@ export function formatDisplayDefaultName(input: {
       const hasCleanTrailingLabel = Boolean(
         nextSeg
         && !isQuickCollabSubSessionKey(nextSeg)
-        && !RAW_MAIN_SESSION_KEY_RE.test(nextSeg)
+        && !isRawSessionNameToken(nextSeg)
         && (!cleanSubLabelSeg || nextSeg.toLowerCase() === cleanSubLabelSeg.toLowerCase()),
       );
       if (hasCleanTrailingLabel) {
@@ -323,10 +330,11 @@ export function formatAgentDisplayAlias(a: QuickCollabAgentDto): string {
   });
 }
 
-export function formatAgentSubtitle(a: QuickCollabAgentDto): string {
+export function formatAgentSubtitle(a: QuickCollabAgentDto, subFallbackLabel?: string): string {
   if (a.targetKind === QUICK_COLLAB_TARGET_KINDS.SUB) {
     const parentDisplay = formatMainDisplayLabel(a.parentSession, a.sessionLabel, a.projectName);
-    return [a.serverName, parentDisplay, a.subLabel?.trim() || a.targetSessionKey]
+    const subDisplay = a.subLabel?.trim() || subFallbackLabel?.trim() || '';
+    return [a.serverName, parentDisplay, subDisplay]
       .filter((part): part is string => Boolean(part))
       .join(' · ');
   }

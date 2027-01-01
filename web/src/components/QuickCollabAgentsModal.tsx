@@ -630,7 +630,7 @@ export function QuickCollabAgentsModal({
                               )}
                               {a.missing && <span class="quick-collab-missing-tag">{t('quick_collab.target_missing')}</span>}
                             </button>
-                            <div class="quick-collab-pinned-sub">{formatAgentSubtitle(a)}</div>
+                            <div class="quick-collab-pinned-sub">{formatAgentSubtitle(a, t('quick_collab_approval.kind_sub'))}</div>
                           </>
                         )}
                       </div>
@@ -779,7 +779,7 @@ export function QuickCollabAgentsModal({
                 <h2 class="quick-collab-modal-title">
                   {t('quick_collab.identity_modal_title', { target: identityDisplayAlias })}
                 </h2>
-                <div class="quick-collab-identity-sub">{formatAgentSubtitle(identityAgent)}</div>
+                <div class="quick-collab-identity-sub">{formatAgentSubtitle(identityAgent, t('quick_collab_approval.kind_sub'))}</div>
               </div>
               <button
                 type="button"

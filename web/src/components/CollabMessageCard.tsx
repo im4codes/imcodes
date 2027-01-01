@@ -6,6 +6,7 @@ import {
   type ParsedCollabInboundMessage,
 } from '@shared/cross-server-collab-markers.js';
 import { parseOrgDispatchDeliveryMessage } from '@shared/org-dispatches.js';
+import { formatReadableSessionDisplayName } from '@shared/sanitize-project-name.js';
 import type { ChatLocalImagePreviewLoader } from './ChatLocalImagePreview.js';
 import type { ChatPathDownloadHandler } from '../chat-path-actions.js';
 import { parseTimelineDisplayText } from '../timeline-display-text.js';
@@ -56,10 +57,14 @@ export function CollabMessageCard({
   const bodyRef = useRef<HTMLDivElement>(null);
 
   const jumpTarget = resolveCollabJumpTarget(message);
+  const peerDisplayName = formatReadableSessionDisplayName({
+    sessionName: jumpTarget.sessionName,
+    projectName: jumpTarget.project,
+    subFallbackLabel: t('quick_collab_approval.kind_sub'),
+  });
   const jumpDisplayLabel = [
     message.fromServerName,
-    jumpTarget.project,
-    jumpTarget.sessionName,
+    peerDisplayName && peerDisplayName !== message.fromServerName ? peerDisplayName : null,
   ].filter((part): part is string => typeof part === 'string' && part.length > 0).join(' · ');
   const canJump = Boolean(onCollabJump && jumpTarget.serverId);
 

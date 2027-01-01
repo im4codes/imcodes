@@ -199,10 +199,10 @@ describe('QuickCollabAddApprovalCard', () => {
     );
 
     expect(getByText('GPU Node')).toBeTruthy();
-    expect(getByText('srv_peer_2')).toBeTruthy();
+    expect(queryByText('srv_peer_2')).toBeNull();
     expect(getByText('imcodes')).toBeTruthy();
     expect(getByText('Peer Brain')).toBeTruthy();
-    expect(getByText('deck_other_worker')).toBeTruthy();
+    expect(queryByText('deck_other_worker')).toBeNull();
     expect(getByText('quick_collab_approval.kind_sub')).toBeTruthy();
     expect(getByText('peer-gpu')).toBeTruthy();
     expect(getByText('Need GPU diagnostics across servers.')).toBeTruthy();

@@ -38,15 +38,28 @@ afterEach(() => {
 });
 
 describe('DelegationSenderCardView', () => {
-  it('renders collapsed by default, with session name and label visible', () => {
+  it('renders collapsed by default with only readable label in summary and raw session inside expanded details', () => {
     const card: DelegationSenderCard = { kind: 'sender', sessionName: 'deck_proj_brain', label: 'Brain' };
     const { container } = render(<DelegationSenderCardView card={card} />);
 
     const details = container.querySelector('details.delegation-protocol-card--sender') as HTMLDetailsElement;
+    const summary = details.querySelector('summary')!;
     expect(details).not.toBeNull();
     expect(details.hasAttribute('open')).toBe(false);
+    expect(summary.textContent).toContain('Brain');
+    expect(summary.textContent).not.toContain('deck_proj_brain');
     expect(details.textContent).toContain('deck_proj_brain');
-    expect(details.textContent).toContain('Brain');
+  });
+
+  it('decodes Unicode-escaped Chinese sender session IDs in summary without leaking raw slug', () => {
+    const card: DelegationSenderCard = {
+      kind: 'sender',
+      sessionName: 'deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain',
+    };
+    const { container } = render(<DelegationSenderCardView card={card} />);
+    const summary = container.querySelector('summary')!;
+    expect(summary.textContent).toContain('董事长办公室');
+    expect(summary.textContent).not.toContain('deck_u8463');
   });
 
   it('renders only the session field, not a label field, when no label was given', () => {
@@ -54,6 +67,8 @@ describe('DelegationSenderCardView', () => {
     const { container } = render(<DelegationSenderCardView card={card} />);
 
     expect(container.querySelectorAll('.delegation-protocol-card-field').length).toBe(1);
+    expect(container.querySelector('summary')!.textContent).toContain('proj');
+    expect(container.querySelector('summary')!.textContent).not.toContain('deck_proj_w1');
     expect(container.textContent).toContain('deck_proj_w1');
   });
 
@@ -63,23 +78,41 @@ describe('DelegationSenderCardView', () => {
     expect(parsed.leadingSender).toBeDefined();
 
     const { container } = render(<DelegationSenderCardView card={parsed.leadingSender!} />);
+    expect(container.querySelector('summary')!.textContent).not.toContain('deck_proj_brain');
     expect(container.textContent).toContain('deck_proj_brain');
     expect(container.textContent).toContain('Brain');
   });
 });
 
 describe('DelegationReplyInstructionCardView', () => {
-  it('renders a v1 instruction collapsed with the reply target visible', () => {
+  it('renders a v1 instruction collapsed with readable reply target in summary and raw target in details', () => {
     const card: DelegationReplyInstructionCard = {
-      kind: 'reply-instruction', version: 'v1', target: 'deck_proj_brain', raw: 'raw v1 text',
+      kind: 'reply-instruction', version: 'v1', target: 'deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain', raw: 'raw v1 text',
     };
     const { container } = render(<DelegationReplyInstructionCardView card={card} />);
 
     const details = container.querySelector('details.delegation-protocol-card--reply') as HTMLDetailsElement;
+    const summary = details.querySelector('summary')!;
     expect(details).not.toBeNull();
     expect(details.hasAttribute('open')).toBe(false);
-    expect(details.textContent).toContain('deck_proj_brain');
-    expect(details.textContent).toContain('imcodes send');
+    expect(summary.textContent).toContain('董事长办公室');
+    expect(summary.textContent).not.toContain('deck_u8463');
+    expect(summary.textContent).toContain('imcodes send');
+    expect(details.textContent).toContain('deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain');
+  });
+
+  it('uses explicit targetLabel for opaque deck_sub_* reply target and omits raw ID when unlabeled', () => {
+    const card: DelegationReplyInstructionCard = {
+      kind: 'reply-instruction', version: 'v1', target: 'deck_sub_worker123', raw: 'raw sub text',
+    };
+    const unlabeled = render(<DelegationReplyInstructionCardView card={card} />);
+    expect(unlabeled.container.querySelector('summary')!.textContent).not.toContain('deck_sub_worker123');
+    expect(unlabeled.container.querySelector('summary')!.textContent).not.toContain('→');
+    unlabeled.unmount();
+
+    const labeled = render(<DelegationReplyInstructionCardView card={card} targetLabel="Ag6" />);
+    expect(labeled.container.querySelector('summary')!.textContent).toContain('→ Ag6');
+    expect(labeled.container.querySelector('summary')!.textContent).not.toContain('deck_sub_worker123');
   });
 
   it('renders a v2 delegation_reply instruction with delegationId and tool name', () => {

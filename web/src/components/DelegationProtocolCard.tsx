@@ -7,15 +7,21 @@
  */
 import { useTranslation } from 'react-i18next';
 import type { DelegationReplyInstructionCard, DelegationSenderCard } from '@shared/agent-delegation-markers.js';
+import { formatReadableSessionDisplayName, isRawSessionNameToken } from '@shared/sanitize-project-name.js';
 
 export function DelegationSenderCardView({ card }: { card: DelegationSenderCard }) {
   const { t } = useTranslation();
+  const displayName = formatReadableSessionDisplayName({
+    sessionName: card.sessionName,
+    label: card.label,
+    subFallbackLabel: t('quick_collab_approval.kind_sub'),
+  });
   return (
     <details class="delegation-protocol-card delegation-protocol-card--sender">
       <summary>
         {t('delegation.protocol.sender_summary', {
           defaultValue: 'From {{sessionName}}',
-          sessionName: card.label ? `${card.label} (${card.sessionName})` : card.sessionName,
+          sessionName: displayName,
         })}
       </summary>
       <div class="delegation-protocol-card-body">
@@ -36,18 +42,34 @@ export function DelegationSenderCardView({ card }: { card: DelegationSenderCard 
   );
 }
 
-export function DelegationReplyInstructionCardView({ card }: { card: DelegationReplyInstructionCard }) {
+export function DelegationReplyInstructionCardView({
+  card,
+  targetLabel,
+}: {
+  card: DelegationReplyInstructionCard;
+  targetLabel?: string | null;
+}) {
   const { t } = useTranslation();
   const toolLabel = card.replyTool
     ? t(`delegation.protocol.reply_tool_${card.replyTool}`, card.replyTool)
     : t('delegation.protocol.reply_tool_generic', 'imcodes send');
+  const trimmedTarget = card.target?.trim() ?? '';
+  const hasReadableTargetLabel = Boolean(targetLabel?.trim() && !isRawSessionNameToken(targetLabel));
+  const isOpaqueSubTarget = trimmedTarget.startsWith('deck_sub_');
+  const readableTarget = trimmedTarget && (!isOpaqueSubTarget || hasReadableTargetLabel)
+    ? formatReadableSessionDisplayName({
+        sessionName: trimmedTarget,
+        label: targetLabel,
+        subFallbackLabel: t('quick_collab_approval.kind_sub'),
+      })
+    : '';
   return (
     <details class="delegation-protocol-card delegation-protocol-card--reply">
       <summary>
         {t('delegation.protocol.reply_summary', {
           defaultValue: 'Reply via {{tool}}{{target}}',
           tool: toolLabel,
-          target: card.target ? ` → ${card.target}` : '',
+          target: readableTarget ? ` → ${readableTarget}` : '',
         })}
       </summary>
       <div class="delegation-protocol-card-body">

@@ -212,7 +212,8 @@ describe('DelegationClaimBadge', () => {
     const line = container.querySelector('[data-delegation-field="execution"]');
     const text = line?.textContent ?? '';
     // Facts, in the order a reader scans them: who, what it runs, which lane.
-    expect(text).toContain('Coder (deck_imcodes_w1)');
+    expect(text).toContain('Coder');
+    expect(text).not.toContain('deck_imcodes_w1');
     expect(text).toContain('claude-opus-5');
     expect(text).toContain('primary');
     // Provider and assignment status are still carried, one layer down: the
@@ -224,18 +225,19 @@ describe('DelegationClaimBadge', () => {
   });
 
   it.each([
-    { label: undefined, expected: 'deck_sub_3v4p6g0n' },
-    { label: 'deck_sub_3v4p6g0n', expected: 'deck_sub_3v4p6g0n' },
-  ])('falls back to sessionName without duplicating an absent or identical label', ({ label, expected }) => {
+    { label: undefined, sessionName: 'deck_sub_3v4p6g0n', expected: 'quick_collab_approval.kind_sub', forbidden: 'deck_sub_3v4p6g0n' },
+    { label: 'deck_sub_3v4p6g0n', sessionName: 'deck_sub_3v4p6g0n', expected: 'quick_collab_approval.kind_sub', forbidden: 'deck_sub_3v4p6g0n' },
+    { label: undefined, sessionName: 'deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain', expected: '董事长办公室', forbidden: 'deck_u8463' },
+  ])('formats absent or raw session labels cleanly without leaking raw IDs', ({ label, sessionName, expected, forbidden }) => {
     const { container } = render(h(DelegationClaimBadge, {
       metadata: withClaim({
         status: 'substantiated',
         dispatches: [{
           dispatchId: 'dsp_label_fallback', taskId: 'tsk_label', assignmentId: 'asg_label',
           deliveries: [{
-            target: 'deck_sub_3v4p6g0n', status: 'delivered',
+            target: sessionName, status: 'delivered',
             execution: {
-              sessionName: 'deck_sub_3v4p6g0n', ...(label ? { label } : {}),
+              sessionName, ...(label ? { label } : {}),
               model: 'gpt-5.6-sol', pool: 'primary', source: 'assignment',
             },
           }],
@@ -244,7 +246,7 @@ describe('DelegationClaimBadge', () => {
     }));
     const text = container.querySelector('[data-delegation-field="execution"]')?.textContent ?? '';
     expect(text).toContain(expected);
-    expect(text.match(/deck_sub_3v4p6g0n/g)).toHaveLength(1);
+    expect(text).not.toContain(forbidden);
   });
 
   it('leads with session, then model, then pool — the three facts a reader acts on', () => {
@@ -279,11 +281,12 @@ describe('DelegationClaimBadge', () => {
 
     const primary = container.querySelector('[data-delegation-field="execution"]');
     const text = primary?.textContent ?? '';
-    expect(text).toContain('Coder (deck_imcodes_w1)');
+    expect(text).toContain('Coder');
+    expect(text).not.toContain('deck_imcodes_w1');
     expect(text).toContain('claude-opus-5');
     expect(text).toContain('primary');
     // Order, not just presence.
-    expect(text.indexOf('deck_imcodes_w1')).toBeLessThan(text.indexOf('claude-opus-5'));
+    expect(text.indexOf('Coder')).toBeLessThan(text.indexOf('claude-opus-5'));
     expect(text.indexOf('claude-opus-5')).toBeLessThan(text.indexOf('primary'));
 
     // The primary line stays about the executor: provider/runtime and the
@@ -382,7 +385,8 @@ describe('DelegationClaimBadge', () => {
       }),
     }));
     const text = container.querySelector('[data-delegation-field="execution"]')?.textContent ?? '';
-    expect(text).toContain('deck_imcodes_w2');
+    expect(text).toContain('imcodes');
+    expect(text).not.toContain('deck_imcodes_w2');
     expect(text).toContain('gpt-5.6');
     expect(text).toContain('economy');
   });

@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { sanitizeProjectName } from '../../shared/sanitize-project-name.js';
+import {
+  decodeSanitizedProjectSlug,
+  formatReadableSessionDisplayName,
+  isRawSessionNameToken,
+  sanitizeProjectName,
+} from '../../shared/sanitize-project-name.js';
 
 describe('sanitizeProjectName', () => {
   it('passes through simple ASCII names', () => {
@@ -46,5 +51,62 @@ describe('sanitizeProjectName', () => {
       const slug = sanitizeProjectName(name);
       expect(slug).toMatch(/^[a-z0-9_]+$/);
     }
+  });
+});
+
+describe('decodeSanitizedProjectSlug', () => {
+  it('decodes Unicode-escaped CJK slugs back into readable names', () => {
+    expect(decodeSanitizedProjectSlug('u8463_u4e8b_u957f_u529e_u516c_u5ba4')).toBe('董事长办公室');
+    expect(decodeSanitizedProjectSlug(sanitizeProjectName('测试'))).toBe('测试');
+    expect(decodeSanitizedProjectSlug(sanitizeProjectName('我的项目'))).toBe('我的项目');
+    expect(decodeSanitizedProjectSlug(sanitizeProjectName('日本語テスト'))).toBe('日本語テスト');
+    expect(decodeSanitizedProjectSlug(sanitizeProjectName('IM.codes 董事长办公室'))).toBe('im_codes 董事长办公室');
+    expect(decodeSanitizedProjectSlug('u8463_u4e8b_v2')).toBe('董事 v2');
+  });
+
+  it('leaves normal ASCII slugs containing u or hex digits completely untouched', () => {
+    for (const slug of ['cd', 'my_app', 'u1_test', 'u20', 'u41', 'u7f', 'u8a', 'u2603', 'ubuntu', 'user_2', 'ud800', 'u110000']) {
+      expect(decodeSanitizedProjectSlug(slug)).toBe(slug);
+    }
+  });
+});
+
+describe('formatReadableSessionDisplayName', () => {
+  it('prefers explicit readable label, decodes Chinese main slugs, and hides raw deck_sub_* IDs', () => {
+    expect(isRawSessionNameToken('deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain')).toBe(true);
+    expect(isRawSessionNameToken('deck_sub_1u4a5s6e')).toBe(true);
+    expect(isRawSessionNameToken('董事长办公室')).toBe(false);
+    expect(isRawSessionNameToken('Ag6')).toBe(false);
+
+    expect(formatReadableSessionDisplayName({
+      sessionName: 'deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain',
+      label: '董事长办公室',
+    })).toBe('董事长办公室');
+
+    expect(formatReadableSessionDisplayName({
+      sessionName: 'deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain',
+      label: 'deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain',
+    })).toBe('董事长办公室');
+
+    expect(formatReadableSessionDisplayName({
+      sessionName: 'deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain',
+    })).toBe('董事长办公室');
+
+    expect(formatReadableSessionDisplayName({
+      sessionName: 'deck_sub_1u4a5s6e',
+      label: 'Ag6',
+      subFallbackLabel: '子会话',
+    })).toBe('Ag6');
+
+    expect(formatReadableSessionDisplayName({
+      sessionName: 'deck_sub_1u4a5s6e',
+      projectName: 'codedeck',
+      subFallbackLabel: '子会话',
+    })).toBe('子会话');
+
+    expect(formatReadableSessionDisplayName({
+      sessionName: 'deck_cd_brain',
+      projectName: 'unknown-project',
+    })).toBe('cd');
   });
 });

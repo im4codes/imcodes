@@ -101,7 +101,8 @@ describe('CollabMessageCard via ChatView', () => {
     const jumpBtn = card?.querySelector('.chat-collab-card-jump') as HTMLButtonElement | null;
     expect(jumpBtn).toBeTruthy();
     expect(jumpBtn?.disabled).toBe(false);
-    expect(jumpBtn?.textContent).toContain('临平移动机房 (win) · codedeck · deck_cd_brain');
+    expect(jumpBtn?.textContent).toBe('临平移动机房 (win) · codedeck');
+    expect(jumpBtn?.textContent).not.toContain('deck_cd_brain');
 
     fireEvent.click(jumpBtn!);
     expect(onCollabJump).toHaveBeenCalledTimes(1);
@@ -239,13 +240,48 @@ describe('CollabMessageCard via ChatView', () => {
 
     const jumpBtn = view.container.querySelector('.chat-collab-card-jump') as HTMLButtonElement | null;
     expect(jumpBtn).toBeTruthy();
-    expect(jumpBtn?.textContent).toContain('临平移动机房 (win) · Ops · project: 华东 · deck_cd_brain');
+    expect(jumpBtn?.textContent).toBe('临平移动机房 (win) · Ops · project: 华东');
+    expect(jumpBtn?.textContent).not.toContain('deck_cd_brain');
     fireEvent.click(jumpBtn!);
     expect(onCollabJump).toHaveBeenCalledWith({
       serverId: 'srv_win_8435',
       serverName: '临平移动机房 (win)',
       sessionName: 'deck_cd_brain',
       project: 'Ops · project: 华东',
+    });
+  });
+
+  it('decodes Unicode-escaped Chinese session slugs and hides raw deck_* IDs in header while preserving exact jump target', () => {
+    const onCollabJump = vi.fn();
+    const chineseSession = 'deck_u8463_u4e8b_u957f_u529e_u516c_u5ba4_brain';
+    const event = makeCollabEvent({
+      eventId: 'evt-zh-slug',
+      fromServerName: 'k1-srv',
+      fromSession: chineseSession,
+      fromProject: 'u8463_u4e8b_u957f_u529e_u516c_u5ba4',
+    });
+    const view = render(
+      <ChatView
+        visible
+        events={[event]}
+        loading={false}
+        sessionId="deck_codedeck_brain"
+        serverId="srv_linux_211"
+        onCollabJump={onCollabJump}
+      />,
+    );
+
+    const jumpBtn = view.container.querySelector('.chat-collab-card-jump') as HTMLButtonElement | null;
+    expect(jumpBtn?.textContent).toBe('k1-srv · 董事长办公室');
+    expect(jumpBtn?.textContent).not.toContain('deck_u8463');
+    expect(jumpBtn?.getAttribute('title')).not.toContain('deck_u8463');
+
+    fireEvent.click(jumpBtn!);
+    expect(onCollabJump).toHaveBeenCalledWith({
+      serverId: 'srv_win_8435',
+      serverName: 'k1-srv',
+      sessionName: chineseSession,
+      project: 'u8463_u4e8b_u957f_u529e_u516c_u5ba4',
     });
   });
 

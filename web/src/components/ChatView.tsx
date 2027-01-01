@@ -140,6 +140,7 @@ import { parseUnifiedDiff } from '@shared/unified-diff.js';
 
 import { isHtmlPreviewPath, type HtmlPreviewViewMode } from '@shared/html-preview.js';
 import { canonicalizeChatFilePath } from '@shared/chat-local-path.js';
+import { formatReadableSessionDisplayName } from '@shared/sanitize-project-name.js';
 import { FileBrowser, type FileBrowserPreviewRequest, type FileBrowserRevealRequest } from './file-browser-lazy.js';
 import { ChatMarkdown } from './ChatMarkdown.js';
 import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
@@ -12454,7 +12455,14 @@ const ChatEvent = memo(function ChatEvent({
                 onImagePreview={onImagePreview}
                 onOpenLocalWebPreview={onOpenLocalWebPreview}
               />
-              {delegationParsed.trailingReply && <DelegationReplyInstructionCardView card={delegationParsed.trailingReply} />}
+              {delegationParsed.trailingReply && (
+                <DelegationReplyInstructionCardView
+                  card={delegationParsed.trailingReply}
+                  targetLabel={delegationParsed.leadingSender && delegationParsed.leadingSender.sessionName === delegationParsed.trailingReply.target
+                    ? delegationParsed.leadingSender.label
+                    : undefined}
+                />
+              )}
             </>
           ) : userText && (
             <UserMessageText
@@ -12553,7 +12561,11 @@ const ChatEvent = memo(function ChatEvent({
       return <TaskPairEventChip eventId={event.eventId} payload={event.payload} timestamp={event.ts} sessions={sessions} mergedEvents={taskPairMergedEvents} serverId={serverId} />;
 
     case AGENT_DELEGATION_REPLY_TIMELINE_EVENT: {
-      const source = String(event.payload.sourceLabel ?? event.payload.sourceSessionName ?? '—');
+      const source = formatReadableSessionDisplayName({
+        sessionName: typeof event.payload.sourceSessionName === 'string' ? event.payload.sourceSessionName : null,
+        label: typeof event.payload.sourceLabel === 'string' ? event.payload.sourceLabel : null,
+        subFallbackLabel: t('quick_collab_approval.kind_sub'),
+      }) || '—';
       const result = typeof event.payload.result === 'string' ? event.payload.result : '';
       const verdict = isPeerAuditVerdict(event.payload.verdict) ? event.payload.verdict : undefined;
       const verdictClass = verdict ? ` delegation-reply-card--${verdict.toLowerCase()}` : '';
@@ -12899,9 +12911,11 @@ const ChatEvent = memo(function ChatEvent({
       const replyText = typeof payload.replyText === 'string' ? payload.replyText : '';
       const fromServerId = typeof payload.fromServerId === 'string' ? payload.fromServerId : '';
       const fromSessionKey = typeof payload.fromSessionKey === 'string' ? payload.fromSessionKey : '';
-      const fromAlias = typeof payload.fromAlias === 'string' && payload.fromAlias.trim()
-        ? payload.fromAlias.trim()
-        : fromSessionKey;
+      const fromAlias = formatReadableSessionDisplayName({
+        sessionName: fromSessionKey,
+        label: typeof payload.fromAlias === 'string' ? payload.fromAlias : null,
+        subFallbackLabel: t('quick_collab_approval.kind_sub'),
+      });
       const bannerText = typeof payload.banner === 'string' && payload.banner.trim()
         ? payload.banner
         : (fromServerId && fromSessionKey && payload.fromKind
@@ -13085,7 +13099,11 @@ function QuickCollabReplyThreadMeta({
     <>
       {wokeTargets.length > 0 && (
         <span class="chat-quick-collab-card-woke" data-testid="quick-collab-woke-targets">
-          {t('quick_collab.woke_targets_badge', { targets: wokeTargets.map((w) => `@${w}`).join(', ') })}
+          {t('quick_collab.woke_targets_badge', {
+            targets: wokeTargets
+              .map((w) => `@${formatReadableSessionDisplayName({ sessionName: w, subFallbackLabel: t('quick_collab_approval.kind_sub') })}`)
+              .join(', '),
+          })}
         </span>
       )}
       {isClosed && (
@@ -14001,7 +14019,14 @@ function UserMessageText({
         </div>
         {(isAgent || shouldFold) && beforeFooter}
         {foldFooter}
-        {trailingReply && <DelegationReplyInstructionCardView card={trailingReply} />}
+        {trailingReply && (
+          <DelegationReplyInstructionCardView
+            card={trailingReply}
+            targetLabel={leadingSender && trailingReply.target === leadingSender.sessionName
+              ? leadingSender.label
+              : undefined}
+          />
+        )}
       </div>
       {/* Keep the non-foldable, non-Agent timestamp/status DOM and height unchanged. */}
       {!isAgent && !shouldFold && beforeFooter}

@@ -19,6 +19,7 @@ import {
   readDelegationClaim,
 } from '@shared/delegation-claim.js';
 import type { SupervisionExecutionSummary } from '@shared/supervision-execution-summary.js';
+import { formatReadableSessionDisplayName } from '@shared/sanitize-project-name.js';
 import { readSupervisionTaskTitle } from '@shared/supervision-task-identity.js';
 import { ExpandableTaskObjective } from './ExpandableTaskObjective.js';
 import {
@@ -87,10 +88,13 @@ const executionOf = (dispatch: { deliveries?: { execution?: SupervisionExecution
 export const formatExecutionSummary = (
   execution: SupervisionExecutionSummary,
   localizedIdentity?: string,
+  subFallbackLabel?: string,
 ): string => [
-  localizedIdentity ?? (execution.label && execution.label !== execution.sessionName
-    ? `${execution.label} (${execution.sessionName})`
-    : execution.sessionName),
+  localizedIdentity ?? formatReadableSessionDisplayName({
+    sessionName: execution.sessionName,
+    label: execution.label,
+    subFallbackLabel,
+  }),
   execution.model,
   execution.pool,
 ].filter(Boolean).join(' · ');
@@ -138,13 +142,13 @@ export function DelegationClaimBadge({ metadata, liveAssignmentStatuses, message
           const execution = sentExecution && assignmentStatus && assignmentStatus !== sentExecution.assignmentStatus
             ? { ...sentExecution, assignmentStatus }
             : sentExecution;
-          const localizedIdentity = execution?.label && execution.label !== execution.sessionName
-            ? t('delegation.claim.execution_identity', {
-              defaultValue: '{{label}} ({{sessionName}})',
-              label: execution.label,
-              sessionName: execution.sessionName,
-            })
-            : execution?.sessionName;
+          const localizedIdentity = execution
+            ? formatReadableSessionDisplayName({
+                sessionName: execution.sessionName,
+                label: execution.label,
+                subFallbackLabel: t('quick_collab_approval.kind_sub'),
+              })
+            : undefined;
           return (
           <li
             key={dispatch.dispatchId}

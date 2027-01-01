@@ -41,6 +41,7 @@ import {
   isQuickCollabCouncilMarker,
   splitTextByQuickCollabReferences,
 } from '@shared/quick-collab-agents.js';
+import { formatReadableSessionDisplayName } from '@shared/sanitize-project-name.js';
 import { dispatchOpenQuickCollabManager } from './hooks/useQuickCollabAgents.js';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import { splitTextByHttpUrls } from './link-detection.js';
@@ -560,7 +561,11 @@ function ChatQuickCollabRefChip({
 }: Omit<ChatQuickCollabRefActionOptions, 'key'>) {
   const { t } = useTranslation();
   const host = useContext(ChatQuickCollabHostContext);
-  const displayAlias = alias?.trim() || sessionKey;
+  const displayAlias = formatReadableSessionDisplayName({
+    sessionName: sessionKey,
+    label: alias,
+    subFallbackLabel: t('quick_collab_approval.kind_sub'),
+  }) || t('quick_collab_approval.kind_sub');
   const isAllCapsule = isQuickCollabAllMarker(serverId, sessionKey);
   const isCouncilCapsule = isQuickCollabCouncilMarker(serverId, sessionKey);
   const rawMarker = raw ?? buildQuickCollabComposerReference(serverId, sessionKey, displayAlias);
@@ -571,7 +576,7 @@ function ChatQuickCollabRefChip({
       ? t('quick_collab.all_capsule_title')
       : canJump
         ? t('quick_collab.jump_title', { target: displayAlias })
-        : `${displayAlias} (${serverId}/${sessionKey})`;
+        : `@${displayAlias}`;
 
   return (
     <span class={`chat-remote-desktop-actions-wrap chat-ref-capsule-wrap is-quick-collab${isAllCapsule ? ' is-all' : ''}${isCouncilCapsule ? ' is-council' : ''}`}>

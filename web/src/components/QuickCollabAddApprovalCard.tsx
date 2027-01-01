@@ -5,6 +5,10 @@ import {
   QUICK_COLLAB_TARGET_KINDS,
 } from '@shared/quick-collab-agents.js';
 import {
+  decodeSanitizedProjectSlug,
+  formatReadableSessionDisplayName,
+} from '@shared/sanitize-project-name.js';
+import {
   QUICK_COLLAB_ADD_APPROVAL_ERRORS,
   QUICK_COLLAB_ADD_APPROVAL_STATUS,
   QUICK_COLLAB_ADD_APPROVAL_WS_MSG,
@@ -325,11 +329,19 @@ export function QuickCollabAddApprovalCard({
         ? t('quick_collab_approval.status_expired')
         : t('quick_collab_approval.status_pending');
 
-  const targetDisplay = approval.targetLabel || approval.targetSessionKey;
-  const serverDisplay = approval.targetServerName || approval.targetServerId;
   const kindLabel = approval.targetKind === QUICK_COLLAB_TARGET_KINDS.SUB
     ? t('quick_collab_approval.kind_sub')
     : t('quick_collab_approval.kind_main');
+  const projectDisplay = approval.targetProjectName
+    ? decodeSanitizedProjectSlug(approval.targetProjectName)
+    : '';
+  const targetDisplay = formatReadableSessionDisplayName({
+    sessionName: approval.targetSessionKey,
+    label: approval.targetLabel,
+    projectName: projectDisplay,
+    subFallbackLabel: kindLabel,
+  });
+  const serverDisplay = approval.targetServerName || approval.targetServerId;
 
   const terminalSummary = effectiveStatus === QUICK_COLLAB_ADD_APPROVAL_STATUS.APPROVED
     ? t('quick_collab_approval.terminal_approved')
@@ -366,17 +378,14 @@ export function QuickCollabAddApprovalCard({
           <dt class="chat-quick-collab-approval-label">{t('quick_collab_approval.field_server')}</dt>
           <dd class="chat-quick-collab-approval-value">
             <span class="chat-quick-collab-approval-primary">{serverDisplay}</span>
-            {approval.targetServerName && approval.targetServerName !== approval.targetServerId && (
-              <span class="chat-quick-collab-approval-code">{approval.targetServerId}</span>
-            )}
           </dd>
         </div>
 
-        {approval.targetProjectName && (
+        {projectDisplay && (
           <div class="chat-quick-collab-approval-row">
             <dt class="chat-quick-collab-approval-label">{t('quick_collab_approval.field_project')}</dt>
             <dd class="chat-quick-collab-approval-value">
-              <span class="chat-quick-collab-approval-primary">{approval.targetProjectName}</span>
+              <span class="chat-quick-collab-approval-primary">{projectDisplay}</span>
             </dd>
           </div>
         )}
@@ -386,9 +395,6 @@ export function QuickCollabAddApprovalCard({
           <dd class="chat-quick-collab-approval-value">
             <span class="chat-quick-collab-approval-primary">{targetDisplay}</span>
             <span class={`chat-quick-collab-approval-kind is-${approval.targetKind}`}>{kindLabel}</span>
-            {approval.targetLabel && approval.targetLabel !== approval.targetSessionKey && (
-              <span class="chat-quick-collab-approval-code">{approval.targetSessionKey}</span>
-            )}
           </dd>
         </div>
 

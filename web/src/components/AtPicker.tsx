@@ -840,7 +840,7 @@ export function AtPicker({
                 data-quick-hl={hl ? 'true' : undefined}
                 data-testid={`at-picker-quick-agent-${agent.id}`}
                 class={`quick-collab-strip-chip${hl ? ' is-active' : ''}${agent.missing ? ' is-missing' : ''}`}
-                title={`${agent.serverName} · ${agent.targetSessionKey}`}
+                title={`${agent.serverName} · @${agent.effectiveAlias}`}
                 onMouseDown={(e) => e.preventDefault()}
                 onMouseEnter={() => {
                   setFocusZone('quick_agents');

@@ -7,6 +7,7 @@ import {
   deriveOrgDispatchDisplayState,
   type ParsedOrgDispatchDeliveryMessage,
 } from '@shared/org-dispatches.js';
+import { formatReadableSessionDisplayName } from '@shared/sanitize-project-name.js';
 import { useOrgDispatches } from '../../stores/org-dispatches-store.js';
 import { useOrgUnitsSnapshot } from '../../stores/org-units-store.js';
 import { useMessageLineFold } from '../../util/message-fold.js';
@@ -176,7 +177,11 @@ export function OrgDispatchInboundCard({
   }, [leadingSender?.label, matchedDispatch?.fromUnitId, matchedDispatch?.fromUnitName, orgState.units, parsed.envelope.fromUnitId]);
 
   const senderDisplay = fromUnitName
-    || leadingSender?.sessionName?.trim()
+    || formatReadableSessionDisplayName({
+      sessionName: leadingSender?.sessionName,
+      label: leadingSender?.label,
+      subFallbackLabel: t('quick_collab_approval.kind_sub'),
+    })
     || null;
 
   const displayState = matchedDispatch ? deriveOrgDispatchDisplayState(matchedDispatch) : null;

@@ -16,6 +16,10 @@
 
 import { neutralizeUnbalancedParens } from './machine-reference.js';
 import { SERVER_MARKER_PREFIX } from './server-reference.js';
+import {
+  formatReadableSessionDisplayName,
+  isRawSessionNameToken,
+} from './sanitize-project-name.js';
 
 import { QUICK_COLLAB_VOTE_MCP_TOOL } from './quick-collab-votes.js';
 import {
@@ -1103,39 +1107,27 @@ function sanitizeBannerText(raw: string | null | undefined, fallback: string, ma
   return [...cleaned].slice(0, maxChars).join('');
 }
 
-const RAW_MAIN_SESSION_KEY_RE = /^deck_(.+)_brain$/;
-
 /**
  * Resolve a human-friendly display label for a Quick-Collab host/main session,
- * preferring explicit `label` (when non-empty and not equal to a raw `deck_*_brain`
- * key), then `projectName`, then extracting `<project>` from `deck_<project>_brain`.
- * Raw `deck_*_brain` keys remain in internal `session=` refs, jump targets, and details.
+ * reusing the shared formatter to prefer explicit readable labels, then decoded
+ * `projectName`, then decoded `deck_<slug>_(brain|w<n>)`. Never leaks raw
+ * `deck_*_brain` or `deck_sub_*` identifiers when `subFallbackLabel` is supplied.
  */
 export function resolveQuickCollabMainSessionDisplayName(
   sessionKey: string,
   explicitLabel?: string | null,
   projectName?: string | null,
+  subFallbackLabel?: string,
 ): string {
   const key = typeof sessionKey === 'string' ? sessionKey.trim() : '';
-  const isRawMain = Boolean(key && !key.startsWith('deck_sub_') && RAW_MAIN_SESSION_KEY_RE.test(key));
-  const cleanLabel = typeof explicitLabel === 'string' ? explicitLabel.replace(CONTROL_BIDI_RE, ' ').replace(/\s+/g, ' ').trim() : '';
-  if (cleanLabel && cleanLabel !== key && (!cleanLabel.startsWith('deck_sub_') && !RAW_MAIN_SESSION_KEY_RE.test(cleanLabel))) {
-    return [...cleanLabel].slice(0, 128).join('');
-  }
-  const cleanProject = typeof projectName === 'string' ? projectName.replace(CONTROL_BIDI_RE, ' ').replace(/\s+/g, ' ').trim() : '';
-  if (cleanProject) {
-    return [...cleanProject].slice(0, 128).join('');
-  }
-  if (isRawMain) {
-    const match = RAW_MAIN_SESSION_KEY_RE.exec(key);
-    if (match?.[1]) return match[1];
-  }
-  if (cleanLabel) {
-    const match = !cleanLabel.startsWith('deck_sub_') ? RAW_MAIN_SESSION_KEY_RE.exec(cleanLabel) : null;
-    if (match?.[1]) return match[1];
-    return [...cleanLabel].slice(0, 128).join('');
-  }
-  return key;
+  const formatted = formatReadableSessionDisplayName({
+    sessionName: key,
+    label: explicitLabel,
+    projectName,
+    subFallbackLabel,
+  });
+  if (formatted) return formatted;
+  return isRawSessionNameToken(key) && subFallbackLabel !== undefined ? subFallbackLabel : key;
 }
 
 /**
