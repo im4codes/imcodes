@@ -64,6 +64,11 @@ export interface LocalPreviewBookmarkUpsertInput {
   pinned?: boolean;
   /** Pass a valid app id to link, `null` to clear, or omit to preserve existing link. */
   managedAppId?: string | null;
+  /**
+   * When set, automated updates matching an existing card by `id` succeed ONLY
+   * if that card still exists on the same `serverId` and is linked to this app id.
+   */
+  expectedManagedAppId?: string;
 }
 
 export interface LocalPreviewBookmarkDeleteSelector {
@@ -83,7 +88,7 @@ export interface LocalPreviewBookmarkMetadataPatch {
 
 export type LocalPreviewBookmarkUpsertResult =
   | { ok: true; store: LocalPreviewBookmarkStore; bookmark: LocalPreviewBookmark }
-  | { ok: false; error: 'invalid_server_id' | 'invalid_port' | 'invalid_managed_app_id' | 'limit_reached' | 'bookmark_conflict' };
+  | { ok: false; error: 'invalid_server_id' | 'invalid_port' | 'invalid_managed_app_id' | 'limit_reached' | 'bookmark_conflict' | 'bookmark_not_found' };
 
 export type LocalPreviewBookmarkDeleteResult =
   | { ok: true; deleted: boolean; store: LocalPreviewBookmarkStore }
@@ -293,7 +298,22 @@ export function upsertLocalPreviewBookmark(
     explicitManagedAppId = cleanManagedAppId;
   }
 
+  let expectedManagedAppId: string | undefined;
+  if (input.expectedManagedAppId !== undefined) {
+    const cleanExpectedManagedAppId = normalizeLocalPreviewBookmarkManagedAppId(input.expectedManagedAppId);
+    if (!cleanExpectedManagedAppId) return { ok: false, error: LOCAL_PREVIEW_BOOKMARK_ERRORS.INVALID_MANAGED_APP_ID };
+    expectedManagedAppId = cleanExpectedManagedAppId;
+  }
+
   const existingById = explicitId ? store.items.find((item) => item.id === explicitId) : undefined;
+  if (expectedManagedAppId !== undefined && input.id !== undefined) {
+    if (!existingById) {
+      return { ok: false, error: LOCAL_PREVIEW_BOOKMARK_ERRORS.NOT_FOUND };
+    }
+    if (existingById.serverId !== serverId || existingById.managedAppId !== expectedManagedAppId) {
+      return { ok: false, error: LOCAL_PREVIEW_BOOKMARK_ERRORS.CONFLICT };
+    }
+  }
   const existingByManagedAppId = !explicitId && typeof explicitManagedAppId === 'string'
     ? store.items.find((item) => item.serverId === serverId && item.managedAppId === explicitManagedAppId)
     : undefined;
@@ -307,6 +327,11 @@ export function upsertLocalPreviewBookmark(
     return { ok: false, error: LOCAL_PREVIEW_BOOKMARK_ERRORS.CONFLICT };
   }
   const baseExisting = identityMatch ?? existingByTarget;
+  if (expectedManagedAppId !== undefined && baseExisting) {
+    if (baseExisting.serverId !== serverId || baseExisting.managedAppId !== expectedManagedAppId) {
+      return { ok: false, error: LOCAL_PREVIEW_BOOKMARK_ERRORS.CONFLICT };
+    }
+  }
   if (typeof explicitManagedAppId === 'string') {
     // Reject hijacking another card's managedAppId link on the same server.
     const otherOwner = store.items.find(
@@ -319,8 +344,9 @@ export function upsertLocalPreviewBookmark(
     if (baseExisting?.managedAppId && baseExisting.managedAppId !== explicitManagedAppId) {
       return { ok: false, error: LOCAL_PREVIEW_BOOKMARK_ERRORS.CONFLICT };
     }
-    // Without an explicit card id, never silently claim ownership of an unlinked human card.
-    if (!explicitId && existingByTarget && !existingByTarget.managedAppId && !existingByManagedAppId) {
+    // Never silently claim ownership of an unlinked human card unless the caller
+    // explicitly matched that existing card by its own id.
+    if (!existingById && existingByTarget && !existingByTarget.managedAppId && !existingByManagedAppId) {
       return { ok: false, error: LOCAL_PREVIEW_BOOKMARK_ERRORS.CONFLICT };
     }
   }

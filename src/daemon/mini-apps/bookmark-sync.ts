@@ -176,12 +176,12 @@ export class MiniAppBookmarkSync {
   private async postUpsert(
     endpoint: MiniAppBookmarkEndpoint,
     payload: Record<string, unknown>,
-  ): Promise<{ ok: boolean; status: number; bookmark?: LocalPreviewBookmark; error?: string }> {
+  ): Promise<{ ok: boolean; status: number; bookmark?: LocalPreviewBookmark; conflictBookmark?: LocalPreviewBookmark; error?: string }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     timer.unref?.();
     try {
-      return await withSharedMachineAuthorityRetry<{ ok: boolean; status: number; bookmark?: LocalPreviewBookmark; error?: string }>(
+      return await withSharedMachineAuthorityRetry<{ ok: boolean; status: number; bookmark?: LocalPreviewBookmark; conflictBookmark?: LocalPreviewBookmark; error?: string }>(
         {
           loadSharedMachineAuthority: this.loadSharedMachineAuthority,
           refreshSharedMachineAuthority: this.refreshSharedMachineAuthority,
@@ -204,8 +204,11 @@ export class MiniAppBookmarkSync {
             const errMsg = typeof rec.error === 'string'
               ? rec.error
               : (typeof rec.message === 'string' ? rec.message : `HTTP ${res.status}`);
+            const conflictBookmark = rec.bookmark && typeof rec.bookmark === 'object'
+              ? (rec.bookmark as LocalPreviewBookmark)
+              : undefined;
             return {
-              result: { ok: false, status: res.status, error: errMsg },
+              result: { ok: false, status: res.status, error: errMsg, ...(conflictBookmark ? { conflictBookmark } : {}) },
               authorityInvalidated: isSharedMachineAuthorityInvalidationResponse(res, body),
             };
           }
@@ -314,17 +317,43 @@ export class MiniAppBookmarkSync {
         managedAppId: manifest.id,
       };
       const knownId = manifest.bookmarkId ?? this.confirmedBookmarkIds.get(appId);
-      const withIdPayload = knownId ? { ...basePayload, id: knownId } : basePayload;
+      const withIdPayload = knownId
+        ? { ...basePayload, id: knownId, expectedManagedAppId: manifest.id }
+        : basePayload;
 
       const attemptLinkGen = this.linkGeneration;
       let res = await this.postUpsert(endpoint, withIdPayload);
-      // If the previously linked bookmark was deleted out-of-band, retry once without `id`
-      // so the server matches by `managedAppId` or creates a replacement card.
-      if (!res.ok && res.status === 404 && knownId) {
-        res = await this.postUpsert(endpoint, basePayload);
+      let knownIdInvalidated = false;
+
+      if (!res.ok && knownId) {
+        if (res.status === 404) {
+          knownIdInvalidated = true;
+          // If the previously linked bookmark was deleted out-of-band, retry once without `id`
+          // so the server matches only by `managedAppId` or creates a replacement card
+          // (never re-claiming an unlinked manual card at the same address).
+          res = await this.postUpsert(endpoint, basePayload);
+        } else if (
+          res.status === 409
+          && res.conflictBookmark?.id === knownId
+          && (res.conflictBookmark.serverId !== endpoint.serverId || res.conflictBookmark.managedAppId !== appId)
+        ) {
+          // Previously linked card was unlinked, rebound to another app, or moved to another server.
+          // Drop the stale id link so subsequent uninstalls cannot delete the user's card.
+          knownIdInvalidated = true;
+        }
       }
 
       if (!res.ok) {
+        if (knownIdInvalidated) {
+          this.confirmedBookmarkIds.delete(appId);
+          if (this.currentLifecycleGen(appId) === lifecycleAtSchedule && manifest.bookmarkId === knownId) {
+            try {
+              await this.store.updateApp(appId, { bookmarkId: null });
+            } catch (err) {
+              logger.warn({ appId, bookmarkId: knownId, err }, 'Failed to clear stale bookmarkId from mini-app manifest');
+            }
+          }
+        }
         // Preserve intent for reconnect retry. Note: do not clear a newer intent if one arrived.
         const currentIntent = this.pendingSyncIntent.get(appId);
         if (currentIntent === undefined) {
@@ -354,6 +383,15 @@ export class MiniAppBookmarkSync {
             await this.store.updateApp(appId, { bookmarkId: returnedId });
           } catch (err) {
             logger.warn({ appId, bookmarkId: returnedId, err }, 'Failed to persist bookmarkId to mini-app manifest');
+          }
+        }
+      } else if (knownIdInvalidated) {
+        this.confirmedBookmarkIds.delete(appId);
+        if (this.currentLifecycleGen(appId) === lifecycleAtSchedule && manifest.bookmarkId === knownId) {
+          try {
+            await this.store.updateApp(appId, { bookmarkId: null });
+          } catch (err) {
+            logger.warn({ appId, bookmarkId: knownId, err }, 'Failed to clear stale bookmarkId from mini-app manifest');
           }
         }
       }

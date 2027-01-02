@@ -7,7 +7,9 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   LOCAL_PREVIEW_BOOKMARKS_API_PATH,
+  deleteLocalPreviewBookmark,
   normalizeLocalPreviewBookmarkStore,
+  updateLocalPreviewBookmarkMetadata,
   upsertLocalPreviewBookmark,
   emptyLocalPreviewBookmarkStore,
 } from '../../../shared/local-preview-bookmarks.js';
@@ -85,6 +87,20 @@ function makeFakeBookmarkServer() {
         return404OnceForId = null;
         return new Response(JSON.stringify({ error: 'bookmark_not_found' }), { status: 404 });
       }
+      const existingById = typeof rec.id === 'string'
+        ? store.items.find((i) => i.id === rec.id)
+        : undefined;
+      if (typeof rec.id === 'string' && typeof rec.expectedManagedAppId === 'string') {
+        if (!existingById) {
+          return new Response(JSON.stringify({ error: 'bookmark_not_found' }), { status: 404 });
+        }
+        if (existingById.serverId !== String(rec.serverId) || existingById.managedAppId !== rec.expectedManagedAppId) {
+          return new Response(
+            JSON.stringify({ error: 'bookmark_conflict', bookmark: existingById }),
+            { status: 409, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+      }
       const res = upsertLocalPreviewBookmark(store, {
         ...(typeof rec.id === 'string' ? { id: rec.id } : {}),
         serverId: String(rec.serverId),
@@ -93,9 +109,11 @@ function makeFakeBookmarkServer() {
         ...(typeof rec.path === 'string' ? { path: rec.path } : {}),
         ...(typeof rec.pinned === 'boolean' ? { pinned: rec.pinned } : {}),
         ...(rec.managedAppId !== undefined ? { managedAppId: rec.managedAppId as string | null } : {}),
+        ...(typeof rec.expectedManagedAppId === 'string' ? { expectedManagedAppId: rec.expectedManagedAppId } : {}),
       });
       if (!res.ok) {
-        return new Response(JSON.stringify({ error: res.error }), { status: 400 });
+        const status = res.error === 'bookmark_not_found' ? 404 : (res.error === 'bookmark_conflict' ? 409 : 400);
+        return new Response(JSON.stringify({ error: res.error }), { status, headers: { 'Content-Type': 'application/json' } });
       }
       store = res.store;
       rev = store.revision;
@@ -107,10 +125,17 @@ function makeFakeBookmarkServer() {
 
     if (method === 'DELETE' && url.pathname.startsWith(`${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/`)) {
       const id = decodeURIComponent(url.pathname.slice(LOCAL_PREVIEW_BOOKMARKS_API_PATH.length + 1));
-      const before = store.items.length;
-      store = { ...store, revision: store.revision + 1, items: store.items.filter((i) => i.id !== id) };
+      const expectedManagedAppId = url.searchParams.get('expectedManagedAppId') ?? undefined;
+      const del = deleteLocalPreviewBookmark(store, {
+        id,
+        ...(expectedManagedAppId ? { expectedManagedAppId } : {}),
+      });
+      if (!del.ok) {
+        return new Response(JSON.stringify({ error: del.error }), { status: 400 });
+      }
+      store = del.store;
       return new Response(
-        JSON.stringify({ ok: true, deleted: store.items.length < before, bookmarks: store.items, revision: store.revision }),
+        JSON.stringify({ ok: true, deleted: del.deleted, bookmarks: store.items, revision: store.revision }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
     }
@@ -138,6 +163,7 @@ function makeFakeBookmarkServer() {
     fetchImpl,
     requests,
     getStore: () => store,
+    setStore: (next: typeof store) => { store = next; rev = next.revision; },
     setFailNext: (v: boolean) => { failNext = v; },
     setReturn404OnceForId: (id: string | null) => { return404OnceForId = id; },
   };
@@ -324,7 +350,8 @@ describe('Mini-Apps Phase 1B', () => {
     expect(fakeServer.requests.length).toBe(reqsBeforeUpdate);
     expect(fakeServer.getStore().items[0]?.port).toBe(minPort);
 
-    // Real port collision: stop sync-demo, occupy minPort, restart with healthy app -> bumps to maxPort and publishes on healthy.
+    // Restore preferred port to minPort, stop sync-demo, occupy minPort, and restart -> real collision bumps to maxPort and publishes on healthy.
+    await manager.updateApp('sync-demo', { port: minPort });
     await manager.stopApp('sync-demo');
     const blocker = net.createServer();
     await new Promise<void>((resolve, reject) => {
@@ -725,17 +752,24 @@ describe('Mini-Apps Phase 1B', () => {
       },
     });
 
-    // Offline enqueue A and B, then first open flushes both.
-    const aSyncPromise = raceSync.syncApp('race-a');
+    // Offline enqueue BOTH A and B (B currently at stale minPort), then first open flushes both.
+    const savedEndpoint = endpoint;
+    endpoint = null;
+    expect((await raceSync.syncApp('race-a')).queued).toBe(true);
+    expect((await raceSync.syncApp('race-b')).queued).toBe(true);
+    expect(raceSync.getPendingAppIds().sort()).toEqual(['race-a', 'race-b']);
+
+    endpoint = savedEndpoint;
+    const firstOpen = raceSync.notifyServerLinkOpen();
     await aEnteredPromise;
-    // While A's old POST is still hanging, B moves to maxPort and syncs successfully,
-    // AND server-link opens again before A's old POST times out!
+    // While A's old POST is still hanging (before B's queued flush turn starts),
+    // B moves to maxPort and syncs successfully, AND another open arrives before A times out!
     bCurrentPort = maxPort;
     runtimeStatusMap.set('race-b', makeHealthy('race-b', bCurrentPort));
     await raceSync.syncApp('race-b');
     const openDuringFailure = raceSync.notifyServerLinkOpen();
     releaseA!();
-    await aSyncPromise;
+    await firstOpen;
     await openDuringFailure;
     // Give the microtask-scheduled retry for A a tick to finish.
     await vi.waitFor(() => {
@@ -889,5 +923,144 @@ describe('Mini-Apps Phase 1B', () => {
     } finally {
       rmSync(callerCwd, { recursive: true, force: true });
     }
+  });
+
+  it('never reclaims or deletes unlinked or deleted-and-recreated manual bookmarks carrying a stale bookmarkId', async () => {
+    const [portA, portB] = await reserveMiniAppPortPair();
+    const fakeServer = makeFakeBookmarkServer();
+    const endpoint: MiniAppBookmarkEndpoint = {
+      serverId: 'srv_local',
+      workerUrl: 'https://example.test',
+      token: 'tok_test',
+    };
+
+    manager = new MiniAppsRuntimeManager({
+      minPort: portA,
+      maxPort: portB,
+      startupTimeoutMs: 10_000,
+      bookmarkSync: {
+        getEndpoint: () => endpoint,
+        fetchImpl: fakeServer.fetchImpl,
+      },
+    });
+
+    const appFiles = {
+      'server.mjs': `
+        import http from 'node:http';
+        const srv = http.createServer((req, res) => {
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ ok: true }));
+        });
+        srv.listen(Number(process.env.PORT), '127.0.0.1');
+      `,
+    };
+
+    // Case 1: sync -> unlink & unpin -> re-sync healthy (still holding old bookmarkId) -> uninstall.
+    await manager.createApp({
+      id: 'unlink-guard',
+      name: 'App A',
+      port: portA,
+      bookmark: { path: '/ui', pinned: true },
+      files: appFiles,
+      startImmediately: true,
+    });
+    await vi.waitFor(() => {
+      expect(fakeServer.getStore().items).toHaveLength(1);
+    });
+    const linkedId1 = (await manager.getApp('unlink-guard')).manifest.bookmarkId!;
+    expect(linkedId1).toBeTruthy();
+
+    const unlinkedRes = updateLocalPreviewBookmarkMetadata(fakeServer.getStore(), linkedId1, {
+      managedAppId: null,
+      pinned: false,
+    });
+    expect(unlinkedRes.ok).toBe(true);
+    if (!unlinkedRes.ok) return;
+    fakeServer.setStore(unlinkedRes.store);
+
+    const resyncUnlinked = await manager.bookmarkSync!.syncApp('unlink-guard', portA);
+    expect(resyncUnlinked.synced).toBe(false);
+    expect((await manager.getApp('unlink-guard')).manifest.bookmarkId).toBeUndefined();
+    expect(fakeServer.getStore().items).toHaveLength(1);
+    expect(fakeServer.getStore().items[0]).toMatchObject({
+      id: linkedId1,
+      title: 'App A',
+      pinned: false,
+    });
+    expect(fakeServer.getStore().items[0]?.managedAppId).toBeUndefined();
+
+    await manager.uninstallApp('unlink-guard');
+    expect(fakeServer.getStore().items).toHaveLength(1);
+    expect(fakeServer.getStore().items[0]).toMatchObject({
+      id: linkedId1,
+      title: 'App A',
+      pinned: false,
+    });
+    expect(fakeServer.getStore().items[0]?.managedAppId).toBeUndefined();
+
+    // Case 2: sync -> delete & recreate manual card at same address -> re-sync healthy -> uninstall.
+    await manager.createApp({
+      id: 'recreate-guard',
+      name: 'App B',
+      port: portB,
+      bookmark: { path: '/ui', pinned: true },
+      files: appFiles,
+      startImmediately: true,
+    });
+    await vi.waitFor(() => {
+      expect(fakeServer.getStore().items.some((i) => i.managedAppId === 'recreate-guard')).toBe(true);
+    });
+    const linkedId2 = (await manager.getApp('recreate-guard')).manifest.bookmarkId!;
+    expect(linkedId2).toBeTruthy();
+
+    const deletedRes = deleteLocalPreviewBookmark(fakeServer.getStore(), { id: linkedId2 });
+    expect(deletedRes.ok).toBe(true);
+    if (!deletedRes.ok) return;
+    const manualRes = upsertLocalPreviewBookmark(deletedRes.store, {
+      id: 'bm-manual-new',
+      title: 'Manual',
+      serverId: 'srv_local',
+      port: portB,
+      path: '/ui',
+      pinned: false,
+    });
+    expect(manualRes.ok).toBe(true);
+    if (!manualRes.ok) return;
+    fakeServer.setStore(manualRes.store);
+
+    const resyncRecreated = await manager.bookmarkSync!.syncApp('recreate-guard', portB);
+    expect(resyncRecreated.synced).toBe(false);
+    expect((await manager.getApp('recreate-guard')).manifest.bookmarkId).toBeUndefined();
+    expect(fakeServer.getStore().items.find((i) => i.id === 'bm-manual-new')).toMatchObject({
+      id: 'bm-manual-new',
+      title: 'Manual',
+      pinned: false,
+    });
+    expect(fakeServer.getStore().items.find((i) => i.id === 'bm-manual-new')?.managedAppId).toBeUndefined();
+
+    await manager.uninstallApp('recreate-guard');
+    expect(fakeServer.getStore().items.find((i) => i.id === 'bm-manual-new')).toMatchObject({
+      id: 'bm-manual-new',
+      title: 'Manual',
+      pinned: false,
+    });
+    expect(fakeServer.getStore().items.find((i) => i.id === 'bm-manual-new')?.managedAppId).toBeUndefined();
+    expect(fakeServer.getStore().items.some((i) => i.id === linkedId1)).toBe(true);
+
+    // Control: still-linked app bookmark IS deleted normally on uninstall.
+    await manager.createApp({
+      id: 'control-linked',
+      name: 'Control',
+      port: portA,
+      bookmark: { path: '/control', pinned: true },
+      files: appFiles,
+      startImmediately: true,
+    });
+    await vi.waitFor(() => {
+      expect(fakeServer.getStore().items.some((i) => i.managedAppId === 'control-linked')).toBe(true);
+    });
+    await manager.uninstallApp('control-linked');
+    expect(fakeServer.getStore().items.some((i) => i.managedAppId === 'control-linked')).toBe(false);
+    expect(fakeServer.getStore().items).toHaveLength(2);
   });
 });

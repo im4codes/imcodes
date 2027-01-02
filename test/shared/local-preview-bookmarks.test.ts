@@ -7,6 +7,7 @@ import {
   normalizeLocalPreviewBookmarkPath,
   normalizeLocalPreviewBookmarkStore,
   setLocalPreviewBookmarkPinned,
+  updateLocalPreviewBookmarkMetadata,
   upsertLocalPreviewBookmark,
 } from '../../shared/local-preview-bookmarks.js';
 
@@ -167,5 +168,137 @@ describe('shared/local-preview-bookmarks', () => {
     // Store remains untouched with both cards and original revision.
     expect(bRes.store.items).toHaveLength(2);
     expect(bRes.store.revision).toBe(2);
+  });
+
+  it('guards automated managed-app upserts with expectedManagedAppId and blocks stale ids from reclaiming manual cards', () => {
+    const initial = upsertLocalPreviewBookmark(emptyLocalPreviewBookmarkStore(), {
+      id: 'bm-app-1',
+      title: 'App A',
+      serverId: 'srv-1',
+      port: 18400,
+      path: '/ui',
+      pinned: true,
+      managedAppId: 'app-a',
+    }, 100);
+    expect(initial.ok).toBe(true);
+    if (!initial.ok) return;
+
+    // Normal port migration succeeds when id, serverId, and expectedManagedAppId match.
+    const migrated = upsertLocalPreviewBookmark(initial.store, {
+      id: 'bm-app-1',
+      title: 'App A',
+      serverId: 'srv-1',
+      port: 18401,
+      path: '/ui',
+      pinned: true,
+      managedAppId: 'app-a',
+      expectedManagedAppId: 'app-a',
+    }, 200);
+    expect(migrated.ok).toBe(true);
+    if (!migrated.ok) return;
+    expect(migrated.bookmark.id).toBe('bm-app-1');
+    expect(migrated.bookmark.port).toBe(18401);
+
+    // After user unlinks card and unpins it, expectedManagedAppId rejects reclaiming it.
+    const unlinked = updateLocalPreviewBookmarkMetadata(migrated.store, 'bm-app-1', {
+      managedAppId: null,
+      pinned: false,
+    }, 300);
+    expect(unlinked.ok).toBe(true);
+    if (!unlinked.ok) return;
+
+    const reclaimUnlinked = upsertLocalPreviewBookmark(unlinked.store, {
+      id: 'bm-app-1',
+      title: 'App A',
+      serverId: 'srv-1',
+      port: 18401,
+      path: '/ui',
+      pinned: true,
+      managedAppId: 'app-a',
+      expectedManagedAppId: 'app-a',
+    }, 400);
+    expect(reclaimUnlinked).toEqual({ ok: false, error: 'bookmark_conflict' });
+    expect(unlinked.store.items[0]).toMatchObject({
+      id: 'bm-app-1',
+      pinned: false,
+    });
+    expect(unlinked.store.items[0]?.managedAppId).toBeUndefined();
+
+    // Explicit human linking (matching existing card id without expectedManagedAppId) still works.
+    const humanRelink = upsertLocalPreviewBookmark(unlinked.store, {
+      id: 'bm-app-1',
+      title: 'Human Linked',
+      serverId: 'srv-1',
+      port: 18401,
+      path: '/ui',
+      managedAppId: 'app-b',
+    }, 500);
+    expect(humanRelink.ok).toBe(true);
+    if (!humanRelink.ok) return;
+
+    // Wrong app owner or wrong serverId rejected by expectedManagedAppId.
+    expect(upsertLocalPreviewBookmark(humanRelink.store, {
+      id: 'bm-app-1',
+      title: 'App A',
+      serverId: 'srv-1',
+      port: 18401,
+      path: '/ui',
+      managedAppId: 'app-a',
+      expectedManagedAppId: 'app-a',
+    }, 600)).toEqual({ ok: false, error: 'bookmark_conflict' });
+    expect(upsertLocalPreviewBookmark(humanRelink.store, {
+      id: 'bm-app-1',
+      title: 'App B',
+      serverId: 'srv-2',
+      port: 18401,
+      path: '/ui',
+      managedAppId: 'app-b',
+      expectedManagedAppId: 'app-b',
+    }, 600)).toEqual({ ok: false, error: 'bookmark_conflict' });
+
+    // Card deleted and replaced by a manual card at the same address:
+    // stale id fails with bookmark_not_found (with expectedManagedAppId) AND bookmark_conflict (older caller without it).
+    const deleted = deleteLocalPreviewBookmark(humanRelink.store, { id: 'bm-app-1' });
+    expect(deleted.ok).toBe(true);
+    if (!deleted.ok) return;
+    const manual = upsertLocalPreviewBookmark(deleted.store, {
+      id: 'bm-manual-recreated',
+      title: 'Manual',
+      serverId: 'srv-1',
+      port: 18401,
+      path: '/ui',
+      pinned: false,
+    }, 700);
+    expect(manual.ok).toBe(true);
+    if (!manual.ok) return;
+
+    expect(upsertLocalPreviewBookmark(manual.store, {
+      id: 'bm-app-1',
+      title: 'App B',
+      serverId: 'srv-1',
+      port: 18401,
+      path: '/ui',
+      pinned: true,
+      managedAppId: 'app-b',
+      expectedManagedAppId: 'app-b',
+    }, 800)).toEqual({ ok: false, error: 'bookmark_not_found' });
+
+    expect(upsertLocalPreviewBookmark(manual.store, {
+      id: 'bm-app-1',
+      title: 'App B',
+      serverId: 'srv-1',
+      port: 18401,
+      path: '/ui',
+      pinned: true,
+      managedAppId: 'app-b',
+    }, 800)).toEqual({ ok: false, error: 'bookmark_conflict' });
+
+    expect(manual.store.items).toHaveLength(1);
+    expect(manual.store.items[0]).toMatchObject({
+      id: 'bm-manual-recreated',
+      title: 'Manual',
+      pinned: false,
+    });
+    expect(manual.store.items[0]?.managedAppId).toBeUndefined();
   });
 });

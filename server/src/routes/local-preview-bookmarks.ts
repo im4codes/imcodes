@@ -241,6 +241,14 @@ localPreviewBookmarksRoutes.post('/', async (c) => {
     }
     managedAppId = cleanManagedAppId;
   }
+  let expectedManagedAppId: string | undefined;
+  if (body.expectedManagedAppId !== undefined) {
+    const cleanExpectedManagedAppId = normalizeLocalPreviewBookmarkManagedAppId(body.expectedManagedAppId);
+    if (!cleanExpectedManagedAppId) {
+      return c.json({ error: LOCAL_PREVIEW_BOOKMARK_ERRORS.INVALID_MANAGED_APP_ID }, 400);
+    }
+    expectedManagedAppId = cleanExpectedManagedAppId;
+  }
   const hasExpectedUpdatedAt = body.expectedUpdatedAt !== undefined;
   const expectedUpdatedAt = hasExpectedUpdatedAt
     ? (typeof body.expectedUpdatedAt === 'number' && Number.isFinite(body.expectedUpdatedAt) && body.expectedUpdatedAt >= 0
@@ -264,6 +272,26 @@ localPreviewBookmarksRoutes.post('/', async (c) => {
         status: 403,
         body: { error: LOCAL_PREVIEW_BOOKMARK_ERRORS.FORBIDDEN, reason: SHARED_HOST_SCOPE_FORBIDDEN_REASON },
       };
+    }
+
+    if (explicitId && expectedManagedAppId !== undefined) {
+      if (!existingById) {
+        return {
+          ok: false as const,
+          status: 404,
+          body: { error: LOCAL_PREVIEW_BOOKMARK_ERRORS.NOT_FOUND },
+        };
+      }
+      if (existingById.serverId !== serverId || existingById.managedAppId !== expectedManagedAppId) {
+        return {
+          ok: false as const,
+          status: 409,
+          body: {
+            error: LOCAL_PREVIEW_BOOKMARK_ERRORS.CONFLICT,
+            bookmark: existingById,
+          },
+        };
+      }
     }
 
     if (explicitId && expectedUpdatedAt !== undefined) {
@@ -331,17 +359,19 @@ localPreviewBookmarksRoutes.post('/', async (c) => {
       ...(hasExplicitPath ? { path } : {}),
       ...(pinned !== undefined ? { pinned } : {}),
       ...(managedAppId !== undefined ? { managedAppId } : {}),
+      ...(expectedManagedAppId !== undefined ? { expectedManagedAppId } : {}),
     });
     if (!upserted.ok) {
       const isConflict = upserted.error === LOCAL_PREVIEW_BOOKMARK_ERRORS.CONFLICT;
+      const isNotFound = upserted.error === LOCAL_PREVIEW_BOOKMARK_ERRORS.NOT_FOUND;
       const existingConflict = isConflict
-        ? current.items.find(
+        ? (current.items.find(
           (item) => makeLocalPreviewBookmarkTargetKey(item.serverId, item.port, item.path) === targetKey,
-        )
+        ) ?? (explicitId ? current.items.find((item) => item.id === explicitId) : undefined))
         : undefined;
       return {
         ok: false as const,
-        status: isConflict ? 409 : 400,
+        status: isNotFound ? 404 : (isConflict ? 409 : 400),
         body: {
           error: upserted.error,
           ...(existingConflict ? { bookmark: existingConflict } : {}),

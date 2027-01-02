@@ -686,4 +686,155 @@ describe('local preview bookmarks routes', () => {
     expect(clearedDel.status).toBe(200);
     expect(((await clearedDel.json()) as { deleted: boolean; bookmarks: Array<{ id: string }> }).deleted).toBe(false);
   });
+
+  it('enforces expectedManagedAppId on POST so stale bookmarkIds cannot reclaim unlinked or recreated manual cards', async () => {
+    const { db } = makeMemDb([
+      { id: 'srv-1', user_id: 'user-1', name: 'Office Mac', node_role: 'full', revoked_at: null },
+      { id: 'srv-2', user_id: 'user-1', name: 'Other Mac', node_role: 'full', revoked_at: null },
+    ]);
+    const env = makeEnv(db);
+    const app = buildApp(env);
+    const headers = humanHeaders('user-1');
+
+    // Invalid expectedManagedAppId returns 400.
+    const badExpected = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'bm-any',
+        serverId: 'srv-1',
+        port: 18600,
+        expectedManagedAppId: 'INVALID!',
+      }),
+    }, env);
+    expect(badExpected.status).toBe(400);
+    expect(((await badExpected.json()) as { error: string }).error).toBe('invalid_managed_app_id');
+
+    // Create linked card for app-a.
+    const createdRes = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        serverId: 'srv-1',
+        port: 18600,
+        path: '/ui',
+        title: 'App A',
+        pinned: true,
+        managedAppId: 'app-a',
+      }),
+    }, env);
+    expect(createdRes.status).toBe(200);
+    const createdId = ((await createdRes.json()) as { bookmark: { id: string } }).bookmark.id;
+
+    // Normal port migration succeeds with expectedManagedAppId.
+    const migrateRes = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: createdId,
+        serverId: 'srv-1',
+        port: 18601,
+        path: '/ui',
+        title: 'App A',
+        pinned: true,
+        managedAppId: 'app-a',
+        expectedManagedAppId: 'app-a',
+      }),
+    }, env);
+    expect(migrateRes.status).toBe(200);
+    expect(((await migrateRes.json()) as { bookmark: { id: string; port: number } }).bookmark).toMatchObject({
+      id: createdId,
+      port: 18601,
+    });
+
+    // User unlinks and unpins the card.
+    const unlinkRes = await app.request(`${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/${createdId}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ managedAppId: null, pinned: false }),
+    }, env);
+    expect(unlinkRes.status).toBe(200);
+
+    // Automated sync carrying old id + expectedManagedAppId gets 409 with bookmark and leaves card untouched.
+    const reclaimRes = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: createdId,
+        serverId: 'srv-1',
+        port: 18601,
+        path: '/ui',
+        title: 'App A',
+        pinned: true,
+        managedAppId: 'app-a',
+        expectedManagedAppId: 'app-a',
+      }),
+    }, env);
+    expect(reclaimRes.status).toBe(409);
+    const reclaimJson = await reclaimRes.json() as { error: string; bookmark?: { id: string; managedAppId?: string; pinned: boolean } };
+    expect(reclaimJson.error).toBe('bookmark_conflict');
+    expect(reclaimJson.bookmark?.id).toBe(createdId);
+    expect(reclaimJson.bookmark?.pinned).toBe(false);
+    expect(reclaimJson.bookmark?.managedAppId).toBeUndefined();
+
+    // User deletes the card and creates a manual card at the same address.
+    expect((await app.request(`${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/${createdId}`, { method: 'DELETE', headers }, env)).status).toBe(200);
+    const manualRes = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'bm-manual-same-addr',
+        serverId: 'srv-1',
+        port: 18601,
+        path: '/ui',
+        title: 'Manual Recreated',
+        pinned: false,
+      }),
+    }, env);
+    expect(manualRes.status).toBe(200);
+
+    // Stale id + expectedManagedAppId returns 404 (without expectedUpdatedAt!) and preserves manual card.
+    const stale404 = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: createdId,
+        serverId: 'srv-1',
+        port: 18601,
+        path: '/ui',
+        title: 'App A',
+        pinned: true,
+        managedAppId: 'app-a',
+        expectedManagedAppId: 'app-a',
+      }),
+    }, env);
+    expect(stale404.status).toBe(404);
+
+    // Older caller sending stale id without expectedManagedAppId also gets 409 and cannot hijack manual card.
+    const staleLegacy = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: createdId,
+        serverId: 'srv-1',
+        port: 18601,
+        path: '/ui',
+        title: 'App A',
+        pinned: true,
+        managedAppId: 'app-a',
+      }),
+    }, env);
+    expect(staleLegacy.status).toBe(409);
+
+    const listAfter = await (await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, { headers }, env)).json() as {
+      bookmarks: Array<{ id: string; title: string; pinned: boolean; managedAppId?: string }>;
+    };
+    expect(listAfter.bookmarks).toHaveLength(1);
+    expect(listAfter.bookmarks[0]).toMatchObject({
+      id: 'bm-manual-same-addr',
+      title: 'Manual Recreated',
+      pinned: false,
+    });
+    expect(listAfter.bookmarks[0]?.managedAppId).toBeUndefined();
+  });
 });
