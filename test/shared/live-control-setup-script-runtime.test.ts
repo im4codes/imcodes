@@ -794,6 +794,11 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     expect(stopAfterDetached.code, stopAfterDetached.stderr).toBe(0);
 
     // 5. Real deploy script handoff succeeds cleanly under broken nohup shim (pre-populated repo markers & stub assets).
+    // Provide a local cmake shim so isolated runners without global cmake in PATH still validate deploy handoff
+    // (the llama-omni-server stub binary is already pre-populated by writeManagedFixture).
+    const fakeCmake = join(shimDir, 'cmake');
+    writeFileSync(fakeCmake, '#!/usr/bin/env bash\nexit 0\n');
+    chmodSync(fakeCmake, 0o755);
     mkdirSync(join(dir, 'llama.cpp-omni', '.git'), { recursive: true });
     mkdirSync(join(dir, 'MiniCPM-o-Demo', '.git'), { recursive: true });
     const deployRes = await runBash(buildMiniCpmDeployScript({ os: 'linux', installDir: dir, ...ports, quant: 'Q4_K_M', mirror: 'modelscope', waitSeconds: 20 }), brokenEnv);

@@ -14,7 +14,6 @@ import {
   ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
   type AskAnswerResolvedItem,
 } from '@shared/ask-answer.js';
-import { liveControlBrainBridge } from './lib/live-control/brain-bridge.js';
 import { DAEMON_MSG } from '@shared/daemon-events.js';
 import { MSG_DAEMON_ONLINE, MSG_DAEMON_OFFLINE } from '@shared/ack-protocol.js';
 import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
@@ -30,6 +29,16 @@ export const AGGREGATE_WS_POOL_MAX_DESKTOP = 6;
 export const AGGREGATE_WS_POOL_MAX_MOBILE = 4;
 export const AGGREGATE_PANE_RESIDENT_MAX_DESKTOP = 8;
 export const AGGREGATE_PANE_RESIDENT_MAX_MOBILE = 4;
+
+// Callback registry avoids a static import cycle through live-control -> useTimeline -> session-usage-store -> aggregate-ws-pool.
+const aggregateWsReconnectListeners = new Set<() => void>();
+
+export function registerAggregateWsReconnectListener(listener: () => void): () => void {
+  aggregateWsReconnectListeners.add(listener);
+  return () => {
+    aggregateWsReconnectListeners.delete(listener);
+  };
+}
 
 /** Minimal structural contract satisfied by `WsClient` (also enables clean unit testing). */
 export interface AggregatePooledWsLike {
@@ -388,7 +397,9 @@ function applyBackgroundMessageToSnapshot<T extends AggregatePooledWsLike>(
         try { entry.ws.requestSessionList?.(); } catch { /* best-effort */ }
       }
       try { entry.ws.requestAskResolvedSnapshot?.(); } catch { /* best-effort */ }
-      try { liveControlBrainBridge.flushPendingVoiceSummaries(); } catch { /* best-effort */ }
+      for (const listener of aggregateWsReconnectListeners) {
+        try { listener(); } catch { /* best-effort */ }
+      }
       if (entry.onBackgroundRefreshSubSessions) {
         try { entry.onBackgroundRefreshSubSessions(); } catch { /* best-effort */ }
       }

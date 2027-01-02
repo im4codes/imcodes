@@ -25,6 +25,7 @@ import {
   type LiveControlVoiceSummaryPayload,
 } from '@shared/live-control-voice-summary.js';
 import type { TimelineEvent } from '../../ws-client.js';
+import { registerAggregateWsReconnectListener } from '../../aggregate-ws-pool.js';
 import { liveControlFleetRegistry, type LiveControlTranscriptEntry } from './fleet-registry.js';
 import {
   buildChatHistorySeedSummary,
@@ -1477,3 +1478,7 @@ export class LiveControlBrainBridge {
 }
 
 export const liveControlBrainBridge = new LiveControlBrainBridge();
+
+registerAggregateWsReconnectListener(() => {
+  liveControlBrainBridge.flushPendingVoiceSummaries();
+});

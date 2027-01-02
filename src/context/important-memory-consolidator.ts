@@ -57,10 +57,16 @@ import {
 import { daemonApiUrl } from '../../shared/daemon-token-routes.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import { getAuthenticatedCapabilityOwner } from '../capability/capability-authorization.js';
-import { runStructuredCompressionPrompt } from './summary-compressor.js';
 import { removeCachedImportantMemories, upsertCachedImportantMemories } from './important-memory-cache.js';
 import { recordImportantMemoryMutationDelta } from './important-memory-injection.js';
 import logger from '../util/logger.js';
+
+// Load summary-compressor lazily to avoid a static import cycle with
+// transport-session-runtime -> important-memory-sync -> important-memory-consolidator -> summary-compressor -> session-manager.
+const defaultCompactionPromptRunner: CompactionPromptRunner = async (input) => {
+  const { runStructuredCompressionPrompt } = await import('./summary-compressor.js');
+  return runStructuredCompressionPrompt(input);
+};
 
 export interface CompactionEndpoint {
   workerUrl: string;
@@ -287,7 +293,7 @@ export class ImportantMemoryConsolidator {
     this.batchSize = Math.max(10, Math.min(options.batchSize ?? IMPORTANT_MEMORY_COMPACTION_PLAN_BATCH_SIZE, 200));
     this.workerId = options.workerId ?? `daemon_${process.pid}_${randomUUID().slice(0, 8)}`;
     this.fetchImpl = options.fetchImpl ?? fetch;
-    this.promptRunner = options.promptRunner ?? ((inp) => runStructuredCompressionPrompt(inp));
+    this.promptRunner = options.promptRunner ?? defaultCompactionPromptRunner;
     this.resolveEndpoint = options.resolveEndpoint ?? (async () => {
       const { loadCredentials } = await import('../bind/bind-flow.js');
       const creds = await loadCredentials();
@@ -679,7 +685,7 @@ export async function runImportantMemoryCompactionNow(
  */
 export async function classifyLegacyPreferencesPreview(
   identityContent: string,
-  promptRunner: CompactionPromptRunner = (inp) => runStructuredCompressionPrompt(inp),
+  promptRunner: CompactionPromptRunner = defaultCompactionPromptRunner,
 ): Promise<LegacyPreferenceCleanupPreview> {
   const baseline = buildLegacyPreferencesCleanupPreview(identityContent);
   if (!baseline.hasBlock || baseline.items.length === 0) return baseline;

@@ -303,6 +303,10 @@ class StreamingSpeechPlugin: CAPBridgePlugin {}
 class IosSpeechModelDownloader {
     static func handleBackgroundSessionEvents(identifier: String, completionHandler: @escaping () -> Void) -> Bool { false }
 }
+enum MobileAssistantActionExecutor {
+    static func handleNotificationResponse(_ response: UNNotificationResponse, completionHandler: @escaping () -> Void) -> Bool { false }
+    static func flushPendingActionIfActive() {}
+}
 `);
 
       const appDelegateSrc = readFileSync(join(APP_DIR, 'AppDelegate.swift'), 'utf8')

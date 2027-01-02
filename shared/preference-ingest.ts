@@ -1,3 +1,4 @@
+import type { PreferenceProviderContextRecord } from './preference-identity-sync.js';
 import { computeMemoryFingerprint } from './memory-fingerprint.js';
 import { MEMORY_FEATURE_FLAGS_BY_NAME, memoryFeatureFlagEnvKey } from './feature-flags.js';
 import type { MemoryOrigin } from './memory-origin.js';
@@ -38,11 +39,7 @@ export interface PreferenceIngestRecord {
   idempotencyKey: string;
 }
 
-export interface PreferenceProviderContextRecord {
-  text: string;
-  fingerprint?: string;
-  updatedAt?: number;
-}
+export type { PreferenceProviderContextRecord };
 
 export interface PreferenceIngestResult {
   outcome: PreferenceIngestOutcome;

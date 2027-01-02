@@ -692,35 +692,35 @@
     box-shadow: 0 8px 28px color-mix(in srgb, #000 35%, transparent);
   }
   @media (max-width: 420px) {
-    .chat-titlebar { gap: 2px; padding-left: 4px; }
-    .chat-titlebar .font-prefs-trigger { min-width: 20px !important; width: 20px; padding: 0 2px !important; }
-    .chat-titlebar .chat-theme-toggle-btn { width: 20px; min-width: 20px; }
+    .chat-titlebar { gap: 1px; padding-left: 3px; }
+    .chat-titlebar .font-prefs-trigger { min-width: 19px !important; width: 19px; padding: 0 1px !important; }
+    .chat-titlebar .chat-theme-toggle-btn { width: 19px; min-width: 19px; }
     .chat-titlebar .session-repo-branch-summary { padding-inline: 3px !important; gap: 2px !important; }
-    .chat-titlebar .message-pins-summary { padding-inline: 3px; gap: 1px; min-width: 26px; font-size: 10px; }
-    .chat-titlebar .deliverables-trigger { padding-inline: 2px; min-width: 22px; width: 22px; font-size: 11px; }
-    .chat-titlebar .chat-session-usage-btn { padding-inline: 2px; min-width: 20px; width: 20px; }
-    .chat-titlebar .chat-tts-autoread-btn { padding-inline: 1px; width: 18px; min-width: 18px; }
+    .chat-titlebar .message-pins-summary { padding-inline: 3px; gap: 1px; min-width: 25px; font-size: 10px; }
+    .chat-titlebar .deliverables-trigger { padding-inline: 1px; min-width: 20px; width: 20px; font-size: 11px; }
+    .chat-titlebar .chat-session-usage-btn { padding-inline: 1px; min-width: 19px; width: 19px; }
+    .chat-titlebar .chat-tts-autoread-btn { padding-inline: 1px; width: 17px; min-width: 17px; }
     .chat-titlebar .chat-tts-settings-btn { padding-inline: 1px; width: 14px; min-width: 14px; }
     .chat-titlebar > .task-pair-status-panel.is-mobile.is-collapsed .task-pair-status-mobile-content { gap: 2px; }
-    .chat-top-actions { gap: 2px; right: 4px; }
-    .chat-top-actions > .chat-panel-toggle { width: 21px; min-width: 21px; padding-inline: 0; }
+    .chat-top-actions { gap: 1px; right: 3px; }
+    .chat-top-actions > .chat-panel-toggle { width: 19px; min-width: 19px; padding-inline: 0; }
   }
   @media (max-width: 350px) {
     .chat-titlebar { gap: 1px; padding-left: 2px; }
-    .chat-titlebar .font-prefs-trigger { min-width: 18px !important; width: 18px; padding: 0 1px !important; }
-    .chat-titlebar .chat-theme-toggle-btn { width: 18px; min-width: 18px; }
+    .chat-titlebar .font-prefs-trigger { min-width: 17px !important; width: 17px; padding: 0 1px !important; }
+    .chat-titlebar .chat-theme-toggle-btn { width: 17px; min-width: 17px; }
     .chat-titlebar .session-repo-branch-summary { padding-inline: 2px !important; gap: 2px !important; }
     .chat-titlebar .message-pins-summary { padding-inline: 2px; gap: 1px; min-width: 24px; font-size: 10px; }
-    .chat-titlebar .deliverables-trigger { padding-inline: 1px; min-width: 19px; width: 19px; font-size: 10.5px; }
+    .chat-titlebar .deliverables-trigger { padding-inline: 1px; min-width: 18px; width: 18px; font-size: 10.5px; }
     .chat-titlebar .deliverables-count-sup { top: -3px; right: 0; min-width: 10px; height: 10px; font-size: 6.5px; line-height: 8px; padding: 0 1.5px; }
-    .chat-titlebar .chat-session-usage-btn { padding-inline: 1px; min-width: 17px; width: 17px; font-size: 11px; }
+    .chat-titlebar .chat-session-usage-btn { padding-inline: 1px; min-width: 16px; width: 16px; font-size: 11px; }
     .chat-titlebar .chat-tts-autoread-btn { padding-inline: 0; width: 15px; min-width: 15px; }
     .chat-titlebar .chat-tts-settings-btn,
     .chat-titlebar:has(> .task-pair-status-panel.is-mobile.is-collapsed) .chat-tts-settings-btn { padding-inline: 0; width: 15px; min-width: 15px; }
     .chat-titlebar > .task-pair-status-panel.is-mobile.is-collapsed .task-pair-status-compact { padding-inline: 0; }
     .chat-titlebar > .task-pair-status-panel.is-mobile.is-collapsed .task-pair-status-mobile-content { gap: 1px; }
     .chat-top-actions { gap: 1px; right: 2px; }
-    .chat-top-actions > .chat-panel-toggle { width: 19px; min-width: 19px; padding-inline: 0; font-size: 11px; }
+    .chat-top-actions > .chat-panel-toggle { width: 17px; min-width: 17px; padding-inline: 0; font-size: 11px; }
     .chat-titlebar > .task-pair-status-panel.is-mobile.is-collapsed .task-pair-status-mobile-label {
       max-width: 34px;
     }

@@ -9,7 +9,12 @@
  * conflict-resolved overwrite preserving core semantics (no append; do not over-compress).
  */
 import { SESSION_IDENTITY_PROJECT_MAX_CHARS } from './session-identity.js';
-import type { PreferenceProviderContextRecord } from './preference-ingest.js';
+
+export interface PreferenceProviderContextRecord {
+  text: string;
+  fingerprint?: string;
+  updatedAt?: number;
+}
 
 export const PROJECT_PREFERENCES_BLOCK_START = '<!-- IMCODES_PROJECT_PREFERENCES_START -->' as const;
 export const PROJECT_PREFERENCES_BLOCK_END = '<!-- IMCODES_PROJECT_PREFERENCES_END -->' as const;
