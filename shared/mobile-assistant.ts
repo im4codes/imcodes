@@ -140,6 +140,12 @@ export const MOBILE_ASSISTANT_WS_MSG = Object.freeze({
   COMMAND_PENDING: 'mobile_assistant.command_pending',
 } as const);
 
+export const MOBILE_ASSISTANT_DEVICE_TIMEZONE_PREF_PREFIX = 'mobile_assistant.device_timezone.v1.' as const;
+
+export function mobileAssistantDeviceTimezonePrefKey(deviceId: string): string {
+  return `${MOBILE_ASSISTANT_DEVICE_TIMEZONE_PREF_PREFIX}${deviceId}`;
+}
+
 export const MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT = 'imcodes:mobile-assistant-location-updated' as const;
 
 const SNAKE_CASE_PERMISSION_KEY_MAP: Readonly<Record<string, string>> = Object.freeze({
@@ -290,28 +296,83 @@ function getZonedWallParts(
   };
 }
 
-function zonedLocalToUtcMs(
+const DST_SAMPLE_OFFSETS_MS: readonly number[] = Object.freeze([-18 * 3_600_000, 0, 18 * 3_600_000]);
+
+function wallClockKey(parts: { year: number; month: number; day: number; hour: number; minute: number }): number {
+  return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, 0, 0);
+}
+
+/**
+ * Resolve a local wall-clock `(year, month, day, hour, minute)` in an IANA timezone
+ * to a UTC epoch ms strictly after `nowMs`.
+ *
+ * - Normal days: returns the unique matching instant if `> nowMs`.
+ * - DST fall-back (ambiguous): returns the earliest exact matching instant `> nowMs`.
+ * - DST spring-forward (skipped gap, e.g. 02:30 when 02:00 jumps to 03:00):
+ *   shifts forward past the gap (never earlier than the requested wall-clock time).
+ */
+function resolveZonedWallClockMs(
   year: number,
   month: number,
   day: number,
   hour: number,
   minute: number,
+  nowMs: number,
   formatter: Intl.DateTimeFormat,
 ): number | null {
-  const targetAsUtc = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
-  if (!Number.isFinite(targetAsUtc) || targetAsUtc < -MAX_SAFE_DATE_MS || targetAsUtc > MAX_SAFE_DATE_MS) {
+  const targetWallKey = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  if (!Number.isFinite(targetWallKey) || targetWallKey < -MAX_SAFE_DATE_MS || targetWallKey > MAX_SAFE_DATE_MS) {
     return null;
   }
-  const pass1 = getZonedWallParts(targetAsUtc, formatter);
-  const offset1 = Date.UTC(pass1.year, pass1.month - 1, pass1.day, pass1.hour, pass1.minute, pass1.second, 0) - targetAsUtc;
-  const guess1 = targetAsUtc - offset1;
-  if (!Number.isFinite(guess1) || guess1 < -MAX_SAFE_DATE_MS || guess1 > MAX_SAFE_DATE_MS) {
-    return null;
+
+  const candidates = new Set<number>();
+  for (const deltaMs of DST_SAMPLE_OFFSETS_MS) {
+    const sampleMs = targetWallKey + deltaMs;
+    if (!Number.isFinite(sampleMs) || sampleMs < -MAX_SAFE_DATE_MS || sampleMs > MAX_SAFE_DATE_MS) {
+      continue;
+    }
+    const sampleWall = getZonedWallParts(sampleMs, formatter);
+    const sampleOffsetMs = Date.UTC(
+      sampleWall.year,
+      sampleWall.month - 1,
+      sampleWall.day,
+      sampleWall.hour,
+      sampleWall.minute,
+      sampleWall.second,
+      0,
+    ) - sampleMs;
+    const candidateMs = targetWallKey - sampleOffsetMs;
+    if (toSafeIsoString(candidateMs)) {
+      candidates.add(candidateMs);
+    }
   }
-  const pass2 = getZonedWallParts(guess1, formatter);
-  const offset2 = Date.UTC(pass2.year, pass2.month - 1, pass2.day, pass2.hour, pass2.minute, pass2.second, 0) - guess1;
-  const resolved = targetAsUtc - offset2;
-  return toSafeIsoString(resolved) ? resolved : null;
+
+  const sorted = [...candidates].sort((a, b) => a - b);
+  // First pass: exact wall-clock matches (covers normal days and fall-back ambiguous hours).
+  for (const candidateMs of sorted) {
+    if (candidateMs <= nowMs) continue;
+    const resolvedWall = getZonedWallParts(candidateMs, formatter);
+    if (
+      resolvedWall.year === year
+      && resolvedWall.month === month
+      && resolvedWall.day === day
+      && resolvedWall.hour === hour
+      && resolvedWall.minute === minute
+    ) {
+      return candidateMs;
+    }
+  }
+
+  // Second pass: skipped spring-forward wall time shifts forward to >= requested wall clock.
+  for (const candidateMs of sorted) {
+    if (candidateMs <= nowMs) continue;
+    const resolvedWall = getZonedWallParts(candidateMs, formatter);
+    if (wallClockKey(resolvedWall) >= targetWallKey) {
+      return candidateMs;
+    }
+  }
+
+  return null;
 }
 
 export function isMobileAssistantAlarmFallbackError(errorCode: unknown): boolean {
@@ -397,15 +458,16 @@ export function resolveMobileAssistantAlarmTargetMs(
     for (let offset = 0; offset <= 7; offset += 1) {
       const dayRef = new Date(Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day + offset));
       if (allowedDays && !allowedDays.has(dayRef.getUTCDay())) continue;
-      const candidateMs = zonedLocalToUtcMs(
+      const candidateMs = resolveZonedWallClockMs(
         dayRef.getUTCFullYear(),
         dayRef.getUTCMonth() + 1,
         dayRef.getUTCDate(),
         payload.hour,
         payload.minute,
+        nowMs,
         formatter,
       );
-      if (candidateMs !== null && candidateMs > nowMs) {
+      if (candidateMs !== null) {
         return candidateMs;
       }
     }

@@ -9,6 +9,7 @@ import {
   clampMobileAssistantTimeoutMs,
   emptyMobileAssistantCapabilities,
   isIosVersionBelowAlarmKit,
+  isMobileAssistantAlarmFallbackError,
   normalizeCachedLocation,
   normalizeCapabilities,
   normalizePlatform,
@@ -23,7 +24,7 @@ import {
   publishMobileAssistantWake,
   registerMobileAssistantWaiter,
 } from './mobile-assistant-hub.js';
-import { loadRememberedClientTimezone } from '../util/client-timezone.js';
+import { loadMobileAssistantDeviceTimezone } from '../util/client-timezone.js';
 import logger from '../util/logger.js';
 
 export interface MobileAssistantInvokeDeviceRow {
@@ -174,17 +175,25 @@ export async function invokeMobileAssistantDeviceCommand(
     };
   }
 
+  const loadAlarmFallbackTimeZoneMeta = async (
+    deviceId: string | null,
+    errorCode?: string | null,
+  ): Promise<{ timeZone?: string }> => {
+    if (requiredCapability !== MOBILE_ASSISTANT_CAPABILITY.ALARM || !deviceId) return {};
+    if (errorCode !== undefined && !isMobileAssistantAlarmFallbackError(errorCode)) return {};
+    const tz = await loadMobileAssistantDeviceTimezone(input.db, input.userId, deviceId).catch(() => null);
+    return tz ? { timeZone: tz } : {};
+  };
+
   const targetDevice = devices.find(
     (row) => parseCapabilitiesJson(row.capabilities_json)[requiredCapability] === true,
   );
   if (!targetDevice) {
-    const singleDeviceMeta = devices.length === 1
-      ? { deviceId: devices[0]!.device_id, deviceName: devices[0]!.device_name }
+    const singleDevice = devices.length === 1 ? devices[0]! : null;
+    const singleDeviceMeta = singleDevice
+      ? { deviceId: singleDevice.device_id, deviceName: singleDevice.device_name }
       : {};
-    const rememberedTimeZone = requiredCapability === MOBILE_ASSISTANT_CAPABILITY.ALARM
-      ? await loadRememberedClientTimezone(input.db, input.userId).catch(() => null)
-      : null;
-    const timeZoneMeta = rememberedTimeZone ? { timeZone: rememberedTimeZone } : {};
+    const timeZoneMeta = await loadAlarmFallbackTimeZoneMeta(singleDevice?.device_id ?? null);
     if (
       requiredCapability === MOBILE_ASSISTANT_CAPABILITY.ALARM
       && devices.every((row) => isIosVersionBelowAlarmKit(row.platform, row.os_version))
@@ -284,13 +293,18 @@ export async function invokeMobileAssistantDeviceCommand(
         [commandId, input.userId],
       );
       if (settled) {
+        const ok = settled.status === MOBILE_ASSISTANT_COMMAND_STATUS.COMPLETED;
+        const timeZoneMeta = !ok
+          ? await loadAlarmFallbackTimeZoneMeta(targetDevice.device_id, settled.error_code)
+          : {};
         return {
           httpStatus: 200,
           body: {
-            ok: settled.status === MOBILE_ASSISTANT_COMMAND_STATUS.COMPLETED,
+            ok,
             commandId,
             deviceId: targetDevice.device_id,
             deviceName: targetDevice.device_name,
+            ...timeZoneMeta,
             data: parseAnyJson(settled.result_json),
             ...(settled.error_code ? { errorCode: settled.error_code } : {}),
             ...(settled.error_message ? { error: settled.error_message } : {}),
@@ -298,6 +312,9 @@ export async function invokeMobileAssistantDeviceCommand(
         };
       }
     }
+    const timeZoneMeta = !outcome.ok
+      ? await loadAlarmFallbackTimeZoneMeta(targetDevice.device_id, outcome.errorCode)
+      : {};
     return {
       httpStatus: 200,
       body: {
@@ -305,6 +322,7 @@ export async function invokeMobileAssistantDeviceCommand(
         commandId,
         deviceId: targetDevice.device_id,
         deviceName: targetDevice.device_name,
+        ...timeZoneMeta,
         ...(outcome.data !== undefined ? { data: outcome.data } : {}),
         ...(outcome.errorCode ? { errorCode: outcome.errorCode } : {}),
         ...(outcome.errorMessage ? { error: outcome.errorMessage } : {}),
@@ -339,13 +357,18 @@ export async function invokeMobileAssistantDeviceCommand(
       && (settled.status === MOBILE_ASSISTANT_COMMAND_STATUS.COMPLETED
         || settled.status === MOBILE_ASSISTANT_COMMAND_STATUS.FAILED)
     ) {
+      const ok = settled.status === MOBILE_ASSISTANT_COMMAND_STATUS.COMPLETED;
+      const timeZoneMeta = !ok
+        ? await loadAlarmFallbackTimeZoneMeta(targetDevice.device_id, settled.error_code)
+        : {};
       return {
         httpStatus: 200,
         body: {
-          ok: settled.status === MOBILE_ASSISTANT_COMMAND_STATUS.COMPLETED,
+          ok,
           commandId,
           deviceId: targetDevice.device_id,
           deviceName: targetDevice.device_name,
+          ...timeZoneMeta,
           ...(settled.result_json !== null ? { data: parseAnyJson(settled.result_json) } : {}),
           ...(settled.error_code ? { errorCode: settled.error_code } : {}),
           ...(settled.error_message ? { error: settled.error_message } : {}),

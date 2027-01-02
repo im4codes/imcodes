@@ -130,6 +130,7 @@ const schemas: Record<MobileAssistantMcpToolName, z.ZodTypeAny> = {
     weekdays: z.array(z.number().int().min(0).max(6)).max(7).optional(),
     durationSeconds: z.number().int().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_COUNTDOWN_SECONDS).optional(),
     fireAtMs: z.number().int().safe().nonnegative().optional(),
+    timeZone: z.string().min(1).max(64).optional(),
     url: z.string().max(MOBILE_ASSISTANT_LIMITS.MAX_URL_CHARS).optional(),
   }),
   [MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]: z.strictObject({
@@ -601,6 +602,10 @@ export function createMobileAssistantMcpToolHandlers(
         case MOBILE_ASSISTANT_ALARM_ACTION.LIST:
           return invokeCommand(MOBILE_ASSISTANT_COMMAND.ALARM_LIST, {}, args, options);
         case MOBILE_ASSISTANT_ALARM_ACTION.CREATE: {
+          const explicitTimeZone = args.timeZone !== undefined ? normalizeClientTimezone(args.timeZone) : null;
+          if (args.timeZone !== undefined && !explicitTimeZone) {
+            return { status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED, message: 'invalid timeZone' };
+          }
           const payload = pickDefined(args, ['label', 'kind', 'hour', 'minute', 'weekdays', 'durationSeconds', 'fireAtMs', 'url']);
           const urlError = applyValidatedPayloadUrl(payload, { defaultUrl: defaultSessionUrl });
           if (urlError) return urlError;
@@ -621,6 +626,7 @@ export function createMobileAssistantMcpToolHandlers(
               ? { deviceId: alarmRes.deviceId }
               : {}),
           };
+          delete fallbackArgs.timeZone;
           const fallbackAttempted: string[] = [];
           const fallbackErrors: Array<{ kind: string; errorCode?: string; message: string }> = [];
 
@@ -639,7 +645,7 @@ export function createMobileAssistantMcpToolHandlers(
           };
 
           const fallbackNowMs = Date.now();
-          const targetTimeZone = normalizeClientTimezone(alarmRes.timeZone);
+          const targetTimeZone = explicitTimeZone ?? normalizeClientTimezone(alarmRes.timeZone);
           const isRelativeAlarm =
             payload.fireAtMs === undefined
             && payload.durationSeconds === undefined
@@ -655,7 +661,7 @@ export function createMobileAssistantMcpToolHandlers(
               kind: MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.REMINDER,
               errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST,
               message: isRelativeAlarm && !targetTimeZone
-                ? 'target device timezone is unavailable for relative alarm fallback; retry with fireAtMs or durationSeconds'
+                ? 'target device timezone is unavailable for relative alarm fallback; retry with timeZone, fireAtMs, or durationSeconds'
                 : 'could not compute fallback schedule from alarm payload',
             });
             return buildCombinedFailure();

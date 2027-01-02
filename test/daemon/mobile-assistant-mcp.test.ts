@@ -723,6 +723,74 @@ describe('mobile-assistant MCP tools', () => {
         fallbackAttempted: [],
       });
       expect(String(noTzRes.message)).toContain('timezone');
+
+      // 200 permission_denied from device with server-returned device timeZone triggers relative fallback.
+      const devDenied = makeHandlers((cmd) => {
+        if (cmd === MOBILE_ASSISTANT_COMMAND.ALARM_CREATE) {
+          return jsonRes(200, {
+            ok: false,
+            deviceId: 'ios-18-cn',
+            timeZone: 'Asia/Shanghai',
+            errorCode: MOBILE_ASSISTANT_ERROR.PERMISSION_DENIED,
+            error: 'Alarm permission denied',
+          });
+        }
+        return jsonRes(200, { ok: true, commandId: 'macmd_rem_denied', data: { id: 'r_denied' } });
+      });
+      const devDeniedRes = await devDenied.handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+        action: 'create',
+        hour: 7,
+        minute: 0,
+        weekdays: [0],
+        label: 'Perm denied',
+      });
+      expect(devDenied.calls).toHaveLength(2);
+      expect(devDeniedRes).toMatchObject({
+        status: 'ok',
+        fallbackApplied: true,
+        fallbackKind: MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.REMINDER,
+        fallbackReason: MOBILE_ASSISTANT_ERROR.PERMISSION_DENIED,
+      });
+      expect((devDenied.calls[1]?.payload as { dueIso: string }).dueIso).toBe('2027-01-02T23:00:00.000Z');
+
+      // Older server 403 capability_disabled (omitting timeZone) works when caller passes explicit verified timeZone.
+      const oldServer = makeHandlers((cmd) => {
+        if (cmd === MOBILE_ASSISTANT_COMMAND.ALARM_CREATE) {
+          return jsonRes(403, {
+            ok: false,
+            errorCode: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED,
+            error: 'Alarm disabled',
+          });
+        }
+        return jsonRes(200, { ok: true, commandId: 'macmd_rem_old', data: { id: 'r_old' } });
+      });
+      const oldServerRes = await oldServer.handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+        action: 'create',
+        hour: 7,
+        minute: 0,
+        weekdays: [0],
+        timeZone: 'Asia/Shanghai',
+        label: 'Old server fallback',
+      });
+      expect(oldServer.calls).toHaveLength(2);
+      expect(oldServerRes).toMatchObject({
+        status: 'ok',
+        fallbackApplied: true,
+        fallbackKind: MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.REMINDER,
+      });
+      expect((oldServer.calls[0]?.payload as Record<string, unknown>).timeZone).toBeUndefined();
+      expect((oldServer.calls[1]?.payload as { dueIso: string }).dueIso).toBe('2027-01-02T23:00:00.000Z');
+
+      // Invalid caller timeZone fails validation without sending any request.
+      const badTz = makeHandlers(() => jsonRes(200, { ok: true }));
+      const badTzRes = await badTz.handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+        action: 'create',
+        hour: 7,
+        minute: 0,
+        timeZone: 'Invalid/Zone',
+      });
+      expect(badTz.calls).toHaveLength(0);
+      expect(badTzRes).toMatchObject({ status: 'error', reason: 'validation_failed' });
     } finally {
       vi.useRealTimers();
     }

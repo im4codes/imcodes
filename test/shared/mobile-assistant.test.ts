@@ -597,6 +597,28 @@ describe('shared/mobile-assistant contract', () => {
     expect(crossDayCal?.startIso).toBe('2027-01-02T23:00:00.000Z');
     expect(crossDayCal?.endIso).toBe('2027-01-02T23:15:00.000Z');
 
+    // DST spring-forward gap (America/New_York 2027-03-14 jumps 02:00 EST -> 03:00 EDT).
+    // 02:30 must shift forward to 03:30 EDT (07:30Z), never backward to 01:30 EST (06:30Z).
+    const nyTz = 'America/New_York';
+    const dstGapBefore = Date.parse('2027-03-14T05:30:00.000Z');
+    const dstGapRem = buildAlarmFallbackReminderPayload(
+      { label: 'DST Gap', hour: 2, minute: 30 },
+      { nowMs: dstGapBefore, timeZone: nyTz, fallbackReason: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE },
+    );
+    const dstGapCal = buildAlarmFallbackCalendarEventPayload(
+      { label: 'DST Gap', hour: 2, minute: 30 },
+      { nowMs: dstGapBefore, timeZone: nyTz, fallbackReason: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE },
+    );
+    expect(dstGapRem?.dueIso).toBe('2027-03-14T07:30:00.000Z');
+    expect(dstGapCal?.startIso).toBe('2027-03-14T07:30:00.000Z');
+    expect(dstGapCal?.endIso).toBe('2027-03-14T07:45:00.000Z');
+    expect(new Date(resolveMobileAssistantAlarmTargetMs({ hour: 2, minute: 30 }, Date.parse('2027-03-14T07:15:00.000Z'), nyTz)!).toISOString()).toBe('2027-03-14T07:30:00.000Z');
+    expect(new Date(resolveMobileAssistantAlarmTargetMs({ hour: 2, minute: 30 }, Date.parse('2027-03-14T08:00:00.000Z'), nyTz)!).toISOString()).toBe('2027-03-15T06:30:00.000Z');
+
+    // DST fall-back ambiguous hour (America/New_York 2027-11-07 01:30 occurs at 05:30Z EDT and 06:30Z EST).
+    expect(new Date(resolveMobileAssistantAlarmTargetMs({ hour: 1, minute: 30 }, Date.parse('2027-11-07T04:00:00.000Z'), nyTz)!).toISOString()).toBe('2027-11-07T05:30:00.000Z');
+    expect(new Date(resolveMobileAssistantAlarmTargetMs({ hour: 1, minute: 30 }, Date.parse('2027-11-07T06:00:00.000Z'), nyTz)!).toISOString()).toBe('2027-11-07T06:30:00.000Z');
+
     // Out-of-range Date timestamps never throw RangeError.
     const maxDateMs = 8_640_000_000_000_000;
     for (const badMs of [maxDateMs + 1, Number.MAX_SAFE_INTEGER, -1]) {

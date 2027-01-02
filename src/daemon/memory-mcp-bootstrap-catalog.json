@@ -9473,6 +9473,11 @@
             "minimum": 0,
             "maximum": 9007199254740991
           },
+          "timeZone": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
           "url": {
             "type": "string",
             "maxLength": 512

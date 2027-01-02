@@ -15,6 +15,7 @@ vi.mock('node:http2', () => ({
 }));
 
 import { CLIENT_TIMEZONE_PREF_KEY } from '../../shared/client-timezone.js';
+import { DEVICE_TIMEZONE_HEADER } from '../../shared/http-header-names.js';
 import {
   MOBILE_ASSISTANT_API_PATH,
   MOBILE_ASSISTANT_API_PREFIX,
@@ -206,6 +207,11 @@ function createFakeDb() {
 
   const execute = async (sql: string, params: unknown[] = []): Promise<void> => {
     const s = sql.replace(/\s+/g, ' ').trim();
+    if (s.startsWith('INSERT INTO user_preferences')) {
+      const [userId, key, value] = params as [string, string, string];
+      userPrefs.set(prefKey(userId, key), value);
+      return;
+    }
     if (s.startsWith('INSERT INTO mobile_assistant_devices')) {
       const [
         userId, deviceId, platform, deviceName, osVersion, capabilitiesJson,
@@ -1054,9 +1060,11 @@ describe('mobile-assistant migration and routes', () => {
     await startMobileAssistantCluster(bus);
     const app = makeApp(db);
 
-    userPrefs.set(`u-ios18\0${CLIENT_TIMEZONE_PREF_KEY}`, JSON.stringify('Asia/Shanghai'));
+    // Account-level browser timezone (UTC) MUST NEVER override or stand in for a phone's timezone.
+    userPrefs.set(`u-ios18\0${CLIENT_TIMEZONE_PREF_KEY}`, JSON.stringify('UTC'));
+    userPrefs.set(`u-ios26\0${CLIENT_TIMEZONE_PREF_KEY}`, JSON.stringify('UTC'));
 
-    // 1. Single iOS 18.5 device with alarm disabled -> 422 alarmkit_unavailable with device metadata, timezone, and iOS 26+ note.
+    // 1. Single iOS 18.5 device with alarm disabled -> 422 alarmkit_unavailable with device metadata, device timeZone, and iOS 26+ note.
     await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
       method: 'POST',
       headers: userBearer('u-ios18'),
@@ -1065,6 +1073,7 @@ describe('mobile-assistant migration and routes', () => {
         platform: 'ios',
         deviceName: 'iPhone 14 Pro Max',
         osVersion: '18.5',
+        timeZone: 'Asia/Shanghai',
         capabilities: { location: true, alarm: false, reminders: true, calendar: true },
       }),
     });
@@ -1088,7 +1097,29 @@ describe('mobile-assistant migration and routes', () => {
     expect(String(ios18Body.error)).toContain('iOS 26+');
     expect(String(ios18Body.error)).toContain('18.5');
 
-    // 2. iOS 26.0 device with alarm disabled -> still 403 capability_disabled (omits timeZone when unset).
+    // Re-registering without timeZone keeps the previously stored device timezone intact.
+    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
+      method: 'POST',
+      headers: userBearer('u-ios18'),
+      body: JSON.stringify({
+        deviceId: 'iphone-14pm',
+        platform: 'ios',
+        deviceName: 'iPhone 14 Pro Max',
+        osVersion: '18.5',
+        capabilities: { location: true, alarm: false, reminders: true, calendar: true },
+      }),
+    });
+    const ios18ResAfter = await app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
+      method: 'POST',
+      headers: userBearer('u-ios18'),
+      body: JSON.stringify({
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+        payload: { durationSeconds: 120, label: 'Test' },
+      }),
+    });
+    expect(((await ios18ResAfter.json()) as Record<string, unknown>).timeZone).toBe('Asia/Shanghai');
+
+    // 2. iOS 26.0 device with alarm disabled and no device timezone -> 403 capability_disabled and NO browser UTC fallback.
     await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
       method: 'POST',
       headers: userBearer('u-ios26'),
@@ -1208,6 +1239,69 @@ describe('mobile-assistant migration and routes', () => {
       ok: true,
       deviceId: 'android-mix',
       data: { alarmId: 'a-ok' },
+    });
+
+    // 5. Device-returned eligible errors (live waiter and racing settled DB row) include that device's timezone.
+    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
+      method: 'POST',
+      headers: {
+        ...userBearer('u-dev-deny'),
+        [DEVICE_TIMEZONE_HEADER]: 'Asia/Shanghai',
+      },
+      body: JSON.stringify({
+        deviceId: 'phone-cn',
+        platform: 'ios',
+        deviceName: 'Phone CN',
+        osVersion: '26.1',
+        capabilities: { alarm: true, reminders: true },
+      }),
+    });
+    const deniedPromise = app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
+      method: 'POST',
+      headers: userBearer('u-dev-deny'),
+      body: JSON.stringify({
+        deviceId: 'phone-cn',
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+        payload: { hour: 7, minute: 0 },
+        timeoutMs: 2_000,
+      }),
+    });
+    await vi.waitFor(() => expect(commands.size).toBe(2));
+    const deniedCmdId = [...commands.keys()][1]!;
+    await app.request(MOBILE_ASSISTANT_API_PATH.commandResult(deniedCmdId), {
+      method: 'POST',
+      headers: userBearer('u-dev-deny'),
+      body: JSON.stringify({ ok: false, errorCode: MOBILE_ASSISTANT_ERROR.PERMISSION_DENIED, errorMessage: 'denied' }),
+    });
+    expect(await (await deniedPromise).json()).toMatchObject({
+      ok: false,
+      deviceId: 'phone-cn',
+      timeZone: 'Asia/Shanghai',
+      errorCode: MOBILE_ASSISTANT_ERROR.PERMISSION_DENIED,
+    });
+
+    // Racing settled failure after timeout also carries device timeZone.
+    const racingPromise = app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
+      method: 'POST',
+      headers: userBearer('u-dev-deny'),
+      body: JSON.stringify({
+        deviceId: 'phone-cn',
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+        payload: { hour: 7, minute: 0 },
+        timeoutMs: 2_000,
+      }),
+    });
+    await vi.waitFor(() => expect(commands.size).toBe(3));
+    const racingCmd = commands.get([...commands.keys()][2]!)!;
+    racingCmd.status = MOBILE_ASSISTANT_COMMAND_STATUS.FAILED;
+    racingCmd.error_code = MOBILE_ASSISTANT_ERROR.UNSUPPORTED_PLATFORM;
+    racingCmd.error_message = 'unsupported';
+    racingCmd.completed_at = Date.now();
+    expect(await (await racingPromise).json()).toMatchObject({
+      ok: false,
+      deviceId: 'phone-cn',
+      timeZone: 'Asia/Shanghai',
+      errorCode: MOBILE_ASSISTANT_ERROR.UNSUPPORTED_PLATFORM,
     });
   }, 15_000);
 });

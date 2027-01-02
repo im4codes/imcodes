@@ -24,6 +24,7 @@ import {
   type MobileAssistantPendingCommand,
   type MobileAssistantPlatform,
 } from '../../../shared/mobile-assistant.js';
+import { DEVICE_TIMEZONE_HEADER } from '../../../shared/http-header-names.js';
 import { APNS_BUNDLE_ID_RE } from '../../../shared/push-notifications.js';
 import type { Env } from '../env.js';
 import { requireAuth } from '../security/authorization.js';
@@ -37,6 +38,7 @@ import { mobileAssistantActionsRoutes } from './mobile-assistant-actions.js';
 import { mobileAssistantGeofenceRoutes } from './mobile-assistant-geofences.js';
 import { mobileAssistantShortcutsRoutes } from './mobile-assistant-shortcuts.js';
 import { mobileAssistantSmsRoutes } from './mobile-assistant-sms.js';
+import { rememberMobileAssistantDeviceTimezone } from '../util/client-timezone.js';
 import logger from '../util/logger.js';
 import { dispatchMobileAssistantWakePush, isValidApnsDeviceToken } from './push.js';
 
@@ -337,6 +339,12 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.DEVICES_REGISTER, requireAut
     [auth.actorUserId, deviceId],
   );
 
+  const rawDeviceTimeZone = body.timeZone ?? c.req.header(DEVICE_TIMEZONE_HEADER);
+  if (rawDeviceTimeZone !== undefined) {
+    await rememberMobileAssistantDeviceTimezone(c.env.DB, auth.actorUserId, deviceId, rawDeviceTimeZone)
+      .catch(() => undefined);
+  }
+
   return c.json({
     ok: true,
     device: row ? toDeviceSummary(row) : null,
@@ -399,6 +407,12 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.DEVICES_LOCATION, requireAut
   );
   if (!updated) {
     return c.json({ ok: false, errorCode: MOBILE_ASSISTANT_ERROR.NOT_FOUND, error: 'device not registered' }, 404);
+  }
+
+  const rawLocationTimeZone = body.timeZone ?? c.req.header(DEVICE_TIMEZONE_HEADER);
+  if (rawLocationTimeZone !== undefined) {
+    void rememberMobileAssistantDeviceTimezone(c.env.DB, auth.actorUserId, deviceId, rawLocationTimeZone)
+      .catch(() => undefined);
   }
 
   // Detach geofence evaluation/dispatch so slow or offline remote daemons never block location acks.
@@ -668,6 +682,11 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.COMMAND_RESULT, requireAuth(
   }
 
   // Refresh device liveness and opportunistically update cached location monotonically.
+  const rawResultTimeZone = body.timeZone ?? c.req.header(DEVICE_TIMEZONE_HEADER);
+  if (rawResultTimeZone !== undefined) {
+    void rememberMobileAssistantDeviceTimezone(c.env.DB, auth.actorUserId, updated.device_id, rawResultTimeZone)
+      .catch(() => undefined);
+  }
   let geofenceLocation: MobileAssistantCachedLocation | null = null;
   if (ok && updated.command === MOBILE_ASSISTANT_COMMAND.LOCATION_GET_CURRENT) {
     const loc = normalizeCachedLocation(resultData, now);
