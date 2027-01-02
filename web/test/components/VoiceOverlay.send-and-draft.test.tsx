@@ -453,8 +453,9 @@ describe('VoiceOverlay send feedback, stop-drain resilience, and crash-safe dict
     expect(readVoiceDictationRecoveryDraft(scope)?.text).toBe('old draft appended words');
     handoffView.unmount();
 
-    // Reopening and clicking Restore swaps the two drafts atomically so neither is lost.
-    render(
+    // Opening with a third distinct text while active holds 'hold prefix new speech' and
+    // recovery holds 'old draft appended words' must refuse to overwrite the undisplayed active draft.
+    const blockedView = render(
       <VoiceOverlay
         open
         initialText="another draft"
@@ -466,15 +467,59 @@ describe('VoiceOverlay send feedback, stop-drain resilience, and crash-safe dict
     );
     await vi.advanceTimersByTimeAsync(150);
     fireEvent.click(screen.getByTestId('voice-dictation-restore-btn'));
+    expect(getTextarea().value).toBe('another draft');
+    expect(readVoiceDictationDraft(scope)?.text).toBe('hold prefix new speech');
+    expect(readVoiceDictationRecoveryDraft(scope)?.text).toBe('old draft appended words');
+    blockedView.unmount();
+
+    // Opening with the matching active draft swaps the two drafts atomically and rebases active.baseText.
+    const swapView = render(
+      <VoiceOverlay
+        open
+        initialText="hold prefix new speech"
+        draftScope={scope}
+        onSend={onSend}
+        onDismissWithDraft={onDismissWithDraft}
+        onClose={vi.fn()}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    fireEvent.click(screen.getByTestId('voice-dictation-restore-btn'));
     expect(getTextarea().value).toBe('old draft appended words');
-    expect(readVoiceDictationDraft(scope)?.text).toBe('old draft appended words');
-    expect(readVoiceDictationRecoveryDraft(scope)?.text).toBe('another draft');
+    expect(readVoiceDictationDraft(scope)).toMatchObject({
+      text: 'old draft appended words',
+      baseText: 'hold prefix new speech',
+    });
+    expect(readVoiceDictationRecoveryDraft(scope)?.text).toBe('hold prefix new speech');
     expect(screen.getByTestId('voice-dictation-recovery')).toBeTruthy();
+
+    // Simulate a page reload where sessionStorage still holds 'hold prefix new speech':
+    // active matches that baseline so it re-selects automatically, and a second
+    // Restore cleanly swaps back without losing either draft.
+    swapView.unmount();
+    render(
+      <VoiceOverlay
+        open
+        initialText="hold prefix new speech"
+        draftScope={scope}
+        onSend={onSend}
+        onDismissWithDraft={onDismissWithDraft}
+        onClose={vi.fn()}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    expect(getTextarea().value).toBe('old draft appended words');
+    expect(screen.getByTestId('voice-dictation-recovery')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('voice-dictation-restore-btn'));
+    expect(getTextarea().value).toBe('hold prefix new speech');
+    expect(readVoiceDictationDraft(scope)?.text).toBe('hold prefix new speech');
+    expect(readVoiceDictationRecoveryDraft(scope)?.text).toBe('old draft appended words');
 
     // Clicking Discard removes only the swapped-out draft from recovery.
     fireEvent.click(screen.getByTestId('voice-dictation-discard-btn'));
     expect(screen.queryByTestId('voice-dictation-recovery')).toBeNull();
-    expect(readVoiceDictationDraft(scope)?.text).toBe('old draft appended words');
+    expect(readVoiceDictationDraft(scope)?.text).toBe('hold prefix new speech');
     expect(readVoiceDictationRecoveryDraft(scope)).toBeNull();
   });
 

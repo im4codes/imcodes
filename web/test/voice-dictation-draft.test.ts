@@ -272,6 +272,33 @@ describe('voice-dictation-draft', () => {
     expect(failedRecovery.swapped).toBe(false);
     expect(readVoiceDictationDraft(scope, quotaRecovery, now + 300)?.text).toBe('draft-1');
     expect(readVoiceDictationRecoveryDraft(scope, quotaRecovery, now + 300)?.text).toBe('draft-2');
+
+    // Rebase promoted active draft onto the current session baseline so reload re-selects it.
+    const rebasedStorage = createMemoryStorage();
+    writeVoiceDictationDraft({ scope, text: 'draft-B', baseText: 'old-B-base', source: 'overlay' }, rebasedStorage, now);
+    writeVoiceDictationRecoveryDraft({ scope, text: 'draft-A', baseText: 'old-A-base', source: 'overlay' }, rebasedStorage, now);
+    const rebased = swapVoiceDictationDraftWithRecovery({
+      scope,
+      currentText: 'draft-B',
+      currentBaseText: 'composer-C',
+      promotedBaseText: 'composer-C',
+    }, rebasedStorage, now + 400);
+    expect(rebased.swapped).toBe(true);
+    expect(readVoiceDictationDraft(scope, rebasedStorage, now + 400)?.baseText).toBe('composer-C');
+    expect(readVoiceDictationRecoveryDraft(scope, rebasedStorage, now + 400)?.text).toBe('draft-B');
+
+    // If editor holds a third distinct text C while active holds A and recovery holds B,
+    // refuse to overwrite A so neither persisted dictation is lost.
+    const threeWay = swapVoiceDictationDraftWithRecovery({
+      scope,
+      currentText: 'composer-C',
+      currentBaseText: 'composer-C',
+      promotedBaseText: 'composer-C',
+    }, rebasedStorage, now + 500);
+    expect(threeWay.swapped).toBe(false);
+    expect(threeWay.blockedByDistinctActive).toBe(true);
+    expect(readVoiceDictationDraft(scope, rebasedStorage, now + 500)?.text).toBe('draft-A');
+    expect(readVoiceDictationRecoveryDraft(scope, rebasedStorage, now + 500)?.text).toBe('draft-B');
   });
 
   it('ignores malformed JSON or mismatched scope entries', () => {

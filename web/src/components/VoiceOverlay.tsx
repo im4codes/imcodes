@@ -653,13 +653,6 @@ export function VoiceOverlay({
       } else {
         const storedRecovery = readVoiceDictationRecoveryDraft(scope);
         const storedActive = readVoiceDictationDraft(scope);
-        if (storedRecovery) {
-          if (storedRecovery.text === rawInit) {
-            deleteVoiceDictationRecoveryDraft(scope);
-          } else {
-            conflictingDictation = storedRecovery;
-          }
-        }
         const canAutoRecoverActive = Boolean(
           storedActive
           && storedActive.text !== rawInit
@@ -673,7 +666,17 @@ export function VoiceOverlay({
           if (storedActive.baseText !== undefined) {
             dictationBaseTextRef.current = storedActive.baseText;
           }
-        } else if (storedActive && storedActive.text !== rawInit) {
+        }
+        // Compare recovery against the final displayed `init` (not rawInit) so an
+        // auto-recovered active draft never falsely marks recovery as redundant.
+        if (storedRecovery) {
+          if (storedRecovery.text === init) {
+            deleteVoiceDictationRecoveryDraft(scope);
+          } else {
+            conflictingDictation = storedRecovery;
+          }
+        }
+        if (!canAutoRecoverActive && storedActive && storedActive.text !== rawInit) {
           // Move the conflicting draft out of the active slot so edits/dictation/sends never overwrite it.
           const parked = preserveConflictingVoiceDictationDraft(scope, rawInit);
           if (!conflictingDictation && parked && parked.text !== rawInit) {
@@ -1739,6 +1742,7 @@ export function VoiceOverlay({
       scope,
       currentText,
       currentBaseText: dictationBaseTextRef.current,
+      promotedBaseText: dictationBaseTextRef.current,
       currentSource: 'overlay',
     });
     if (!result.swapped || !result.active) {

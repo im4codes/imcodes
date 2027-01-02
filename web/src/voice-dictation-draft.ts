@@ -303,18 +303,23 @@ export interface SwapVoiceDictationDraftResult {
   swapped: boolean;
   active: VoiceDictationDraft | null;
   recovery: VoiceDictationDraft | null;
+  /** True when active holds a third distinct undisplayed draft that must not be overwritten. */
+  blockedByDistinctActive?: boolean;
 }
 
 /**
  * Atomically promotes the pending recovery draft into the active slot while
  * preserving any distinct non-empty current text in the recovery slot.
- * Never deletes or drops the sole persisted backup if storage refuses a write.
+ * Never deletes or drops the sole persisted backup if storage refuses a write,
+ * and refuses to overwrite a third distinct draft already stored in active.
  */
 export function swapVoiceDictationDraftWithRecovery(
   input: {
     scope: string | null | undefined;
     currentText: string;
     currentBaseText?: string;
+    /** Baseline to record on the promoted active draft so reloads re-select it. */
+    promotedBaseText?: string;
     currentSource?: VoiceDictationDraftSource;
   },
   storage: Storage | null = defaultStorage(),
@@ -330,6 +335,19 @@ export function swapVoiceDictationDraftWithRecovery(
     return { swapped: false, active: readVoiceDictationDraft(input.scope, storage, now), recovery: null };
   }
   const previousActive = readVoiceDictationDraft(input.scope, storage, now);
+  // Protect an undisplayed persisted active draft when the editor holds a third distinct text.
+  if (
+    previousActive
+    && previousActive.text !== recovery.text
+    && previousActive.text !== input.currentText
+  ) {
+    return {
+      swapped: false,
+      active: previousActive,
+      recovery,
+      blockedByDistinctActive: true,
+    };
+  }
   let previousActiveRaw: string | null = null;
   let previousRecoveryRaw: string | null = null;
   try {
@@ -344,11 +362,17 @@ export function swapVoiceDictationDraftWithRecovery(
     && input.currentText !== recovery.text,
   );
 
+  // Record the current session composer baseline on the promoted draft when provided
+  // so a subsequent page reload still matches and re-selects the active draft.
+  const nextActiveBaseText = input.promotedBaseText !== undefined
+    ? input.promotedBaseText
+    : recovery.baseText;
+
   // Step 1: persist the promoted recovery draft into the active slot first.
   if (!writeVoiceDictationDraft({
     scope: input.scope,
     text: recovery.text,
-    ...(recovery.baseText !== undefined ? { baseText: recovery.baseText } : {}),
+    ...(nextActiveBaseText !== undefined ? { baseText: nextActiveBaseText } : {}),
     source: recovery.source,
   }, storage, now)) {
     return { swapped: false, active: previousActive, recovery };
