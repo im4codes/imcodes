@@ -198,9 +198,12 @@ export interface MiniAppRecord {
 export class MiniAppError extends Error {
   readonly code: MiniAppErrorCode;
   constructor(code: MiniAppErrorCode, message: string, options?: { cause?: unknown }) {
-    super(message, options);
+    super(message);
     this.name = 'MiniAppError';
     this.code = code;
+    if (options && 'cause' in options) {
+      (this as Error & { cause?: unknown }).cause = options.cause;
+    }
   }
 }
 
