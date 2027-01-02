@@ -20,6 +20,7 @@ import {
 } from '../../src/daemon/session-identity-resolver.js';
 import {
   handleSessionIdentityPush,
+  resetPlainUserPushWatermark,
   resetUserPushWatermarkForTests,
 } from '../../src/daemon/session-identity-server-sync.js';
 import {
@@ -235,6 +236,103 @@ describe('cross-machine plain personal USER identity push sync with ACL epoch wa
       content: 'recreated-from-peer-rev-1',
       revision: 1,
       updatedAt: 20_000,
+    });
+  });
+
+  it('resets plain USER push watermark on WS reconnect and drops queued stale writes from previous connection', async () => {
+    let releaseFirstSync!: () => void;
+    let firstSyncStarted!: () => void;
+    const firstSyncStartedPromise = new Promise<void>((resolve) => { firstSyncStarted = resolve; });
+    const firstSyncBlockedPromise = new Promise<void>((resolve) => { releaseFirstSync = resolve; });
+    let callCount = 0;
+    vi.spyOn(sessionIdentitySync, 'syncSessionIdentities').mockImplementation(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        firstSyncStarted();
+        await firstSyncBlockedPromise;
+      }
+    });
+    invalidateSharedMemoryAcl(18);
+
+    // 1. Old connection accepts rev 9 (blocks in sync) and queues rev 10 behind it
+    const oldRev9 = handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'old-conn-rev-9',
+      contentHash: sha256('old-conn-rev-9'),
+      revision: 9,
+      updatedAt: 9_000,
+    });
+    await firstSyncStartedPromise;
+    const queuedOldRev10 = handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'old-conn-queued-rev-10',
+      contentHash: sha256('old-conn-queued-rev-10'),
+      revision: 10,
+      updatedAt: 10_000,
+    });
+
+    // 2. Disconnect & reconnect without restarting daemon (no deleted:true frame replayed)
+    resetPlainUserPushWatermark();
+
+    // 3. New connection sends current snapshot rev 1 (recreated while offline)
+    const newConnRev1 = handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'new-conn-snapshot-rev-1',
+      contentHash: sha256('new-conn-snapshot-rev-1'),
+      revision: 1,
+      updatedAt: 20_000,
+    });
+
+    releaseFirstSync();
+    await Promise.all([oldRev9, queuedOldRev10, newConnRev1]);
+
+    // Queued old-conn rev 10 must have been dropped; new-conn rev 1 snapshot must win
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({
+      content: 'new-conn-snapshot-rev-1',
+      revision: 1,
+      updatedAt: 20_000,
+      source: 'web',
+    });
+
+    // 4. Subsequent delayed older push on the SAME new connection is still rejected
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'delayed-new-conn-rev-1-older',
+      contentHash: sha256('delayed-new-conn-rev-1-older'),
+      revision: 1,
+      updatedAt: 19_999,
+    });
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'delayed-new-conn-rev-0',
+      contentHash: sha256('delayed-new-conn-rev-0'),
+      revision: 0,
+      updatedAt: 99_999,
+    });
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({
+      content: 'new-conn-snapshot-rev-1',
+      revision: 1,
+      updatedAt: 20_000,
+    });
+
+    // 5. Next higher revision on the new connection applies normally
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'new-conn-rev-2',
+      contentHash: sha256('new-conn-rev-2'),
+      revision: 2,
+      updatedAt: 21_000,
+    });
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({
+      content: 'new-conn-rev-2',
+      revision: 2,
+      updatedAt: 21_000,
     });
   });
 

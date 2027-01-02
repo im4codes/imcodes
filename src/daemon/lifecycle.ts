@@ -240,6 +240,7 @@ import {
   maybeSyncCanonicalProjectForSession,
   requestProjectIdentitySync,
   requestSessionIdentityMigration,
+  resetPlainUserPushWatermark,
   resetSyncedCanonicalProjectCache,
   syncActiveProjectSubscriptions,
 } from './session-identity-server-sync.js';
@@ -2314,6 +2315,7 @@ export async function startup(): Promise<DaemonContext> {
     });
     serverLink.onOpen(() => {
       resetSyncedCanonicalProjectCache();
+      resetPlainUserPushWatermark();
       void requestSessionIdentityMigration(serverLink!);
       void requestProjectIdentitySync(serverLink!);
     });

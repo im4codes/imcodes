@@ -112,16 +112,44 @@ export async function handleSessionIdentityLocalRequest(cmd: Record<string, unkn
 const identityPushQueues = new Map<string, Promise<void>>();
 const USER_PUSH_QUEUE_KEY = 'user\0';
 
-let lastAcceptedPlainUserPush: { revision: number; updatedAt: number; deleteSeq: number } | null = null;
+let userPushConnectionEpoch = 0;
+let lastAcceptedPlainUserPush: {
+  revision: number;
+  updatedAt: number;
+  deleteSeq: number;
+  connectionEpoch: number;
+} | null = null;
 
-/** Reset the in-memory plain USER push watermark (for isolated unit tests). */
-export function resetUserPushWatermarkForTests(): void {
+/**
+ * Invalidate the in-memory plain USER push watermark when the daemon WS reconnects.
+ * On reconnect the server sends only the current snapshot without replaying missed deletes,
+ * so a recreated profile starting at rev 1 must be accepted on the new connection.
+ * Bumping userPushConnectionEpoch also ensures queued writes from the old connection
+ * cannot overwrite SQLite or resurrect a stale watermark.
+ */
+export function resetPlainUserPushWatermark(): void {
+  userPushConnectionEpoch += 1;
   lastAcceptedPlainUserPush = null;
 }
 
-function recordAcceptedPlainUserPush(revision: number, updatedAt: number, deleteSeqBefore: number): void {
-  if (getLocalUserIdentityDeletionSeq() === deleteSeqBefore) {
-    lastAcceptedPlainUserPush = { revision, updatedAt, deleteSeq: deleteSeqBefore };
+/** Reset the in-memory plain USER push watermark (for isolated unit tests). */
+export function resetUserPushWatermarkForTests(): void {
+  resetPlainUserPushWatermark();
+}
+
+function recordAcceptedPlainUserPush(
+  revision: number,
+  updatedAt: number,
+  deleteSeqBefore: number,
+  connectionEpoch: number,
+): void {
+  if (getLocalUserIdentityDeletionSeq() === deleteSeqBefore && userPushConnectionEpoch === connectionEpoch) {
+    lastAcceptedPlainUserPush = {
+      revision,
+      updatedAt,
+      deleteSeq: deleteSeqBefore,
+      connectionEpoch,
+    };
   } else {
     lastAcceptedPlainUserPush = null;
   }
@@ -185,6 +213,7 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
     return;
   }
   if (cmd.scope !== 'user') return;
+  const connectionEpochAtReceive = userPushConnectionEpoch;
   await enqueueIdentityPush(USER_PUSH_QUEUE_KEY, async () => {
     try {
       if (cmd.deleted === true) {
@@ -252,12 +281,23 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
           if (!stripped) {
             return;
           }
+          // Drop queued plain pushes from a superseded connection so they cannot clobber the new
+          // connection's snapshot or resurrect a pre-reconnect watermark.
+          if (connectionEpochAtReceive !== userPushConnectionEpoch) {
+            return;
+          }
           // Plain personal USER pushes omit aclEpoch/authorizedSessionNames and must continue syncing
           // even after ACL invalidations raised currentGlobalEpoch/seqBefore. Guard strictly against
           // delayed out-of-order server pushes without comparing against local source='mcp' revisions.
-          // If the local user row was deleted since the watermark was recorded (e.g. local MCP clear
-          // whose server report is not echoed back to this daemon), invalidate the stale watermark.
-          if (lastAcceptedPlainUserPush && lastAcceptedPlainUserPush.deleteSeq !== deleteSeqBefore) {
+          // If the local user row was deleted or the WS reconnected since the watermark was recorded,
+          // invalidate the stale watermark so a recreated rev 1 snapshot is accepted.
+          if (
+            lastAcceptedPlainUserPush
+            && (
+              lastAcceptedPlainUserPush.deleteSeq !== deleteSeqBefore
+              || lastAcceptedPlainUserPush.connectionEpoch !== connectionEpochAtReceive
+            )
+          ) {
             lastAcceptedPlainUserPush = null;
           }
           if (
@@ -277,7 +317,7 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
             scope: SESSION_IDENTITY_SCOPES.USER, scopeKey: '', content: stripped, contentHash: effectiveContentHash,
             revision: cmd.revision, updatedAt: cmd.updatedAt, source: 'web',
           });
-          recordAcceptedPlainUserPush(cmd.revision, cmd.updatedAt, deleteSeqBefore);
+          recordAcceptedPlainUserPush(cmd.revision, cmd.updatedAt, deleteSeqBefore, connectionEpochAtReceive);
           await syncSessionIdentities();
           return;
         }
@@ -322,7 +362,7 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
           scope: SESSION_IDENTITY_SCOPES.USER, scopeKey: '', content: stripped, contentHash: effectiveContentHash,
           revision: cmd.revision, updatedAt: cmd.updatedAt, source: 'web',
         });
-        recordAcceptedPlainUserPush(cmd.revision, cmd.updatedAt, deleteSeqBefore);
+        recordAcceptedPlainUserPush(cmd.revision, cmd.updatedAt, deleteSeqBefore, connectionEpochAtReceive);
         if (getGlobalAclInvalidationSeq() !== globalSeqBefore) {
           setLiveProtectedUserIdentityOverlay(null);
         }
