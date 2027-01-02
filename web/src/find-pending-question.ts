@@ -23,6 +23,7 @@ import { PUSH_TIMELINE_EVENT_MAX_AGE_MS, TIMELINE_SUPPRESS_PUSH_FIELD } from '@s
 import {
   ASYNC_ASK_QUESTION_MAX_AGE_MS,
   TERMINAL_SESSION_STATES,
+  buildAskQuestionsSignature,
   hasDistinctAskIn,
   isCompletedTurnBoundaryEvent,
   recordAskIdentity,
@@ -488,13 +489,19 @@ export function findPendingAsyncQuestionsWithMeta(
       if (failedId) failedToolIds.add(failedId);
     }
 
-    const isAskEvent = isAskTimelineEvent(event);
+  const isAskEvent = isAskTimelineEvent(event);
     const toolUseId = isAskEvent ? resolveAskQuestionEventToolUseId(event) : '';
+    const askQuestions = isAskEvent
+      ? (event.type === 'tool.call'
+          ? extractAskQuestionsFromToolCallPayload(event.payload)
+          : normalizeAskQuestionsPayload(event.payload?.questions))
+      : [];
     const isFailedAskToolCall = event.type === 'tool.call'
       && (event.payload?._toolFailed === true || Boolean(toolUseId && failedToolIds.has(toolUseId)));
     const currentIdentity: AskLogicalIdentity = {
       toolUseId,
       eventId: typeof event.eventId === 'string' ? event.eventId.trim() : '',
+      ...(askQuestions.length > 0 ? { questionsSignature: buildAskQuestionsSignature(askQuestions) } : {}),
     };
 
     if (isInteractiveNonBlockingAskEvent(event)) {
@@ -508,10 +515,7 @@ export function findPendingAsyncQuestionsWithMeta(
           : ((includeExpiredAndSuppressed || dockMode) && typeof event.eventId === 'string' && event.eventId ? `event:${event.eventId}` : '');
       if (dedupKey && !seen.has(dedupKey)) {
         seen.add(dedupKey);
-        const questions = event.type === 'tool.call'
-          ? extractAskQuestionsFromToolCallPayload(event.payload)
-          : normalizeAskQuestionsPayload(event.payload?.questions);
-        if (questions.length > 0) {
+        if (askQuestions.length > 0) {
           const anchorTs = baseAnchor !== undefined && maxLaterTs !== undefined
             ? Math.max(baseAnchor, maxLaterTs)
             : (baseAnchor ?? maxLaterTs);
@@ -535,7 +539,7 @@ export function findPendingAsyncQuestionsWithMeta(
             pending.push({
               toolUseId,
               eventId: event.eventId,
-              questions,
+              questions: askQuestions,
               nonBlocking: true,
               eventIndex: index,
               expiryTs: dockMode && sawHumanWithCompletedTurnAfter && hasFiniteTs
@@ -555,7 +559,7 @@ export function findPendingAsyncQuestionsWithMeta(
       && isUserVisible(event)
       && !readUserMessageAskToolUseId(event.payload)
       && !readUserMessageAskQuestionEventId(event.payload)
-      && !structuredAnswers.claimedUserMsgIndices.has(index)
+      && (!dockMode || !structuredAnswers.claimedUserMsgIndices.has(index))
     ) {
       humanUsersAfter += 1;
       if (sawCompletedTurnAfter) {
@@ -564,7 +568,7 @@ export function findPendingAsyncQuestionsWithMeta(
       for (const askId of asksAfter) {
         recordAskIdentity(asksAfterHuman, askId);
       }
-    } else if (isCompletedTurnBoundaryEvent(event)) {
+    } else if (isCompletedTurnBoundaryEvent(event, { includeTerminalStates: dockMode })) {
       sawCompletedTurnAfter = true;
     }
 

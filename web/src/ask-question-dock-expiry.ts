@@ -1,3 +1,4 @@
+import type { AskQuestionItem } from '@shared/ask-question-normalize.js';
 import { isUserVisible } from './util/isUserVisible.js';
 
 export const ASYNC_ASK_QUESTION_MAX_AGE_MS = 30 * 60 * 1000;
@@ -26,16 +27,43 @@ export interface FindPendingAsyncQuestionsOptions {
 export interface AskLogicalIdentity {
   toolUseId: string;
   eventId: string;
+  /** Normalized question content signature for distinguishing duplicates vs reused toolUseIds. */
+  questionsSignature?: string;
+}
+
+export function buildAskQuestionsSignature(questions: readonly AskQuestionItem[]): string {
+  return JSON.stringify(questions.map((q) => ({
+    h: typeof q.header === 'string' ? q.header.trim() : '',
+    q: typeof q.question === 'string' ? q.question.trim() : '',
+    m: q.multiSelect === true,
+    o: Array.isArray(q.options)
+      ? q.options.map((opt) => ({
+          l: typeof opt.label === 'string' ? opt.label.trim() : '',
+          d: typeof opt.description === 'string' ? opt.description.trim() : '',
+        }))
+      : [],
+  })));
 }
 
 /**
  * Determine whether two ask events represent the same logical prompt so
- * duplicate rows (e.g. blocking followed by promoted non-blocking) never
- * self-supersede, while distinct events sharing a toolUseId stay separate.
+ * duplicate rows (e.g. blocking followed by promoted non-blocking sharing an
+ * eventId OR sharing a toolUseId with identical normalized question content)
+ * never self-supersede, while genuinely different questions reusing a toolUseId
+ * remain distinct.
  */
 export function isSameAskLogicalIdentity(a: AskLogicalIdentity, b: AskLogicalIdentity): boolean {
-  if (a.eventId && b.eventId) return a.eventId === b.eventId;
-  if (a.toolUseId && b.toolUseId) return a.toolUseId === b.toolUseId;
+  if (a.eventId && b.eventId && a.eventId === b.eventId) return true;
+  if (a.toolUseId && b.toolUseId && a.toolUseId === b.toolUseId) {
+    if (a.eventId && b.eventId) {
+      return Boolean(
+        a.questionsSignature
+        && b.questionsSignature
+        && a.questionsSignature === b.questionsSignature,
+      );
+    }
+    return true;
+  }
   return false;
 }
 
@@ -52,14 +80,20 @@ export function recordAskIdentity(list: AskLogicalIdentity[], candidate: AskLogi
   list.push(candidate);
 }
 
-export function isCompletedTurnBoundaryEvent(event: {
-  type: string;
-  payload?: Record<string, unknown> & { streaming?: boolean };
-}): boolean {
+export function isCompletedTurnBoundaryEvent(
+  event: {
+    type: string;
+    payload?: Record<string, unknown> & { streaming?: boolean };
+  },
+  options?: { includeTerminalStates?: boolean },
+): boolean {
   if (event.type === 'assistant.text' && isUserVisible(event)) return true;
   if (event.type === 'session.state') {
     const state = event.payload?.state;
-    return state === 'idle' || (typeof state === 'string' && TERMINAL_SESSION_STATES.has(state));
+    if (state === 'idle') return true;
+    return options?.includeTerminalStates === true
+      && typeof state === 'string'
+      && TERMINAL_SESSION_STATES.has(state);
   }
   return false;
 }

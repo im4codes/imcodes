@@ -170,4 +170,73 @@ describe('findPendingAsyncQuestions dockMode expiry', () => {
       ], { dockMode: true, anchorTs: t0 + ASYNC_ASK_QUESTION_MAX_AGE_MS + 10_000 }).map((q) => q.eventId),
     ).toEqual(['ask-nots-c']);
   });
+
+  it('keeps default mode semantics unchanged for stopped/error boundaries and structured sibling replies', () => {
+    // Default mode MUST NOT treat session.state: stopped/error as a completed turn boundary
+    const stoppedEvents = [
+      {
+        eventId: 'ask-def-stop',
+        type: 'ask.question',
+        ts: t0,
+        payload: {
+          toolUseId: 'tu-def-stop',
+          nonBlocking: true,
+          questions: [{ header: 'Q', question: 'Keep in default?', options: [{ label: 'Yes' }] }],
+        },
+      },
+      humanMsg('u-def-stop', 'one unrelated reply', t0 + 1_000),
+      { eventId: 'st-def-stop', type: 'session.state', ts: t0 + 2_000, payload: { state: 'stopped' } },
+    ];
+    expect(findPendingAsyncQuestions(stoppedEvents, { nowMs: t0 + 5_000 }).map((q) => q.eventId)).toEqual(['ask-def-stop']);
+    expect(findPendingAsyncQuestions(stoppedEvents, { dockMode: true, anchorTs: t0 + ASYNC_ASK_QUESTION_MAX_AGE_MS + 1 })).toEqual([]);
+
+    // Default mode MUST keep counting unattributed structured replies as unrelated human turns
+    const siblingEvents = [
+      {
+        eventId: 'ask-def-sib-1',
+        type: 'ask.question',
+        ts: t0,
+        payload: {
+          toolUseId: 'tu-def-sib-1',
+          nonBlocking: true,
+          questions: [{ header: 'Env', question: 'Which env?', options: [{ label: 'Prod' }] }],
+        },
+      },
+      {
+        eventId: 'ask-def-sib-2',
+        type: 'ask.question',
+        ts: t0 + 500,
+        payload: {
+          toolUseId: 'tu-def-sib-2',
+          nonBlocking: true,
+          questions: [{ header: 'Mode', question: 'Which mode?', options: [{ label: 'Fast' }] }],
+        },
+      },
+      humanMsg('u-def-sib-struct', '[Env] Prod', t0 + 2_000),
+      assistantMsg('a-def-sib', 'Got Env.', t0 + 3_000),
+    ];
+    expect(findPendingAsyncQuestions(siblingEvents, { nowMs: t0 + 5_000 })).toEqual([]);
+    expect(findPendingAsyncQuestions(siblingEvents, { dockMode: true, anchorTs: t0 + ASYNC_ASK_QUESTION_MAX_AGE_MS + 10_000 }).map((q) => q.eventId)).toEqual(['ask-def-sib-2']);
+  });
+
+  it('does not self-supersede duplicate rows sharing toolUseId and content with different eventIds, while keeping distinct questions sharing toolUseId separate', () => {
+    const sameQuestion = [{ header: 'Confirm', question: 'Proceed with deploy?', options: [{ label: 'Yes' }, { label: 'No' }] }];
+    // Non-blocking original followed by unrelated human message and a blocking duplicate with a different eventId
+    expect(
+      findPendingAsyncQuestions([
+        { eventId: 'evt-orig-nb', type: 'ask.question', ts: t0, payload: { toolUseId: 'tu-shared-dup', nonBlocking: true, questions: sameQuestion } },
+        humanMsg('u-between-dup', 'one quick side question', t0 + 1_000),
+        { eventId: 'evt-copy-blk', type: 'ask.question', ts: t0 + 2_000, payload: { toolUseId: 'tu-shared-dup', questions: sameQuestion } },
+      ], { dockMode: true, anchorTs: t0 + 3_000 }).map((q) => q.eventId),
+    ).toEqual(['evt-orig-nb']);
+
+    // Distinct newer question reusing the same toolUseId MUST still supersede the older ask after a human message
+    expect(
+      findPendingAsyncQuestions([
+        { eventId: 'evt-q1-reused', type: 'ask.question', ts: t0, payload: { toolUseId: 'tu-shared-new', nonBlocking: true, questions: [{ header: 'Q1', question: 'First question?', options: [{ label: 'A' }] }] } },
+        humanMsg('u-between-new', 'moving on', t0 + 1_000),
+        { eventId: 'evt-q2-reused', type: 'ask.question', ts: t0 + 2_000, payload: { toolUseId: 'tu-shared-new', nonBlocking: true, questions: [{ header: 'Q2', question: 'Second question?', options: [{ label: 'B' }] }] } },
+      ], { dockMode: true, anchorTs: t0 + 3_000 }).map((q) => q.eventId),
+    ).toEqual(['evt-q2-reused']);
+  });
 });
