@@ -16,6 +16,39 @@ export function sourceFiles(root: string): string[] {
     : entry.name.endsWith('.ts') && !entry.name.endsWith('.test.ts') ? [`${root}/${entry.name}`] : []);
 }
 
+const MINI_APPS_LOOPBACK_DEFAULT_PATHS: ReadonlyMap<string, string> = new Map([
+  ['DEFAULT_HEALTH_PATH', '/api/health'],
+  ['DEFAULT_SCHEMA_PATH', '/api/schema'],
+]);
+
+function unwrapExpression(expr: ts.Expression): ts.Expression {
+  let cur = expr;
+  while (ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur) || ts.isParenthesizedExpression(cur)) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function isSharedMiniAppsPath(path: string): boolean {
+  return path.replace(/\\/g, '/').endsWith('/shared/mini-apps.ts');
+}
+
+function isMiniAppsTemplateFile(file: string): boolean {
+  const normalized = file.replace(/\\/g, '/');
+  return normalized === 'src/daemon/mini-apps/template.ts' || normalized.endsWith('/src/daemon/mini-apps/template.ts');
+}
+
+function isGeneratedMiniAppTemplateReturn(file: string, node: ts.TemplateExpression): boolean {
+  if (!isMiniAppsTemplateFile(file)) return false;
+  if (!node.parent || !ts.isReturnStatement(node.parent)) return false;
+  for (let p: ts.Node | undefined = node.parent; p; p = p.parent) {
+    if (ts.isFunctionDeclaration(p) && p.name) {
+      return p.name.text === 'buildStarterServerMjs' || p.name.text === 'buildStarterIndexHtml';
+    }
+  }
+  return false;
+}
+
 /** AST scan (not grep): ignore comments; keep static suffixes around identifiers. */
 export function scanApiPaths(file: string, text: string): ApiPathUse[] {
   if (!text.includes('/api/')) return [];
@@ -36,6 +69,13 @@ export function scanApiPaths(file: string, text: string): ApiPathUse[] {
     let value: string | undefined;
     if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) value = node.text;
     if (ts.isTemplateExpression(node)) {
+      // Generated mini-app server.mjs / index.html source strings describe loopback
+      // mini-app endpoints, not IM.codes server requests. Still scan interpolated
+      // expressions so real server calls inside `${...}` cannot hide here.
+      if (isGeneratedMiniAppTemplateReturn(file, node)) {
+        for (const span of node.templateSpans) visit(span.expression);
+        return;
+      }
       value = node.head.text;
       for (const span of node.templateSpans) {
         const symbol = span.expression.getText(sf);
@@ -64,26 +104,52 @@ export function scanApiPaths(file: string, text: string): ApiPathUse[] {
   return uses;
 }
 
+const defaultReadSource = (path: string): string => readFileSync(path, 'utf8');
+
 /** Named shared path constants used by clients must not escape the scan. */
 export function scanImportedApiPaths(
-  file: string, text: string, readSource: (path: string) => string = path => readFileSync(path, 'utf8'),
+  file: string, text: string, readSource: (path: string) => string = defaultReadSource,
 ): ApiPathUse[] {
   const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
   const uses: ApiPathUse[] = [];
+  const useCache = readSource === defaultReadSource;
   for (const node of sf.statements) {
     if (!ts.isImportDeclaration(node) || !ts.isStringLiteral(node.moduleSpecifier)
       || !node.moduleSpecifier.text.startsWith('.') || !node.moduleSpecifier.text.includes('/shared/') || !node.importClause?.namedBindings
       || !ts.isNamedImports(node.importClause.namedBindings)) continue;
     const target = resolve(dirname(file), node.moduleSpecifier.text.replace(/\.js$/, '.ts'));
-    if (!sharedSources.has(target)) {
+    let shared: ts.SourceFile | null;
+    if (useCache) {
+      if (!sharedSources.has(target)) {
+        const source = readSource(target);
+        sharedSources.set(target, source.includes('/api/') ? ts.createSourceFile(target, source, ts.ScriptTarget.Latest, true) : null);
+      }
+      shared = sharedSources.get(target) ?? null;
+    } else {
       const source = readSource(target);
-      sharedSources.set(target, source.includes('/api/') ? ts.createSourceFile(target, source, ts.ScriptTarget.Latest, true) : null);
+      shared = source.includes('/api/') ? ts.createSourceFile(target, source, ts.ScriptTarget.Latest, true) : null;
     }
-    const shared = sharedSources.get(target);
     if (!shared) continue;
     const names = new Set(node.importClause.namedBindings.elements.map((name) => (name.propertyName ?? name.name).text));
     for (const declaration of shared.statements) if (ts.isVariableStatement(declaration)) {
-      for (const variable of declaration.declarationList.declarations) if (names.has(variable.name.getText(shared)) && variable.initializer) {
+      for (const variable of declaration.declarationList.declarations) {
+        const declName = variable.name.getText(shared);
+        if (!names.has(declName) || !variable.initializer) continue;
+        const unwrapped = unwrapExpression(variable.initializer);
+        if (isSharedMiniAppsPath(target) && declName === 'MINI_APPS_LIMITS' && ts.isObjectLiteralExpression(unwrapped)) {
+          for (const prop of unwrapped.properties) {
+            if (
+              ts.isPropertyAssignment(prop)
+              && ts.isStringLiteral(prop.initializer)
+              && MINI_APPS_LOOPBACK_DEFAULT_PATHS.get(prop.name.getText(shared)) === prop.initializer.text
+            ) {
+              continue;
+            }
+            const scanText = ts.isPropertyAssignment(prop) ? prop.initializer.getText(shared) : prop.getText(shared);
+            for (const use of scanApiPaths(target, scanText)) uses.push({ ...use, file });
+          }
+          continue;
+        }
         // These constants may be a route prefix; a route below it must exist.
         for (const use of scanApiPaths(target, variable.initializer.getText(shared))) uses.push({ ...use, file });
       }

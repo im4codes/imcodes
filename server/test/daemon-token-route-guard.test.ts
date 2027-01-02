@@ -96,4 +96,51 @@ describe('daemon route inventory guards', () => {
     expect(matchDaemonTokenRoute('POST', `/api/server/s1${CHANNEL_DAEMON_BOTS_SUBPATH}/b1/status`, NODE_ROLE.CONTROLLED)).toBeUndefined();
     expect(matchDaemonTokenRoute('POST', `/api/server/s1${CHANNEL_DAEMON_BOTS_SUBPATH}/b1/outbound`, NODE_ROLE.CONTROLLED)).toBeUndefined();
   });
+
+  it('excludes only exact MINI_APPS_LIMITS loopback defaults and generated template return bodies', () => {
+    const fakeMiniAppsShared = `
+      export const MINI_APPS_LIMITS = {
+        DEFAULT_HEALTH_PATH: '/api/health',
+        DEFAULT_SCHEMA_PATH: '/api/schema',
+        EXTRA_PATH: '/api/account',
+      } as const;
+      export const OTHER_MINI_APPS_ROUTE = '/api/health';
+    `;
+    const sampleFile = resolve(root, 'src/daemon/mini-apps/sample.ts');
+    expect(scanImportedApiPaths(
+      sampleFile,
+      `import { MINI_APPS_LIMITS } from '../../../shared/mini-apps.js';`,
+      () => fakeMiniAppsShared,
+    )).toEqual([{ file: sampleFile, path: '/api/account', method: undefined }]);
+
+    // Another constant in shared/mini-apps.ts with the same '/api/health' value is still reported.
+    expect(scanImportedApiPaths(
+      sampleFile,
+      `import { OTHER_MINI_APPS_ROUTE } from '../../../shared/mini-apps.js';`,
+      () => fakeMiniAppsShared,
+    )).toEqual([{ file: sampleFile, path: '/api/health', method: undefined }]);
+
+    // Literal calls in mini-apps files and other files are still reported.
+    expect(scanApiPaths('src/daemon/mini-apps/local-ipc.ts', `fetch('/api/health', { method: 'GET' });`))
+      .toEqual([{ file: 'src/daemon/mini-apps/local-ipc.ts', path: '/api/health', method: 'GET' }]);
+    expect(scanApiPaths('src/daemon/other.ts', `fetch('/api/items', { method: 'GET' });`))
+      .toEqual([{ file: 'src/daemon/other.ts', path: '/api/items', method: 'GET' }]);
+
+    // Generated starter template return text ignores embedded loopback paths,
+    // while interpolated expressions and non-return calls inside template.ts are still reported.
+    const templateSample = `
+      export function buildStarterServerMjs() {
+        fetch('/api/account', { method: 'POST' });
+        return \`if (pathname === '/api/items') {} \${fetch('/api/health', { method: 'GET' })}\`;
+      }
+      export function otherHelper() {
+        return \`/api/items\`;
+      }
+    `;
+    expect(scanApiPaths('src/daemon/mini-apps/template.ts', templateSample)).toEqual([
+      { file: 'src/daemon/mini-apps/template.ts', path: '/api/account', method: 'POST' },
+      { file: 'src/daemon/mini-apps/template.ts', path: '/api/health', method: 'GET' },
+      { file: 'src/daemon/mini-apps/template.ts', path: '/api/items', method: undefined },
+    ]);
+  });
 });
