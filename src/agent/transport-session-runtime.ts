@@ -211,6 +211,7 @@ import {
   type CloudSkillDocsBinding,
   type CloudSkillDocsThreadScope,
 } from '../../shared/cloud-docs.js';
+import { hasRevokedCloudSkillDocItemsForActiveAppend } from '../../shared/cloud-docs-append.js';
 import logger from '../util/logger.js';
 import { incrementCounter } from '../util/metrics.js';
 import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
@@ -4982,11 +4983,15 @@ export class TransportSessionRuntime implements SessionRuntime {
       if (config.cloudSkillDocsActorStates) {
         for (const [key, state] of Object.entries(config.cloudSkillDocsActorStates)) {
           if (!key || !state || typeof state !== 'object') continue;
+          const restoredItemIds = Array.isArray(state.itemIds)
+            ? state.itemIds.filter((id): id is string => typeof id === 'string')
+            : undefined;
           this._deliveredCloudSkillDocsByActor.set(key, {
             fingerprint: state.fingerprint ?? null,
             epoch: state.epoch ?? null,
             lastVerifiedAt: typeof state.lastVerifiedAt === 'number' ? state.lastVerifiedAt : null,
             hadNonEmpty: state.hadNonEmpty ?? Boolean(state.fingerprint),
+            ...(restoredItemIds !== undefined ? { itemIds: restoredItemIds } : {}),
             ...(state.needsReplacement ? { needsReplacement: true } : {}),
           });
         }
@@ -9088,6 +9093,8 @@ export class TransportSessionRuntime implements SessionRuntime {
           const acceptedFingerprint = pendingCloudSkillDocsCommit?.fingerprint
             ?? (acceptedActorKey ? computeCloudSkillDocsFingerprint(acceptedActorKey, acceptedText, acceptedIsEmpty) : null);
           const acceptedHadNonEmpty = pendingCloudSkillDocsCommit?.hadNonEmpty ?? !acceptedIsEmpty;
+          const acceptedItemIds = pendingCloudSkillDocsCommit?.itemIds
+            ?? collectCloudSkillDocScopeItemIds(acceptedStartup.cloudSkillDocsIndex!);
           this._deliveredCloudSkillDocsEpoch = acceptedEpoch;
           this._deliveredCloudSkillDocsFingerprint = acceptedFingerprint;
           this._deliveredCloudSkillDocsLastVerifiedAt = acceptedVerifiedAt;
@@ -9104,6 +9111,7 @@ export class TransportSessionRuntime implements SessionRuntime {
               epoch: acceptedEpoch,
               lastVerifiedAt: acceptedVerifiedAt,
               hadNonEmpty: acceptedHadNonEmpty,
+              itemIds: [...acceptedItemIds],
             });
           }
           this.persistCloudSkillDocsState();
@@ -10296,6 +10304,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         epoch: v.epoch,
         lastVerifiedAt: v.lastVerifiedAt,
         ...(v.hadNonEmpty !== undefined ? { hadNonEmpty: v.hadNonEmpty } : {}),
+        ...(Array.isArray(v.itemIds) ? { itemIds: [...v.itemIds] } : {}),
         ...(v.needsReplacement ? { needsReplacement: true } : {}),
       };
     }
@@ -10483,20 +10492,6 @@ export class TransportSessionRuntime implements SessionRuntime {
       && this._activityGeneration === snapshot.activityGeneration;
   }
 
-  private hasRevokedCloudSkillDocItemsForActiveAppend(
-    nextIndex: Pick<CloudSkillDocIndexResponse, 'docs' | 'foldedFolders'>,
-  ): boolean {
-    const prevScope = this._threadCloudSkillDocsScope;
-    const nextItemSet = new Set(collectCloudSkillDocScopeItemIds(nextIndex));
-    if (prevScope && prevScope.itemIds.length > 0) {
-      for (const prevId of prevScope.itemIds) {
-        if (!nextItemSet.has(prevId)) return true;
-      }
-      return false;
-    }
-    return !prevScope && this._deliveredCloudSkillDocsHadNonEmpty && nextItemSet.size === 0;
-  }
-
   /**
    * Synchronously collects only non-control actors whose Cloud Skill Docs validity
    * failed for refreshable cache reasons (TTL expiry or epoch bump), avoiding any
@@ -10664,16 +10659,33 @@ export class TransportSessionRuntime implements SessionRuntime {
           })) {
             return;
           }
-          if (this.hasRevokedCloudSkillDocItemsForActiveAppend(effectiveIndex)) {
-            return;
-          }
-
           const verifiedAt = Date.now();
           const nextEpoch = fresh.binding?.epoch ?? currentEpochAfter ?? actorState.epoch ?? null;
           const isRawEmpty = effectiveIndex.docs.length === 0 && effectiveIndex.foldedFolders.length === 0;
           const baseCatalogText = isRawEmpty ? '' : buildStartupCloudSkillDocsText(effectiveIndex);
           const freshFingerprint = computeCloudSkillDocsFingerprint(actorKey, baseCatalogText, isRawEmpty);
+          const sharedContextActive = isSharedPersistentThread
+            || this._threadCloudSkillDocsScope?.visibility === 'shared_common'
+            || effectiveIndex.visibility === 'shared_common';
+          if (hasRevokedCloudSkillDocItemsForActiveAppend({
+            sharedContextActive,
+            prevThreadScope: this._threadCloudSkillDocsScope,
+            actorState,
+            legacyDeliveredHadNonEmpty: this._deliveredCloudSkillDocsHadNonEmpty,
+            freshFingerprint,
+            nextIndex: effectiveIndex,
+          })) {
+            return;
+          }
+
           const needsReplacement = freshFingerprint !== actorState.fingerprint;
+          const nextActorItemIds = Array.isArray(actorState.itemIds)
+            ? [...actorState.itemIds]
+            : actorState.hadNonEmpty === false
+              ? []
+              : !needsReplacement
+                ? collectCloudSkillDocScopeItemIds(effectiveIndex)
+                : undefined;
 
           if (this._deliveredCloudSkillDocsByActor.size >= 16 && !this._deliveredCloudSkillDocsByActor.has(actorKey)) {
             const oldest = this._deliveredCloudSkillDocsByActor.keys().next().value;
@@ -10684,6 +10696,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             epoch: nextEpoch,
             lastVerifiedAt: verifiedAt,
             ...(actorState.hadNonEmpty !== undefined ? { hadNonEmpty: actorState.hadNonEmpty } : {}),
+            ...(nextActorItemIds !== undefined ? { itemIds: nextActorItemIds } : {}),
             ...(needsReplacement ? { needsReplacement: true } : {}),
           });
           this._deliveredCloudSkillDocsLegacyFallback = null;
@@ -11021,6 +11034,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       epoch: string | null;
       verifiedAt: number;
       hadNonEmpty: boolean;
+      itemIds?: string[];
       privateInThread?: boolean;
       threadScope?: CloudSkillDocsThreadScope;
     } | null;
@@ -11148,6 +11162,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           epoch: existingBinding?.epoch ?? currentEpoch ?? null,
           verifiedAt: Date.now(),
           hadNonEmpty: !bootIsEmpty,
+          itemIds: bootScopeIds,
           privateInThread: !bootIsEmpty && bootIndex.visibility === 'actor_private',
           threadScope: bootThreadScope,
         },
@@ -11289,6 +11304,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         epoch: nextEpoch,
         lastVerifiedAt: verifiedAt,
         hadNonEmpty: keptHadNonEmpty,
+        itemIds: freshScopeIds,
       });
       this.persistCloudSkillDocsState();
       return {
@@ -11307,6 +11323,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       epoch: nextEpoch,
       verifiedAt,
       hadNonEmpty: !isRawEmpty,
+      itemIds: freshScopeIds,
       privateInThread: !isRawEmpty && effectiveIndex.visibility === 'actor_private',
       threadScope: nextThreadScope,
     };

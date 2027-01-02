@@ -694,6 +694,8 @@ export interface CloudSkillDocsActorDeliveryState {
   lastVerifiedAt: number | null;
   hadNonEmpty?: boolean;
   needsReplacement?: boolean;
+  /** Currently active delivered scope IDs for this actor (distinct from sticky thread history union). */
+  itemIds?: string[];
 }
 
 export interface CloudDocShareRecord {
