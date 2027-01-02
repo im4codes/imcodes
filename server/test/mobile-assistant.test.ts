@@ -27,6 +27,7 @@ import {
   MOBILE_ASSISTANT_WAKE_PUSH_TYPE,
   MOBILE_ASSISTANT_WS_MSG,
   mergeCachedLocationSameFix,
+  mobileAssistantDeviceTimezonePrefKey,
   normalizeCachedLocation,
 } from '../../shared/mobile-assistant.js';
 import {
@@ -301,11 +302,68 @@ function createFakeDb() {
     }
   };
 
+  const transaction = async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => {
+    const stagedCommands = new Map([...commands.entries()].map(([k, v]) => [k, { ...v }]));
+    const stagedPrefs = new Map(userPrefs);
+    const txDb = {
+      query: async <R = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<R[]> => {
+        const s = sql.replace(/\s+/g, ' ').trim();
+        if (s.includes('FROM user_preferences')) {
+          const value = stagedPrefs.get(prefKey(String(params[0]), String(params[1])));
+          return value !== undefined ? ([{ value }] as unknown as R[]) : [];
+        }
+        if (s.includes('FROM mobile_assistant_commands')) {
+          const orig = commands;
+          // Read against stagedCommands without exposing uncommitted writes on outer db.
+          const row = [...stagedCommands.values()].find((r) => r.id === String(params[0]) && r.user_id === String(params[1]));
+          void orig;
+          return row ? ([{ ...row }] as unknown as R[]) : [];
+        }
+        return query<R>(sql, params);
+      },
+      queryOne: async <R = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<R | null> => {
+        const s = sql.replace(/\s+/g, ' ').trim();
+        if (s.startsWith('UPDATE mobile_assistant_commands SET status = $3, result_json = $4')) {
+          const [id, userId, nextStatus, resultJson, errorCode, errorMessage, completedAt, expectedStatus, now] = params as [
+            string, string, string, string | null, string | null, string | null, number, string, number,
+          ];
+          const rec = stagedCommands.get(id);
+          if (!rec || rec.user_id !== userId || rec.status !== expectedStatus || rec.expires_at <= now) return null;
+          rec.status = nextStatus;
+          rec.result_json = resultJson;
+          rec.error_code = errorCode;
+          rec.error_message = errorMessage;
+          rec.completed_at = completedAt;
+          return { id: rec.id, device_id: rec.device_id, command: rec.command } as unknown as R;
+        }
+        const rows = await txDb.query<R>(sql, params);
+        return rows[0] ?? null;
+      },
+      execute: async (sql: string, params: unknown[] = []): Promise<void> => {
+        const s = sql.replace(/\s+/g, ' ').trim();
+        if (s.startsWith('INSERT INTO user_preferences')) {
+          const [userId, key, value] = params as [string, string, string];
+          stagedPrefs.set(prefKey(userId, key), value);
+          return;
+        }
+        await execute(sql, params);
+      },
+      transaction: async <R>(nested: (inner: Database) => Promise<R>): Promise<R> => nested(txDb as unknown as Database),
+    };
+    const result = await fn(txDb as unknown as Database);
+    // Commit staged command and preference writes atomically.
+    commands.clear();
+    for (const [k, v] of stagedCommands.entries()) commands.set(k, v);
+    userPrefs.clear();
+    for (const [k, v] of stagedPrefs.entries()) userPrefs.set(k, v);
+    return result;
+  };
+
   return {
     devices,
     commands,
     userPrefs,
-    db: { query, queryOne, execute } as unknown as Database,
+    db: { query, queryOne, execute, transaction } as unknown as Database,
   };
 }
 
@@ -1422,7 +1480,85 @@ describe('mobile-assistant migration and routes', () => {
       deviceId: 'ios18-reminders',
       deviceName: 'iOS 18 Reminders',
       timeZone: 'Asia/Shanghai',
+      fallbackTargets: {
+        reminder: {
+          deviceId: 'ios18-reminders',
+          deviceName: 'iOS 18 Reminders',
+          timeZone: 'Asia/Shanghai',
+        },
+        calendar_event: {
+          deviceId: 'ios18-calendar-only',
+          deviceName: 'iOS 18 Calendar Only',
+          timeZone: 'America/New_York',
+        },
+      },
       errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
+    });
+
+    // 8. Expiry-race atomicity: uncommitted FAILED inside tx is NOT visible alongside stale TZ;
+    //    once tx commits, FAILED + new device TZ (Asia/Tokyo) become visible together.
+    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
+      method: 'POST',
+      headers: {
+        ...userBearer('u-race-atomic'),
+        [CLIENT_TIMEZONE_HEADER]: 'Asia/Shanghai',
+      },
+      body: JSON.stringify({
+        deviceId: 'phone-race',
+        platform: 'ios',
+        deviceName: 'Phone Race',
+        osVersion: '26.1',
+        capabilities: { alarm: true, reminders: true },
+      }),
+    });
+    const origTx = db.transaction.bind(db);
+    let releaseTx!: () => void;
+    let enteredTx!: () => void;
+    const enteredPromise = new Promise<void>((res) => { enteredTx = res; });
+    const holdPromise = new Promise<void>((res) => { releaseTx = res; });
+    vi.spyOn(db, 'transaction').mockImplementationOnce(async (fn) => origTx(async (tx) => {
+      const wrappedTx = {
+        ...tx,
+        execute: async (sql: string, params?: unknown[]) => {
+          enteredTx();
+          await holdPromise;
+          return tx.execute(sql, params);
+        },
+      } as unknown as Database;
+      return fn(wrappedTx);
+    }));
+
+    const raceInvokePromise = app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
+      method: 'POST',
+      headers: userBearer('u-race-atomic'),
+      body: JSON.stringify({
+        deviceId: 'phone-race',
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+        payload: { hour: 7, minute: 0 },
+        timeoutMs: 2_000,
+      }),
+    });
+    await vi.waitFor(() => expect(commands.size).toBe(5));
+    const raceCmdId = [...commands.keys()][4]!;
+    const resultPromise = app.request(MOBILE_ASSISTANT_API_PATH.commandResult(raceCmdId), {
+      method: 'POST',
+      headers: {
+        ...userBearer('u-race-atomic'),
+        [CLIENT_TIMEZONE_HEADER]: 'Asia/Tokyo',
+      },
+      body: JSON.stringify({ ok: false, errorCode: MOBILE_ASSISTANT_ERROR.PERMISSION_DENIED, errorMessage: 'denied' }),
+    });
+    await enteredPromise;
+    // While tx is held open, outer DB still sees PENDING + Asia/Shanghai (never FAILED + stale TZ).
+    expect(commands.get(raceCmdId)?.status).toBe(MOBILE_ASSISTANT_COMMAND_STATUS.PENDING);
+    expect(userPrefs.get(`u-race-atomic\0${mobileAssistantDeviceTimezonePrefKey('phone-race')}`)).toBe(JSON.stringify('Asia/Shanghai'));
+    releaseTx();
+    await resultPromise;
+    expect(await (await raceInvokePromise).json()).toMatchObject({
+      ok: false,
+      deviceId: 'phone-race',
+      timeZone: 'Asia/Tokyo',
+      errorCode: MOBILE_ASSISTANT_ERROR.PERMISSION_DENIED,
     });
   }, 15_000);
 });

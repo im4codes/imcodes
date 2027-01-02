@@ -838,5 +838,137 @@ describe('mobile-assistant MCP tools', () => {
       });
       expect(res.fallbackErrors).toHaveLength(2);
     }
+
+    // 10. Multi-device no-alarm fallbackTargets: reminder denied on A falls back to calendar on B (and uses B's timezone).
+    {
+      const fixedFireAt = Date.parse('2027-02-01T01:00:00.000Z');
+      const { calls, handlers } = makeHandlers((cmd, body) => {
+        if (cmd === MOBILE_ASSISTANT_COMMAND.ALARM_CREATE) {
+          return jsonRes(422, {
+            ok: false,
+            deviceId: 'ios18-a',
+            deviceName: 'iOS 18 A',
+            timeZone: 'Asia/Shanghai',
+            fallbackTargets: {
+              reminder: { deviceId: 'ios18-a', deviceName: 'iOS 18 A', timeZone: 'Asia/Shanghai' },
+              calendar_event: { deviceId: 'ios18-b', deviceName: 'iOS 18 B', timeZone: 'America/New_York' },
+            },
+            errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
+            error: 'iOS 18.5 below iOS 26',
+          });
+        }
+        if (cmd === MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE && body.deviceId === 'ios18-a') {
+          return jsonRes(200, {
+            ok: false,
+            deviceId: 'ios18-a',
+            errorCode: MOBILE_ASSISTANT_ERROR.PERMISSION_DENIED,
+            error: 'Reminders denied on A',
+          });
+        }
+        if (cmd === MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT && body.deviceId === 'ios18-b') {
+          return jsonRes(200, {
+            ok: true,
+            commandId: 'macmd_cal_b',
+            deviceId: 'ios18-b',
+            data: { id: 'ev_b' },
+          });
+        }
+        return jsonRes(403, { ok: false, errorCode: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED, error: 'wrong device' });
+      });
+      const res = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+        action: 'create',
+        fireAtMs: fixedFireAt,
+        label: 'Cross-device calendar fallback',
+      });
+      expect(calls).toHaveLength(3);
+      expect(calls[1]).toMatchObject({ command: MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE, deviceId: 'ios18-a' });
+      expect(calls[2]).toMatchObject({ command: MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT, deviceId: 'ios18-b' });
+      expect(res).toMatchObject({
+        status: 'ok',
+        fallbackApplied: true,
+        fallbackKind: MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.CALENDAR_EVENT,
+        deviceId: 'ios18-b',
+      });
+    }
+
+    // 11. Relative multi-device fallback uses B's own timezone when A lacks TZ (never reuses A's TZ for B).
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2027-01-02T22:00:00.000Z'));
+      const { calls, handlers } = makeHandlers((cmd, body) => {
+        if (cmd === MOBILE_ASSISTANT_COMMAND.ALARM_CREATE) {
+          return jsonRes(422, {
+            ok: false,
+            deviceId: 'ios18-a',
+            fallbackTargets: {
+              reminder: { deviceId: 'ios18-a', deviceName: 'iOS 18 A' },
+              calendar_event: { deviceId: 'ios18-b', deviceName: 'iOS 18 B', timeZone: 'Asia/Shanghai' },
+            },
+            errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
+            error: 'iOS 18.5 below iOS 26',
+          });
+        }
+        if (cmd === MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT && body.deviceId === 'ios18-b') {
+          return jsonRes(200, { ok: true, commandId: 'macmd_cal_b_rel', deviceId: 'ios18-b', data: { id: 'ev_b_rel' } });
+        }
+        return jsonRes(500, { ok: false, errorCode: MOBILE_ASSISTANT_ERROR.EXECUTION_FAILED, error: 'unexpected' });
+      });
+      const res = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+        action: 'create',
+        hour: 7,
+        minute: 0,
+        weekdays: [0],
+        label: 'Calendar B relative',
+      });
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({
+        command: MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT,
+        deviceId: 'ios18-b',
+        payload: {
+          startIso: '2027-01-02T23:00:00.000Z',
+          endIso: '2027-01-02T23:15:00.000Z',
+        },
+      });
+      expect(res).toMatchObject({
+        status: 'ok',
+        fallbackApplied: true,
+        fallbackKind: MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.CALENDAR_EVENT,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 12. Explicit deviceId strictly keeps both reminder and calendar pinned to A even if fallbackTargets is present.
+    {
+      const { calls, handlers } = makeHandlers((cmd) => {
+        if (cmd === MOBILE_ASSISTANT_COMMAND.ALARM_CREATE) {
+          return jsonRes(422, {
+            ok: false,
+            deviceId: 'ios18-a',
+            fallbackTargets: {
+              reminder: { deviceId: 'ios18-a', deviceName: 'A' },
+              calendar_event: { deviceId: 'ios18-b', deviceName: 'B' },
+            },
+            errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
+            error: 'iOS 18.5 below iOS 26',
+          });
+        }
+        return jsonRes(403, { ok: false, errorCode: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED, error: 'disabled on A' });
+      });
+      const res = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+        action: 'create',
+        durationSeconds: 60,
+        deviceId: 'ios18-a',
+        label: 'Pinned to A',
+      });
+      expect(calls).toHaveLength(3);
+      expect(calls[1]?.deviceId).toBe('ios18-a');
+      expect(calls[2]?.deviceId).toBe('ios18-a');
+      expect(res).toMatchObject({
+        status: 'error',
+        fallbackApplied: false,
+        fallbackAttempted: ['reminder', 'calendar_event'],
+      });
+    }
   });
 });

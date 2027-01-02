@@ -84,6 +84,17 @@ export interface InvokeDeviceCommandInput {
   dispatchWakePush: WakePushDispatcher;
 }
 
+export interface MobileAssistantFallbackTarget {
+  deviceId: string;
+  deviceName: string;
+  timeZone?: string;
+}
+
+export interface MobileAssistantFallbackTargets {
+  reminder?: MobileAssistantFallbackTarget;
+  calendar_event?: MobileAssistantFallbackTarget;
+}
+
 export interface InvokeDeviceCommandOutcome {
   httpStatus: 200 | 403 | 404 | 422;
   body: {
@@ -92,6 +103,7 @@ export interface InvokeDeviceCommandOutcome {
     deviceId?: string;
     deviceName?: string;
     timeZone?: string;
+    fallbackTargets?: MobileAssistantFallbackTargets;
     stale?: boolean;
     data?: unknown;
     cachedAt?: number | null;
@@ -189,24 +201,54 @@ export async function invokeMobileAssistantDeviceCommand(
     (row) => parseCapabilitiesJson(row.capabilities_json)[requiredCapability] === true,
   );
   if (!targetDevice) {
-    // When no device supports system alarms and deviceId was omitted, pick the
-    // best fallback device (reminders first, then calendar) ordered by last_seen_at DESC
-    // so relative alarm fallbacks stay pinned to that target device and its timezone.
-    const fallbackTarget = devices.length === 1
-      ? devices[0]!
-      : (
-          requiredCapability === MOBILE_ASSISTANT_CAPABILITY.ALARM
-            ? (
-                devices.find((row) => parseCapabilitiesJson(row.capabilities_json)[MOBILE_ASSISTANT_CAPABILITY.REMINDERS] === true)
-                ?? devices.find((row) => parseCapabilitiesJson(row.capabilities_json)[MOBILE_ASSISTANT_CAPABILITY.CALENDAR] === true)
-                ?? null
-              )
-            : null
-        );
-    const targetDeviceMeta = fallbackTarget
-      ? { deviceId: fallbackTarget.device_id, deviceName: fallbackTarget.device_name }
-      : {};
-    const timeZoneMeta = await loadAlarmFallbackTimeZoneMeta(fallbackTarget?.device_id ?? null);
+    // When no device supports system alarms and deviceId was omitted, resolve
+    // reminder and calendar fallback targets independently (ordered by last_seen_at DESC)
+    // so a reminder denial on device A does not block a calendar fallback on device B.
+    let targetDeviceMeta: { deviceId?: string; deviceName?: string } = {};
+    let timeZoneMeta: { timeZone?: string } = {};
+    let fallbackTargetsMeta: { fallbackTargets?: MobileAssistantFallbackTargets } = {};
+
+    if (devices.length === 1) {
+      const single = devices[0]!;
+      targetDeviceMeta = { deviceId: single.device_id, deviceName: single.device_name };
+      timeZoneMeta = await loadAlarmFallbackTimeZoneMeta(single.device_id);
+    } else if (requiredCapability === MOBILE_ASSISTANT_CAPABILITY.ALARM) {
+      const reminderCandidate = devices.find(
+        (row) => parseCapabilitiesJson(row.capabilities_json)[MOBILE_ASSISTANT_CAPABILITY.REMINDERS] === true,
+      ) ?? null;
+      const calendarCandidate = devices.find(
+        (row) => parseCapabilitiesJson(row.capabilities_json)[MOBILE_ASSISTANT_CAPABILITY.CALENDAR] === true,
+      ) ?? null;
+      const buildFallbackTarget = async (
+        row: MobileAssistantInvokeDeviceRow | null,
+      ): Promise<MobileAssistantFallbackTarget | undefined> => {
+        if (!row) return undefined;
+        const tzMeta = await loadAlarmFallbackTimeZoneMeta(row.device_id);
+        return {
+          deviceId: row.device_id,
+          deviceName: row.device_name,
+          ...tzMeta,
+        };
+      };
+      const reminderTarget = await buildFallbackTarget(reminderCandidate);
+      const calendarTarget = calendarCandidate && calendarCandidate.device_id === reminderCandidate?.device_id
+        ? reminderTarget
+        : await buildFallbackTarget(calendarCandidate);
+      const primaryTarget = reminderTarget ?? calendarTarget;
+      if (primaryTarget) {
+        targetDeviceMeta = { deviceId: primaryTarget.deviceId, deviceName: primaryTarget.deviceName };
+        if (primaryTarget.timeZone) timeZoneMeta = { timeZone: primaryTarget.timeZone };
+      }
+      if (reminderTarget || calendarTarget) {
+        fallbackTargetsMeta = {
+          fallbackTargets: {
+            ...(reminderTarget ? { reminder: reminderTarget } : {}),
+            ...(calendarTarget ? { calendar_event: calendarTarget } : {}),
+          },
+        };
+      }
+    }
+
     if (
       requiredCapability === MOBILE_ASSISTANT_CAPABILITY.ALARM
       && devices.every((row) => isIosVersionBelowAlarmKit(row.platform, row.os_version))
@@ -220,6 +262,7 @@ export async function invokeMobileAssistantDeviceCommand(
           ok: false,
           ...targetDeviceMeta,
           ...timeZoneMeta,
+          ...fallbackTargetsMeta,
           errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
           error: `System alarm requires iOS ${MOBILE_ASSISTANT_IOS_ALARMKIT_MIN_MAJOR_VERSION}+ (AlarmKit); target iOS device version (${versionSummary}) is below iOS ${MOBILE_ASSISTANT_IOS_ALARMKIT_MIN_MAJOR_VERSION}`,
         },
@@ -231,6 +274,7 @@ export async function invokeMobileAssistantDeviceCommand(
         ok: false,
         ...targetDeviceMeta,
         ...timeZoneMeta,
+        ...fallbackTargetsMeta,
         errorCode: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED,
         error: `Capability "${requiredCapability}" is disabled on the target mobile device`,
       },

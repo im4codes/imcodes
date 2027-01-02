@@ -626,28 +626,37 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.COMMAND_RESULT, requireAuth(
   const nextStatus = ok ? MOBILE_ASSISTANT_COMMAND_STATUS.COMPLETED : MOBILE_ASSISTANT_COMMAND_STATUS.FAILED;
   const resultJson = resultData !== undefined ? JSON.stringify(resultData) : null;
 
-  // Atomic pending+unexpired->terminal update prevents late completion after restart/lost timer.
-  const updated = await c.env.DB.queryOne<{ id: string; device_id: string; command: string }>(
-    `UPDATE mobile_assistant_commands
-        SET status = $3,
-            result_json = $4,
-            error_code = $5,
-            error_message = $6,
-            completed_at = $7
-      WHERE id = $1 AND user_id = $2 AND status = $8 AND expires_at > $9
-      RETURNING id, device_id, command`,
-    [
-      commandId,
-      auth.actorUserId,
-      nextStatus,
-      resultJson,
-      errorCode,
-      errorMessage,
-      now,
-      MOBILE_ASSISTANT_COMMAND_STATUS.PENDING,
-      now,
-    ],
-  );
+  const rawResultTimeZone = readRequestDeviceTimeZone(c, body);
+
+  // Atomically commit terminal command status and device timezone together so
+  // racing expiry DB reads never observe FAILED alongside a stale timezone.
+  const updated = await c.env.DB.transaction(async (tx) => {
+    const row = await tx.queryOne<{ id: string; device_id: string; command: string }>(
+      `UPDATE mobile_assistant_commands
+          SET status = $3,
+              result_json = $4,
+              error_code = $5,
+              error_message = $6,
+              completed_at = $7
+        WHERE id = $1 AND user_id = $2 AND status = $8 AND expires_at > $9
+        RETURNING id, device_id, command`,
+      [
+        commandId,
+        auth.actorUserId,
+        nextStatus,
+        resultJson,
+        errorCode,
+        errorMessage,
+        now,
+        MOBILE_ASSISTANT_COMMAND_STATUS.PENDING,
+        now,
+      ],
+    );
+    if (row && rawResultTimeZone !== undefined) {
+      await rememberMobileAssistantDeviceTimezone(tx, auth.actorUserId, row.device_id, rawResultTimeZone);
+    }
+    return row;
+  });
 
   if (!updated) {
     const existing = await c.env.DB.queryOne<{ id: string; status: string; expires_at: number | string }>(
@@ -686,12 +695,7 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.COMMAND_RESULT, requireAuth(
     });
   }
 
-  // Await device timezone persistence before publishing result so waiters read the accepted timezone.
-  const rawResultTimeZone = readRequestDeviceTimeZone(c, body);
-  if (rawResultTimeZone !== undefined) {
-    await rememberMobileAssistantDeviceTimezone(c.env.DB, auth.actorUserId, updated.device_id, rawResultTimeZone)
-      .catch(() => undefined);
-  }
+  // Refresh device liveness and opportunistically update cached location monotonically.
   let geofenceLocation: MobileAssistantCachedLocation | null = null;
   if (ok && updated.command === MOBILE_ASSISTANT_COMMAND.LOCATION_GET_CURRENT) {
     const loc = normalizeCachedLocation(resultData, now);
