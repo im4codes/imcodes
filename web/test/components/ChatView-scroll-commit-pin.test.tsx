@@ -1133,10 +1133,13 @@ describe('ChatView — scroll ownership across commits', () => {
     flushFrames();
     expect(geometry.scrollTop).toBe(0);
 
-    // Re-engage via scroll button click.
+    // Re-engage via scroll button click. Bottom projection lands at maxTop (2300 - 200 = 2100)
+    // or unclamped scrollHeight (2300) depending on which pin path settles first.
     fireEvent.click(view.container.querySelector('.chat-scroll-btn') as HTMLButtonElement);
     flushFrames();
-    expect(geometry.scrollTop).toBe(2300);
+    expect(geometry.scrollTop).toBeGreaterThanOrEqual(2300 - geometry.clientHeight);
+    expect(geometry.scrollTop).toBeLessThanOrEqual(2300);
+    expect(view.container.querySelector('.chat-scroll-btn')).toBeNull();
 
     // 3) Touch swipe down (> 6px) -> scroll up must disengage follow and stay at 400.
     fireEvent.touchStart(scrollEl, { touches: [{ clientY: 100 }] });

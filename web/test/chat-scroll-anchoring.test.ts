@@ -4,6 +4,7 @@ import {
   computeBlankTopGapRecovery,
   computeBoundedReaderRenderLimit,
   computeHeadTrimHeightDelta,
+  computeLogicalScrollTop,
   computeMeasuredScrollCorrection,
   computeReaderAnchorDelta,
   computeVisualViewportReaderTargetTop,
@@ -11,6 +12,7 @@ import {
   pickReaderAnchor,
   READER_WINDOW_EXTRA_LIMIT_CAP,
   reconcileTopOffset,
+  shouldClearZeroScrollReaderState,
   topOffsetStyle,
 } from '../src/chat-scroll-anchoring.js';
 
@@ -334,5 +336,45 @@ describe('chat scroll anchoring', () => {
     expect(computeBlankTopGapRecovery({ x: 900, atTop: true, scrollTop: 5, clientHeight: 600 })).toBeNull();
     expect(computeBlankTopGapRecovery({ x: 900, atTop: false, scrollTop: 0, clientHeight: 600 })).toBeNull();
     expect(computeBlankTopGapRecovery({ x: 900, atTop: true, scrollTop: 0, clientHeight: 0 })).toBeNull();
+  });
+
+  it('computes logical scrollTop accounting for negative reader bias without reducing positive spacers', () => {
+    expect(computeLogicalScrollTop(120, -4000)).toBe(4120);
+    expect(computeLogicalScrollTop(0, -1500)).toBe(1500);
+    expect(computeLogicalScrollTop(240, 0)).toBe(240);
+    expect(computeLogicalScrollTop(240, 80)).toBe(240);
+  });
+
+  it('protects reader state from uncompensated zero-scroll clears when negative bias, pending targets, or hide snapshots exist', () => {
+    const base = {
+      followingNow: false,
+      hasAnchoredPrepend: false,
+      headTrimAppliedThisCommit: false,
+      bias: 0,
+      viewportHeight: 600,
+      scrollTopRef: 1200,
+      viewportAnchorPresent: true,
+      pendingPrependBias: false,
+      hasPendingBiasTarget: false,
+      hasVisibilityHideSnapshot: false,
+    };
+    // Normal reader parked at top with no negative bias or snapshot clears state.
+    expect(shouldClearZeroScrollReaderState(base)).toBe(true);
+    // Negative reader bias must never be wiped uncompensated at domScrollTop === 0.
+    expect(shouldClearZeroScrollReaderState({ ...base, bias: -3200 })).toBe(false);
+    // Staged bias compensation target or pending prepend bias blocks clear.
+    expect(shouldClearZeroScrollReaderState({ ...base, hasPendingBiasTarget: true })).toBe(false);
+    expect(shouldClearZeroScrollReaderState({ ...base, pendingPrependBias: true })).toBe(false);
+    // Keep-alive visibility hide snapshot blocks clear before first visible layout commit.
+    expect(shouldClearZeroScrollReaderState({ ...base, hasVisibilityHideSnapshot: true })).toBe(false);
+    // Head trim or anchored prepend blocks clear.
+    expect(shouldClearZeroScrollReaderState({ ...base, headTrimAppliedThisCommit: true })).toBe(false);
+    expect(shouldClearZeroScrollReaderState({ ...base, hasAnchoredPrepend: true })).toBe(false);
+    // Small positive reader top gap (< clientHeight) stays intact.
+    expect(shouldClearZeroScrollReaderState({ ...base, scrollTopRef: 0, bias: 15 })).toBe(false);
+    // Full-viewport positive blank gap (>= clientHeight) is allowed to clear.
+    expect(shouldClearZeroScrollReaderState({ ...base, scrollTopRef: 0, bias: 600 })).toBe(true);
+    // Following mode clears stale non-zero reader refs (unless a hide snapshot is still active).
+    expect(shouldClearZeroScrollReaderState({ ...base, followingNow: true, bias: -3200 })).toBe(true);
   });
 });

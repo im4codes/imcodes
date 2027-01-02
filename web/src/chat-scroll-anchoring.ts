@@ -263,3 +263,68 @@ export function advanceReaderRetentionState(
   const nextExtra = Math.min(Math.max(0, maxExtra), prev.extra + appended);
   return { extra: nextExtra, lastTailKey: tailKey };
 }
+
+/** Saved virtualizer viewport state across keep-alive tab hide/reveal transitions. */
+export interface VisibilityHideSnapshot {
+  scrollTop: number;
+  atBottom: boolean;
+  anchorKey: string | null;
+  anchorTop: number | null;
+  bias: number;
+  wasVirtualized: boolean;
+}
+
+/**
+ * Compute the reader's true logical distance from the start of the virtual list.
+ * When negative `bias` collapses the top spacer while scrolling up through tall
+ * unmeasured rows, raw `scrollTop` can fall below the load-older threshold even
+ * though unmounted items still sit above the viewport.
+ */
+export function computeLogicalScrollTop(scrollTop: number, bias: number): number {
+  return bias < 0 ? scrollTop - bias : scrollTop;
+}
+
+/**
+ * Guard the virtualizer's render-phase `domScrollTop === 0` reset branch so it
+ * never wipes negative reader `bias`, a staged bias-compensation target, or a
+ * keep-alive visibility snapshot without compensating `scrollTop`.
+ */
+export function shouldClearZeroScrollReaderState({
+  followingNow,
+  hasAnchoredPrepend,
+  headTrimAppliedThisCommit,
+  bias,
+  viewportHeight,
+  scrollTopRef,
+  viewportAnchorPresent,
+  pendingPrependBias,
+  hasPendingBiasTarget,
+  hasVisibilityHideSnapshot,
+}: {
+  followingNow: boolean;
+  hasAnchoredPrepend: boolean;
+  headTrimAppliedThisCommit: boolean;
+  bias: number;
+  viewportHeight: number;
+  scrollTopRef: number;
+  viewportAnchorPresent: boolean;
+  pendingPrependBias: boolean;
+  hasPendingBiasTarget: boolean;
+  hasVisibilityHideSnapshot: boolean;
+}): boolean {
+  if (hasAnchoredPrepend || headTrimAppliedThisCommit || hasVisibilityHideSnapshot) {
+    return false;
+  }
+  const hasSmallReaderTopGap = (
+    !followingNow
+    && scrollTopRef === 0
+    && bias > 0
+    && viewportHeight > 0
+    && bias < viewportHeight
+  );
+  if (hasSmallReaderTopGap) return false;
+  if (!followingNow && (pendingPrependBias || hasPendingBiasTarget || bias < 0)) {
+    return false;
+  }
+  return scrollTopRef > 0 || viewportAnchorPresent || bias !== 0;
+}
