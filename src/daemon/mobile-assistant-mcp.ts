@@ -4,6 +4,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { McpServer, RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { normalizeClientTimezone } from '../../shared/client-timezone.js';
 import {
   MOBILE_ASSISTANT_ALARM_ACTION,
   MOBILE_ASSISTANT_ALARM_FALLBACK_KIND,
@@ -270,6 +271,7 @@ async function mobileAssistantHttpRequest(
               ...(typeof parsed?.errorCode === 'string' ? { errorCode: parsed.errorCode } : {}),
               ...(typeof parsed?.deviceId === 'string' ? { deviceId: parsed.deviceId } : {}),
               ...(typeof parsed?.deviceName === 'string' ? { deviceName: parsed.deviceName } : {}),
+              ...(typeof parsed?.timeZone === 'string' ? { timeZone: parsed.timeZone } : {}),
               message: sanitizeMcpErrorMessage(
                 typeof parsed?.error === 'string' ? parsed.error : `HTTP ${res.status}`,
               ),
@@ -285,6 +287,7 @@ async function mobileAssistantHttpRequest(
               ...(typeof parsed.errorCode === 'string' ? { errorCode: parsed.errorCode } : {}),
               ...(typeof parsed.deviceId === 'string' ? { deviceId: parsed.deviceId } : {}),
               ...(typeof parsed.deviceName === 'string' ? { deviceName: parsed.deviceName } : {}),
+              ...(typeof parsed.timeZone === 'string' ? { timeZone: parsed.timeZone } : {}),
               message: sanitizeMcpErrorMessage(
                 typeof parsed.error === 'string' ? parsed.error : 'mobile assistant request failed',
               ),
@@ -636,12 +639,24 @@ export function createMobileAssistantMcpToolHandlers(
           };
 
           const fallbackNowMs = Date.now();
-          const reminderPayload = buildAlarmFallbackReminderPayload(payload, { nowMs: fallbackNowMs, fallbackReason });
+          const targetTimeZone = normalizeClientTimezone(alarmRes.timeZone);
+          const isRelativeAlarm =
+            payload.fireAtMs === undefined
+            && payload.durationSeconds === undefined
+            && payload.hour !== undefined
+            && payload.minute !== undefined;
+          const reminderPayload = buildAlarmFallbackReminderPayload(payload, {
+            nowMs: fallbackNowMs,
+            fallbackReason,
+            timeZone: targetTimeZone,
+          });
           if (!reminderPayload) {
             fallbackErrors.push({
               kind: MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.REMINDER,
               errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST,
-              message: 'could not compute fallback schedule from alarm payload',
+              message: isRelativeAlarm && !targetTimeZone
+                ? 'target device timezone is unavailable for relative alarm fallback; retry with fireAtMs or durationSeconds'
+                : 'could not compute fallback schedule from alarm payload',
             });
             return buildCombinedFailure();
           }
@@ -674,7 +689,11 @@ export function createMobileAssistantMcpToolHandlers(
             return buildCombinedFailure();
           }
 
-          const calendarPayload = buildAlarmFallbackCalendarEventPayload(payload, { nowMs: fallbackNowMs, fallbackReason });
+          const calendarPayload = buildAlarmFallbackCalendarEventPayload(payload, {
+            nowMs: fallbackNowMs,
+            fallbackReason,
+            timeZone: targetTimeZone,
+          });
           if (!calendarPayload) {
             fallbackErrors.push({
               kind: MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.CALENDAR_EVENT,

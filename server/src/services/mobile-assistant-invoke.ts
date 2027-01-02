@@ -23,6 +23,7 @@ import {
   publishMobileAssistantWake,
   registerMobileAssistantWaiter,
 } from './mobile-assistant-hub.js';
+import { loadRememberedClientTimezone } from '../util/client-timezone.js';
 import logger from '../util/logger.js';
 
 export interface MobileAssistantInvokeDeviceRow {
@@ -89,6 +90,7 @@ export interface InvokeDeviceCommandOutcome {
     commandId?: string;
     deviceId?: string;
     deviceName?: string;
+    timeZone?: string;
     stale?: boolean;
     data?: unknown;
     cachedAt?: number | null;
@@ -179,6 +181,10 @@ export async function invokeMobileAssistantDeviceCommand(
     const singleDeviceMeta = devices.length === 1
       ? { deviceId: devices[0]!.device_id, deviceName: devices[0]!.device_name }
       : {};
+    const rememberedTimeZone = requiredCapability === MOBILE_ASSISTANT_CAPABILITY.ALARM
+      ? await loadRememberedClientTimezone(input.db, input.userId).catch(() => null)
+      : null;
+    const timeZoneMeta = rememberedTimeZone ? { timeZone: rememberedTimeZone } : {};
     if (
       requiredCapability === MOBILE_ASSISTANT_CAPABILITY.ALARM
       && devices.every((row) => isIosVersionBelowAlarmKit(row.platform, row.os_version))
@@ -191,6 +197,7 @@ export async function invokeMobileAssistantDeviceCommand(
         body: {
           ok: false,
           ...singleDeviceMeta,
+          ...timeZoneMeta,
           errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
           error: `System alarm requires iOS ${MOBILE_ASSISTANT_IOS_ALARMKIT_MIN_MAJOR_VERSION}+ (AlarmKit); target iOS device version (${versionSummary}) is below iOS ${MOBILE_ASSISTANT_IOS_ALARMKIT_MIN_MAJOR_VERSION}`,
         },
@@ -201,6 +208,7 @@ export async function invokeMobileAssistantDeviceCommand(
       body: {
         ok: false,
         ...singleDeviceMeta,
+        ...timeZoneMeta,
         errorCode: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED,
         error: `Capability "${requiredCapability}" is disabled on the target mobile device`,
       },

@@ -660,5 +660,115 @@ describe('mobile-assistant MCP tools', () => {
         fallbackAttempted: ['reminder'],
       });
     }
+
+    // 7. Relative alarm fallback uses server-supplied target timezone across weekday boundary for both reminder & calendar.
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2027-01-02T22:00:00.000Z'));
+      const { calls, handlers } = makeHandlers((cmd) => {
+        if (cmd === MOBILE_ASSISTANT_COMMAND.ALARM_CREATE) {
+          return jsonRes(422, {
+            ok: false,
+            deviceId: 'ios-18-cn',
+            timeZone: 'Asia/Shanghai',
+            errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
+            error: 'iOS 18.5 below iOS 26',
+          });
+        }
+        if (cmd === MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE) {
+          return jsonRes(403, {
+            ok: false,
+            errorCode: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED,
+            error: 'Reminders disabled',
+          });
+        }
+        return jsonRes(200, { ok: true, commandId: 'macmd_cal_tz', data: { id: 'ev_tz' } });
+      });
+      const res = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+        action: 'create',
+        hour: 7,
+        minute: 0,
+        weekdays: [0],
+        label: 'Sunday Wake',
+      });
+      expect(res).toMatchObject({
+        status: 'ok',
+        fallbackApplied: true,
+        fallbackKind: MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.CALENDAR_EVENT,
+      });
+      expect(calls).toHaveLength(3);
+      expect((calls[1]?.payload as { dueIso: string }).dueIso).toBe('2027-01-02T23:00:00.000Z');
+      expect((calls[2]?.payload as { startIso: string; endIso: string })).toMatchObject({
+        startIso: '2027-01-02T23:00:00.000Z',
+        endIso: '2027-01-02T23:15:00.000Z',
+      });
+
+      // Missing timezone on relative alarm fails diagnostically instead of guessing daemon timezone.
+      const noTz = makeHandlers(() => jsonRes(403, {
+        ok: false,
+        errorCode: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED,
+        error: 'Alarm disabled',
+      }));
+      const noTzRes = await noTz.handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+        action: 'create',
+        hour: 7,
+        minute: 0,
+        weekdays: [0],
+        label: 'No tz',
+      });
+      expect(noTz.calls).toHaveLength(1);
+      expect(noTzRes).toMatchObject({
+        status: 'error',
+        fallbackApplied: false,
+        fallbackAttempted: [],
+      });
+      expect(String(noTzRes.message)).toContain('timezone');
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 8. Out-of-range fireAtMs returns structured fallback diagnostics without throwing RangeError.
+    {
+      const { calls, handlers } = makeHandlers(() => jsonRes(422, {
+        ok: false,
+        errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
+        error: 'iOS 18.5 below iOS 26',
+      }));
+      const res = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+        action: 'create',
+        fireAtMs: 8_640_000_000_000_001,
+        label: 'Beyond Date max',
+      });
+      expect(calls).toHaveLength(1);
+      expect(res).toMatchObject({
+        status: 'error',
+        fallbackApplied: false,
+        fallbackAttempted: [],
+      });
+      expect(res.fallbackErrors).toHaveLength(1);
+    }
+
+    // 9. Exact max Date ms attempts reminder and skips calendar gracefully when endIso (+15m) exceeds Date max.
+    {
+      const { calls, handlers } = makeHandlers((cmd) => jsonRes(cmd === MOBILE_ASSISTANT_COMMAND.ALARM_CREATE ? 422 : 403, {
+        ok: false,
+        errorCode: cmd === MOBILE_ASSISTANT_COMMAND.ALARM_CREATE
+          ? MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE
+          : MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED,
+        error: `${cmd} unavailable`,
+      }));
+      const res = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+        action: 'create',
+        fireAtMs: 8_640_000_000_000_000,
+        label: 'Exact Date max',
+      });
+      expect(calls).toHaveLength(2);
+      expect(res).toMatchObject({
+        status: 'error',
+        fallbackApplied: false,
+        fallbackAttempted: ['reminder'],
+      });
+      expect(res.fallbackErrors).toHaveLength(2);
+    }
   });
 });

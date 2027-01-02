@@ -7,6 +7,8 @@
  * so server, daemon, and web never duplicate literals across boundaries.
  */
 
+import { normalizeClientTimezone } from './client-timezone.js';
+
 export const MOBILE_ASSISTANT_API_PREFIX = '/api/mobile-assistant' as const;
 
 export const MOBILE_ASSISTANT_SUBPATH = Object.freeze({
@@ -256,7 +258,61 @@ const ALARM_FALLBACK_ERROR_CODE_SET: ReadonlySet<string> = new Set(MOBILE_ASSIST
 const IOS_MAJOR_VERSION_RE = /^(\d+)(?:[.\s_-]|$)/;
 const ALARM_FALLBACK_DEFAULT_TITLE = 'Alarm Reminder';
 const ALARM_FALLBACK_CALENDAR_DURATION_MS = 15 * 60_000;
+const MAX_SAFE_DATE_MS = 8_640_000_000_000_000;
 const WEEKDAY_LABELS: readonly string[] = Object.freeze(['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']);
+
+function toSafeIsoString(epochMs: number): string | null {
+  if (!Number.isFinite(epochMs) || epochMs < 0 || epochMs > MAX_SAFE_DATE_MS) return null;
+  const date = new Date(epochMs);
+  if (Number.isNaN(date.getTime())) return null;
+  try {
+    return date.toISOString();
+  } catch {
+    return null;
+  }
+}
+
+function getZonedWallParts(
+  epochMs: number,
+  formatter: Intl.DateTimeFormat,
+): { year: number; month: number; day: number; hour: number; minute: number; second: number } {
+  const parts = formatter.formatToParts(new Date(epochMs));
+  const read = (type: Intl.DateTimeFormatPartTypes): number =>
+    Number.parseInt(parts.find((part) => part.type === type)?.value ?? '0', 10);
+  const rawHour = read('hour');
+  return {
+    year: read('year'),
+    month: read('month'),
+    day: read('day'),
+    hour: rawHour === 24 ? 0 : rawHour,
+    minute: read('minute'),
+    second: read('second'),
+  };
+}
+
+function zonedLocalToUtcMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  formatter: Intl.DateTimeFormat,
+): number | null {
+  const targetAsUtc = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  if (!Number.isFinite(targetAsUtc) || targetAsUtc < -MAX_SAFE_DATE_MS || targetAsUtc > MAX_SAFE_DATE_MS) {
+    return null;
+  }
+  const pass1 = getZonedWallParts(targetAsUtc, formatter);
+  const offset1 = Date.UTC(pass1.year, pass1.month - 1, pass1.day, pass1.hour, pass1.minute, pass1.second, 0) - targetAsUtc;
+  const guess1 = targetAsUtc - offset1;
+  if (!Number.isFinite(guess1) || guess1 < -MAX_SAFE_DATE_MS || guess1 > MAX_SAFE_DATE_MS) {
+    return null;
+  }
+  const pass2 = getZonedWallParts(guess1, formatter);
+  const offset2 = Date.UTC(pass2.year, pass2.month - 1, pass2.day, pass2.hour, pass2.minute, pass2.second, 0) - guess1;
+  const resolved = targetAsUtc - offset2;
+  return toSafeIsoString(resolved) ? resolved : null;
+}
 
 export function isMobileAssistantAlarmFallbackError(errorCode: unknown): boolean {
   return typeof errorCode === 'string' && ALARM_FALLBACK_ERROR_CODE_SET.has(errorCode);
@@ -278,13 +334,22 @@ export function isIosVersionBelowAlarmKit(platform: unknown, osVersion: unknown)
 /**
  * Resolve a concrete target timestamp (epoch ms) from an `alarm.create` payload
  * so unavailable system alarms can fall back to a timed reminder or calendar event.
+ *
+ * Relative (`hour` + `minute`) alarms require an explicit valid IANA `timeZone`
+ * so the caller's phone-local schedule is never silently interpreted in the daemon's
+ * own timezone.
  */
 export function resolveMobileAssistantAlarmTargetMs(
   payload: Record<string, unknown>,
   nowMs: number = Date.now(),
+  timeZone?: string | null,
 ): number | null {
-  if (typeof payload.fireAtMs === 'number' && Number.isFinite(payload.fireAtMs) && payload.fireAtMs >= 0) {
-    return Math.trunc(payload.fireAtMs);
+  if (typeof payload.fireAtMs === 'number' && Number.isFinite(payload.fireAtMs)) {
+    const candidate = Math.trunc(payload.fireAtMs);
+    return toSafeIsoString(candidate) ? candidate : null;
+  }
+  if (!Number.isFinite(nowMs) || nowMs < 0 || nowMs > MAX_SAFE_DATE_MS) {
+    return null;
   }
   if (
     typeof payload.durationSeconds === 'number'
@@ -292,7 +357,8 @@ export function resolveMobileAssistantAlarmTargetMs(
     && payload.durationSeconds > 0
     && payload.durationSeconds <= MOBILE_ASSISTANT_LIMITS.MAX_COUNTDOWN_SECONDS
   ) {
-    return Math.trunc(nowMs + payload.durationSeconds * 1000);
+    const candidate = Math.trunc(nowMs + payload.durationSeconds * 1000);
+    return toSafeIsoString(candidate) ? candidate : null;
   }
   if (
     typeof payload.hour === 'number'
@@ -304,32 +370,46 @@ export function resolveMobileAssistantAlarmTargetMs(
     && payload.minute >= 0
     && payload.minute <= 59
   ) {
+    const normalizedTz = normalizeClientTimezone(timeZone);
+    if (!normalizedTz) return null;
     const rawWeekdays = payload.weekdays;
+    let allowedDays: Set<number> | null = null;
     if (Array.isArray(rawWeekdays) && rawWeekdays.length > 0) {
-      const allowedDays = new Set<number>();
+      allowedDays = new Set<number>();
       for (const day of rawWeekdays) {
         if (typeof day === 'number' && Number.isInteger(day) && day >= 0 && day <= 6) {
           allowedDays.add(day);
         }
       }
       if (allowedDays.size === 0) return null;
-      for (let offset = 0; offset <= 7; offset += 1) {
-        const candidate = new Date(nowMs);
-        candidate.setDate(candidate.getDate() + offset);
-        candidate.setHours(payload.hour, payload.minute, 0, 0);
-        if (allowedDays.has(candidate.getDay()) && candidate.getTime() > nowMs) {
-          return candidate.getTime();
-        }
+    }
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: normalizedTz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    const nowParts = getZonedWallParts(nowMs, formatter);
+    for (let offset = 0; offset <= 7; offset += 1) {
+      const dayRef = new Date(Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day + offset));
+      if (allowedDays && !allowedDays.has(dayRef.getUTCDay())) continue;
+      const candidateMs = zonedLocalToUtcMs(
+        dayRef.getUTCFullYear(),
+        dayRef.getUTCMonth() + 1,
+        dayRef.getUTCDate(),
+        payload.hour,
+        payload.minute,
+        formatter,
+      );
+      if (candidateMs !== null && candidateMs > nowMs) {
+        return candidateMs;
       }
-      return null;
     }
-    const candidate = new Date(nowMs);
-    candidate.setHours(payload.hour, payload.minute, 0, 0);
-    if (candidate.getTime() <= nowMs) {
-      candidate.setDate(candidate.getDate() + 1);
-      candidate.setHours(payload.hour, payload.minute, 0, 0);
-    }
-    return candidate.getTime();
+    return null;
   }
   return null;
 }
@@ -339,12 +419,20 @@ function buildAlarmFallbackTitle(payload: Record<string, unknown>): string {
   return raw ? raw.slice(0, MOBILE_ASSISTANT_LIMITS.MAX_TITLE_CHARS) : ALARM_FALLBACK_DEFAULT_TITLE;
 }
 
-function buildAlarmFallbackNotes(payload: Record<string, unknown>, fallbackReason?: string): string {
+function buildAlarmFallbackNotes(
+  payload: Record<string, unknown>,
+  fallbackReason?: string,
+  timeZone?: string | null,
+): string {
   const parts = [
     fallbackReason
       ? `Created automatically as a fallback because system alarm was unavailable (${fallbackReason}).`
       : 'Created automatically as a fallback because system alarm was unavailable.',
   ];
+  const normalizedTz = normalizeClientTimezone(timeZone);
+  if (normalizedTz && typeof payload.hour === 'number' && typeof payload.minute === 'number') {
+    parts.push(`Timezone: ${normalizedTz}.`);
+  }
   if (Array.isArray(payload.weekdays) && payload.weekdays.length > 0) {
     const labels: string[] = [];
     for (const day of payload.weekdays) {
@@ -362,19 +450,22 @@ function buildAlarmFallbackNotes(payload: Record<string, unknown>, fallbackReaso
 
 /**
  * Build a validated `reminders.create` payload from an `alarm.create` payload
- * when the system alarm cannot be created.
+ * when the system alarm cannot be created. Returns null if the target timestamp
+ * cannot be resolved safely (e.g. missing timezone for relative alarms or out-of-range Date).
  */
 export function buildAlarmFallbackReminderPayload(
   payload: Record<string, unknown>,
-  opts: { nowMs?: number; fallbackReason?: string } = {},
+  opts: { nowMs?: number; fallbackReason?: string; timeZone?: string | null } = {},
 ): Record<string, unknown> | null {
-  const targetMs = resolveMobileAssistantAlarmTargetMs(payload, opts.nowMs ?? Date.now());
+  const targetMs = resolveMobileAssistantAlarmTargetMs(payload, opts.nowMs ?? Date.now(), opts.timeZone);
   if (targetMs === null) return null;
+  const dueIso = toSafeIsoString(targetMs);
+  if (!dueIso) return null;
   const out: Record<string, unknown> = {
     title: buildAlarmFallbackTitle(payload),
-    dueIso: new Date(targetMs).toISOString(),
+    dueIso,
     priority: 1,
-    notes: buildAlarmFallbackNotes(payload, opts.fallbackReason),
+    notes: buildAlarmFallbackNotes(payload, opts.fallbackReason, opts.timeZone),
   };
   const validUrl = normalizeMobileAssistantDeepLinkUrl(payload.url);
   if (validUrl) out.url = validUrl;
@@ -384,19 +475,23 @@ export function buildAlarmFallbackReminderPayload(
 /**
  * Build a validated `calendar.create_event` payload with an on-time alert from an
  * `alarm.create` payload when neither system alarm nor reminder can be created.
+ * Returns null if start or end timestamp cannot be represented as a valid ISO string.
  */
 export function buildAlarmFallbackCalendarEventPayload(
   payload: Record<string, unknown>,
-  opts: { nowMs?: number; fallbackReason?: string } = {},
+  opts: { nowMs?: number; fallbackReason?: string; timeZone?: string | null } = {},
 ): Record<string, unknown> | null {
-  const targetMs = resolveMobileAssistantAlarmTargetMs(payload, opts.nowMs ?? Date.now());
+  const targetMs = resolveMobileAssistantAlarmTargetMs(payload, opts.nowMs ?? Date.now(), opts.timeZone);
   if (targetMs === null) return null;
+  const startIso = toSafeIsoString(targetMs);
+  const endIso = toSafeIsoString(targetMs + ALARM_FALLBACK_CALENDAR_DURATION_MS);
+  if (!startIso || !endIso) return null;
   const out: Record<string, unknown> = {
     title: buildAlarmFallbackTitle(payload),
-    startIso: new Date(targetMs).toISOString(),
-    endIso: new Date(targetMs + ALARM_FALLBACK_CALENDAR_DURATION_MS).toISOString(),
+    startIso,
+    endIso,
     alarmOffsetMinutes: 0,
-    notes: buildAlarmFallbackNotes(payload, opts.fallbackReason),
+    notes: buildAlarmFallbackNotes(payload, opts.fallbackReason, opts.timeZone),
   };
   const validUrl = normalizeMobileAssistantDeepLinkUrl(payload.url);
   if (validUrl) out.url = validUrl;

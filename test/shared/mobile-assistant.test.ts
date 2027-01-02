@@ -550,9 +550,9 @@ describe('shared/mobile-assistant contract', () => {
     }
 
     // Target timestamp resolution across fixed, countdown, and relative edge cases.
-    // 2027-01-06 10:30:00 local time (Wednesday, getDay() === 3).
-    const baseLocal = new Date(2027, 0, 6, 10, 30, 0, 0);
-    const nowMs = baseLocal.getTime();
+    // 2027-01-06 02:30:00Z === 2027-01-06 10:30:00 Asia/Shanghai (Wednesday).
+    const nowMs = Date.parse('2027-01-06T02:30:00.000Z');
+    const shanghaiTz = 'Asia/Shanghai';
     expect(resolveMobileAssistantAlarmTargetMs({ fireAtMs: 1_800_000_000_123 }, nowMs)).toBe(1_800_000_000_123);
     expect(resolveMobileAssistantAlarmTargetMs({ durationSeconds: 300 }, nowMs)).toBe(nowMs + 300_000);
     expect(
@@ -562,33 +562,61 @@ describe('shared/mobile-assistant contract', () => {
       resolveMobileAssistantAlarmTargetMs({ durationSeconds: MOBILE_ASSISTANT_LIMITS.MAX_COUNTDOWN_SECONDS + 1 }, nowMs),
     ).toBeNull();
 
-    const sameDay = resolveMobileAssistantAlarmTargetMs({ hour: 23, minute: 59 }, nowMs)!;
-    const sameDayDate = new Date(sameDay);
-    expect([sameDayDate.getFullYear(), sameDayDate.getMonth(), sameDayDate.getDate(), sameDayDate.getHours(), sameDayDate.getMinutes()]).toEqual([
-      2027, 0, 6, 23, 59,
-    ]);
+    // Missing or invalid timezone never silently uses the daemon host's local timezone.
+    expect(resolveMobileAssistantAlarmTargetMs({ hour: 23, minute: 59 }, nowMs)).toBeNull();
+    expect(resolveMobileAssistantAlarmTargetMs({ hour: 23, minute: 59 }, nowMs, 'Not/A_Zone')).toBeNull();
+    expect(buildAlarmFallbackReminderPayload({ hour: 23, minute: 59 }, { nowMs })).toBeNull();
+    expect(buildAlarmFallbackCalendarEventPayload({ hour: 23, minute: 59 }, { nowMs })).toBeNull();
 
-    const nextDayMidnight = resolveMobileAssistantAlarmTargetMs({ hour: 0, minute: 0 }, nowMs)!;
-    const nextDayDate = new Date(nextDayMidnight);
-    expect([nextDayDate.getFullYear(), nextDayDate.getMonth(), nextDayDate.getDate(), nextDayDate.getHours(), nextDayDate.getMinutes()]).toEqual([
-      2027, 0, 7, 0, 0,
-    ]);
+    // Same-day 23:59 Asia/Shanghai === 2027-01-06T15:59:00.000Z.
+    expect(
+      new Date(resolveMobileAssistantAlarmTargetMs({ hour: 23, minute: 59 }, nowMs, shanghaiTz)!).toISOString(),
+    ).toBe('2027-01-06T15:59:00.000Z');
 
-    // Weekdays wrap across week boundary (Wed -> Sun/Mon => Sun Jan 10).
-    const wrapped = resolveMobileAssistantAlarmTargetMs({ hour: 7, minute: 15, weekdays: [0, 1] }, nowMs)!;
-    const wrappedDate = new Date(wrapped);
-    expect([wrappedDate.getFullYear(), wrappedDate.getMonth(), wrappedDate.getDate(), wrappedDate.getDay(), wrappedDate.getHours(), wrappedDate.getMinutes()]).toEqual([
-      2027, 0, 10, 0, 7, 15,
-    ]);
+    // Next-day 00:00 Asia/Shanghai === 2027-01-06T16:00:00.000Z.
+    expect(
+      new Date(resolveMobileAssistantAlarmTargetMs({ hour: 0, minute: 0 }, nowMs, shanghaiTz)!).toISOString(),
+    ).toBe('2027-01-06T16:00:00.000Z');
 
-    expect(resolveMobileAssistantAlarmTargetMs({ hour: 7, minute: 15, weekdays: [99] }, nowMs)).toBeNull();
-    expect(resolveMobileAssistantAlarmTargetMs({ label: 'No schedule' }, nowMs)).toBeNull();
+    // Weekdays wrap across week boundary (Wed -> Sun/Mon in Asia/Shanghai => Sun Jan 10 07:15+08 === Jan 9 23:15Z).
+    expect(
+      new Date(resolveMobileAssistantAlarmTargetMs({ hour: 7, minute: 15, weekdays: [0, 1] }, nowMs, shanghaiTz)!).toISOString(),
+    ).toBe('2027-01-09T23:15:00.000Z');
+
+    // Cross-weekday timezone boundary regression: 2027-01-02T22:00Z is Sat in UTC but Sun 06:00 in Asia/Shanghai.
+    const crossDayNowMs = Date.parse('2027-01-02T22:00:00.000Z');
+    const crossDayRem = buildAlarmFallbackReminderPayload(
+      { label: 'Sunday Wake', hour: 7, minute: 0, weekdays: [0] },
+      { nowMs: crossDayNowMs, timeZone: shanghaiTz, fallbackReason: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE },
+    );
+    const crossDayCal = buildAlarmFallbackCalendarEventPayload(
+      { label: 'Sunday Wake', hour: 7, minute: 0, weekdays: [0] },
+      { nowMs: crossDayNowMs, timeZone: shanghaiTz, fallbackReason: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE },
+    );
+    expect(crossDayRem?.dueIso).toBe('2027-01-02T23:00:00.000Z');
+    expect(crossDayCal?.startIso).toBe('2027-01-02T23:00:00.000Z');
+    expect(crossDayCal?.endIso).toBe('2027-01-02T23:15:00.000Z');
+
+    // Out-of-range Date timestamps never throw RangeError.
+    const maxDateMs = 8_640_000_000_000_000;
+    for (const badMs of [maxDateMs + 1, Number.MAX_SAFE_INTEGER, -1]) {
+      expect(resolveMobileAssistantAlarmTargetMs({ fireAtMs: badMs }, nowMs)).toBeNull();
+      expect(buildAlarmFallbackReminderPayload({ fireAtMs: badMs }, { nowMs })).toBeNull();
+      expect(buildAlarmFallbackCalendarEventPayload({ fireAtMs: badMs }, { nowMs })).toBeNull();
+    }
+    // Exact maxDateMs can construct a reminder, while calendar endIso (+15m) exceeds Date bounds and returns null.
+    expect(buildAlarmFallbackReminderPayload({ fireAtMs: maxDateMs }, { nowMs })?.dueIso).toBe(new Date(maxDateMs).toISOString());
+    expect(buildAlarmFallbackCalendarEventPayload({ fireAtMs: maxDateMs }, { nowMs })).toBeNull();
+    expect(resolveMobileAssistantAlarmTargetMs({ durationSeconds: 60 }, maxDateMs - 30_000)).toBeNull();
+
+    expect(resolveMobileAssistantAlarmTargetMs({ hour: 7, minute: 15, weekdays: [99] }, nowMs, shanghaiTz)).toBeNull();
+    expect(resolveMobileAssistantAlarmTargetMs({ label: 'No schedule' }, nowMs, shanghaiTz)).toBeNull();
 
     // Validated reminder and calendar fallback payloads preserve deep links and stay bounded.
     const url = 'imcodes://session/deck_proj_brain?serverId=srv-1';
     const remPayload = buildAlarmFallbackReminderPayload(
       { label: 'Morning Standup', hour: 9, minute: 0, weekdays: [1, 3, 5], url },
-      { nowMs, fallbackReason: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE },
+      { nowMs, timeZone: shanghaiTz, fallbackReason: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE },
     );
     expect(remPayload).not.toBeNull();
     expect(remPayload).toMatchObject({
@@ -597,6 +625,7 @@ describe('shared/mobile-assistant contract', () => {
       url,
     });
     expect(String(remPayload?.notes)).toContain('alarmkit_unavailable');
+    expect(String(remPayload?.notes)).toContain('Asia/Shanghai');
     expect(String(remPayload?.notes)).toContain('Mon, Wed, Fri');
     expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE, remPayload).ok).toBe(true);
 

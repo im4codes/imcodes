@@ -14,6 +14,7 @@ vi.mock('node:http2', () => ({
   connect: (...args: unknown[]) => http2ConnectMock(...args),
 }));
 
+import { CLIENT_TIMEZONE_PREF_KEY } from '../../shared/client-timezone.js';
 import {
   MOBILE_ASSISTANT_API_PATH,
   MOBILE_ASSISTANT_API_PREFIX,
@@ -83,10 +84,16 @@ interface CommandRecord {
 function createFakeDb() {
   const devices = new Map<string, DeviceRecord>();
   const commands = new Map<string, CommandRecord>();
+  const userPrefs = new Map<string, string>();
   const deviceKey = (userId: string, deviceId: string) => `${userId}\0${deviceId}`;
+  const prefKey = (userId: string, key: string) => `${userId}\0${key}`;
 
   const query = async <T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> => {
     const s = sql.replace(/\s+/g, ' ').trim();
+    if (s.includes('FROM user_preferences')) {
+      const value = userPrefs.get(prefKey(String(params[0]), String(params[1])));
+      return value !== undefined ? ([{ value }] as unknown as T[]) : [];
+    }
     if (s.includes('FROM mobile_assistant_devices')) {
       const userId = String(params[0]);
       if (s.includes('AND device_id = $2')) {
@@ -291,6 +298,7 @@ function createFakeDb() {
   return {
     devices,
     commands,
+    userPrefs,
     db: { query, queryOne, execute } as unknown as Database,
   };
 }
@@ -1041,12 +1049,14 @@ describe('mobile-assistant migration and routes', () => {
   }, 15_000);
 
   it('classifies iOS < 26 alarm unavailability as alarmkit_unavailable while preserving capability_disabled and mixed-device routing', async () => {
-    const { db, commands } = createFakeDb();
+    const { db, commands, userPrefs } = createFakeDb();
     const { bus } = createFakePubSub();
     await startMobileAssistantCluster(bus);
     const app = makeApp(db);
 
-    // 1. Single iOS 18.5 device with alarm disabled -> 422 alarmkit_unavailable with device metadata and iOS 26+ note.
+    userPrefs.set(`u-ios18\0${CLIENT_TIMEZONE_PREF_KEY}`, JSON.stringify('Asia/Shanghai'));
+
+    // 1. Single iOS 18.5 device with alarm disabled -> 422 alarmkit_unavailable with device metadata, timezone, and iOS 26+ note.
     await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
       method: 'POST',
       headers: userBearer('u-ios18'),
@@ -1072,12 +1082,13 @@ describe('mobile-assistant migration and routes', () => {
       ok: false,
       deviceId: 'iphone-14pm',
       deviceName: 'iPhone 14 Pro Max',
+      timeZone: 'Asia/Shanghai',
       errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
     });
     expect(String(ios18Body.error)).toContain('iOS 26+');
     expect(String(ios18Body.error)).toContain('18.5');
 
-    // 2. iOS 26.0 device with alarm disabled -> still 403 capability_disabled.
+    // 2. iOS 26.0 device with alarm disabled -> still 403 capability_disabled (omits timeZone when unset).
     await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
       method: 'POST',
       headers: userBearer('u-ios26'),
@@ -1098,11 +1109,13 @@ describe('mobile-assistant migration and routes', () => {
       }),
     });
     expect(ios26Res.status).toBe(403);
-    expect(await ios26Res.json()).toMatchObject({
+    const ios26Body = (await ios26Res.json()) as Record<string, unknown>;
+    expect(ios26Body).toMatchObject({
       ok: false,
       deviceId: 'iphone-26',
       errorCode: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED,
     });
+    expect(ios26Body.timeZone).toBeUndefined();
 
     // 3. Android device with alarm disabled -> still 403 capability_disabled.
     await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
