@@ -28,7 +28,10 @@ import {
 } from '../../../shared/session-incognito-types.js';
 import { withSessionPrivacy } from '../../../shared/session-incognito-context.js';
 import { machineGroupInvalidationReady, machineGroupInvalidationRevision } from '../services/machine-group-invalidation.js';
-import { invalidateMachineAdmissionCacheAndNotify } from '../share/machine-admission-cache.js';
+import {
+  getMachineAdmissionServerCacheEpoch,
+  invalidateMachineAdmissionCacheAndNotify,
+} from '../share/machine-admission-cache.js';
 import {
   CONTROLLED_NODE_ABI_EDGE,
   CONTROLLED_NODE_ABI_GLIBC217,
@@ -4269,7 +4272,7 @@ export class WsBridge {
   private shareCoverageRefreshes = new WeakMap<WebSocket, Promise<ShareScopedSocketState | null>>();
   private shareInputAuthorityTokens = new WeakMap<WebSocket, Map<string, { token: string | null; at: number }>>();
   private shareInputAuthorityMints = new WeakMap<WebSocket, Map<string, Promise<string | null>>>();
-  private ownerInputAuthorityTokens = new WeakMap<WebSocket, Map<string, { token: string | null; at: number }>>();
+  private ownerInputAuthorityTokens = new WeakMap<WebSocket, Map<string, { token: string | null; at: number; policyEpoch: number }>>();
   private ownerInputAuthorityMints = new WeakMap<WebSocket, Map<string, Promise<string | null>>>();
   private ownerCommandChains = new WeakMap<WebSocket, Promise<void>>();
   private pendingShareAudits = 0;
@@ -12403,9 +12406,11 @@ export class WsBridge {
     }
     const cached = perSession.get(sessionName);
     const now = shareClockNow();
+    const policyEpoch = getMachineAdmissionServerCacheEpoch(this.db, this.serverId);
     if (
       cached
       && cached.token !== null
+      && cached.policyEpoch === policyEpoch
       && now >= cached.at
       && now - cached.at < SHARE_INPUT_AUTHORITY_REUSE_MS
       && isTurnAuthorityGrantActive(cached.token, now)
@@ -12438,10 +12443,10 @@ export class WsBridge {
           revokeTurnAuthorityGrantByToken(this.serverId, token);
           return null;
         }
-        // Never cache null: toggling cli_control_enabled off or introducing a
-        // participant grant must immediately re-evaluate and mint/revoke on the next turn.
-        if (token !== null) {
-          perSession.set(sessionName, { token, at: shareClockNow() });
+        // Never cache null, and never reuse/cache across a policy invalidation epoch change.
+        const latestEpoch = getMachineAdmissionServerCacheEpoch(db, this.serverId);
+        if (token !== null && latestEpoch === policyEpoch) {
+          perSession.set(sessionName, { token, at: shareClockNow(), policyEpoch: latestEpoch });
         } else {
           perSession.delete(sessionName);
         }

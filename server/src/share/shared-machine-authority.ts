@@ -214,6 +214,20 @@ export function revokeAllTurnAuthorityGrantsForServer(serverId: string): number 
   return removed;
 }
 
+/** Delete active owner-kind turn grants on `serverId` without disturbing participant grants. */
+export function revokeOwnerTurnAuthorityGrantsForServer(serverId: string): number {
+  const { grantsByHash, hashesByServer } = getGrantStore();
+  const serverSet = hashesByServer.get(serverId);
+  if (!serverSet || serverSet.size === 0) return 0;
+  let removed = 0;
+  for (const tokenHash of [...serverSet]) {
+    const grant = grantsByHash.get(tokenHash);
+    if (!grant || grant.kind !== 'owner') continue;
+    if (deleteGrantByHash(tokenHash)) removed += 1;
+  }
+  return removed;
+}
+
 /** Synchronous in-memory liveness check for server input caching. Never logs or leaks the token. */
 export function isTurnAuthorityGrantActive(token: string | undefined | null, now = Date.now()): boolean {
   if (!token) return false;
@@ -715,13 +729,14 @@ export async function issueOwnerMachineAuthorityForSession(
   const binding = (!hasExplicitProjectName || isSubSession)
     ? await readSessionBinding(db, input.sourceServerId, input.sessionName)
     : null;
+  const skipForCliControl = Boolean(
+    input.skipMintWhenCliControlEnabled
+    && await isHostCliControlEnabled(db, input.sourceServerId, input.actorUserId, 'owner'),
+  );
+  // Check shouldCommit synchronously right before revoking or minting so no await sits between guard and commit.
   if (input.shouldCommit && !input.shouldCommit()) return null;
   const rootSessionName = binding?.rootSessionName ?? input.sessionName;
-  if (
-    input.skipMintWhenCliControlEnabled
-    && await isHostCliControlEnabled(db, input.sourceServerId, input.actorUserId, 'owner')
-  ) {
-    if (input.shouldCommit && !input.shouldCommit()) return null;
+  if (skipForCliControl) {
     revokeTurnAuthorityGrantsForTree(input.sourceServerId, rootSessionName);
     return null;
   }

@@ -5,12 +5,16 @@ import {
   clearTurnAuthorityGrantsForTests,
   hasActiveParticipantGrantForServer,
   hasActiveParticipantGrantForTree,
+  isTurnAuthorityGrantActive,
   issueOwnerMachineAuthority,
   issueOwnerMachineAuthorityForSession,
   issueSharedMachineAuthority,
   issueSharedMachineAuthorityForSession,
   resolveMachineOperationalUser,
+  revokeOwnerTurnAuthorityGrantsForServer,
 } from '../src/share/shared-machine-authority.js';
+import { invalidateMachineAdmissionCache } from '../src/share/machine-admission-cache.js';
+import { deliverCliControlPolicyPushLocally, publishLatestCliControlPolicy } from '../src/routes/server.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { TURN_AUTHORITY_REVOKE_CAPABILITY_V1 } from '../../shared/shared-machine-authority.js';
@@ -302,6 +306,182 @@ describe('shared-session machine authority', () => {
         sourceOwnerUserId: 'owner-1',
         now: Date.now(),
       })).resolves.toBeNull();
+    } finally {
+      clearTurnAuthorityGrantsForTests();
+    }
+  });
+
+  it('invalidates cached owner input tokens and revokes owner grants on disabled -> enabled -> disabled on the same WS without dropping participant grants', async () => {
+    clearTurnAuthorityGrantsForTests();
+    let cliControlEnabled = false;
+    const db: Database = {
+      queryOne: async (sql: string) => {
+        const normalized = sql.replace(/\s+/g, ' ');
+        if (normalized.includes('cli_control_enabled')) {
+          return {
+            id: 'source-toggle',
+            user_id: 'owner-1',
+            node_role: NODE_ROLE.HOST,
+            revoked_at: null,
+            cli_control_enabled: cliControlEnabled,
+            owner_status: 'active',
+          };
+        }
+        if (normalized.includes('FROM servers')) {
+          return { user_id: 'owner-1', user_status: 'active' };
+        }
+        if (normalized.includes('FROM users')) return { status: 'active' };
+        if (normalized.includes('FROM sessions')) return { project_name: 'project-a' };
+        if (normalized.includes('SELECT EXISTS')) return { exists: true };
+        return null;
+      },
+      query: async (sql: string) => {
+        if (sql.includes('FROM server_shares')) return [{ shared: false }];
+        if (sql.includes('FROM session_shares')) {
+          return [{
+            target_kind: 'main', id: 'share-other', server_id: 'source-toggle', session_name: 'deck_other',
+            sub_session_id: null, target_user_id: 'participant-2', role: 'participant', created_by: 'owner-1',
+            created_at: 1, updated_at: 1, expires_at: null, revoked_at: null,
+          }];
+        }
+        return [];
+      },
+    } as unknown as Database;
+
+    try {
+      const fakeWs = {} as WebSocket;
+      const fakeBridge = Object.create(WsBridge.prototype) as Record<string, unknown>;
+      fakeBridge.db = db;
+      fakeBridge.serverId = 'source-toggle';
+      fakeBridge.directFileTransferTicketSigningKey = KEY;
+      fakeBridge.daemonWs = fakeWs;
+      fakeBridge.daemonGeneration = 1;
+      fakeBridge.activeMainSessions = new Map([['deck_a', { project: 'project-a' }]]);
+      fakeBridge.ownerInputAuthorityTokens = new WeakMap();
+      fakeBridge.ownerInputAuthorityMints = new WeakMap();
+      fakeBridge.isDaemonConnected = () => true;
+      fakeBridge.hasDaemonCapability = (cap: string) => cap === TURN_AUTHORITY_REVOKE_CAPABILITY_V1;
+      fakeBridge.daemonConnectionGeneration = () => 1;
+      const inputOwner = (fakeBridge as { ownerInputMachineAuthority: (w: WebSocket, u: string, s: string) => Promise<string | null> }).ownerInputMachineAuthority.bind(fakeBridge);
+
+      // Step 1: CLI control disabled -> mints and caches non-null owner token.
+      const tokDisabled1 = await inputOwner(fakeWs, 'owner-1', 'deck_a');
+      expect(tokDisabled1).toMatch(/^trg_/);
+      expect(isTurnAuthorityGrantActive(tokDisabled1, Date.now())).toBe(true);
+
+      // Separate tree participant grant must survive owner grant revocation.
+      const partOther = await issueSharedMachineAuthorityForSession(db, {
+        actorUserId: 'participant-2',
+        sourceServerId: 'source-toggle',
+        sessionName: 'deck_other',
+        shareTarget: { kind: 'main', serverId: 'source-toggle', sessionName: 'deck_other' },
+        actionId: 'part-other-1',
+        signingKey: KEY,
+        now: Date.now(),
+      });
+      expect(partOther).toMatch(/^trg_/);
+
+      // Step 2: Enable CLI control via publishLatestCliControlPolicy on the same WS (within reuse window).
+      cliControlEnabled = true;
+      await publishLatestCliControlPolicy(db, 'source-toggle', 'owner-1', true, {
+        findBridge: () => undefined,
+        rebalancer: { isPgListening: () => false, publishCliControlPolicyPush: async () => undefined },
+      });
+      expect(isTurnAuthorityGrantActive(tokDisabled1, Date.now())).toBe(false);
+      expect(isTurnAuthorityGrantActive(partOther, Date.now())).toBe(true);
+      expect(await inputOwner(fakeWs, 'owner-1', 'deck_a')).toBeNull();
+
+      // Step 3: Disable CLI control again -> same WS immediately resumes minting a fresh token.
+      cliControlEnabled = false;
+      invalidateMachineAdmissionCache(db, { serverId: 'source-toggle', userId: 'owner-1', reason: 'cli_control' });
+      const tokDisabled2 = await inputOwner(fakeWs, 'owner-1', 'deck_a');
+      expect(tokDisabled2).toMatch(/^trg_/);
+      expect(tokDisabled2).not.toBe(tokDisabled1);
+
+      // Remote-pod policy push when enabling also revokes owner grants without touching participant grants.
+      cliControlEnabled = true;
+      await deliverCliControlPolicyPushLocally(
+        db,
+        { serverId: 'source-toggle', userId: 'owner-1' },
+        () => ({ sendCommand: async () => true } as never),
+      );
+      expect(isTurnAuthorityGrantActive(tokDisabled2, Date.now())).toBe(false);
+      expect(isTurnAuthorityGrantActive(partOther, Date.now())).toBe(true);
+      expect(revokeOwnerTurnAuthorityGrantsForServer('source-toggle')).toBe(0);
+    } finally {
+      clearTurnAuthorityGrantsForTests();
+    }
+  });
+
+  it('re-checks shouldCommit after async CLI policy lookup so a stale connection cannot revoke a newer connection grant', async () => {
+    clearTurnAuthorityGrantsForTests();
+    let releaseCliCheck!: (enabled: boolean) => void;
+    let firstCliCheck = true;
+    const db: Database = {
+      queryOne: async (sql: string) => {
+        const normalized = sql.replace(/\s+/g, ' ');
+        if (normalized.includes('cli_control_enabled')) {
+          const enabled = firstCliCheck
+            ? await new Promise<boolean>((resolve) => { firstCliCheck = false; releaseCliCheck = resolve; })
+            : false;
+          return {
+            id: 'source-race',
+            user_id: 'owner-1',
+            node_role: NODE_ROLE.HOST,
+            revoked_at: null,
+            cli_control_enabled: enabled,
+            owner_status: 'active',
+          };
+        }
+        if (normalized.includes('FROM servers')) {
+          return { user_id: 'owner-1', user_status: 'active' };
+        }
+        if (normalized.includes('FROM users')) return { status: 'active' };
+        if (normalized.includes('FROM sessions')) return { project_name: 'project-a' };
+        return null;
+      },
+      query: async (sql: string) => {
+        if (sql.includes('FROM server_shares')) return [{ shared: false }];
+        return [];
+      },
+    } as unknown as Database;
+
+    try {
+      let currentConnGen = 1;
+      const stalePromise = issueOwnerMachineAuthorityForSession(db, {
+        actorUserId: 'owner-1',
+        sourceServerId: 'source-race',
+        sessionName: 'deck_a',
+        projectName: 'project-a',
+        actionId: 'stale-gen-1',
+        signingKey: KEY,
+        now: Date.now(),
+        skipMintWhenCliControlEnabled: true,
+        shouldCommit: () => currentConnGen === 1,
+      });
+
+      while (!releaseCliCheck) await new Promise((r) => setTimeout(r, 5));
+
+      // Connection reconnects on generation 2 and mints a live owner grant for the same tree.
+      currentConnGen = 2;
+      const freshConnToken = await issueOwnerMachineAuthorityForSession(db, {
+        actorUserId: 'owner-1',
+        sourceServerId: 'source-race',
+        sessionName: 'deck_a',
+        projectName: 'project-a',
+        actionId: 'fresh-gen-2',
+        signingKey: KEY,
+        now: Date.now(),
+        skipMintWhenCliControlEnabled: true,
+        shouldCommit: () => currentConnGen === 2,
+      });
+      expect(freshConnToken).toMatch(/^trg_/);
+      expect(isTurnAuthorityGrantActive(freshConnToken, Date.now())).toBe(true);
+
+      // Delayed CLI policy lookup resolves to false; stale call MUST abort before mint/revoke.
+      releaseCliCheck(false);
+      await expect(stalePromise).resolves.toBeNull();
+      expect(isTurnAuthorityGrantActive(freshConnToken, Date.now())).toBe(true);
     } finally {
       clearTurnAuthorityGrantsForTests();
     }

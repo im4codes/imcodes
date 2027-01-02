@@ -55,7 +55,10 @@ import {
   setServerPrivateDeviceBlock,
 } from '../security/server-share-boundary.js';
 import { logAudit } from '../security/audit.js';
-import { resolveSharedMachineAuthority } from '../share/shared-machine-authority.js';
+import {
+  resolveSharedMachineAuthority,
+  revokeOwnerTurnAuthorityGrantsForServer,
+} from '../share/shared-machine-authority.js';
 import {
   SHARED_MACHINE_AUTHORITY_ACTOR_KIND,
   SHARED_MACHINE_AUTHORITY_HEADER,
@@ -479,6 +482,9 @@ export async function deliverCliControlPolicyPushLocally(
       isSharedOrContributedServer(db, notification.serverId),
     ]);
     const enabled = ctx?.enabled === true;
+    if (enabled) {
+      revokeOwnerTurnAuthorityGrantsForServer(notification.serverId);
+    }
     const sent = await sendCliControlPolicyLiveToBridge(
       bridge,
       JSON.stringify({
@@ -521,6 +527,9 @@ export async function publishLatestCliControlPolicy(
         userId,
         reason: 'cli_control',
       });
+  if (enabled) {
+    revokeOwnerTurnAuthorityGrantsForServer(serverId);
+  }
   const sharedHost = await isSharedOrContributedServer(db, serverId);
   const payload = JSON.stringify({
     type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
@@ -1138,6 +1147,9 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
     userId,
     reason: 'cli_control',
   });
+  if (committedEnabled) {
+    revokeOwnerTurnAuthorityGrantsForServer(serverId);
+  }
   await logAudit({
     userId,
     serverId,

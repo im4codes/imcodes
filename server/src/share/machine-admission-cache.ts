@@ -889,6 +889,16 @@ export async function withSubCacheLookup<T, R = T>(
   throw new MachineAdmissionCacheStaleError(cacheName);
 }
 
+/** Synchronously return the latest local invalidation epoch covering `serverId` (0 when untracked). */
+export function getMachineAdmissionServerCacheEpoch(
+  db: Database | null | undefined,
+  serverId: string,
+): number {
+  const state = getState(db);
+  if (!state) return 0;
+  return Math.max(state.globalEpoch, state.serverEpochs.get(serverId) ?? 0);
+}
+
 /** Synchronously invalidate local cache entries, record history, and bump epochs for `db`. */
 export function invalidateMachineAdmissionCache(
   db: Database | null | undefined,
