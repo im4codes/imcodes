@@ -1,2 +1,7 @@
 "Forward SMS to ${applicationName}" = "轉發簡訊到 ${applicationName}";
 "Send SMS to ${applicationName}" = "傳送簡訊到 ${applicationName}";
+"Send message to ${applicationName}" = "傳送訊息給 ${applicationName}";
+"Send files to ${applicationName}" = "傳送檔案給 ${applicationName}";
+"Start voice chat in ${applicationName}" = "開始 ${applicationName} 語音對話";
+"Forward event to ${applicationName}" = "轉發事件到 ${applicationName}";
+"Check brief in ${applicationName}" = "查看 ${applicationName} 今日彙報";

@@ -1,2 +1,7 @@
 "Forward SMS to ${applicationName}" = "Forward SMS to ${applicationName}";
 "Send SMS to ${applicationName}" = "Send SMS to ${applicationName}";
+"Send message to ${applicationName}" = "Send message to ${applicationName}";
+"Send files to ${applicationName}" = "Send files to ${applicationName}";
+"Start voice chat in ${applicationName}" = "Start voice chat in ${applicationName}";
+"Forward event to ${applicationName}" = "Forward event to ${applicationName}";
+"Check brief in ${applicationName}" = "Check brief in ${applicationName}";

@@ -46,6 +46,10 @@
 		AA1000011FED79650016851F /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = AA1000021FED79650016851F /* InfoPlist.strings */; };
 		AB1000011FED79650016851F /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = AB1000021FED79650016851F /* InfoPlist.strings */; };
 		AC0000011FED79650016851F /* ForwardSmsAppIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000001FED79650016851F /* ForwardSmsAppIntent.swift */; };
+		AF1000011FED79650016851F /* ImcodesShortcutClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF1000001FED79650016851F /* ImcodesShortcutClient.swift */; };
+		AF1000031FED79650016851F /* ImcodesShortcutEntities.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF1000021FED79650016851F /* ImcodesShortcutEntities.swift */; };
+		AF1000051FED79650016851F /* ImcodesSuperAssistantIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF1000041FED79650016851F /* ImcodesSuperAssistantIntents.swift */; };
+		AF1000071FED79650016851F /* MobileAssistantActionExecutor.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF1000061FED79650016851F /* MobileAssistantActionExecutor.swift */; };
 		AD1000011FED79650016851F /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = AD1000021FED79650016851F /* Localizable.strings */; };
 		AE1000011FED79650016851F /* AppShortcuts.strings in Resources */ = {isa = PBXBuildFile; fileRef = AE1000021FED79650016851F /* AppShortcuts.strings */; };
 /* End PBXBuildFile section */
@@ -168,6 +172,10 @@
 		AB1000041FED79650016851F /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
 		AB1000051FED79650016851F /* zh-Hant */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
 		AC0000001FED79650016851F /* ForwardSmsAppIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForwardSmsAppIntent.swift; sourceTree = "<group>"; };
+		AF1000001FED79650016851F /* ImcodesShortcutClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImcodesShortcutClient.swift; sourceTree = "<group>"; };
+		AF1000021FED79650016851F /* ImcodesShortcutEntities.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImcodesShortcutEntities.swift; sourceTree = "<group>"; };
+		AF1000041FED79650016851F /* ImcodesSuperAssistantIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImcodesSuperAssistantIntents.swift; sourceTree = "<group>"; };
+		AF1000061FED79650016851F /* MobileAssistantActionExecutor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileAssistantActionExecutor.swift; sourceTree = "<group>"; };
 		AD1000031FED79650016851F /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
 		AD1000041FED79650016851F /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		AD1000051FED79650016851F /* zh-Hant */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/Localizable.strings"; sourceTree = "<group>"; };
@@ -278,6 +286,10 @@
 				F30000001FED79650016851F /* NativeQrScannerPlugin.swift */,
 				F40000001FED79650016851F /* ProximityPresencePlugin.swift */,
 				AC0000001FED79650016851F /* ForwardSmsAppIntent.swift */,
+				AF1000001FED79650016851F /* ImcodesShortcutClient.swift */,
+				AF1000021FED79650016851F /* ImcodesShortcutEntities.swift */,
+				AF1000041FED79650016851F /* ImcodesSuperAssistantIntents.swift */,
+				AF1000061FED79650016851F /* MobileAssistantActionExecutor.swift */,
 				504EC30B1FED79650016851F /* Main.storyboard */,
 				504EC30E1FED79650016851F /* Assets.xcassets */,
 				504EC3101FED79650016851F /* LaunchScreen.storyboard */,
@@ -512,6 +524,10 @@
 				F30000011FED79650016851F /* NativeQrScannerPlugin.swift in Sources */,
 				F40000011FED79650016851F /* ProximityPresencePlugin.swift in Sources */,
 				AC0000011FED79650016851F /* ForwardSmsAppIntent.swift in Sources */,
+				AF1000011FED79650016851F /* ImcodesShortcutClient.swift in Sources */,
+				AF1000031FED79650016851F /* ImcodesShortcutEntities.swift in Sources */,
+				AF1000051FED79650016851F /* ImcodesSuperAssistantIntents.swift in Sources */,
+				AF1000071FED79650016851F /* MobileAssistantActionExecutor.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

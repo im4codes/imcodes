@@ -198,6 +198,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             Self.handleInteractiveAskQuestionResponse(response, completionHandler: completionHandler)
             return
         }
+        if MobileAssistantActionExecutor.handleNotificationResponse(response, completionHandler: completionHandler) {
+            return
+        }
         if response.actionIdentifier == Self.voiceReplyActionId {
             let userInfo = response.notification.request.content.userInfo
             let serverId = (userInfo["serverId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -392,6 +395,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             self.configureMacHostAppearance()
             self.ensureNotificationCenterDelegate()
             ShareReceiverPlugin.shared.flushToWebView()
+            MobileAssistantActionExecutor.flushPendingActionIfActive()
             self.resetBadgeOnServer()
         }
     }

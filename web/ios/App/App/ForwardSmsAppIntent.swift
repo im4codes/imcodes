@@ -692,7 +692,7 @@ struct ImcodesSmsIntentError: Error, CustomLocalizedStringResourceConvertible {
 }
 
 @available(iOS 16.0, *)
-private func loadIntentAttachmentPayloads(
+func loadIntentAttachmentPayloads(
     from files: [IntentFile]?
 ) throws -> [ImcodesSmsAttachmentPayload] {
     guard let files, !files.isEmpty else { return [] }
@@ -862,6 +862,7 @@ struct ForwardSmsToImcodesIntent: AppIntent {
 @available(iOS 16.0, *)
 struct ImcodesAppShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
+        // Keep <= 6 entries so downstream packaging can merge up to 4 more under Apple's 10-shortcut limit.
         AppShortcut(
             intent: ForwardSmsToImcodesIntent(),
             phrases: [
@@ -870,6 +871,46 @@ struct ImcodesAppShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "Forward SMS",
             systemImageName: "message.badge.waveform"
+        )
+        AppShortcut(
+            intent: SendMessageToImcodesIntent(),
+            phrases: [
+                "Send message to \(.applicationName)",
+            ],
+            shortTitle: "Send Message",
+            systemImageName: "paperplane.fill"
+        )
+        AppShortcut(
+            intent: SendMediaToImcodesIntent(),
+            phrases: [
+                "Send files to \(.applicationName)",
+            ],
+            shortTitle: "Send Files",
+            systemImageName: "doc.badge.plus"
+        )
+        AppShortcut(
+            intent: StartImcodesVoiceIntent(),
+            phrases: [
+                "Start voice chat in \(.applicationName)",
+            ],
+            shortTitle: "Voice Chat",
+            systemImageName: "waveform.circle.fill"
+        )
+        AppShortcut(
+            intent: ForwardEventToImcodesIntent(),
+            phrases: [
+                "Forward event to \(.applicationName)",
+            ],
+            shortTitle: "Forward Event",
+            systemImageName: "tray.and.arrow.down.fill"
+        )
+        AppShortcut(
+            intent: CheckChairmanBriefIntent(),
+            phrases: [
+                "Check brief in \(.applicationName)",
+            ],
+            shortTitle: "Daily Brief",
+            systemImageName: "checklist"
         )
     }
 }

@@ -17,6 +17,9 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         for userActivity in connectionOptions.userActivities {
             _ = AppDelegate.shared?.handleContinueUserActivity(userActivity, restorationHandler: { _ in })
         }
+        if let notificationResponse = connectionOptions.notificationResponse {
+            _ = MobileAssistantActionExecutor.handleNotificationResponse(notificationResponse, completionHandler: {})
+        }
     }
 
     func sceneDidDisconnect(_ scene: UIScene) {
