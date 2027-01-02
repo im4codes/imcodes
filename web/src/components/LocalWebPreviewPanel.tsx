@@ -483,6 +483,7 @@ export function LocalWebPreviewPanel({
       open={manageTarget !== null}
       serverId={manageTarget?.serverId ?? ''}
       serverName={managedServerName}
+      availableServers={serverOptions}
       appId={manageTarget?.appId ?? ''}
       record={managedRecord}
       recordConfirmed={managedKey ? Boolean(miniAppsHook.healthConfirmedByKey[managedKey]) : false}

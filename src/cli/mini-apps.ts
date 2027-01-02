@@ -44,6 +44,8 @@ Commands:
   logs <appId> [--lines <n>] [--json]
   schema <appId> [--json]
   backup <appId> [--out <path>] [--json]
+  deploy <appId> --server <targetServerId> [--preserve-data|--no-preserve-data]
+         [--auto-start] [--no-start] [--unpinned] [--json]
   uninstall <appId> [--keep-bookmark] [--json]
 `;
 
@@ -386,6 +388,68 @@ export async function runMiniAppsCli(
         }
       }
       return formatError(json, res.code, res.error);
+    }
+
+    case 'deploy': {
+      let targetServerId: string | undefined;
+      let preserveData = true;
+      let autoStart: boolean | undefined;
+      let startImmediately: boolean | undefined;
+      let pinned: boolean | undefined;
+      for (let i = 0; i < flagArgs.length; i += 1) {
+        const arg = flagArgs[i]!;
+        if (arg === '--preserve-data') {
+          preserveData = true;
+        } else if (arg === '--no-preserve-data') {
+          preserveData = false;
+        } else if (arg === '--auto-start') {
+          autoStart = true;
+        } else if (arg === '--no-start') {
+          startImmediately = false;
+        } else if (arg === '--unpinned') {
+          pinned = false;
+        } else if (arg === '--server' || arg.startsWith('--server=')) {
+          const parsed = takeFlagValue(flagArgs, i, '--server');
+          if (!parsed.ok) return formatError(json, 'invalid_args', parsed.error);
+          targetServerId = parsed.value.trim();
+          i = parsed.nextIndex;
+        } else {
+          return formatError(json, 'invalid_args', `Unknown flag for deploy: ${arg}`);
+        }
+      }
+      if (!targetServerId) {
+        return formatError(json, 'invalid_args', 'Missing required --server <targetServerId> for deploy');
+      }
+      const res = await rpc({
+        action: 'deploy_remote',
+        appId,
+        targetServerId,
+        preserveData,
+        ...(autoStart !== undefined ? { autoStart } : {}),
+        ...(startImmediately !== undefined ? { startImmediately } : {}),
+        ...(pinned !== undefined ? { pinned } : {}),
+      });
+      if (!res.ok) {
+        return formatError(json, res.code, requireDaemonHint(res.code, res.error));
+      }
+      if (json) {
+        return { exitCode: 0, stdout: formatJson(res), stderr: '' };
+      }
+      const deploy = res.deploy as {
+        appId: string;
+        upgraded?: boolean;
+        preservedData?: boolean;
+        runtime?: MiniAppRecord['runtime'];
+        bookmarkId?: string | null;
+      };
+      const actionLabel = deploy.upgraded ? 'Updated' : 'Deployed';
+      const portInfo = deploy.runtime?.port ? ` port=${deploy.runtime.port}` : '';
+      const bmInfo = deploy.bookmarkId ? ` bookmark=${deploy.bookmarkId}` : '';
+      return {
+        exitCode: 0,
+        stdout: `${actionLabel} ${deploy.appId} on server ${targetServerId} (${deploy.runtime?.state ?? 'unknown'}${portInfo}${bmInfo})\n`,
+        stderr: '',
+      };
     }
 
     case 'uninstall': {

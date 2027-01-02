@@ -467,7 +467,7 @@ describe('mini-apps UI components', () => {
     expect(formatMiniAppUptime(dummyT, now - 3_725_000, now)).toBe('miniApps.duration.hms:h=1:m=2:s=5');
   });
 
-  it('maintains exact miniApps key parity (67 keys) and 4 MB backup copy across all 7 locales', () => {
+  it('maintains exact miniApps key parity (80 keys) and 4 MB backup copy across all 7 locales', () => {
     const localesDir = resolve(dirname(fileURLToPath(import.meta.url)), '../src/i18n/locales');
     const flatten = (obj: Record<string, unknown>, prefix = ''): string[] => {
       const out: string[] = [];
@@ -484,7 +484,7 @@ describe('mini-apps UI components', () => {
     const enJson = JSON.parse(readFileSync(resolve(localesDir, 'en.json'), 'utf8')) as { miniApps?: Record<string, unknown> };
     expect(enJson.miniApps).toBeDefined();
     const expected = flatten(enJson.miniApps!);
-    expect(expected.length).toBe(67);
+    expect(expected.length).toBe(80);
     for (const loc of ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko']) {
       const json = JSON.parse(readFileSync(resolve(localesDir, `${loc}.json`), 'utf8')) as { miniApps?: { error?: { backupTooLarge?: string } } & Record<string, unknown> };
       expect(json.miniApps, `${loc} missing miniApps`).toBeDefined();

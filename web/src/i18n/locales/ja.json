@@ -10614,7 +10614,10 @@
       "controlledNode": "管理対象ノードではミニアプリはサポートされません。",
       "notFound": "このホストにミニアプリが見つかりません。",
       "invalidRequest": "無効なミニアプリリクエストです。",
-      "generic": "操作に失敗しました。もう一度お試しください。"
+      "generic": "操作に失敗しました。もう一度お試しください。",
+      "deployTooLarge": "バンドルがリモートデプロイの上限 4 MB を超えています。",
+      "invalidArchive": "デプロイアーカイブが無効または安全ではありません。",
+      "deployFailed": "リモートデプロイに失敗し、ロールバックされました。"
     },
     "storage": {
       "sqlite": "SQLite",
@@ -10634,6 +10637,18 @@
     "backupShared": "共有メニューを開きました: {{filename}} ({{size}})",
     "backupReadyToSave": "バックアップの準備ができました（{{size}}）。「バックアップを保存」をタップしてください。",
     "backupCancelled": "バックアップの保存をキャンセルしました。",
-    "staleStatusHint": "最後に確認された状態を表示しています。ホストに接続できません。"
+    "staleStatusHint": "最後に確認された状態を表示しています。ホストに接続できません。",
+    "deploy": {
+      "toggleButton": "常駐サーバーへデプロイ",
+      "hint": "このミニアプリを他のオンラインの所有 IM.codes サーバーへデプロイします（制御ノードは除外）。",
+      "noOnlineServers": "他にオンラインの IM.codes サーバーはありません。",
+      "targetLabel": "デプロイ先サーバー",
+      "preserveData": "デプロイ先の既存データを保持",
+      "autoStart": "ホスト起動時に自動起動",
+      "submitButton": "デプロイ",
+      "deploying": "デプロイ中…",
+      "deployedSuccess": "{{server}}{{port}} にデプロイしました。",
+      "updatedSuccess": "{{server}}{{port}} を更新しました。"
+    }
   }
 }

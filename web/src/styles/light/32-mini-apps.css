@@ -181,3 +181,32 @@ html[data-theme="light"] .ma-empty-box {
   border-color: rgba(15, 23, 42, 0.16);
   color: #64748b;
 }
+
+html[data-theme="light"] .ma-deploy-section {
+  border-top-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .ma-deploy-toggle.is-active {
+  border-color: #4f46e5;
+  background: rgba(79, 70, 229, 0.1);
+  color: #312e81;
+}
+
+html[data-theme="light"] .ma-deploy-panel {
+  border-color: rgba(15, 23, 42, 0.14);
+  background: #f8fafc;
+}
+
+html[data-theme="light"] .ma-deploy-hint {
+  color: #475569;
+}
+
+html[data-theme="light"] .ma-deploy-label {
+  color: #334155;
+}
+
+html[data-theme="light"] .ma-deploy-select {
+  border-color: rgba(15, 23, 42, 0.2);
+  background: #ffffff;
+  color: #0f172a;
+}

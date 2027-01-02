@@ -300,4 +300,78 @@ describe('mini-apps REST routes', () => {
     expect(tooLargeRes.status).toBe(413);
     expect(await tooLargeRes.json()).toMatchObject({ error: 'backup_too_large' });
   });
+
+  it('POST /api/mini-apps/deploy forwards valid owner deploys, blocks controlled nodes, enforces size cap, and triggers rebalance offline', async () => {
+    const app = buildApp(makeEnv(makeMemDb(servers)));
+    const headers = await authHeaders('owner-1');
+    const sendMiniAppsRpc = vi.fn().mockResolvedValue({
+      ok: true,
+      data: {
+        appId: 'notes-app',
+        upgraded: false,
+        runtime: { state: 'healthy', port: 18412 },
+        bookmarkId: 'bm-123',
+        bookmarkSynced: true,
+      },
+    });
+    const requestDaemonRebalance = vi.fn();
+    setMiniAppsRouteDepsForTests({
+      getBridge: (srvId) => (srvId === 'srv-full' ? { isDaemonConnected: () => true, sendMiniAppsRpc } : null),
+      requestDaemonRebalance,
+    });
+
+    const okRes = await app.request(`${MINI_APPS_API_PATH}/deploy?serverId=srv-full`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        appId: 'notes-app',
+        archiveBase64: Buffer.from('gzip-bytes').toString('base64'),
+        preserveData: true,
+        autoStart: true,
+        pinned: true,
+      }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toMatchObject({ ok: true, data: { appId: 'notes-app', bookmarkId: 'bm-123' } });
+    expect(sendMiniAppsRpc).toHaveBeenCalledWith(expect.objectContaining({
+      action: MINI_APPS_WS_MESSAGE_TYPES.DEPLOY,
+      appId: 'notes-app',
+      preserveData: true,
+      autoStart: true,
+      pinned: true,
+    }));
+
+    // Bare controlled node rejected fail-closed
+    const cnRes = await app.request(`${MINI_APPS_API_PATH}/deploy?serverId=srv-ctrl`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ archiveBase64: 'AAAA' }),
+    });
+    expect(cnRes.status).toBe(403);
+    expect(await cnRes.json()).toMatchObject({ error: 'controlled_node_denied' });
+
+    // Oversized archive rejected with 413
+    const hugeBase64 = 'A'.repeat(Math.ceil(MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES / 3) * 4 + 32);
+    const bigRes = await app.request(`${MINI_APPS_API_PATH}/deploy?serverId=srv-full`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ archiveBase64: hugeBase64 }),
+    });
+    expect(bigRes.status).toBe(413);
+    expect(await bigRes.json()).toMatchObject({ error: 'deploy_too_large' });
+
+    // Offline daemon returns 503 and schedules pod rebalance
+    setMiniAppsRouteDepsForTests({
+      getBridge: () => null,
+      requestDaemonRebalance,
+    });
+    const offlineRes = await app.request(`${MINI_APPS_API_PATH}/deploy?serverId=srv-full`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ archiveBase64: 'AAAA' }),
+    });
+    expect(offlineRes.status).toBe(503);
+    expect(await offlineRes.json()).toMatchObject({ error: 'daemon_offline' });
+    expect(requestDaemonRebalance).toHaveBeenCalledWith('srv-full', expect.anything());
+  });
 });

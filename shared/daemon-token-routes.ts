@@ -38,6 +38,7 @@ import {
   LOCAL_PREVIEW_BOOKMARKS_API_PATH,
   LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH,
 } from './local-preview-bookmarks.js';
+import { MINI_APPS_API_PATH, MINI_APPS_DEPLOY_SUBPATH } from './mini-apps.js';
 import { VOICE_HOTWORDS_API_PATH } from './voice-hotwords.js';
 import { CRON_MANAGED_ROUTE_SEGMENT, CRON_RESTRICTED_MANAGED_ROUTE_SEGMENT } from './cron-types.js';
 import { CRON_RESTRICTED_ROUTE_SEGMENT } from './shared-machine-authority.js';
@@ -202,6 +203,7 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('DELETE', LOCAL_PREVIEW_BOOKMARKS_API_PATH),
   full('DELETE', `${LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH}/:id`),
   full('DELETE', `${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/:id`),
+  full('POST', `${MINI_APPS_API_PATH}${MINI_APPS_DEPLOY_SUBPATH}`),
   full('GET', `${COLLAB_API_PATH}/targets`),
   full('GET', `${COLLAB_API_PATH}/tasks`),
   full('GET', `${COLLAB_API_PATH}/task`),

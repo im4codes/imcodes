@@ -18,6 +18,11 @@ export interface MiniAppsRpcParams {
   appId?: string;
   lines?: number;
   keepBookmark?: boolean;
+  archiveBase64?: string;
+  preserveData?: boolean;
+  autoStart?: boolean;
+  pinned?: boolean;
+  startImmediately?: boolean;
 }
 
 interface PendingMiniAppsRpc {
@@ -43,9 +48,11 @@ export function forwardMiniAppsRpc(
   timeoutMs?: number,
 ): Promise<MiniAppWsRpcOutcome> {
   const requestId = `mar_${randomUUID()}`;
-  const defaultTimeout = params.action === MINI_APPS_WS_MESSAGE_TYPES.BACKUP
-    ? MINI_APPS_LIMITS.BACKUP_RPC_TIMEOUT_MS
-    : MINI_APPS_LIMITS.RPC_TIMEOUT_MS;
+  const defaultTimeout = params.action === MINI_APPS_WS_MESSAGE_TYPES.DEPLOY
+    ? MINI_APPS_LIMITS.DEPLOY_RPC_TIMEOUT_MS
+    : params.action === MINI_APPS_WS_MESSAGE_TYPES.BACKUP
+      ? MINI_APPS_LIMITS.BACKUP_RPC_TIMEOUT_MS
+      : MINI_APPS_LIMITS.RPC_TIMEOUT_MS;
   const effectiveTimeoutMs = Math.max(100, timeoutMs ?? defaultTimeout);
 
   const frame: Record<string, unknown> = {
@@ -55,6 +62,11 @@ export function forwardMiniAppsRpc(
     ...(params.appId !== undefined ? { appId: params.appId } : {}),
     ...(params.lines !== undefined ? { lines: params.lines } : {}),
     ...(params.keepBookmark !== undefined ? { keepBookmark: params.keepBookmark } : {}),
+    ...(params.archiveBase64 !== undefined ? { archiveBase64: params.archiveBase64 } : {}),
+    ...(params.preserveData !== undefined ? { preserveData: params.preserveData } : {}),
+    ...(params.autoStart !== undefined ? { autoStart: params.autoStart } : {}),
+    ...(params.pinned !== undefined ? { pinned: params.pinned } : {}),
+    ...(params.startImmediately !== undefined ? { startImmediately: params.startImmediately } : {}),
   };
 
   return new Promise<MiniAppWsRpcOutcome>((resolve) => {

@@ -9375,7 +9375,8 @@
               "health",
               "schema",
               "backup",
-              "uninstall"
+              "uninstall",
+              "deploy_remote"
             ]
           },
           "appId": {
@@ -9466,6 +9467,17 @@
             "maxLength": 1024
           },
           "keepBookmark": {
+            "type": "boolean"
+          },
+          "targetServerId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "preserveData": {
+            "type": "boolean"
+          },
+          "pinned": {
             "type": "boolean"
           }
         },

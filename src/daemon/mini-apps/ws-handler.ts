@@ -240,6 +240,54 @@ export async function handleMiniAppsWsRpcRequest(
       return true;
     }
 
+    if (action === MINI_APPS_WS_MESSAGE_TYPES.DEPLOY) {
+      const rawAppId = typeof msg.appId === 'string' && msg.appId.trim() ? msg.appId.trim() : undefined;
+      if (rawAppId !== undefined && !isValidMiniAppId(rawAppId)) {
+        sendRpcReply(link, requestId, action, {
+          ok: false,
+          error: 'invalid_app_id',
+          message: 'Invalid mini-app id',
+        });
+        return true;
+      }
+      if (typeof msg.archiveBase64 !== 'string' || !msg.archiveBase64.trim()) {
+        sendRpcReply(link, requestId, action, {
+          ok: false,
+          error: 'invalid_archive',
+          message: 'archiveBase64 is required for deploy',
+        });
+        return true;
+      }
+      const maxBase64Len = Math.ceil(MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES / 3) * 4 + 16;
+      if (msg.archiveBase64.length > maxBase64Len) {
+        sendRpcReply(link, requestId, action, {
+          ok: false,
+          error: 'deploy_too_large',
+          message: `Deploy archive exceeds ${MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES} byte limit`,
+        });
+        return true;
+      }
+      const archiveBuffer = Buffer.from(msg.archiveBase64, 'base64');
+      if (archiveBuffer.byteLength > MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES) {
+        sendRpcReply(link, requestId, action, {
+          ok: false,
+          error: 'deploy_too_large',
+          message: `Deploy archive exceeds ${MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES} byte limit`,
+        });
+        return true;
+      }
+      const result = await manager.deployFromArchive({
+        archiveBuffer,
+        ...(rawAppId ? { expectedAppId: rawAppId } : {}),
+        ...(typeof msg.preserveData === 'boolean' ? { preserveData: msg.preserveData } : {}),
+        ...(typeof msg.autoStart === 'boolean' ? { autoStart: msg.autoStart } : {}),
+        ...(typeof msg.pinned === 'boolean' ? { pinned: msg.pinned } : {}),
+        ...(typeof msg.startImmediately === 'boolean' ? { startImmediately: msg.startImmediately } : {}),
+      });
+      sendRpcReply(link, requestId, action, { ok: true, data: result });
+      return true;
+    }
+
     const appId = typeof msg.appId === 'string' ? msg.appId.trim() : '';
     if (!isValidMiniAppId(appId)) {
       sendRpcReply(link, requestId, action, {

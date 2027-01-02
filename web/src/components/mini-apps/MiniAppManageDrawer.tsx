@@ -13,6 +13,8 @@ import { mapMiniAppErrorCode, type MiniAppUiErrorCode } from '../../api/mini-app
 import { shareBlobOrDownload } from '../../browser-download.js';
 import type { MiniAppBackupExportResult, MiniAppServerPollStatus } from '../../hooks/useMiniApps.js';
 import { MiniAppStatusBadge, type MiniAppDisplayState } from './MiniAppStatusBadge.js';
+import { MiniAppDeployPanel } from './MiniAppDeployPanel.js';
+import type { PreviewServerOption } from '../LocalPreviewBookmarksView.js';
 
 export type MiniAppDrawerTab = 'overview' | 'logs' | 'schema';
 
@@ -38,6 +40,7 @@ export interface MiniAppManageDrawerProps {
   open: boolean;
   serverId: string;
   serverName: string;
+  availableServers?: readonly PreviewServerOption[];
   appId: string;
   record: MiniAppRecord | null;
   recordConfirmed?: boolean;
@@ -68,6 +71,9 @@ export function formatMiniAppError(
     case 'unsupported': return t('miniApps.error.unsupported');
     case 'timeout': return t('miniApps.error.timeout');
     case 'backup_too_large': return t('miniApps.error.backupTooLarge');
+    case 'deploy_too_large': return t('miniApps.error.deployTooLarge');
+    case 'invalid_archive': return t('miniApps.error.invalidArchive');
+    case 'deploy_failed': return t('miniApps.error.deployFailed');
     case 'forbidden': return t('miniApps.error.forbidden');
     case 'controlled_node_denied': return t('miniApps.error.controlledNode');
     case 'app_not_found': return t('miniApps.error.notFound');
@@ -186,6 +192,7 @@ export function MiniAppManageDrawer({
   open,
   serverId,
   serverName,
+  availableServers = [],
   appId,
   record,
   recordConfirmed,
@@ -833,6 +840,17 @@ export function MiniAppManageDrawer({
                       </button>
                     </div>
                   </div>
+
+                  {!isStale && (
+                    <MiniAppDeployPanel
+                      open={open}
+                      sourceServerId={serverId}
+                      appId={appId}
+                      availableServers={availableServers}
+                      disabled={isBusy}
+                      formatError={(code) => formatMiniAppError(t, code)}
+                    />
+                  )}
 
                   <div class="ma-danger-zone">
                     {!confirmUninstall ? (

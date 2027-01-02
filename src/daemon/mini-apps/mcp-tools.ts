@@ -55,6 +55,9 @@ export const miniAppsMcpInputSchema = z.strictObject({
   lines: z.number().int().min(1).max(MINI_APPS_LIMITS.LOG_MAX_TAIL_LINES).optional(),
   outputPath: z.string().min(1).max(1024).optional(),
   keepBookmark: z.boolean().optional(),
+  targetServerId: z.string().min(1).max(128).optional(),
+  preserveData: z.boolean().optional(),
+  pinned: z.boolean().optional(),
 });
 
 const ALLOWED_KEYS: ReadonlySet<string> = new Set(Object.keys(miniAppsMcpInputSchema.shape));

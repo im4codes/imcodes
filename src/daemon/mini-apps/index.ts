@@ -10,12 +10,22 @@ import {
   validateMiniAppRelativeEntryPath,
   type MiniAppBackupResult,
   type MiniAppBookmarkConfig,
+  type MiniAppDeployResult,
   type MiniAppManifest,
   type MiniAppPortChangeEvent,
   type MiniAppRecord,
   type MiniAppRuntimeStatus,
 } from '../../../shared/mini-apps.js';
 import { exportMiniAppBackup } from './backup.js';
+import {
+  deployMiniAppFromArchive,
+  deployMiniAppToRemote,
+  packMiniAppForDeploy,
+  parseUstarTarGz,
+  type DeployFromArchiveParams,
+  type DeployToRemoteDeps,
+  type DeployToRemoteParams,
+} from './deploy.js';
 import { MiniAppBookmarkSync, type MiniAppBookmarkSyncOptions } from './bookmark-sync.js';
 import { fetchMiniAppSchema, probeMiniAppHealth } from './health-probe.js';
 import { readMiniAppLogTail, readMiniAppLogTailWithMeta } from './log-rotator.js';
@@ -236,6 +246,25 @@ export class MiniAppsRuntimeManager {
     });
   }
 
+  async deployFromArchive(params: DeployFromArchiveParams): Promise<MiniAppDeployResult> {
+    return await deployMiniAppFromArchive(
+      {
+        store: this.store,
+        portAllocator: this.portAllocator,
+        supervisor: this.supervisor,
+        bookmarkSync: this.bookmarkSync,
+      },
+      params,
+    );
+  }
+
+  async deployToRemote(
+    params: DeployToRemoteParams,
+    deps: Omit<DeployToRemoteDeps, 'store'> = {},
+  ): Promise<MiniAppDeployResult> {
+    return await deployMiniAppToRemote({ store: this.store, ...deps }, params);
+  }
+
   async uninstallApp(appId: string, options: UninstallMiniAppOptions = {}): Promise<void> {
     let savedBookmarkId: string | undefined;
     try {
@@ -323,6 +352,10 @@ export {
   MiniAppSupervisor,
   MiniAppBookmarkSync,
   exportMiniAppBackup,
+  deployMiniAppFromArchive,
+  deployMiniAppToRemote,
+  packMiniAppForDeploy,
+  parseUstarTarGz,
   buildStarterTemplateFiles,
   readMiniAppLogTail,
   readMiniAppLogTailWithMeta,

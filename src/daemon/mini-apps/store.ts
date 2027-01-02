@@ -500,4 +500,37 @@ export class MiniAppStore {
       }
     });
   }
+
+  async registerDeployedManifest(manifest: MiniAppManifest): Promise<MiniAppRegistryEntry | null> {
+    return this.serialize(() => {
+      const registry = this.readRegistryUnlocked();
+      const previous = registry.apps[manifest.id] ?? null;
+      this.writeManifestUnlocked(manifest);
+      registry.apps[manifest.id] = {
+        id: manifest.id,
+        name: manifest.name,
+        port: manifest.port ?? previous?.port ?? 0,
+        entry: manifest.entry,
+        autoStart: manifest.autoStart,
+        updatedAt: manifest.updatedAt,
+      };
+      this.writeRegistryUnlocked(registry);
+      return previous;
+    });
+  }
+
+  async restoreRegistryEntry(appId: string, entry: MiniAppRegistryEntry | null): Promise<void> {
+    return this.serialize(() => {
+      if (!isValidMiniAppId(appId)) {
+        throw new MiniAppError('invalid_app_id', `Invalid mini-app id: ${String(appId)}`);
+      }
+      const registry = this.readRegistryUnlocked();
+      if (entry) {
+        registry.apps[appId] = entry;
+      } else {
+        delete registry.apps[appId];
+      }
+      this.writeRegistryUnlocked(registry);
+    });
+  }
 }

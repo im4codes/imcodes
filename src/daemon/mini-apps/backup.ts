@@ -140,7 +140,7 @@ function resolveSafeBackupOutputPath(
 ): string {
   if (rawOutputPath === undefined) {
     return assertNoSymlinkEscape(
-      defaultBackupsDir,
+      appsRootReal,
       join(defaultBackupsDir, `${appId}-${now}-${randomBytes(3).toString('hex')}.tar.gz`),
     );
   }
@@ -163,7 +163,7 @@ function resolveSafeBackupOutputPath(
     if (!isInsideOrEqual(defaultBackupsDir, resolvedOutput) || resolvedOutput === defaultBackupsDir) {
       throw new MiniAppError('invalid_path', 'Backup destination inside apps root must be under .backups/');
     }
-    return assertNoSymlinkEscape(defaultBackupsDir, resolvedOutput);
+    return assertNoSymlinkEscape(appsRootReal, resolvedOutput);
   }
 
   // External destination: reject symlinked leaf parent and verify realpath of nearest existing
@@ -301,9 +301,13 @@ export async function exportMiniAppBackup(
       );
     }
 
+    if (isInsideOrEqual(rootReal, archivePath)) {
+      // Check against rootReal before mkdirSync so a symlinked .backups dir is never traversed.
+      assertNoSymlinkEscape(rootReal, archivePath);
+    }
     mkdirSync(archiveParent, { recursive: true });
     if (isInsideOrEqual(rootReal, archivePath)) {
-      assertNoSymlinkEscape(defaultBackupsDir, archivePath);
+      assertNoSymlinkEscape(rootReal, archivePath);
     } else if (lstatSync(archiveParent).isSymbolicLink()) {
       throw new MiniAppError('symlink_escape', 'Backup destination parent directory must not be a symlink');
     }

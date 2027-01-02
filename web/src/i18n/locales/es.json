@@ -10614,7 +10614,10 @@
       "controlledNode": "Las mini-apps no son compatibles con nodos controlados.",
       "notFound": "No se encontró la mini-app en este equipo.",
       "invalidRequest": "Solicitud de mini-app no válida.",
-      "generic": "La operación falló. Inténtalo de nuevo."
+      "generic": "La operación falló. Inténtalo de nuevo.",
+      "deployTooLarge": "El paquete supera el límite de 4 MB para despliegue remoto.",
+      "invalidArchive": "El archivo de despliegue no es válido o no es seguro.",
+      "deployFailed": "El despliegue remoto falló y se revirtió automáticamente."
     },
     "storage": {
       "sqlite": "SQLite",
@@ -10634,6 +10637,18 @@
     "backupShared": "Copia enviada al menú de compartir: {{filename}} ({{size}})",
     "backupReadyToSave": "Copia lista ({{size}}). Pulsa Guardar copia para completar.",
     "backupCancelled": "Guardado de la copia cancelado.",
-    "staleStatusHint": "Mostrando el último estado conocido. El equipo no responde o no está sincronizado."
+    "staleStatusHint": "Mostrando el último estado conocido. El equipo no responde o no está sincronizado.",
+    "deploy": {
+      "toggleButton": "Desplegar en servidor siempre activo",
+      "hint": "Empaqueta y despliega esta mini-app en otro servidor IM.codes propio en línea (excluye nodos controlados).",
+      "noOnlineServers": "No hay otros servidores IM.codes en línea disponibles.",
+      "targetLabel": "Servidor de destino",
+      "preserveData": "Conservar datos existentes en el destino",
+      "autoStart": "Iniciar automáticamente al arrancar el host",
+      "submitButton": "Desplegar",
+      "deploying": "Desplegando…",
+      "deployedSuccess": "Desplegado en {{server}}{{port}}.",
+      "updatedSuccess": "Actualizado en {{server}}{{port}}."
+    }
   }
 }

@@ -6,8 +6,10 @@ import { COOKIE_CSRF, HEADER_CSRF } from '@shared/cookie-names.js';
 import {
   MINI_APP_ERROR_CODE,
   MINI_APPS_API_PATH,
+  MINI_APPS_DEPLOY_SUBPATH,
   MINI_APPS_LIMITS,
   sanitizeMiniAppDownloadFilename,
+  type MiniAppDeployResult,
   type MiniAppLogsResponse,
   type MiniAppRecord,
   type MiniAppRuntimeStatus,
@@ -20,6 +22,9 @@ export type MiniAppUiErrorCode =
   | 'unsupported'
   | 'timeout'
   | 'backup_too_large'
+  | 'deploy_too_large'
+  | 'invalid_archive'
+  | 'deploy_failed'
   | 'forbidden'
   | 'controlled_node_denied'
   | 'app_not_found'
@@ -70,7 +75,10 @@ export function mapMiniAppErrorCode(err: unknown): MiniAppUiErrorCode {
     text = err;
   }
   const lower = text.toLowerCase();
+  if (lower.includes('deploy_too_large')) return 'deploy_too_large';
   if (status === 413 || lower.includes('backup_too_large')) return 'backup_too_large';
+  if (lower.includes('invalid_archive')) return 'invalid_archive';
+  if (lower.includes('deploy_failed')) return 'deploy_failed';
   if (lower.includes('controlled_node_denied')) return 'controlled_node_denied';
   if (status === 501 || lower.includes('unsupported')) return 'unsupported';
   if (status === 503 || lower.includes('daemon_offline')) return 'daemon_offline';
@@ -234,4 +242,70 @@ export async function downloadMiniAppBackup(
     filename,
     sizeBytes: blob.size,
   };
+}
+
+export interface MiniAppRemoteDeployOptions {
+  preserveData?: boolean;
+  autoStart?: boolean;
+  pinned?: boolean;
+  startImmediately?: boolean;
+  signal?: AbortSignal;
+}
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+export async function deployMiniAppFromArchiveApi(
+  targetServerId: string,
+  body: {
+    appId?: string;
+    archiveBase64: string;
+    preserveData?: boolean;
+    autoStart?: boolean;
+    pinned?: boolean;
+    startImmediately?: boolean;
+  },
+  signal?: AbortSignal,
+): Promise<MiniAppDeployResult> {
+  const res = await apiFetch<ApiDataEnvelope<MiniAppDeployResult>>(
+    buildMiniAppsUrl(MINI_APPS_DEPLOY_SUBPATH, targetServerId),
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
+    },
+  );
+  return res.data;
+}
+
+export async function deployMiniAppToTargetServer(
+  sourceServerId: string,
+  appId: string,
+  targetServerId: string,
+  options: MiniAppRemoteDeployOptions = {},
+): Promise<MiniAppDeployResult> {
+  const packed = await downloadMiniAppBackup(sourceServerId, appId, options.signal);
+  if (packed.sizeBytes > MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES) {
+    throw new ApiError(413, 'deploy_too_large');
+  }
+  const archiveBase64 = await blobToBase64(packed.blob);
+  return await deployMiniAppFromArchiveApi(
+    targetServerId,
+    {
+      appId,
+      archiveBase64,
+      ...(options.preserveData !== undefined ? { preserveData: options.preserveData } : {}),
+      ...(options.autoStart !== undefined ? { autoStart: options.autoStart } : {}),
+      ...(options.pinned !== undefined ? { pinned: options.pinned } : {}),
+      ...(options.startImmediately !== undefined ? { startImmediately: options.startImmediately } : {}),
+    },
+    options.signal,
+  );
 }

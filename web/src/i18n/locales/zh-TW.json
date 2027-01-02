@@ -10614,7 +10614,10 @@
       "controlledNode": "受控節點不支援微應用管理。",
       "notFound": "未在此主機找到此微應用。",
       "invalidRequest": "微應用請求參數無效。",
-      "generic": "微應用操作失敗，請重試。"
+      "generic": "微應用操作失敗，請重試。",
+      "deployTooLarge": "部署包超過 4 MB 遠端部署上限。",
+      "invalidArchive": "部署封存檔無效或包含不安全內容。",
+      "deployFailed": "遠端部署失敗，已自動回復。"
     },
     "storage": {
       "sqlite": "SQLite",
@@ -10634,6 +10637,18 @@
     "backupShared": "已開啟系統儲存/分享：{{filename}}（{{size}}）",
     "backupReadyToSave": "備份已備妥（{{size}}），請點擊「儲存備份」完成匯出。",
     "backupCancelled": "已取消儲存備份。",
-    "staleStatusHint": "目前顯示上次已知狀態，目標主機暫時無法連線或未同步。"
+    "staleStatusHint": "目前顯示上次已知狀態，目標主機暫時無法連線或未同步。",
+    "deploy": {
+      "toggleButton": "部署到常駐伺服器",
+      "hint": "將此微應用打包並部署到其他線上的自有 IM.codes 伺服器（不包含裸受控節點）。",
+      "noOnlineServers": "暫無其他線上的 IM.codes 伺服器。",
+      "targetLabel": "目標伺服器",
+      "preserveData": "保留目標機器現有資料",
+      "autoStart": "隨主機啟動自動執行",
+      "submitButton": "立即部署",
+      "deploying": "部署中…",
+      "deployedSuccess": "已部署到 {{server}}{{port}}。",
+      "updatedSuccess": "已在 {{server}}{{port}} 完成更新。"
+    }
   }
 }

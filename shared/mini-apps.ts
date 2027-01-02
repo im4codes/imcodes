@@ -12,6 +12,7 @@ export const MINI_APPS_PORT_RANGE = {
 export const MINI_APPS_LOOPBACK_HOST = '127.0.0.1' as const;
 export const MINI_APPS_MANIFEST_VERSION = 1 as const;
 export const MINI_APPS_API_PATH = '/api/mini-apps' as const;
+export const MINI_APPS_DEPLOY_SUBPATH = '/deploy' as const;
 export const MINI_APPS_HOOK_PATH = '/mini-apps/rpc' as const;
 export const MINI_APPS_HOOK_MAX_BODY_BYTES = 2 * 1024 * 1024;
 export const MINI_APPS_MCP_TOOL = 'mini_apps_manage' as const;
@@ -29,6 +30,7 @@ export const MINI_APPS_MCP_ACTIONS = [
   'schema',
   'backup',
   'uninstall',
+  'deploy_remote',
 ] as const;
 export type MiniAppMcpAction = (typeof MINI_APPS_MCP_ACTIONS)[number];
 
@@ -54,6 +56,9 @@ export const MINI_APP_ERROR_CODE = {
   PROCESS_EXITED: 'process_exited',
   BACKUP_FAILED: 'backup_failed',
   BACKUP_TOO_LARGE: 'backup_too_large',
+  DEPLOY_FAILED: 'deploy_failed',
+  DEPLOY_TOO_LARGE: 'deploy_too_large',
+  INVALID_ARCHIVE: 'invalid_archive',
   DAEMON_OFFLINE: 'daemon_offline',
   UNSUPPORTED: 'unsupported',
   FORBIDDEN: 'forbidden',
@@ -77,6 +82,9 @@ export const MINI_APPS_ERROR_CODES = [
   MINI_APP_ERROR_CODE.PROCESS_EXITED,
   MINI_APP_ERROR_CODE.BACKUP_FAILED,
   MINI_APP_ERROR_CODE.BACKUP_TOO_LARGE,
+  MINI_APP_ERROR_CODE.DEPLOY_FAILED,
+  MINI_APP_ERROR_CODE.DEPLOY_TOO_LARGE,
+  MINI_APP_ERROR_CODE.INVALID_ARCHIVE,
   MINI_APP_ERROR_CODE.DAEMON_OFFLINE,
   MINI_APP_ERROR_CODE.UNSUPPORTED,
   MINI_APP_ERROR_CODE.FORBIDDEN,
@@ -100,6 +108,7 @@ export const MINI_APPS_WS_MESSAGE_TYPES = {
   SCHEMA: 'mini_apps.schema',
   BACKUP: 'mini_apps.backup',
   UNINSTALL: 'mini_apps.uninstall',
+  DEPLOY: 'mini_apps.deploy',
   RPC_REQUEST: 'mini_apps.rpc_request',
   RPC_RESULT: 'mini_apps.rpc_result',
   EVENT_STATE: 'mini_apps.state',
@@ -116,6 +125,7 @@ export const MINI_APPS_WS_RPC_ACTIONS = [
   MINI_APPS_WS_MESSAGE_TYPES.SCHEMA,
   MINI_APPS_WS_MESSAGE_TYPES.BACKUP,
   MINI_APPS_WS_MESSAGE_TYPES.UNINSTALL,
+  MINI_APPS_WS_MESSAGE_TYPES.DEPLOY,
 ] as const;
 export type MiniAppWsRpcAction = (typeof MINI_APPS_WS_RPC_ACTIONS)[number];
 
@@ -153,6 +163,12 @@ export const MINI_APPS_LIMITS = {
   WS_RESPONSE_MAX_BYTES: 6 * 1024 * 1024,
   BACKUP_MAX_FILES: 10_000,
   BACKUP_MAX_SINGLE_FILE_BYTES: 128 * 1024 * 1024,
+  // Deploy archive matches download limit so base64 JSON fits safely inside the 8 MiB CoreLaneSocket budget.
+  DEPLOY_MAX_ARCHIVE_BYTES: 4 * 1024 * 1024,
+  DEPLOY_MAX_UNCOMPRESSED_BYTES: 64 * 1024 * 1024,
+  DEPLOY_MAX_FILES: 1_000,
+  DEPLOY_MAX_SINGLE_FILE_BYTES: 16 * 1024 * 1024,
+  DEPLOY_RPC_TIMEOUT_MS: 90_000,
   RPC_TIMEOUT_MS: 30_000,
   BACKUP_RPC_TIMEOUT_MS: 60_000,
   DEFAULT_ENTRY: 'server.mjs',
@@ -540,6 +556,18 @@ export interface MiniAppSchemaResponse {
 export interface MiniAppBackupRpcPayload extends MiniAppBackupResult {
   filename: string;
   dataBase64: string;
+}
+
+export interface MiniAppDeployResult {
+  appId: string;
+  manifest: MiniAppManifest;
+  runtime: MiniAppRuntimeStatus;
+  upgraded: boolean;
+  preservedData: boolean;
+  fileCount: number;
+  bookmarkId?: string | null;
+  bookmarkSynced?: boolean;
+  deployedAt: number;
 }
 
 export interface MiniAppWsRpcOutcome<T = unknown> {

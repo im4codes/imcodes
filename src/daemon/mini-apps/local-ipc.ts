@@ -260,6 +260,26 @@ export async function executeMiniAppsRpc(
         });
         return { ok: true, appId: idCheck.value, uninstalled: true };
       }
+
+      case 'deploy_remote': {
+        const idCheck = requireAppId(rawRequest.appId);
+        if (!idCheck.ok) return idCheck.response;
+        const targetServerId = typeof rawRequest.targetServerId === 'string'
+          ? rawRequest.targetServerId.trim()
+          : '';
+        if (!targetServerId) {
+          return { ok: false, code: 'invalid_request', error: 'targetServerId is required for deploy_remote' };
+        }
+        const deploy = await manager.deployToRemote({
+          appId: idCheck.value,
+          targetServerId,
+          ...(typeof rawRequest.preserveData === 'boolean' ? { preserveData: rawRequest.preserveData } : {}),
+          ...(typeof rawRequest.autoStart === 'boolean' ? { autoStart: rawRequest.autoStart } : {}),
+          ...(typeof rawRequest.pinned === 'boolean' ? { pinned: rawRequest.pinned } : {}),
+          ...(typeof rawRequest.startImmediately === 'boolean' ? { startImmediately: rawRequest.startImmediately } : {}),
+        });
+        return { ok: true, deploy };
+      }
     }
   } catch (err) {
     if (err instanceof MiniAppError) {
@@ -409,8 +429,12 @@ export async function callMiniAppsHookRpc(
   }
 
   const fetchImpl = options.fetchImpl ?? fetch;
+  const effectiveTimeoutMs = options.timeoutMs
+    ?? (request.action === 'deploy_remote'
+      ? MINI_APPS_LIMITS.DEPLOY_RPC_TIMEOUT_MS + 10_000
+      : DEFAULT_RPC_TIMEOUT_MS);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
   timer.unref?.();
   try {
     const res = await fetchImpl(`http://127.0.0.1:${port}${MINI_APPS_HOOK_PATH}`, {

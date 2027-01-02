@@ -10614,7 +10614,10 @@
       "controlledNode": "受控节点不支持微应用管理。",
       "notFound": "未在该主机找到此微应用。",
       "invalidRequest": "微应用请求参数无效。",
-      "generic": "微应用操作失败，请重试。"
+      "generic": "微应用操作失败，请重试。",
+      "deployTooLarge": "部署包超过 4 MB 远程部署上限。",
+      "invalidArchive": "部署归档无效或包含不安全内容。",
+      "deployFailed": "远程部署失败，已自动回滚。"
     },
     "storage": {
       "sqlite": "SQLite",
@@ -10634,6 +10637,18 @@
     "backupShared": "已调起系统保存/分享：{{filename}}（{{size}}）",
     "backupReadyToSave": "备份已准备就绪（{{size}}），请点击“保存备份”完成导出。",
     "backupCancelled": "已取消保存备份。",
-    "staleStatusHint": "当前显示的是上次已知状态，目标主机暂不可达或未同步。"
+    "staleStatusHint": "当前显示的是上次已知状态，目标主机暂不可达或未同步。",
+    "deploy": {
+      "toggleButton": "部署到常驻服务器",
+      "hint": "将此微应用打包并部署到其他在线的自有 IM.codes 服务器（不包含裸受控节点）。",
+      "noOnlineServers": "暂无其他在线的 IM.codes 服务器。",
+      "targetLabel": "目标服务器",
+      "preserveData": "保留目标机器已有数据",
+      "autoStart": "随宿主机启动自动运行",
+      "submitButton": "立即部署",
+      "deploying": "部署中…",
+      "deployedSuccess": "已部署到 {{server}}{{port}}。",
+      "updatedSuccess": "已在 {{server}}{{port}} 完成更新。"
+    }
   }
 }

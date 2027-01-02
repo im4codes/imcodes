@@ -10614,7 +10614,10 @@
       "controlledNode": "Mini-Apps are not supported on controlled nodes.",
       "notFound": "Mini-app was not found on this host.",
       "invalidRequest": "Invalid mini-app request.",
-      "generic": "Mini-app operation failed. Please try again."
+      "generic": "Mini-app operation failed. Please try again.",
+      "deployTooLarge": "Bundle exceeds the 4 MB remote deploy limit.",
+      "invalidArchive": "The deployment archive is invalid or unsafe.",
+      "deployFailed": "Remote deployment failed and was rolled back."
     },
     "storage": {
       "sqlite": "SQLite",
@@ -10634,6 +10637,18 @@
     "backupShared": "Backup ready in share sheet: {{filename}} ({{size}})",
     "backupReadyToSave": "Backup ready ({{size}}). Tap Save Backup to finish.",
     "backupCancelled": "Backup save cancelled.",
-    "staleStatusHint": "Showing last known status. Host is currently unreachable or out of sync."
+    "staleStatusHint": "Showing last known status. Host is currently unreachable or out of sync.",
+    "deploy": {
+      "toggleButton": "Deploy to Always-On Server",
+      "hint": "Package and deploy this mini-app to another online owner-bound IM.codes server (controlled nodes are excluded).",
+      "noOnlineServers": "No other online IM.codes servers available.",
+      "targetLabel": "Target Server",
+      "preserveData": "Preserve existing data on target",
+      "autoStart": "Auto-start on host boot",
+      "submitButton": "Deploy",
+      "deploying": "Deploying…",
+      "deployedSuccess": "Deployed to {{server}}{{port}}.",
+      "updatedSuccess": "Updated on {{server}}{{port}}."
+    }
   }
 }

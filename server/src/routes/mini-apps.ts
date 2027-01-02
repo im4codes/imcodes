@@ -69,6 +69,8 @@ function errorStatusForCode(code: MiniAppErrorCode | undefined): 400 | 403 | 404
     case 'invalid_manifest':
     case 'invalid_path':
     case 'invalid_env_key':
+    case 'invalid_archive':
+    case 'symlink_escape':
       return 400;
     case 'forbidden':
     case 'controlled_node_denied':
@@ -76,6 +78,7 @@ function errorStatusForCode(code: MiniAppErrorCode | undefined): 400 | 403 | 404
     case 'app_not_found':
       return 404;
     case 'backup_too_large':
+    case 'deploy_too_large':
       return 413;
     case 'unsupported':
       return 501;
@@ -197,6 +200,85 @@ function respondWithRpcOutcome(c: Context<MiniAppsAppEnv>, outcome: MiniAppWsRpc
     status,
   );
 }
+
+miniAppsRoutes.post('/deploy', async (c) => {
+  const auth = await authorizeMiniAppsOwner(c);
+  if (!auth.ok) return auth.response;
+
+  const maxBase64Len = Math.ceil(MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES / 3) * 4 + 16;
+  const maxBodyBytes = maxBase64Len + 4096;
+  const contentLengthHeader = c.req.header('content-length');
+  if (contentLengthHeader) {
+    const parsedLen = Number(contentLengthHeader);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBodyBytes) {
+      return c.json(
+        {
+          ok: false,
+          error: 'deploy_too_large',
+          message: `Deploy archive exceeds ${MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES} byte limit`,
+        },
+        413,
+      );
+    }
+  }
+
+  let rawText: string;
+  try {
+    rawText = await c.req.text();
+  } catch {
+    return c.json({ ok: false, error: 'invalid_request', message: 'Failed to read deploy request body' }, 400);
+  }
+  if (Buffer.byteLength(rawText, 'utf8') > maxBodyBytes) {
+    return c.json(
+      {
+        ok: false,
+        error: 'deploy_too_large',
+        message: `Deploy archive exceeds ${MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES} byte limit`,
+      },
+      413,
+    );
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(rawText) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return c.json({ ok: false, error: 'invalid_request', message: 'JSON object required' }, 400);
+    }
+    body = parsed as Record<string, unknown>;
+  } catch {
+    return c.json({ ok: false, error: 'invalid_request', message: 'Invalid JSON body' }, 400);
+  }
+
+  const rawAppId = typeof body.appId === 'string' && body.appId.trim() ? body.appId.trim() : undefined;
+  if (rawAppId !== undefined && !isValidMiniAppId(rawAppId)) {
+    return c.json({ ok: false, error: 'invalid_app_id', message: 'Invalid mini-app id' }, 400);
+  }
+  if (typeof body.archiveBase64 !== 'string' || !body.archiveBase64.trim()) {
+    return c.json({ ok: false, error: 'invalid_archive', message: 'archiveBase64 is required' }, 400);
+  }
+  if (body.archiveBase64.length > maxBase64Len) {
+    return c.json(
+      {
+        ok: false,
+        error: 'deploy_too_large',
+        message: `Deploy archive exceeds ${MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES} byte limit`,
+      },
+      413,
+    );
+  }
+
+  const outcome = await callDaemonMiniAppsRpc(c, auth.serverId, {
+    action: MINI_APPS_WS_MESSAGE_TYPES.DEPLOY,
+    ...(rawAppId ? { appId: rawAppId } : {}),
+    archiveBase64: body.archiveBase64,
+    ...(typeof body.preserveData === 'boolean' ? { preserveData: body.preserveData } : {}),
+    ...(typeof body.autoStart === 'boolean' ? { autoStart: body.autoStart } : {}),
+    ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
+    ...(typeof body.startImmediately === 'boolean' ? { startImmediately: body.startImmediately } : {}),
+  });
+  return respondWithRpcOutcome(c, outcome);
+});
 
 miniAppsRoutes.get('/', async (c) => {
   const auth = await authorizeMiniAppsOwner(c);
