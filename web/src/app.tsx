@@ -508,6 +508,12 @@ import { SharedContextManagementPanel } from './components/SharedContextManageme
 import { MemoryCenterPanel } from './components/memory-center/MemoryCenterPanel.js';
 import { buildKnowledgeProjectOptions } from './components/memory-center/knowledge-mount-api.js';
 import { clearMemoryCenterState, closeMemoryCenterPanel, openMemoryCenterPanel } from './components/memory-center/memory-center-store.js';
+import {
+  clearOverlayYields,
+  jumpFromMemoryCenterToCloudDoc,
+  jumpFromMemoryCenterToLegacyHistory,
+  releaseOverlayYield,
+} from './components/memory-center/overlay-yield-store.js';
 import { ControlledNodesPanel } from './components/ControlledNodesPanel.js';
 import { ControlledNodeQuickMenu } from './components/ControlledNodeQuickMenu.js';
 import type { MachineTerminalTab } from './components/MachineTerminalPanel.js';
@@ -10238,6 +10244,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }, { bringToFront: true });
     } else {
       removeDesktopWindow(DESKTOP_WINDOW_IDS.sharedContextManagement);
+      releaseOverlayYield('legacy_history');
     }
   }, [showSharedContextManagement, selectedServerId, ensureDesktopWindow, removeDesktopWindow]);
 
@@ -10295,6 +10302,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }, { bringToFront: true });
     } else {
       removeDesktopWindow(DESKTOP_WINDOW_IDS.cloudDocs);
+      releaseOverlayYield('cloud_docs');
     }
   }, [showCloudDocs, cloudDocsMinimized, selectedServerId, ensureDesktopWindow, removeDesktopWindow]);
 
@@ -31775,6 +31783,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           selectedServerId,
         )}
         onOpenIdentityEditor={() => {
+          clearOverlayYields();
           closeMemoryCenterPanel();
           const target = activeSessionInfo ?? sessions[0] ?? null;
           if (target) {
@@ -31800,14 +31809,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           }
         }}
         onOpenLegacyHistory={() => {
-          closeMemoryCenterPanel();
-          setSharedContextManagementProps((prev) => ({ ...prev, serverId: selectedServerId }));
-          setShowSharedContextManagement(true);
+          jumpFromMemoryCenterToLegacyHistory({
+            closeMemoryCenter: closeMemoryCenterPanel,
+            openLegacyHistory: () => {
+              setSharedContextManagementProps((prev) => ({ ...prev, serverId: selectedServerId }));
+              setShowSharedContextManagement(true);
+              ensureDesktopWindow(DESKTOP_WINDOW_IDS.sharedContextManagement, {
+                kind: DESKTOP_WINDOW_KINDS.sharedContextManagement,
+                serverId: selectedServerId ?? undefined,
+              }, { bringToFront: true });
+            },
+          });
         }}
         onOpenCloudDoc={(docId) => {
-          closeMemoryCenterPanel();
-          setCloudDocsRequest({ docId, seq: ++cloudDocsRequestSeqRef.current });
-          setShowCloudDocs(true);
+          jumpFromMemoryCenterToCloudDoc(docId, {
+            closeMemoryCenter: closeMemoryCenterPanel,
+            openCloudDocPreview,
+          });
         }}
       />
       {showControlledNodes && !mobileRemoteSurfaceActive && (

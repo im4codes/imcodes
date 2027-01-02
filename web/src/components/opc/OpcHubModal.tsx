@@ -12,6 +12,7 @@ import type {
 import { OpcSetupWizard } from './OpcSetupWizard.js';
 import { OpcCompanyDashboard } from './OpcCompanyDashboard.js';
 import { openMemoryCenterPanel } from '../memory-center/memory-center-store.js';
+import { useOverlayYielded } from '../memory-center/overlay-yield-store.js';
 
 export interface OpcHubModalProps {
   accountUserId?: string | null;
@@ -60,9 +61,11 @@ export function OpcHubModal({
   const [wizardLatched, setWizardLatched] = useState(false);
   const overlayRef = useRef<HTMLDivElement | null>(null);
 
+  const overlayYielded = useOverlayYielded();
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (e.key !== 'Escape' || e.defaultPrevented || overlayYielded) return;
       const overlays = document.querySelectorAll('.dialog-overlay');
       if (overlays.length > 0 && overlays[overlays.length - 1] !== overlayRef.current) return;
       e.preventDefault();
@@ -71,7 +74,7 @@ export function OpcHubModal({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  }, [onClose, overlayYielded]);
 
   const isLoadingCold = !orgState.loaded && !orgState.error && !hasOrgUnits;
   const isErrorCold = Boolean(orgState.error) && !hasOrgUnits;
@@ -81,9 +84,10 @@ export function OpcHubModal({
   const modal = (
     <div
       ref={overlayRef}
-      class="dialog-overlay session-settings-child-overlay opc-hub-backdrop"
+      class={`dialog-overlay opc-hub-backdrop${overlayYielded ? ' is-yielded' : ''}`}
       role="dialog"
       aria-modal="true"
+      aria-hidden={overlayYielded ? 'true' : undefined}
       aria-label={t('opcHub.title')}
       data-testid="opc-hub-modal"
       onClick={(e) => {

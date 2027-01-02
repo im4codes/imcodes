@@ -865,6 +865,10 @@ html.kb-open .dialog-overlay {
    pointer/touch events instead of an older invisible backdrop. */
 .session-settings-overlay { z-index: 2147483647; }
 .session-settings-overlay.has-child-dialog { z-index: 2147483646; }
+.session-settings-overlay.is-yielded {
+  visibility: hidden;
+  pointer-events: none;
+}
 .session-settings-child-overlay { z-index: 2147483647; }
 .dialog {
   background: linear-gradient(180deg, #1b1f26, #12161c); border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 12px;

@@ -13,6 +13,11 @@
   background: rgba(2, 6, 23, 0.72);
 }
 
+.opc-hub-backdrop.is-yielded {
+  visibility: hidden;
+  pointer-events: none;
+}
+
 .opc-hub-dialog {
   display: flex;
   flex-direction: column;

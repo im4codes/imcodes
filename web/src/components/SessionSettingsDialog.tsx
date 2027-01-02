@@ -98,6 +98,7 @@ import { AGY_MODEL_IDS, CLAUDE_CODE_MODEL_IDS, CODEX_MODEL_IDS, CURSOR_HEADLESS_
 import { getKnownQwenModelOptions } from '@shared/qwen-models.js';
 import { SessionIdentityTabs } from './SessionIdentityTabs.js';
 import { openMemoryCenterPanel, useMemoryCenterOpen } from './memory-center/memory-center-store.js';
+import { useOverlayYielded } from './memory-center/overlay-yield-store.js';
 import { useOrgUnitsModalState } from '../stores/org-units-modal-store.js';
 import { useOrgUnitsSnapshot } from '../stores/org-units-store.js';
 import { resolveSessionOrgUnitId } from '@shared/org-units.js';
@@ -1540,13 +1541,14 @@ export function SessionSettingsDialog({
   const orgModalState = useOrgUnitsModalState();
   const orgUnitsState = useOrgUnitsSnapshot(accountUserId ? { accountUserId } : undefined, { autoFetch: false });
   const memoryCenterOpen = useMemoryCenterOpen();
+  const overlayYielded = useOverlayYielded();
   const hasChildDialog = poolSessionDialogOpen || orgModalState.managerOpen || orgModalState.quickInitOpen || memoryCenterOpen;
 
   useEffect(() => {
     if (nonDeveloperMode && surface === 'supervision') return;
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
-      if (hasChildDialog) return;
+      if (hasChildDialog || overlayYielded) return;
       const overlays = document.querySelectorAll('.dialog-overlay');
       if (overlays.length > 0 && overlays[overlays.length - 1] !== overlayRef.current) return;
       event.preventDefault();
@@ -1555,7 +1557,7 @@ export function SessionSettingsDialog({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [hasChildDialog, nonDeveloperMode, onClose, surface]);
+  }, [hasChildDialog, nonDeveloperMode, onClose, overlayYielded, surface]);
 
   useEffect(() => {
     setEditedExecutionPools((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
@@ -2597,7 +2599,7 @@ export function SessionSettingsDialog({
   }, [globalDefaultsValid, isSupportedTransport]);
 
   const dialog = (
-    <div ref={overlayRef} class={`dialog-overlay session-settings-overlay${hasChildDialog ? ' has-child-dialog' : ''}`} onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div ref={overlayRef} class={`dialog-overlay session-settings-overlay${hasChildDialog ? ' has-child-dialog' : ''}${overlayYielded ? ' is-yielded' : ''}`} aria-hidden={overlayYielded ? 'true' : undefined} onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="dialog session-settings-dialog">
         <div class="dialog-header session-settings-header">
           <span class="session-settings-title">

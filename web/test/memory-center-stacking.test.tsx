@@ -13,6 +13,15 @@ import {
 } from '../src/components/memory-center/memory-center-store.js';
 import { MemoryCenterPanel } from '../src/components/memory-center/MemoryCenterPanel.js';
 import { LegacyPreferencesCleanupSection } from '../src/components/memory-center/LegacyPreferencesCleanupModal.js';
+import {
+  clearOverlayYields,
+  isOverlayYielded,
+  jumpFromMemoryCenterToCloudDoc,
+  jumpFromMemoryCenterToLegacyHistory,
+  releaseOverlayYield,
+} from '../src/components/memory-center/overlay-yield-store.js';
+import { OpcHubModal } from '../src/components/opc/OpcHubModal.js';
+import { applyOrgUnitsSnapshot, resetOrgUnitsStore } from '../src/stores/org-units-store.js';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -100,6 +109,8 @@ function renderSessionSettings(onClose: () => void) {
 describe('MemoryCenterPanel stacking & Escape hierarchy', () => {
   beforeEach(() => {
     clearMemoryCenterState();
+    clearOverlayYields();
+    resetOrgUnitsStore();
     vi.stubGlobal('fetch', vi.fn(async () => ({
       ok: true,
       status: 200,
@@ -110,6 +121,8 @@ describe('MemoryCenterPanel stacking & Escape hierarchy', () => {
 
   afterEach(() => {
     clearMemoryCenterState();
+    clearOverlayYields();
+    resetOrgUnitsStore();
     cleanup();
     vi.unstubAllGlobals();
   });
@@ -255,5 +268,103 @@ describe('MemoryCenterPanel stacking & Escape hierarchy', () => {
     });
     expect(getByTestId('probe').textContent).toBe('false');
     expect(renders).toBe(3);
+  });
+
+  it('removes session-settings-child-overlay from OpcHubModal and yields/restores SessionSettingsDialog & OpcHubModal across active jumps', async () => {
+    applyOrgUnitsSnapshot({
+      units: [
+        { id: 'ou-1', parentId: null, kind: 'group', name: 'Office', icon: null, sortOrder: 0, headServerId: null, headSessionKey: null, createdAt: 1, updatedAt: 1 },
+      ],
+      bindings: [],
+      version: 1,
+    }, { accountUserId: 'u1' });
+
+    const onCloseSettings = vi.fn();
+    const onCloseOpc = vi.fn();
+    const openLegacyHistory = vi.fn();
+    const openCloudDocPreview = vi.fn();
+
+    renderSessionSettings(onCloseSettings);
+    render(
+      <OpcHubModal
+        accountUserId="u1"
+        selectedServerId="srv-1"
+        onOpenAdvancedManager={vi.fn()}
+        onClose={onCloseOpc}
+      />,
+    );
+    render(<MemoryCenterPanel />);
+
+    const opcOverlay = document.querySelector('[data-testid="opc-hub-modal"]') as HTMLElement | null;
+    expect(opcOverlay).not.toBeNull();
+    expect(opcOverlay!.classList.contains('session-settings-child-overlay')).toBe(false);
+    expect(opcOverlay!.classList.contains('opc-hub-backdrop')).toBe(true);
+
+    const settingsOverlay = document.querySelector('.session-settings-overlay') as HTMLElement;
+    const labelInput = document.querySelector('.session-settings-overlay input') as HTMLInputElement;
+    fireEvent.input(labelInput, { target: { value: 'Unsaved Custom Label' } });
+    expect(labelInput.value).toBe('Unsaved Custom Label');
+
+    await act(async () => {
+      openMemoryCenterPanel({ tab: 'history', serverId: 'srv-1', projectKey: 'repo/app' });
+    });
+
+    // Blank docId must be a no-op and must not strand overlays yielded.
+    await act(async () => {
+      jumpFromMemoryCenterToCloudDoc('   ', {
+        closeMemoryCenter: closeMemoryCenterPanel,
+        openCloudDocPreview,
+      });
+    });
+    expect(isOverlayYielded()).toBe(false);
+    expect(openCloudDocPreview).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-testid="memory-center-panel"]')).not.toBeNull();
+
+    // Active jump to Legacy History yields both SessionSettingsDialog and OpcHubModal without unmounting.
+    await act(async () => {
+      jumpFromMemoryCenterToLegacyHistory({
+        closeMemoryCenter: closeMemoryCenterPanel,
+        openLegacyHistory,
+      });
+    });
+    expect(openLegacyHistory).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[data-testid="memory-center-panel"]')).toBeNull();
+    expect(settingsOverlay.classList.contains('is-yielded')).toBe(true);
+    expect(settingsOverlay.getAttribute('aria-hidden')).toBe('true');
+    expect(opcOverlay!.classList.contains('is-yielded')).toBe(true);
+
+    // Yielded dialogs ignore Escape.
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onCloseSettings).not.toHaveBeenCalled();
+    expect(onCloseOpc).not.toHaveBeenCalled();
+
+    // Opening Cloud Doc concurrently keeps overlays yielded until BOTH targets close.
+    await act(async () => {
+      jumpFromMemoryCenterToCloudDoc('cdoc_123', {
+        closeMemoryCenter: closeMemoryCenterPanel,
+        openCloudDocPreview,
+      });
+    });
+    expect(openCloudDocPreview).toHaveBeenCalledWith('cdoc_123');
+
+    await act(async () => {
+      releaseOverlayYield('legacy_history');
+    });
+    expect(settingsOverlay.classList.contains('is-yielded')).toBe(true);
+
+    await act(async () => {
+      releaseOverlayYield('cloud_docs');
+    });
+    expect(settingsOverlay.classList.contains('is-yielded')).toBe(false);
+    expect(settingsOverlay.getAttribute('aria-hidden')).toBeNull();
+    expect(opcOverlay!.classList.contains('is-yielded')).toBe(false);
+    // Unsaved edits in SessionSettingsDialog survive the entire jump round-trip.
+    expect((document.querySelector('.session-settings-overlay input') as HTMLInputElement).value).toBe('Unsaved Custom Label');
+  });
+
+  it('keeps .session-settings-overlay.is-yielded and .opc-hub-backdrop.is-yielded hidden without breaking pointer pass-through', () => {
+    const darkCss = readStylesheetWithImports(resolve(import.meta.dirname, '../src/styles.css'));
+    expect(darkCss).toMatch(/\.session-settings-overlay\.is-yielded\s*\{[^}]*visibility:\s*hidden[^}]*pointer-events:\s*none/);
+    expect(darkCss).toMatch(/\.opc-hub-backdrop\.is-yielded\s*\{[^}]*visibility:\s*hidden[^}]*pointer-events:\s*none/);
   });
 });
