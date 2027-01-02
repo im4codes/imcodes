@@ -2,7 +2,9 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Hono } from 'hono';
 import {
+  MINI_APPS_API_PATH,
   MINI_APPS_MANIFEST_VERSION,
   MINI_APPS_WS_MESSAGE_TYPES,
 } from '../../../shared/mini-apps.js';
@@ -11,11 +13,10 @@ import { executeMiniAppsRpc } from '../../../src/daemon/mini-apps/local-ipc.js';
 import { createMiniAppsMcpToolHandler } from '../../../src/daemon/mini-apps/mcp-tools.js';
 import { handleMiniAppsWsRpcRequest } from '../../../src/daemon/mini-apps/ws-handler.js';
 import { runMiniAppsCli } from '../../../src/cli/mini-apps.js';
-import { buildApp } from '../../../server/src/index.js';
 import type { Env } from '../../../server/src/env.js';
 import type { Database } from '../../../server/src/db/client.js';
 import { signJwt } from '../../../server/src/security/crypto.js';
-import { setMiniAppsRouteDepsForTests } from '../../../server/src/routes/mini-apps.js';
+import { miniAppsRoutes, setMiniAppsRouteDepsForTests } from '../../../server/src/routes/mini-apps.js';
 import {
   __clearPendingMiniAppsRpcsForTests,
   __pendingMiniAppsRpcCountForTests,
@@ -96,6 +97,17 @@ function makeEnv(db: Database): Env {
   } as unknown as Env;
 }
 
+function buildMiniAppsHttpApp(env: Env): Hono<{ Bindings: Env }> {
+  const app = new Hono<{ Bindings: Env }>();
+  app.use('*', async (c, next) => {
+    if (!c.env) (c as unknown as { env: Env }).env = {} as Env;
+    Object.assign(c.env, env);
+    await next();
+  });
+  app.route(MINI_APPS_API_PATH, miniAppsRoutes);
+  return app;
+}
+
 describe('Mini-Apps Phase 3 full in-process HTTP + WS + Daemon E2E deploy chain', () => {
   const prevHome = process.env.IMCODES_HOME;
   const origFetch = globalThis.fetch;
@@ -163,7 +175,7 @@ describe('Mini-Apps Phase 3 full in-process HTTP + WS + Daemon E2E deploy chain'
       },
     });
 
-    const serverApp = buildApp(makeEnv(makeTestServerDb()));
+    const serverApp = buildMiniAppsHttpApp(makeEnv(makeTestServerDb()));
 
     const attachDaemonBridge = (serverId: string, mgr: MiniAppsRuntimeManager, home: string) => ({
       isDaemonConnected: () => true,
