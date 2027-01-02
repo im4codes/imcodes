@@ -10550,5 +10550,64 @@
       "cancel_failed": "No se pudo cancelar la acción. Inténtalo de nuevo."
     },
     "allowlist_limit_reached": "Límite de lista alcanzada ({{max}} entradas). No se añadieron las adicionales."
+  },
+  "miniApps": {
+    "drawerTitle": "Administrar {{name}}",
+    "tabsLabel": "Secciones de mini-app",
+    "tabs": {
+      "overview": "Resumen",
+      "logs": "Registros",
+      "schema": "Esquema IA"
+    },
+    "state": {
+      "healthy": "Activa",
+      "starting": "Iniciando",
+      "stopped": "Detenida",
+      "unhealthy": "Con fallos",
+      "crashLoop": "Bucle de fallos"
+    },
+    "meta": {
+      "id": "ID de app",
+      "version": "Versión",
+      "port": "URL local",
+      "pid": "PID",
+      "uptime": "Activo",
+      "restarts": "Reinicios",
+      "lastError": "Último error"
+    },
+    "actionsTitle": "Ciclo de vida y datos",
+    "actions": {
+      "manage": "Administrar mini-app",
+      "refresh": "Actualizar",
+      "start": "Iniciar",
+      "stop": "Detener",
+      "restart": "Reiniciar",
+      "exportBackup": "Exportar copia",
+      "uninstall": "Desinstalar",
+      "confirmUninstall": "Confirmar desinstalación",
+      "copy": "Copiar"
+    },
+    "crashLogTitle": "Última salida de fallo",
+    "uninstallConfirmText": "Se eliminará {{name}} y sus datos locales de este equipo. Esta acción no se puede deshacer.",
+    "keepBookmarkOption": "Conservar marcador",
+    "backupExported": "Copia descargada: {{filename}} ({{size}})",
+    "logsCount": "{{count}} líneas",
+    "logsTruncated": "Mostrando el final más reciente (registros anteriores truncados).",
+    "logsEmpty": "Aún no hay registros.",
+    "schemaNotRunning": "Inicia la mini-app para consultar su esquema IA en vivo.",
+    "schemaUnavailable": "No hay un esquema IA disponible para esta mini-app.",
+    "copied": "Copiado",
+    "unavailableHint": "El estado en vivo aún no está disponible. El daemon puede estar desconectado o desactualizado.",
+    "error": {
+      "daemonOffline": "El daemon de destino está desconectado. Reintenta al reconectarse.",
+      "unsupported": "Esta versión del daemon aún no admite la gestión de mini-apps.",
+      "timeout": "Tiempo de espera agotado al responder el daemon.",
+      "backupTooLarge": "La copia supera el límite de descarga directa de 10 MB. Expórtala localmente en el equipo.",
+      "forbidden": "Solo el propietario del equipo puede administrar mini-apps.",
+      "controlledNode": "Las mini-apps no son compatibles con nodos controlados.",
+      "notFound": "No se encontró la mini-app en este equipo.",
+      "invalidRequest": "Solicitud de mini-app no válida.",
+      "generic": "La operación falló. Inténtalo de nuevo."
+    }
   }
 }

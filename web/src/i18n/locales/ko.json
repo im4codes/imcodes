@@ -10550,5 +10550,64 @@
       "cancel_failed": "동작 취소에 실패했습니다. 다시 시도하세요."
     },
     "allowlist_limit_reached": "허용 목록 한도({{max}}개)에 도달하여 초과 항목은 추가되지 않았습니다."
+  },
+  "miniApps": {
+    "drawerTitle": "{{name}} 관리",
+    "tabsLabel": "미니앱 섹션",
+    "tabs": {
+      "overview": "개요",
+      "logs": "로그",
+      "schema": "AI 스키마"
+    },
+    "state": {
+      "healthy": "실행 중",
+      "starting": "시작 중",
+      "stopped": "중지됨",
+      "unhealthy": "비정상",
+      "crashLoop": "충돌 재시도"
+    },
+    "meta": {
+      "id": "앱 ID",
+      "version": "버전",
+      "port": "루프백 URL",
+      "pid": "PID",
+      "uptime": "가동 시간",
+      "restarts": "재시작",
+      "lastError": "최근 오류"
+    },
+    "actionsTitle": "수명 주기 및 데이터",
+    "actions": {
+      "manage": "미니앱 관리",
+      "refresh": "새로고침",
+      "start": "시작",
+      "stop": "중지",
+      "restart": "재시작",
+      "exportBackup": "백업 내보내기",
+      "uninstall": "제거",
+      "confirmUninstall": "제거 확인",
+      "copy": "복사"
+    },
+    "crashLogTitle": "최근 충돌 로그",
+    "uninstallConfirmText": "이 호스트에서 {{name}} 및 로컬 앱 데이터를 삭제합니다. 되돌릴 수 없습니다.",
+    "keepBookmarkOption": "북마크 유지",
+    "backupExported": "백업 다운로드됨: {{filename}} ({{size}})",
+    "logsCount": "{{count}}줄",
+    "logsTruncated": "최신 로그 끝부분만 표시합니다(이전 로그는 생략됨).",
+    "logsEmpty": "기록된 로그가 없습니다.",
+    "schemaNotRunning": "실시간 AI 스키마를 가져오려면 미니앱을 시작하세요.",
+    "schemaUnavailable": "이 미니앱에서 AI 스키마 응답이 없습니다.",
+    "copied": "복사됨",
+    "unavailableHint": "실시간 상태를 가져올 수 없습니다. 데몬이 오프라인이거나 구버전일 수 있습니다.",
+    "error": {
+      "daemonOffline": "대상 데몬이 오프라인입니다. 다시 연결된 후 시도하세요.",
+      "unsupported": "이 데몬 버전은 아직 미니앱 관리를 지원하지 않습니다.",
+      "timeout": "데몬 응답 대기 시간이 초과되었습니다.",
+      "backupTooLarge": "백업이 10 MB 직접 다운로드 한도를 초과합니다. 호스트에서 로컬로 내보내세요.",
+      "forbidden": "호스트 소유자만 미니앱을 관리할 수 있습니다.",
+      "controlledNode": "제어 노드는 미니앱을 지원하지 않습니다.",
+      "notFound": "이 호스트에서 미니앱을 찾을 수 없습니다.",
+      "invalidRequest": "잘못된 미니앱 요청입니다.",
+      "generic": "미니앱 작업에 실패했습니다. 다시 시도하세요."
+    }
   }
 }

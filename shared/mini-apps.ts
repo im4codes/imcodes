@@ -53,6 +53,13 @@ export const MINI_APPS_ERROR_CODES = [
   'startup_timeout',
   'process_exited',
   'backup_failed',
+  'backup_too_large',
+  'daemon_offline',
+  'unsupported',
+  'forbidden',
+  'controlled_node_denied',
+  'timeout',
+  'invalid_request',
   'invalid_env_key',
   'internal_error',
 ] as const;
@@ -67,11 +74,27 @@ export const MINI_APPS_WS_MESSAGE_TYPES = {
   STOP: 'mini_apps.stop',
   RESTART: 'mini_apps.restart',
   LOGS: 'mini_apps.logs',
+  SCHEMA: 'mini_apps.schema',
   BACKUP: 'mini_apps.backup',
   UNINSTALL: 'mini_apps.uninstall',
+  RPC_REQUEST: 'mini_apps.rpc_request',
+  RPC_RESULT: 'mini_apps.rpc_result',
   EVENT_STATE: 'mini_apps.state',
   EVENT_PORT_CHANGED: 'mini_apps.port_changed',
 } as const;
+
+export const MINI_APPS_WS_RPC_ACTIONS = [
+  MINI_APPS_WS_MESSAGE_TYPES.LIST,
+  MINI_APPS_WS_MESSAGE_TYPES.GET,
+  MINI_APPS_WS_MESSAGE_TYPES.START,
+  MINI_APPS_WS_MESSAGE_TYPES.STOP,
+  MINI_APPS_WS_MESSAGE_TYPES.RESTART,
+  MINI_APPS_WS_MESSAGE_TYPES.LOGS,
+  MINI_APPS_WS_MESSAGE_TYPES.SCHEMA,
+  MINI_APPS_WS_MESSAGE_TYPES.BACKUP,
+  MINI_APPS_WS_MESSAGE_TYPES.UNINSTALL,
+] as const;
+export type MiniAppWsRpcAction = (typeof MINI_APPS_WS_RPC_ACTIONS)[number];
 
 export const MINI_APPS_LIMITS = {
   APP_ID_MIN_LEN: 2,
@@ -100,8 +123,11 @@ export const MINI_APPS_LIMITS = {
   HEALTHY_RESET_MS: 60_000,
   SSE_KEEPALIVE_INTERVAL_MS: 25_000,
   BACKUP_MAX_ARCHIVE_BYTES: 256 * 1024 * 1024,
+  BACKUP_DOWNLOAD_MAX_BYTES: 10 * 1024 * 1024,
   BACKUP_MAX_FILES: 10_000,
   BACKUP_MAX_SINGLE_FILE_BYTES: 128 * 1024 * 1024,
+  RPC_TIMEOUT_MS: 30_000,
+  BACKUP_RPC_TIMEOUT_MS: 60_000,
   DEFAULT_ENTRY: 'server.mjs',
   DEFAULT_APP_VERSION: '1.0.0',
   DEFAULT_HEALTH_PATH: '/api/health',
@@ -466,4 +492,51 @@ export function isSafeLoopbackOrigin(origin: string | undefined | null): boolean
 
 export function buildMiniAppLoopbackUrl(port: number): string {
   return `http://${MINI_APPS_LOOPBACK_HOST}:${port}`;
+}
+
+export interface MiniAppLogsResponse {
+  appId: string;
+  lines: string[];
+  truncated: boolean;
+  totalLines: number;
+}
+
+export interface MiniAppSchemaResponse {
+  appId: string;
+  available: boolean;
+  reason?: string;
+  statusCode?: number | null;
+  schema: unknown;
+}
+
+export interface MiniAppBackupRpcPayload extends MiniAppBackupResult {
+  filename: string;
+  dataBase64: string;
+}
+
+export interface MiniAppWsRpcOutcome<T = unknown> {
+  ok: boolean;
+  data?: T;
+  error?: MiniAppErrorCode;
+  message?: string;
+}
+
+export function isMiniAppWsRpcAction(value: unknown): value is MiniAppWsRpcAction {
+  return typeof value === 'string' && (MINI_APPS_WS_RPC_ACTIONS as readonly string[]).includes(value);
+}
+
+/**
+ * Build a strictly header-safe ASCII `.tar.gz` filename for `Content-Disposition`
+ * downloads (preventing CRLF/quote/path injection across browsers and WebViews).
+ */
+export function sanitizeMiniAppDownloadFilename(appId: string, timestamp: number = Date.now()): string {
+  const safeId = appId
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, MINI_APPS_LIMITS.APP_ID_MAX_LEN) || 'mini-app';
+  const safeTs = Number.isFinite(timestamp) && timestamp > 0
+    ? Math.trunc(timestamp)
+    : Date.now();
+  return `${safeId}-backup-${safeTs}.tar.gz`;
 }

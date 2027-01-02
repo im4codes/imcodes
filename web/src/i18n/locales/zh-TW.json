@@ -10550,5 +10550,64 @@
       "cancel_failed": "取消動作失敗，請稍後再試。"
     },
     "allowlist_limit_reached": "白名單已達上限（{{max}} 筆），超出部分未新增。"
+  },
+  "miniApps": {
+    "drawerTitle": "管理 {{name}}",
+    "tabsLabel": "微應用面板分頁",
+    "tabs": {
+      "overview": "概覽",
+      "logs": "日誌",
+      "schema": "AI 結構"
+    },
+    "state": {
+      "healthy": "執行中",
+      "starting": "啟動中",
+      "stopped": "已停止",
+      "unhealthy": "異常",
+      "crashLoop": "崩潰退避"
+    },
+    "meta": {
+      "id": "應用 ID",
+      "version": "版本",
+      "port": "本機迴環位址",
+      "pid": "程序 PID",
+      "uptime": "執行時長",
+      "restarts": "重啟次數",
+      "lastError": "最近錯誤"
+    },
+    "actionsTitle": "生命週期與資料",
+    "actions": {
+      "manage": "管理微應用",
+      "refresh": "重新整理",
+      "start": "啟動",
+      "stop": "停止",
+      "restart": "重新啟動",
+      "exportBackup": "匯出備份",
+      "uninstall": "解除安裝",
+      "confirmUninstall": "確認解除安裝",
+      "copy": "複製"
+    },
+    "crashLogTitle": "最近崩潰日誌",
+    "uninstallConfirmText": "將從此主機移除 {{name}} 及其本機應用資料，此操作無法復原。",
+    "keepBookmarkOption": "保留書籤",
+    "backupExported": "備份已下載：{{filename}}（{{size}}）",
+    "logsCount": "共 {{count}} 行",
+    "logsTruncated": "僅顯示最新尾端日誌（較早內容已截斷）。",
+    "logsEmpty": "尚無日誌紀錄。",
+    "schemaNotRunning": "請先啟動微應用以讀取即時 AI 結構。",
+    "schemaUnavailable": "此微應用未回應可用的 AI 結構介面。",
+    "copied": "已複製",
+    "unavailableHint": "暫無法取得此微應用的即時狀態，守護程序可能離線或版本較舊。",
+    "error": {
+      "daemonOffline": "目標守護程序離線，請在重新連線後重試。",
+      "unsupported": "目前守護程序版本尚未支援微應用管理。",
+      "timeout": "等待守護程序回應逾時。",
+      "backupTooLarge": "備份超過 10 MB 直接下載上限，請在目標主機本機匯出。",
+      "forbidden": "僅主機擁有者可管理微應用。",
+      "controlledNode": "受控節點不支援微應用管理。",
+      "notFound": "未在此主機找到此微應用。",
+      "invalidRequest": "微應用請求參數無效。",
+      "generic": "微應用操作失敗，請重試。"
+    }
   }
 }

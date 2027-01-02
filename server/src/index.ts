@@ -206,6 +206,8 @@ import { ttsRoutes } from './routes/tts.js';
 import { voiceHotwordsRoutes } from './routes/voice-hotwords.js';
 import { localPreviewBookmarksRoutes } from './routes/local-preview-bookmarks.js';
 import { LOCAL_PREVIEW_BOOKMARKS_API_PATH } from '../../shared/local-preview-bookmarks.js';
+import { miniAppsRoutes } from './routes/mini-apps.js';
+import { MINI_APPS_API_PATH } from '../../shared/mini-apps.js';
 import { aliasRoutes } from './routes/aliases.js';
 import { APP_CSP_DIRECTIVES, APP_PERMISSIONS_POLICY, buildAppContentSecurityPolicy } from '../../shared/app-content-security-policy.js';
 import { OFFICE_ENGINE_DEFAULTS, resolveCollaboraExternalCspOrigin, resolveOfficeEngine } from '../../shared/office-engine.js';
@@ -1232,6 +1234,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route('/api/preferences', preferencesRoutes);
   app.route(VOICE_HOTWORDS_API_PATH, voiceHotwordsRoutes);
   app.route(LOCAL_PREVIEW_BOOKMARKS_API_PATH, localPreviewBookmarksRoutes);
+  app.route(MINI_APPS_API_PATH, miniAppsRoutes);
   app.route(REMOTE_VOICE_API_PREFIX, remoteVoiceRoutes);
   app.route(TTS_API_BASE, ttsRoutes);
   // User-level alias store: flat, pod-independent (no serverId). Mounted under

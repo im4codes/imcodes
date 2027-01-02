@@ -25,6 +25,8 @@ import {
 } from '../local-tcp-tunnel.js';
 import { useLocalPreviewInputHistory } from '../hooks/useLocalPreviewInputHistory.js';
 import { useLocalPreviewBookmarks } from '../hooks/useLocalPreviewBookmarks.js';
+import { useMiniApps } from '../hooks/useMiniApps.js';
+import { miniAppRecordKey } from '../api/mini-apps.js';
 import { DeferredCrossOriginFrame } from '../util/iframe-teardown.js';
 import {
   LocalPreviewBookmarkEditorModal,
@@ -32,6 +34,7 @@ import {
   type BookmarkFilterScope,
   type PreviewServerOption,
 } from './LocalPreviewBookmarksView.js';
+import { MiniAppManageDrawer } from './mini-apps/MiniAppManageDrawer.js';
 
 interface Props {
   serverId: string;
@@ -350,6 +353,63 @@ export function LocalWebPreviewPanel({
   const liveFrame = preview && !isOffloaded
     ? { id: `${preview.tunnelId}:${reloadNonce}:${mountSeqRef.current}`, src: preview.previewUrl }
     : null;
+
+  const miniAppsHook = useMiniApps({
+    bookmarks: bookmarksHook.bookmarks,
+    servers: serverOptions,
+    enabled: !isOffloaded,
+    onAfterUninstall: () => {
+      void bookmarksHook.refresh();
+    },
+  });
+  const [manageTarget, setManageTarget] = useState<{ serverId: string; appId: string } | null>(null);
+  const managedKey = manageTarget ? miniAppRecordKey(manageTarget.serverId, manageTarget.appId) : '';
+  const managedRecord = managedKey ? (miniAppsHook.appsByKey[managedKey] ?? null) : null;
+  const managedServerName = manageTarget
+    ? (serverOptions.find((s) => s.id === manageTarget.serverId)?.name ?? manageTarget.serverId)
+    : '';
+  const openMiniAppDrawer = useCallback((bm: LocalPreviewBookmark, appId: string) => {
+    setManageTarget({ serverId: bm.serverId, appId });
+  }, []);
+  const renderMiniAppDrawer = () => (
+    <MiniAppManageDrawer
+      open={manageTarget !== null}
+      serverId={manageTarget?.serverId ?? ''}
+      serverName={managedServerName}
+      appId={manageTarget?.appId ?? ''}
+      record={managedRecord}
+      busyAction={managedKey ? (miniAppsHook.busyByKey[managedKey] ?? null) : null}
+      error={managedKey ? (miniAppsHook.errorByKey[managedKey] ?? null) : null}
+      onClose={() => setManageTarget(null)}
+      onRefresh={() => (manageTarget ? miniAppsHook.refresh(manageTarget.serverId) : Promise.resolve())}
+      onStart={() => (manageTarget ? miniAppsHook.start(manageTarget.serverId, manageTarget.appId) : Promise.resolve(null))}
+      onStop={() => (manageTarget ? miniAppsHook.stop(manageTarget.serverId, manageTarget.appId) : Promise.resolve(null))}
+      onRestart={() => (manageTarget ? miniAppsHook.restart(manageTarget.serverId, manageTarget.appId) : Promise.resolve(null))}
+      onExportBackup={() => (
+        manageTarget
+          ? miniAppsHook.exportBackup(manageTarget.serverId, manageTarget.appId)
+          : Promise.reject(new Error('No mini-app selected'))
+      )}
+      onUninstall={(keepBookmark) => (
+        manageTarget
+          ? miniAppsHook.uninstall(manageTarget.serverId, manageTarget.appId, keepBookmark)
+          : Promise.resolve(false)
+      )}
+      onLoadLogs={(lines) => (
+        manageTarget
+          ? miniAppsHook.loadLogs(manageTarget.serverId, manageTarget.appId, lines)
+          : Promise.reject(new Error('No mini-app selected'))
+      )}
+      onLoadSchema={() => (
+        manageTarget
+          ? miniAppsHook.loadSchema(manageTarget.serverId, manageTarget.appId)
+          : Promise.reject(new Error('No mini-app selected'))
+      )}
+      onClearError={() => {
+        if (manageTarget) miniAppsHook.clearError(manageTarget.serverId, manageTarget.appId);
+      }}
+    />
+  );
   if (
     prevLiveFrameRef.current
     && prevLiveFrameRef.current.id !== liveFrame?.id
@@ -857,6 +917,9 @@ export function LocalWebPreviewPanel({
           onEdit={openEditBookmarkModal}
           onTogglePin={(bm) => void bookmarksHook.togglePin(bm)}
           onDelete={(bm) => void bookmarksHook.deleteBookmark({ id: bm.id })}
+          miniAppsByKey={miniAppsHook.appsByKey}
+          miniAppsByPortKey={miniAppsHook.appsByPortKey}
+          onManageMiniApp={openMiniAppDrawer}
         />
 
         <LocalPreviewBookmarkEditorModal
@@ -875,6 +938,7 @@ export function LocalWebPreviewPanel({
             setEditorState((prev) => ({ ...prev, open: false }));
           }}
         />
+        {renderMiniAppDrawer()}
       </div>
     );
   }
@@ -1258,6 +1322,9 @@ export function LocalWebPreviewPanel({
           onEdit={openEditBookmarkModal}
           onTogglePin={(bm) => void bookmarksHook.togglePin(bm)}
           onDelete={(bm) => void bookmarksHook.deleteBookmark({ id: bm.id })}
+          miniAppsByKey={miniAppsHook.appsByKey}
+          miniAppsByPortKey={miniAppsHook.appsByPortKey}
+          onManageMiniApp={openMiniAppDrawer}
         />
       ) : (
         <div class="lpb-iframe-stage">
@@ -1315,6 +1382,7 @@ export function LocalWebPreviewPanel({
           setEditorState((prev) => ({ ...prev, open: false }));
         }}
       />
+      {renderMiniAppDrawer()}
     </div>
   );
 }

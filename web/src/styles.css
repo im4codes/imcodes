@@ -74,6 +74,7 @@
 @import "./styles/41-mobile-assistant-actions.css";
 @import "./styles/42-session-identity-history.css";
 @import "./styles/42-voice-overlay-alerts.css";
+@import "./styles/42-mini-apps.css";
 /* Feature modules must be imported above this line, before the Global Apple Liquid Glass Shell section in 15-node-terminal-mobile-part2.css. */
 @import "./styles/15-node-terminal-mobile-part1.css";
 @import "./styles/15-node-terminal-mobile-part2.css";

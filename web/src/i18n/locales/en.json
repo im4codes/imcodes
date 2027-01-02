@@ -10550,5 +10550,64 @@
       "cancel_failed": "Could not cancel action. Please try again."
     },
     "allowlist_limit_reached": "Allowlist limit reached ({{max}} entries). Extra entries were not added."
+  },
+  "miniApps": {
+    "drawerTitle": "Manage {{name}}",
+    "tabsLabel": "Mini-app sections",
+    "tabs": {
+      "overview": "Overview",
+      "logs": "Logs",
+      "schema": "AI Schema"
+    },
+    "state": {
+      "healthy": "Running",
+      "starting": "Starting",
+      "stopped": "Stopped",
+      "unhealthy": "Unhealthy",
+      "crashLoop": "Crash loop"
+    },
+    "meta": {
+      "id": "App ID",
+      "version": "Version",
+      "port": "Loopback URL",
+      "pid": "PID",
+      "uptime": "Uptime",
+      "restarts": "Restarts",
+      "lastError": "Last error"
+    },
+    "actionsTitle": "Lifecycle & Data",
+    "actions": {
+      "manage": "Manage mini-app",
+      "refresh": "Refresh",
+      "start": "Start",
+      "stop": "Stop",
+      "restart": "Restart",
+      "exportBackup": "Export Backup",
+      "uninstall": "Uninstall",
+      "confirmUninstall": "Confirm Uninstall",
+      "copy": "Copy"
+    },
+    "crashLogTitle": "Recent crash output",
+    "uninstallConfirmText": "Remove {{name}} and its local app data from this host. This cannot be undone.",
+    "keepBookmarkOption": "Keep bookmark",
+    "backupExported": "Backup downloaded: {{filename}} ({{size}})",
+    "logsCount": "{{count}} lines",
+    "logsTruncated": "Showing latest tail (older log output truncated).",
+    "logsEmpty": "No logs recorded yet.",
+    "schemaNotRunning": "Start the mini-app to fetch its live AI schema.",
+    "schemaUnavailable": "No AI schema endpoint responded for this mini-app.",
+    "copied": "Copied",
+    "unavailableHint": "Live status for this mini-app is not available yet. The daemon may be offline or running an older version.",
+    "error": {
+      "daemonOffline": "Target daemon is offline. Please try again when it reconnects.",
+      "unsupported": "This daemon version does not support Mini-Apps management yet.",
+      "timeout": "Timed out waiting for the daemon response.",
+      "backupTooLarge": "Backup exceeds the 10 MB direct download limit. Export it locally on the host instead.",
+      "forbidden": "Only the host owner can manage Mini-Apps.",
+      "controlledNode": "Mini-Apps are not supported on controlled nodes.",
+      "notFound": "Mini-app was not found on this host.",
+      "invalidRequest": "Invalid mini-app request.",
+      "generic": "Mini-app operation failed. Please try again."
+    }
   }
 }

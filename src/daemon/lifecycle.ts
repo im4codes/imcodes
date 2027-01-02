@@ -54,6 +54,10 @@ import {
   handleAdvisoryCouncilWsApplyRequest,
 } from './advisory-council-provision.js';
 import {
+  handleMiniAppsWsRpcRequest,
+  isMiniAppsWsRpcFrame,
+} from './mini-apps/ws-handler.js';
+import {
   defaultAdvisoryCouncilDriftWatchdog,
   setAdvisoryCouncilOrgBindingPredicate,
 } from './advisory-council-drift-watchdog.js';
@@ -1549,6 +1553,10 @@ export async function startup(): Promise<DaemonContext> {
       }
       if (type === ADVISORY_COUNCIL_WIRE_MSG.DRIFT_ACK_REQUEST) {
         void handleAdvisoryCouncilDriftAckRequest(msg as Record<string, unknown>);
+        return;
+      }
+      if (isMiniAppsWsRpcFrame(msg as Record<string, unknown>)) {
+        void handleMiniAppsWsRpcRequest(msg as Record<string, unknown>);
         return;
       }
       if (type === QUICK_COLLAB_ADD_APPROVAL_WS_MSG) {

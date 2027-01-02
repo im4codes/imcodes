@@ -1,0 +1,167 @@
+/* Mini-Apps Runtime status badges & management drawer — Light Theme Overrides */
+
+html[data-theme="light"] .ma-status-badge.is-healthy {
+  background: rgba(22, 163, 74, 0.12);
+  border-color: rgba(22, 163, 74, 0.3);
+  color: #166534;
+}
+
+html[data-theme="light"] .ma-status-badge.is-starting {
+  background: rgba(217, 119, 6, 0.12);
+  border-color: rgba(217, 119, 6, 0.32);
+  color: #92400e;
+}
+
+html[data-theme="light"] .ma-status-badge.is-stopped {
+  background: rgba(100, 116, 139, 0.12);
+  border-color: rgba(100, 116, 139, 0.25);
+  color: #475569;
+}
+
+html[data-theme="light"] .ma-status-badge.is-unhealthy,
+html[data-theme="light"] .ma-status-badge.is-crash-loop {
+  background: rgba(220, 38, 38, 0.12);
+  border-color: rgba(220, 38, 38, 0.32);
+  color: #991b1b;
+}
+
+html[data-theme="light"] .ma-card-manage-btn {
+  color: #1d4ed8;
+}
+
+html[data-theme="light"] .ma-card-manage-btn:hover:not(:disabled) {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1e40af;
+}
+
+html[data-theme="light"] .ma-drawer-overlay {
+  background: rgba(15, 23, 42, 0.38);
+}
+
+html[data-theme="light"] .ma-drawer {
+  background: #ffffff;
+  border-left-color: rgba(15, 23, 42, 0.12);
+  color: #0f172a;
+  box-shadow: -12px 0 36px rgba(15, 23, 42, 0.16);
+}
+
+html[data-theme="light"] .ma-drawer-header,
+html[data-theme="light"] .ma-tabs {
+  border-bottom-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .ma-drawer-title {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .ma-drawer-subtitle,
+html[data-theme="light"] .ma-meta-label,
+html[data-theme="light"] .ma-section-label,
+html[data-theme="light"] .ma-toolbar-meta {
+  color: #64748b;
+}
+
+html[data-theme="light"] .ma-icon-btn {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #334155;
+}
+
+html[data-theme="light"] .ma-icon-btn:hover:not(:disabled) {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .ma-tab {
+  color: #64748b;
+}
+
+html[data-theme="light"] .ma-tab.is-active {
+  color: #1d4ed8;
+  border-bottom-color: #2563eb;
+}
+
+html[data-theme="light"] .ma-meta-item {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .ma-meta-value {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .ma-description {
+  color: #334155;
+}
+
+html[data-theme="light"] .ma-btn {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .ma-btn:hover:not(:disabled) {
+  background: #e2e8f0;
+}
+
+html[data-theme="light"] .ma-btn.is-primary {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .ma-btn.is-primary:hover:not(:disabled) {
+  background: #1d4ed8;
+}
+
+html[data-theme="light"] .ma-btn.is-danger-ghost {
+  background: transparent;
+  border-color: rgba(220, 38, 38, 0.35);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .ma-danger-zone {
+  border-top-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .ma-uninstall-confirm {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.3);
+}
+
+html[data-theme="light"] .ma-uninstall-warning {
+  color: #991b1b;
+}
+
+html[data-theme="light"] .ma-checkbox-row {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .ma-alert.is-error {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.25);
+  color: #991b1b;
+}
+
+html[data-theme="light"] .ma-alert.is-success {
+  background: #f0fdf4;
+  border-color: rgba(22, 163, 74, 0.25);
+  color: #166534;
+}
+
+html[data-theme="light"] .ma-hint-banner {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.3);
+  color: #92400e;
+}
+
+html[data-theme="light"] .ma-code-viewer {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.12);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .ma-empty-box {
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #64748b;
+}

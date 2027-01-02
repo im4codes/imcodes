@@ -62,6 +62,12 @@ import {
   type AdvisoryCouncilRpcParams,
 } from './advisory-council-rpc.js';
 import {
+  forwardMiniAppsRpc,
+  handleMiniAppsWsMessage,
+  type MiniAppsRpcParams,
+} from './mini-apps-rpc.js';
+import type { MiniAppWsRpcOutcome } from '../../../shared/mini-apps.js';
+import {
   clearPendingIncognitoPinsForHost,
   handleBrowserIncognitoTransportConfigUpdate,
   handleDaemonSubSessionPinAck,
@@ -16048,6 +16054,11 @@ export class WsBridge {
       );
       return;
     }
+    if (typeof msg.type === 'string' && msg.type.startsWith('mini_apps.')) {
+      if (handleMiniAppsWsMessage(this.serverId, msg)) {
+        return;
+      }
+    }
     if (type === SESSION_CONTROL_RPC_MSG.RELABEL_SYNC) {
       if (!this.db || this.daemonNodeRole === NODE_ROLE.CONTROLLED) return;
       const db = this.db;
@@ -24725,6 +24736,14 @@ export class WsBridge {
     return forwardAdvisoryCouncilRpc(
       this.serverId,
       (payload) => this.sendToDaemon(payload) === true,
+      params,
+    );
+  }
+
+  sendMiniAppsRpc(params: MiniAppsRpcParams): Promise<MiniAppWsRpcOutcome> {
+    return forwardMiniAppsRpc(
+      this.serverId,
+      (payload) => this.sendToDaemonDirect(payload) === true,
       params,
     );
   }

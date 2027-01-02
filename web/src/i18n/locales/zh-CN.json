@@ -10550,5 +10550,64 @@
       "cancel_failed": "取消动作失败，请稍后重试。"
     },
     "allowlist_limit_reached": "白名单已达上限（{{max}} 条），超出部分未添加。"
+  },
+  "miniApps": {
+    "drawerTitle": "管理 {{name}}",
+    "tabsLabel": "微应用面板标签",
+    "tabs": {
+      "overview": "概览",
+      "logs": "日志",
+      "schema": "AI 结构"
+    },
+    "state": {
+      "healthy": "运行中",
+      "starting": "启动中",
+      "stopped": "已停止",
+      "unhealthy": "异常",
+      "crashLoop": "崩溃退避"
+    },
+    "meta": {
+      "id": "应用 ID",
+      "version": "版本",
+      "port": "本地回环地址",
+      "pid": "进程 PID",
+      "uptime": "运行时长",
+      "restarts": "重启次数",
+      "lastError": "最近错误"
+    },
+    "actionsTitle": "生命周期与数据",
+    "actions": {
+      "manage": "管理微应用",
+      "refresh": "刷新",
+      "start": "启动",
+      "stop": "停止",
+      "restart": "重启",
+      "exportBackup": "导出备份",
+      "uninstall": "卸载",
+      "confirmUninstall": "确认卸载",
+      "copy": "复制"
+    },
+    "crashLogTitle": "最近崩溃日志",
+    "uninstallConfirmText": "将从此主机删除 {{name}} 及其本地应用数据，此操作无法撤销。",
+    "keepBookmarkOption": "保留书签",
+    "backupExported": "备份已下载：{{filename}}（{{size}}）",
+    "logsCount": "共 {{count}} 行",
+    "logsTruncated": "仅显示最新末尾日志（较早内容已截断）。",
+    "logsEmpty": "暂无日志记录。",
+    "schemaNotRunning": "请先启动微应用以读取实时 AI 结构。",
+    "schemaUnavailable": "此微应用未返回可用的 AI 结构接口。",
+    "copied": "已复制",
+    "unavailableHint": "暂无法获取此微应用的实时状态，守护进程可能离线或版本较旧。",
+    "error": {
+      "daemonOffline": "目标守护进程离线，请在重连后重试。",
+      "unsupported": "当前守护进程版本暂不支持微应用管理。",
+      "timeout": "等待守护进程响应超时。",
+      "backupTooLarge": "备份超过 10 MB 在线下载上限，请在目标主机本地导出。",
+      "forbidden": "仅主机所有者可管理微应用。",
+      "controlledNode": "受控节点不支持微应用管理。",
+      "notFound": "未在该主机找到此微应用。",
+      "invalidRequest": "微应用请求参数无效。",
+      "generic": "微应用操作失败，请重试。"
+    }
   }
 }

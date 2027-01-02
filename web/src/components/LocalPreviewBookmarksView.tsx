@@ -6,10 +6,13 @@ import {
   type LocalPreviewBookmark,
 } from '@shared/local-preview-bookmarks.js';
 import { parseTcpTunnelPort } from '@shared/local-tcp-tunnel.js';
+import type { MiniAppRecord } from '@shared/mini-apps.js';
 import type {
   LocalPreviewBookmarkErrorCode,
   LocalPreviewBookmarkSaveInput,
 } from '../api/local-preview-bookmarks.js';
+import { miniAppPortKey, miniAppRecordKey } from '../api/mini-apps.js';
+import { MiniAppStatusBadge } from './mini-apps/MiniAppStatusBadge.js';
 
 export function formatLocalPreviewBookmarkError(
   t: (key: string) => string,
@@ -312,6 +315,9 @@ export interface LocalPreviewBookmarksViewProps {
   onEdit: (bookmark: LocalPreviewBookmark) => void;
   onTogglePin: (bookmark: LocalPreviewBookmark) => void;
   onDelete: (bookmark: LocalPreviewBookmark) => void;
+  miniAppsByKey?: Record<string, MiniAppRecord>;
+  miniAppsByPortKey?: Record<string, MiniAppRecord>;
+  onManageMiniApp?: (bookmark: LocalPreviewBookmark, appId: string, record: MiniAppRecord | null) => void;
 }
 
 export function LocalPreviewBookmarksView({
@@ -330,6 +336,9 @@ export function LocalPreviewBookmarksView({
   onEdit,
   onTogglePin,
   onDelete,
+  miniAppsByKey,
+  miniAppsByPortKey,
+  onManageMiniApp,
 }: LocalPreviewBookmarksViewProps) {
   const { t } = useTranslation();
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -420,11 +429,16 @@ export function LocalPreviewBookmarksView({
                   : 'is-unknown';
             const pathSuffix = bm.path !== '/' ? bm.path : '';
             const isConfirming = confirmDeleteId === bm.id;
+            const matchedMiniApp = bm.managedAppId
+              ? (miniAppsByKey?.[miniAppRecordKey(bm.serverId, bm.managedAppId)] ?? null)
+              : (miniAppsByPortKey?.[miniAppPortKey(bm.serverId, bm.port)] ?? null);
+            const managedAppId = bm.managedAppId || matchedMiniApp?.manifest.id || null;
+            const isManagedMiniApp = Boolean(managedAppId);
 
             return (
               <div
                 key={bm.id}
-                class={`lpb-card${bm.pinned ? ' is-pinned' : ''}${isMissing || isOffline ? ' is-unavailable' : ''}`}
+                class={`lpb-card${bm.pinned ? ' is-pinned' : ''}${isMissing || isOffline ? ' is-unavailable' : ''}${isManagedMiniApp ? ' is-managed-app' : ''}`}
                 data-testid={`lpb-card-${bm.id}`}
               >
                 <button
@@ -444,7 +458,11 @@ export function LocalPreviewBookmarksView({
                     )}
                   </div>
                   <div class="lpb-card-meta">
-                    <span class={`lpb-dot ${statusClass}`} aria-hidden="true" />
+                    {matchedMiniApp ? (
+                      <MiniAppStatusBadge state={matchedMiniApp.runtime.state} compact />
+                    ) : (
+                      <span class={`lpb-dot ${statusClass}`} aria-hidden="true" />
+                    )}
                     <span class="lpb-card-meta-text">{`${serverName} · :${bm.port}${pathSuffix}`}</span>
                   </div>
                 </button>
@@ -475,6 +493,26 @@ export function LocalPreviewBookmarksView({
                     </>
                   ) : (
                     <>
+                      {isManagedMiniApp && managedAppId && onManageMiniApp && (
+                        <button
+                          type="button"
+                          class="lpb-icon-btn ma-card-manage-btn"
+                          data-testid={`lpb-manage-${bm.id}`}
+                          aria-label={t('miniApps.actions.manage')}
+                          title={t('miniApps.actions.manage')}
+                          disabled={saving}
+                          onClick={() => onManageMiniApp(bm, managedAppId, matchedMiniApp)}
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <line x1="4" y1="6" x2="20" y2="6" />
+                            <line x1="4" y1="12" x2="20" y2="12" />
+                            <line x1="4" y1="18" x2="20" y2="18" />
+                            <circle cx="9" cy="6" r="2" fill="currentColor" />
+                            <circle cx="15" cy="12" r="2" fill="currentColor" />
+                            <circle cx="10" cy="18" r="2" fill="currentColor" />
+                          </svg>
+                        </button>
+                      )}
                       <button
                         type="button"
                         class={`lpb-icon-btn${bm.pinned ? ' is-active' : ''}`}

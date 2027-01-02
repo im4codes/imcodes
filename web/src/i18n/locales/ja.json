@@ -10550,5 +10550,64 @@
       "cancel_failed": "キャンセルに失敗しました。再試行してください。"
     },
     "allowlist_limit_reached": "許可リストの上限（{{max}}件）に達したため、超過分は追加されませんでした。"
+  },
+  "miniApps": {
+    "drawerTitle": "{{name}} を管理",
+    "tabsLabel": "ミニアプリのタブ",
+    "tabs": {
+      "overview": "概要",
+      "logs": "ログ",
+      "schema": "AI スキーマ"
+    },
+    "state": {
+      "healthy": "稼働中",
+      "starting": "起動中",
+      "stopped": "停止",
+      "unhealthy": "異常",
+      "crashLoop": "クラッシュ再試行"
+    },
+    "meta": {
+      "id": "アプリ ID",
+      "version": "バージョン",
+      "port": "ローカル URL",
+      "pid": "PID",
+      "uptime": "稼働時間",
+      "restarts": "再起動回数",
+      "lastError": "直近のエラー"
+    },
+    "actionsTitle": "操作とデータ",
+    "actions": {
+      "manage": "ミニアプリを管理",
+      "refresh": "更新",
+      "start": "起動",
+      "stop": "停止",
+      "restart": "再起動",
+      "exportBackup": "バックアップ保存",
+      "uninstall": "アンインストール",
+      "confirmUninstall": "削除を実行",
+      "copy": "コピー"
+    },
+    "crashLogTitle": "直近のクラッシュ出力",
+    "uninstallConfirmText": "{{name}} とローカルデータをこのホストから削除します。この操作は取り消せません。",
+    "keepBookmarkOption": "ブックマークを残す",
+    "backupExported": "バックアップを保存しました: {{filename}} ({{size}})",
+    "logsCount": "{{count}} 行",
+    "logsTruncated": "最新のログ末尾のみ表示しています（古い出力は省略）。",
+    "logsEmpty": "ログはまだありません。",
+    "schemaNotRunning": "ライブの AI スキーマを取得するにはミニアプリを起動してください。",
+    "schemaUnavailable": "このミニアプリから AI スキーマを取得できませんでした。",
+    "copied": "コピーしました",
+    "unavailableHint": "ライブ状態を取得できません。デーモンがオフラインか旧バージョンの可能性があります。",
+    "error": {
+      "daemonOffline": "対象デーモンがオフラインです。再接続後にお試しください。",
+      "unsupported": "このデーモンバージョンはミニアプリ管理に未対応です。",
+      "timeout": "デーモンの応答がタイムアウトしました。",
+      "backupTooLarge": "バックアップが 10 MB の直接ダウンロード上限を超えています。ホスト上でローカルエクスポートしてください。",
+      "forbidden": "ミニアプリを管理できるのはホスト所有者のみです。",
+      "controlledNode": "管理対象ノードではミニアプリはサポートされません。",
+      "notFound": "このホストにミニアプリが見つかりません。",
+      "invalidRequest": "無効なミニアプリリクエストです。",
+      "generic": "操作に失敗しました。もう一度お試しください。"
+    }
   }
 }
