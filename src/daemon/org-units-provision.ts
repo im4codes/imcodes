@@ -54,7 +54,7 @@ function resolveRequestedCouncilTemplateId(
     return resolveDefaultOrgUnitCouncilTemplateId({
       kind: unit.kind,
       name: unit.name,
-      identityContent: unit.identityContent,
+      duty: unit.identityContent,
     });
   }
   return trimmed;

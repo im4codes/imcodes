@@ -1018,23 +1018,60 @@ function matchDepartmentCouncilTemplateByText(text: string): string | null {
   return null;
 }
 
-/**
- * Resolve the role-appropriate default Advisory Council template ID for an org unit.
- * Root groups / Chairman's Office always map to `general_3`; departments match by
- * name first and fall back to identity content, then `general_3`.
- */
-export function resolveDefaultOrgUnitCouncilTemplateId(input: {
+export interface ResolveDefaultOrgUnitCouncilTemplateInput {
   kind?: string | null;
   name?: string | null;
+  duty?: string | null;
   identityContent?: string | null;
-}): string {
+  preferredTemplateId?: string | null;
+  minRoles?: number;
+}
+
+function findEligibleCouncilTemplate(
+  templateId: string | null | undefined,
+  minRoles: number,
+): AdvisoryCouncilTemplate | undefined {
+  const trimmed = typeof templateId === 'string' ? templateId.trim() : '';
+  if (!trimmed) return undefined;
+  const match = ADVISORY_COUNCIL_TEMPLATES.find((tpl) => tpl.id === trimmed);
+  if (!match || match.roles.length < minRoles) return undefined;
+  return match;
+}
+
+/**
+ * Resolve the role-appropriate default Advisory Council template ID for an org unit.
+ * - Valid explicit `preferredTemplateId` satisfying `minRoles` wins first.
+ * - Root groups / Chairman's Office default to `general_3`.
+ * - Departments match by `name` first, then `duty` (or `identityContent` alias).
+ * - Falls back to `general_3` (or the first template satisfying `minRoles`).
+ */
+export function resolveDefaultOrgUnitCouncilTemplateId(
+  input: ResolveDefaultOrgUnitCouncilTemplateInput,
+): string {
+  const minRoles = typeof input.minRoles === 'number' && Number.isFinite(input.minRoles) && input.minRoles > 0
+    ? Math.floor(input.minRoles)
+    : 1;
+  const preferred = findEligibleCouncilTemplate(input.preferredTemplateId, minRoles);
+  if (preferred) return preferred.id;
+
+  const ensureMinRoles = (candidateId: string): string => {
+    const valid = findEligibleCouncilTemplate(candidateId, minRoles);
+    if (valid) return valid.id;
+    const fallback = findEligibleCouncilTemplate(DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID, minRoles);
+    if (fallback) return fallback.id;
+    return ADVISORY_COUNCIL_TEMPLATES.find((tpl) => tpl.roles.length >= minRoles)?.id
+      ?? DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID;
+  };
+
   const kind = typeof input.kind === 'string' ? input.kind.trim().toLowerCase() : '';
-  if (kind === 'group') return DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID;
+  if (kind === 'group') return ensureMinRoles(DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID);
   const name = typeof input.name === 'string' ? input.name.trim() : '';
   const byName = matchDepartmentCouncilTemplateByText(name);
-  if (byName) return byName;
-  const identity = typeof input.identityContent === 'string' ? input.identityContent.trim() : '';
-  const byIdentity = matchDepartmentCouncilTemplateByText(identity);
-  if (byIdentity) return byIdentity;
-  return DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID;
+  if (byName) return ensureMinRoles(byName);
+  const dutyText = typeof input.duty === 'string' && input.duty.trim()
+    ? input.duty.trim()
+    : (typeof input.identityContent === 'string' ? input.identityContent.trim() : '');
+  const byDuty = matchDepartmentCouncilTemplateByText(dutyText);
+  if (byDuty) return ensureMinRoles(byDuty);
+  return ensureMinRoles(DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID);
 }

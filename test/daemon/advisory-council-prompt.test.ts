@@ -75,6 +75,34 @@ describe('buildAdvisoryCouncilSection', () => {
     expect(section!.content).not.toContain('deck_sub_stopped');
     expect(section!.content).toContain('deck_sub_live');
     expect(section!.content).toContain('deck_sub_unknown');
+
+    // When treatMissingAsRemoved=true (authoritative daemon store), deleted seats are excluded
+    // while transient lookup errors still preserve configured seats.
+    const authMap = new Map<string, { state: string }>([['deck_sub_live', { state: 'idle' }]]);
+    const authSection = buildAdvisoryCouncilSection(
+      makeConfig({
+        slots: [
+          makeSlot({ slotId: 's1', roleLabel: 'Deleted Seat', sessionName: 'deck_sub_deleted' }),
+          makeSlot({ slotId: 's2', roleLabel: 'Live Seat', sessionName: 'deck_sub_live' }),
+        ],
+      }),
+      {
+        getSession: (name) => authMap.get(name),
+        treatMissingAsRemoved: true,
+      },
+    );
+    expect(authSection).not.toBeNull();
+    expect(authSection!.advisorCount).toBe(1);
+    expect(authSection!.content).not.toContain('deck_sub_deleted');
+    expect(authSection!.content).toContain('deck_sub_live');
+
+    authMap.delete('deck_sub_live');
+    expect(
+      buildAdvisoryCouncilSection(
+        makeConfig({ slots: [makeSlot({ slotId: 's2', sessionName: 'deck_sub_live' })] }),
+        { getSession: (name) => authMap.get(name), treatMissingAsRemoved: true },
+      ),
+    ).toBeNull();
   });
 
   it('emits deterministic sorted order, XML escaping, and review contract matching visibility', () => {

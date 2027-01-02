@@ -355,7 +355,8 @@ describe('OpcHubModal & OpcSetupWizard', () => {
       const councilBox = getByTestId('opc-wizard-council-summary');
       expect(councilBox.getAttribute('data-visibility')).toBe('blind');
       expect(councilBox.getAttribute('data-seat-count')).toBe('3');
-      expect(getByTestId('opc-wizard-council-summary-seats').textContent).toContain('Architecture Advisor');
+      // Mock t() returns key names; built-in English role labels must route through t('advisoryCouncil.roles.*').
+      expect(getByTestId('opc-wizard-council-summary-seats').textContent).toContain('advisoryCouncil.roles.architect');
       expect(getByTestId('opc-wizard-council-summary-seats').textContent).toContain('gpt-6.2-sol');
     });
 

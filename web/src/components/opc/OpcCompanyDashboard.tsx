@@ -45,7 +45,10 @@ import {
   type OrgQuickLaunchWsLike,
 } from '../../hooks/useOrgUnitQuickLaunch.js';
 import { OpcCapabilityPackPanel } from './OpcCapabilityPackPanel.js';
-import { OpcDepartmentCouncilSummary } from './OpcDepartmentCouncilSummary.js';
+import {
+  OpcDepartmentCouncilSummary,
+  useAdvisoryCouncilServerSync,
+} from './OpcDepartmentCouncilSummary.js';
 import {
   AddDepartmentModal,
   DepartmentCouncilModal,
@@ -146,6 +149,15 @@ export function OpcCompanyDashboard({
     return [...ids].sort();
   }, [fallbackServerId, orgState.units, selectedServerId]);
   const deptServerIdsKey = deptServerIds.join('\0');
+
+  useAdvisoryCouncilServerSync({
+    serverIds: deptServerIds,
+    selectedServerId,
+    fallbackWs: ws,
+    resolveServerWs,
+    accountUserId,
+    relayOrigin: null,
+  });
 
   const resolveServerSessionsEntry = useCallback(
     (srvId: string | null | undefined): { loading: boolean; loaded: boolean; error: boolean; sessions: DepartmentCouncilSessionMeta[] } => {

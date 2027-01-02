@@ -85,14 +85,18 @@ export async function fetchAdvisoryCouncilConfig(
   serverId: string,
   sessionName: string,
   relayOrigin?: string | null,
-  options?: { includeIdentities?: boolean },
+  options?: { includeIdentities?: boolean; signal?: AbortSignal },
 ): Promise<AdvisoryCouncilConfigResponse> {
   const path = withQuery(`${ADVISORY_COUNCIL_API_PATH}/config`, {
     serverId,
     sessionName,
     ...(options?.includeIdentities ? { includeIdentities: '1' } : {}),
   });
-  return relayApiFetch<AdvisoryCouncilConfigResponse>(relayOrigin, path);
+  return relayApiFetch<AdvisoryCouncilConfigResponse>(
+    relayOrigin,
+    path,
+    options?.signal ? { signal: options.signal } : undefined,
+  );
 }
 
 export async function applyAdvisoryCouncilConfig(

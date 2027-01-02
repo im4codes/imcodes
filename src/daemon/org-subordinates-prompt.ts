@@ -36,13 +36,13 @@ export interface OrgSubordinatesPromptSection {
 
 const DELEGATION_CONTRACT_LINES = [
   'Delegation & Reporting Rules:',
-  '1. Category A (department work): Dispatch to the owning head via `org_units_manage(action="dispatch_task")` or `send_im_message`; do not execute department work yourself.',
-  '2. Category B (cross-department): Split and dispatch per owning department, then synthesize outcomes.',
-  '3. Category C (unstarted dept): Call `org_units_manage(action="provision_department")` first; equip Skills/MCP once active.',
-  '4. Autonomous / Advisory Council tier: For low-risk reversible technical choices (ports, storage, phasing, module split, routine copy/visual rework), decide directly or convene `<advisory_council>` via `quick_collab_vote(action="create", reviewKind="council", visibility="blind", includeHost=true, ...)`, proceed, and note briefly in milestones; do NOT nag the owner via `ask_user`/`ask_question`.',
-  '5. Category D (owner approval): ONLY major strategy/business-model shifts, large budget/payments, formal external contracts/launches, irreversible high-risk mutations, or irreplaceable owner choices -> ask via `ask_user`.',
-  'Visual gate: require actual visual proof before finishing visual/publishing tasks; flag missing gates/tools to the owner.',
-  'Upward & anti-loop: `report_dispatch` auto-notifies the dispatcher; direct `send_im_message` to parent/ancestor heads is allowed; never re-dispatch on receipts.',
+  '1. Category A (dept): dispatch via `org_units_manage(action="dispatch_task")` or `send_im_message`.',
+  '2. Category B (cross-dept): split/dispatch per dept, synthesize.',
+  '3. Category C (unstarted): `org_units_manage(action="provision_department")` first; equip Skills/MCP.',
+  '4. Autonomous / Advisory Council tier: low-risk reversible choices -> decide or `quick_collab_vote(action="create",reviewKind="council",visibility="blind",includeHost=true,...)`, note briefly; no `ask_user`/`ask_question`.',
+  '5. Category D (owner): ONLY major strategy,large budget/pay,external contracts/launch,irreversible high-risk -> `ask_user`.',
+  'Visual gate: require visual proof; flag missing tools.',
+  'Anti-loop: `report_dispatch` auto-notifies; parent/ancestor heads reachable via `send_im_message`; never re-dispatch on receipts.',
 ].join('\n');
 
 const OPEN_TAG_PREFIX = '<org_subordinates';
@@ -90,16 +90,26 @@ function formatSubordinateLine(
     nameMaxChars: number;
     dutyMaxChars: number;
     includeSource: boolean;
+    compactCoords?: boolean;
   },
 ): string {
   const { unit, sourceHead } = entry;
-  const name = escapeXmlText(truncateCodePoints(unit.name.trim(), opts.nameMaxChars));
-  // Always keep a non-empty static duty and verbatim unitId & head coordinates.
-  const duty = escapeXmlText(summarizeOrgUnitDuty(unit.identityContent, opts.dutyMaxChars) || 'general');
   const headRaw = unit.headServerId?.trim() && unit.headSessionKey?.trim()
     ? `${unit.headServerId.trim()}:${unit.headSessionKey.trim()}`
     : 'unstarted';
-  const parts = [name, duty, escapeXmlText(unit.id), escapeXmlText(headRaw)];
+  if (opts.compactCoords) {
+    return `- ${escapeXmlText(unit.id)}|${escapeXmlText(headRaw)}`;
+  }
+  const parts: string[] = [];
+  if (opts.nameMaxChars > 0) {
+    const name = escapeXmlText(truncateCodePoints(unit.name.trim(), opts.nameMaxChars));
+    if (name) parts.push(name);
+  }
+  if (opts.dutyMaxChars > 0) {
+    parts.push(escapeXmlText(summarizeOrgUnitDuty(unit.identityContent, opts.dutyMaxChars) || 'general'));
+  }
+  parts.push(escapeXmlText(unit.id));
+  parts.push(escapeXmlText(headRaw));
   if (opts.includeSource) {
     parts.push(`via:${escapeXmlText(truncateCodePoints(sourceHead.name.trim(), 20))}`);
   }
@@ -175,29 +185,33 @@ export function buildOrgSubordinatesSection(
     (a.sortOrder - b.sortOrder) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id)
   ));
   const includeSource = activeHeads.length > 1;
+  const compactOpenTag = `${OPEN_TAG_PREFIX} headUnitId="${escapeOrgUnitXmlAttr(truncateCodePoints(activeHeads[0]!.id, 32))}">`;
   let openTag = buildOpenTag(activeHeads);
   if (byteLen(renderEnvelope(openTag, [], allEntries.length)) > ORG_SUBORDINATES_MAX_BYTES) {
-    openTag = `${OPEN_TAG_PREFIX} headUnitId="${escapeOrgUnitXmlAttr(truncateCodePoints(activeHeads[0]!.id, 32))}">`;
+    openTag = compactOpenTag;
   }
 
   const initialCount = Math.min(allEntries.length, ORG_SUBORDINATES_MAX_ITEMS);
   let selected = allEntries.slice(0, initialCount);
   let dutyMaxChars = ORG_SUBORDINATE_DUTY_MAX_CHARS;
   let nameMaxChars = 32;
+  let showSource = includeSource;
+  let compactCoords = false;
 
   const tryRender = () => renderEnvelope(
     openTag,
     selected.map((entry) => formatSubordinateLine(entry, {
       nameMaxChars,
       dutyMaxChars,
-      includeSource,
+      includeSource: showSource,
+      compactCoords,
     })),
     allEntries.length - selected.length,
   );
 
   let content = tryRender();
 
-  // Phase 1: shrink duty summaries gently down to MIN_DUTY_MAX_CHARS (never drop duties to empty).
+  // Phase 1: shrink duty summaries gently down to MIN_DUTY_MAX_CHARS.
   while (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES && dutyMaxChars > MIN_DUTY_MAX_CHARS) {
     dutyMaxChars = Math.max(MIN_DUTY_MAX_CHARS, dutyMaxChars - 8);
     content = tryRender();
@@ -209,7 +223,30 @@ export function buildOrgSubordinatesSection(
     content = tryRender();
   }
 
-  // Phase 3: drop trailing WHOLE lines (never slicing contract, closing tag, duties, or coordinates).
+  // Phase 3: reserve bytes for ALL displayed coordinates by dropping optional source,
+  // headUnitName, duty text, and display names before ever omitting a coordinate line.
+  if (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES && showSource) {
+    showSource = false;
+    content = tryRender();
+  }
+  if (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES && openTag !== compactOpenTag) {
+    openTag = compactOpenTag;
+    content = tryRender();
+  }
+  if (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES && dutyMaxChars > 0) {
+    dutyMaxChars = 0;
+    content = tryRender();
+  }
+  if (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES && nameMaxChars > 0) {
+    nameMaxChars = 0;
+    content = tryRender();
+  }
+  if (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES) {
+    compactCoords = true;
+    content = tryRender();
+  }
+
+  // Phase 4: drop trailing WHOLE lines only when even bare coordinates exceed the budget.
   while (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES && selected.length > 0) {
     selected = selected.slice(0, selected.length - 1);
     content = tryRender();

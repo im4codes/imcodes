@@ -12,6 +12,7 @@ import {
   applyAdvisoryCouncilConfig,
   detachAdvisoryCouncilSlot,
   executeAdvisoryCouncilManage,
+  unbindRemovedAdvisorSession,
   type AdvisoryCouncilProvisionDeps,
 } from '../../src/daemon/advisory-council-provision.js';
 import { resetPendingSubSessionPinSyncsForTests } from '../../src/daemon/subsession-pin.js';
@@ -313,5 +314,92 @@ describe('advisory council resolver integration & host Brain refresh', () => {
     );
     expect(failRes.ok).toBe(false);
     expect(hFail.refreshed).toContain('deck_opc_brain');
+  });
+
+  it('unbinds removed advisor seats from parent Brain, guards concurrent replacement, and drifts last-seat deletion to empty', async () => {
+    const h = makeCouncilHarness();
+    const applyRes = await applyAdvisoryCouncilConfig(
+      'deck_opc_brain',
+      { templateId: 'general_3' },
+      h.deps,
+    );
+    expect(applyRes.ok).toBe(true);
+    const createdNames = applyRes.config!.slots.map((s) => s.sessionName!).filter(Boolean);
+    expect(createdNames).toHaveLength(3);
+
+    // Initial OPC identity includes all 3 seats and blind-vote contract.
+    const initialId = await resolveEffectiveIdentitiesWithSnapshot(
+      [{ name: 'deck_opc_brain', projectName: 'opc', transportConfig: h.localStore.get('deck_opc_brain')!.transportConfig }],
+      {
+        listProfiles: async () => [],
+        getOrgUnitsSnapshot: () => null,
+        getSession: (name) => h.localStore.get(name),
+        boundServerId: async () => 'srv_1',
+      },
+    );
+    const initialEntry = initialId.identities.get('deck_opc_brain')!;
+    expect(initialEntry.prompt).toContain('<advisory_council ');
+    expect(initialEntry.prompt).toContain('visibility="blind"');
+    for (const sName of createdNames) {
+      expect(initialEntry.prompt).toContain(sName);
+    }
+
+    // Delete first advisor from authoritative store (simulating stopSubSession.removeSession).
+    const firstRemoved = createdNames[0]!;
+    h.localStore.delete(firstRemoved);
+    h.refreshed.length = 0;
+    const unbind1 = await unbindRemovedAdvisorSession('deck_opc_brain', firstRemoved, h.deps);
+    expect(unbind1?.ok).toBe(true);
+    expect(unbind1?.config?.slots).toHaveLength(2);
+    expect(h.refreshed).toContain('deck_opc_brain');
+
+    // Concurrent replacement guard: calling unbind for a stale sessionName no longer in slots is a safe no-op.
+    const staleRes = await unbindRemovedAdvisorSession('deck_opc_brain', firstRemoved, h.deps);
+    expect(staleRes).toBeNull();
+    expect(h.localStore.get('deck_opc_brain')?.transportConfig).toBeTruthy();
+
+    // Remove remaining 2 seats -> drifts immediately to no <advisory_council>.
+    for (const name of createdNames.slice(1)) {
+      h.localStore.delete(name);
+      const res = await unbindRemovedAdvisorSession('deck_opc_brain', name, h.deps);
+      expect(res?.ok).toBe(true);
+    }
+    const afterAllRemoved = await resolveDriftedSessionIdentitiesWithSnapshot(
+      [{
+        name: 'deck_opc_brain',
+        projectName: 'opc',
+        transportConfig: h.localStore.get('deck_opc_brain')!.transportConfig,
+        appliedIdentityHash: initialEntry.hash,
+      }],
+      {
+        listProfiles: async () => [],
+        getOrgUnitsSnapshot: () => null,
+        getSession: (name) => h.localStore.get(name),
+        boundServerId: async () => 'srv_1',
+      },
+    );
+    expect(afterAllRemoved.drifted.size).toBe(1);
+    expect(afterAllRemoved.drifted.get('deck_opc_brain')!.prompt ?? '').not.toContain('<advisory_council');
+
+    // Even if config record still held a deleted sessionName, authoritative resolver lookup excludes it immediately.
+    const staleConfig = {
+      templateId: 'lightweight_1',
+      defaultVisibility: ADVISORY_COUNCIL_VOTE_VISIBILITY.BLIND,
+      timeoutSec: ADVISORY_COUNCIL_DEFAULT_TIMEOUT_SEC,
+      updatedAt: 2000,
+      slots: [
+        { slotId: 'slot_ghost', roleKey: 'architect', roleLabel: 'Architecture Advisor', agentType: 'codex-sdk', model: 'gpt-6.2-sol', sessionName: 'deck_sub_ghost' },
+      ],
+    };
+    const ghostResolved = await resolveEffectiveIdentitiesWithSnapshot(
+      [{ name: 'deck_opc_brain', projectName: 'opc', transportConfig: { advisoryCouncil: staleConfig } }],
+      {
+        listProfiles: async () => [],
+        getOrgUnitsSnapshot: () => null,
+        getSession: (name) => h.localStore.get(name),
+        boundServerId: async () => 'srv_1',
+      },
+    );
+    expect(ghostResolved.identities.get('deck_opc_brain')?.prompt ?? '').not.toContain('<advisory_council');
   });
 });

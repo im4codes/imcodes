@@ -59,6 +59,7 @@ import {
   detachAdoptedAdvisorRecordUnlocked,
   detachSlotUnlocked,
   listAdoptableSubSessionsCore,
+  unbindRemovedAdvisorSessionUnlocked,
   type AdvisoryCouncilAdoptHelpers,
   type AdoptSubSessionInput,
   type DetachCouncilSlotInput,
@@ -1233,6 +1234,16 @@ export async function detachAdvisoryCouncilSlot(
   const key = callerName.trim();
   if (!key) return detachSlotUnlocked(callerName, input, deps, adoptHelpers);
   return withBrainCouncilLock(key, () => detachSlotUnlocked(callerName, input, deps, adoptHelpers));
+}
+
+export async function unbindRemovedAdvisorSession(
+  parentBrainName: string,
+  removedSessionName: string,
+  deps: AdvisoryCouncilProvisionDeps = {},
+): Promise<AdvisoryCouncilManageResult | null> {
+  const key = parentBrainName.trim();
+  if (!key || !removedSessionName.trim()) return null;
+  return withBrainCouncilLock(key, () => unbindRemovedAdvisorSessionUnlocked(key, removedSessionName, deps, adoptHelpers));
 }
 
 export async function executeAdvisoryCouncilManage(

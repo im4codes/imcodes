@@ -486,5 +486,11 @@ describe('shared/advisory-council', () => {
     expect(resolveDefaultOrgUnitCouncilTemplateId({ kind: 'department', name: 'Product Growth & Media' })).toBe('product_growth_3');
     expect(resolveDefaultOrgUnitCouncilTemplateId({ kind: 'department', name: '综合事务部', identityContent: '负责日常行政协调' })).toBe('general_3');
     expect(resolveDefaultOrgUnitCouncilTemplateId({ kind: 'department', name: 'Special Unit', identityContent: 'Handles SRE and infrastructure monitoring' })).toBe('ops_infra_2');
+    // Duty alias (ZH + EN) and preferredTemplateId / minRoles semantics.
+    expect(resolveDefaultOrgUnitCouncilTemplateId({ name: 'Team A', duty: '负责安全运维与故障恢复' })).toBe('ops_infra_2');
+    expect(resolveDefaultOrgUnitCouncilTemplateId({ name: 'Team B', duty: 'Owns automated QA regression testing' })).toBe('engineering_3');
+    expect(resolveDefaultOrgUnitCouncilTemplateId({ kind: 'group', preferredTemplateId: 'engineering_3', minRoles: 2 })).toBe('engineering_3');
+    expect(resolveDefaultOrgUnitCouncilTemplateId({ kind: 'group', preferredTemplateId: 'nonexistent_tpl', minRoles: 2 })).toBe('general_3');
+    expect(resolveDefaultOrgUnitCouncilTemplateId({ kind: 'group', preferredTemplateId: 'lightweight_1', minRoles: 2 })).toBe('general_3');
   });
 });

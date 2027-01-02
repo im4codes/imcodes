@@ -772,14 +772,24 @@ export async function stopSubSession(
       authorizeClosedSessionRemoval(sessionName);
       removeSession(sessionName);
       cleanupSessionSharedMachineAuthorityOnRemoval(sessionName);
-      // If a stopped/removed sub-session belonged to an Advisory Council, resync
-      // identities so its host Brain drops the stopped seat from <advisory_council>.
+      // Authoritatively unbind any removed Advisory Council seat from its parent
+      // Brain (serialized under the parent's lock, persisting & emitting sync).
       void import('../../shared/advisory-council.js')
         .then(({ getAdvisorMetadataFromSession, isAdvisoryAdvisorSubSession }) => {
-          if (isAdvisoryAdvisorSubSession(record) || getAdvisorMetadataFromSession(record) !== null) {
-            return import('./session-identity-sync.js').then(({ requestSessionIdentityResync }) => requestSessionIdentityResync());
+          const meta = getAdvisorMetadataFromSession(record);
+          if (!isAdvisoryAdvisorSubSession(record) && meta === null) return undefined;
+          const parentBrain = meta?.parentBrainSession?.trim() || record.parentSession?.trim() || '';
+          if (parentBrain) {
+            return import('./advisory-council-provision.js')
+              .then(({ unbindRemovedAdvisorSession }) => unbindRemovedAdvisorSession(parentBrain, sessionName))
+              .then((res) => {
+                if (!res) {
+                  return import('./session-identity-sync.js').then(({ requestSessionIdentityResync }) => requestSessionIdentityResync());
+                }
+                return undefined;
+              });
           }
-          return undefined;
+          return import('./session-identity-sync.js').then(({ requestSessionIdentityResync }) => requestSessionIdentityResync());
         })
         .catch(() => {});
       if (record.agentType === 'shell') {

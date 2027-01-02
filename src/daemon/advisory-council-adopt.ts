@@ -1049,3 +1049,38 @@ export async function detachSlotUnlocked(
     ...(refreshWarnings.length > 0 ? { refreshWarnings } : {}),
   };
 }
+
+/**
+ * Unbind any council slot on `parentBrainName` still pointing at
+ * `removedSessionName`. Called inside the parent Brain's council lock after
+ * authoritative sub-session removal so concurrent replacements are untouched.
+ */
+export async function unbindRemovedAdvisorSessionUnlocked(
+  parentBrainName: string,
+  removedSessionName: string,
+  deps: AdvisoryCouncilProvisionDeps,
+  helpers: AdvisoryCouncilAdoptHelpers,
+): Promise<AdvisoryCouncilManageResult | null> {
+  const cleanSession = removedSessionName.trim();
+  const cleanBrain = parentBrainName.trim();
+  if (!cleanSession || !cleanBrain) return null;
+  const lookup = deps.getSession ?? getSession;
+  const brain = lookup(cleanBrain);
+  if (!brain) return null;
+  const cfg = getAdvisoryCouncilConfigFromSession(brain);
+  if (!cfg || !cfg.slots.some((s) => s.sessionName?.trim() === cleanSession)) {
+    return null;
+  }
+  let lastResult: AdvisoryCouncilManageResult | null = null;
+  while (true) {
+    const latest = lookup(cleanBrain);
+    const latestCfg = latest ? getAdvisoryCouncilConfigFromSession(latest) : null;
+    if (!latestCfg || !latestCfg.slots.some((s) => s.sessionName?.trim() === cleanSession)) {
+      break;
+    }
+    const res = await detachSlotUnlocked(cleanBrain, { subSessionName: cleanSession }, deps, helpers);
+    lastResult = res;
+    if (!res.ok) break;
+  }
+  return lastResult;
+}

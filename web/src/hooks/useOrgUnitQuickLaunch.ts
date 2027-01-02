@@ -8,7 +8,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { useTranslation } from 'react-i18next';
 import { AGENT_SKILLS_ACTION } from '@shared/agent-skills.js';
 import type { AgentAvailabilityEntry, AgentAvailabilityMap } from '@shared/agent-availability.js';
-import { ADVISORY_COUNCIL_TEMPLATES } from '@shared/advisory-council.js';
 import {
   ORG_UNIT_BINDING_TARGET_TYPES,
   ORG_UNIT_KINDS,
@@ -40,6 +39,7 @@ import { listAgentSkills, runAgentSkills } from '../api/agent-skills.js';
 import { applyAdvisoryCouncilConfig } from '../api/advisory-council.js';
 import {
   DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID,
+  resolveDefaultOrgUnitCouncilTemplateId,
   type AdvisoryCouncilConfig,
 } from '@shared/advisory-council.js';
 import { setAdvisoryCouncilConfig } from '../stores/advisory-council-store.js';
@@ -162,16 +162,14 @@ export function isAgentAvailabilityEntryUsable(entry: AgentAvailabilityEntry | u
 
 /**
  * Resolve a root council template ID that guarantees at least 2 distinct
- * advisor seats for OPC 2.0 CEO Office.
+ * advisor seats for OPC 2.0 Chairman's Office via the shared resolver.
  */
 export function resolveOpcRootCouncilTemplateId(preferredId?: string | null): string {
-  if (preferredId) {
-    const match = ADVISORY_COUNCIL_TEMPLATES.find((tpl) => tpl.id === preferredId);
-    if (match && match.roles.length >= 2) return match.id;
-  }
-  const twoSeat = ADVISORY_COUNCIL_TEMPLATES.find((tpl) => tpl.id === DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID);
-  if (twoSeat) return twoSeat.id;
-  return ADVISORY_COUNCIL_TEMPLATES.find((tpl) => tpl.roles.length >= 2)?.id ?? DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID;
+  return resolveDefaultOrgUnitCouncilTemplateId({
+    kind: 'group',
+    preferredTemplateId: preferredId,
+    minRoles: 2,
+  });
 }
 
 export function buildSelectableOrgAgentTypes(): Array<{ id: string; label: string }> {

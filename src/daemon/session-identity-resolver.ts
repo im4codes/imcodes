@@ -1228,7 +1228,10 @@ function resolveAdvisoryCouncilForSession(
     }
   }
   if (!councilConfig) return null;
-  return buildAdvisoryCouncilSection(councilConfig, { getSession: lookup });
+  return buildAdvisoryCouncilSection(councilConfig, {
+    getSession: lookup,
+    treatMissingAsRemoved: true,
+  });
 }
 
 function buildExtraOrgBlocks(

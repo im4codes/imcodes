@@ -34,8 +34,10 @@ export interface AdvisoryCouncilPromptSection {
 }
 
 export interface BuildAdvisoryCouncilSectionOptions {
-  /** Optional session lookup used solely to exclude seats whose state is explicitly `'stopped'`. */
+  /** Optional session lookup used to exclude stopped (and optionally missing) seats. */
   getSession?: (sessionName: string) => { state?: string | null } | null | undefined;
+  /** When true, treat an authoritative `undefined`/`null` lookup result as a removed seat. */
+  treatMissingAsRemoved?: boolean;
   /** Optional byte budget override for testing (defaults to `ADVISORY_COUNCIL_PROMPT_MAX_BYTES`). */
   maxBytes?: number;
 }
@@ -146,7 +148,8 @@ export function buildAdvisoryCouncilSection(
       if (!lookup) return true;
       try {
         const record = lookup(sessionName);
-        if (record && record.state === 'stopped') return false;
+        if (!record) return options.treatMissingAsRemoved !== true;
+        if (record.state === 'stopped') return false;
       } catch {
         // Keep configured seat if lookup fails transiently.
       }

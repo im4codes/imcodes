@@ -92,7 +92,7 @@ describe('org-subordinates-prompt & prefix-cache invariants', () => {
     expect(ceo!.content).toContain('Category C');
     expect(ceo!.content).toContain('Category D');
     expect(ceo!.content).toContain('Autonomous / Advisory Council tier');
-    expect(ceo!.content).toContain('quick_collab_vote(action="create", reviewKind="council", visibility="blind", includeHost=true, ...)');
+    expect(ceo!.content).toMatch(/quick_collab_vote\(action="create",\s*reviewKind="council",\s*visibility="blind",\s*includeHost=true/);
     expect(ceo!.content).toContain('never re-dispatch on receipts');
     expect(ceo!.content).not.toMatch(/\b(online|offline|busy|running|idle|version)\b/i);
 
@@ -480,16 +480,62 @@ describe('org-subordinates-prompt & prefix-cache invariants', () => {
 
     expect(sec).not.toBeNull();
     expect(Buffer.byteLength(sec!.content, 'utf8')).toBeLessThanOrEqual(ORG_SUBORDINATES_MAX_BYTES);
-    expect(sec!.subordinateCount).toBeGreaterThanOrEqual(1);
-    expect(sec!.subordinateCount + sec!.truncatedCount).toBe(12);
+    expect(sec!.subordinateCount).toBe(12);
+    expect(sec!.truncatedCount).toBe(0);
     expect(sec!.content.trimEnd().endsWith('</org_subordinates>')).toBe(true);
     for (let i = 0; i < sec!.subordinateCount; i++) {
       expect(sec!.content).toContain(`u_dept_${i}`);
       expect(sec!.content).toContain(`${fakeServerId}:deck_department_${i}_head_session`);
-      expect(sec!.content).toContain(`Duty ${i}`);
     }
     expect(sec!.content).toContain('report_dispatch');
     expect(sec!.content).toContain('parent/ancestor heads');
+  });
+
+  it('preserves ALL 12 realistic long-named department coordinates verbatim within 2048 UTF-8 bytes alongside tiered rules', () => {
+    const fakeServerId = '0123456789abcdef0123456789abcdef';
+    const ceo = makeUnit({
+      id: 'ou_012345678901234567890123',
+      name: '董事长办公室与集团总指挥部',
+      kind: 'group',
+      headServerId: fakeServerId,
+      headSessionKey: 'deck_ceo_brain',
+    });
+    const children = Array.from({ length: 12 }, (_, idx) => {
+      const seq = String(idx + 1).padStart(2, '0');
+      return makeUnit({
+        id: `ou_0123456789012345678900${seq}`,
+        name: `海外跨境电商运营与供应链中心第${seq}事业部`,
+        parentId: ceo.id,
+        sortOrder: idx,
+        headServerId: fakeServerId,
+        headSessionKey: `deck_dept_${seq}_brain`,
+        identityContent: `负责第${seq}事业部的日常经营分析、客户跟进、成本核算、履约风险管控与周报汇报。`,
+      });
+    });
+
+    const sec = buildOrgSubordinatesSection({
+      userId: 'u_owner',
+      serverId: fakeServerId,
+      version: 1,
+      updatedAt: 1000,
+      bindings: [],
+      units: [ceo, ...children],
+    }, { serverId: fakeServerId, sessionName: 'deck_ceo_brain' });
+
+    expect(sec).not.toBeNull();
+    expect(Buffer.byteLength(sec!.content, 'utf8')).toBeLessThanOrEqual(ORG_SUBORDINATES_MAX_BYTES);
+    expect(sec!.subordinateCount).toBe(12);
+    expect(sec!.truncatedCount).toBe(0);
+    expect(sec!.content.trimEnd().endsWith('</org_subordinates>')).toBe(true);
+    expect(sec!.content).toContain('Autonomous / Advisory Council tier');
+    expect(sec!.content).toContain('Category D');
+    expect(sec!.content).toContain('never re-dispatch on receipts');
+    expect(sec!.content).not.toMatch(/\b(online|offline|busy|running|idle|version)\b/i);
+    for (let idx = 0; idx < 12; idx++) {
+      const seq = String(idx + 1).padStart(2, '0');
+      expect(sec!.content).toContain(`ou_0123456789012345678900${seq}`);
+      expect(sec!.content).toContain(`${fakeServerId}:deck_dept_${seq}_brain`);
+    }
   });
 
   it('allows bidirectional org-hierarchy reporting (subordinate -> parent/ancestor) while blocking unrelated branches, clones, and cross-project /stop', async () => {

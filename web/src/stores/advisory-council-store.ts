@@ -27,6 +27,14 @@ export interface AdvisoryCouncilStoreScope {
 
 const configByKey = new Map<string, AdvisoryCouncilConfig>();
 const configListeners = new Map<string, Set<() => void>>();
+const resetListeners = new Set<() => void>();
+
+export function registerAdvisoryCouncilResetListener(listener: () => void): () => void {
+  resetListeners.add(listener);
+  return () => {
+    resetListeners.delete(listener);
+  };
+}
 
 const voteByKey = new Map<string, QuickCollabVoteRecord>();
 const voteListeners = new Map<string, Set<() => void>>();
@@ -75,6 +83,7 @@ export function resetAdvisoryCouncilStore(): void {
   configByKey.clear();
   voteByKey.clear();
   driftAlertByKey.clear();
+  for (const listener of [...resetListeners]) listener();
   for (const key of cfgKeys) notify(configListeners, key);
   for (const key of vKeys) notify(voteListeners, key);
   for (const key of dKeys) notify(driftAlertListeners, key);
@@ -120,23 +129,19 @@ export function useAdvisoryCouncilConfig(
   const relayOrigin = scope?.relayOrigin ?? null;
   const accountUserId = scope?.accountUserId;
   const serverId = scope?.serverId ?? null;
-  const [snap, setSnap] = useState<AdvisoryCouncilConfig | null>(() => (
-    getAdvisoryCouncilConfig(sessionName, { relayOrigin, accountUserId, serverId })
-  ));
+  const [, setTick] = useState(0);
 
   useEffect(() => {
-    const resolvedScope = { relayOrigin, accountUserId, serverId };
-    setSnap(getAdvisoryCouncilConfig(sessionName, resolvedScope));
     if (!sessionName?.trim()) return undefined;
     ensureCleanup();
-    const key = configKey(sessionName, resolvedScope);
+    const key = configKey(sessionName, { relayOrigin, accountUserId, serverId });
     let subs = configListeners.get(key);
     if (!subs) {
       subs = new Set();
       configListeners.set(key, subs);
     }
     const listener = () => {
-      setSnap(configByKey.get(key) ?? null);
+      setTick((prev) => prev + 1);
     };
     subs.add(listener);
     return () => {
@@ -145,7 +150,8 @@ export function useAdvisoryCouncilConfig(
     };
   }, [accountUserId, relayOrigin, serverId, sessionName]);
 
-  return snap;
+  // Read synchronously for the active scope so account/server switches never flash a stale snapshot.
+  return getAdvisoryCouncilConfig(sessionName, { relayOrigin, accountUserId, serverId });
 }
 
 export function setAdvisoryCouncilVoteUpdate(
