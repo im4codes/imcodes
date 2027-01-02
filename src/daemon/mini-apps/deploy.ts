@@ -35,6 +35,7 @@ import { gunzipSync } from 'node:zlib';
 import { daemonServerAuthHeaders } from '../../../shared/daemon-server-auth.js';
 import { daemonApiUrl } from '../../../shared/daemon-token-routes.js';
 import {
+  MINI_APP_ERROR_CODE,
   MINI_APPS_API_PATH,
   MINI_APPS_DEPLOY_SUBPATH,
   MINI_APPS_FILES,
@@ -735,11 +736,11 @@ export async function deployMiniAppToRemote(
 ): Promise<MiniAppDeployResult> {
   const targetServerId = params.targetServerId.trim();
   if (!targetServerId) {
-    throw new MiniAppError('invalid_request', 'targetServerId is required');
+    throw new MiniAppError(MINI_APP_ERROR_CODE.INVALID_REQUEST, 'targetServerId is required');
   }
   const endpoint = await (deps.getEndpoint ?? loadDefaultEndpoint)();
   if (!endpoint) {
-    throw new MiniAppError('forbidden', 'Daemon is not bound to a server account');
+    throw new MiniAppError(MINI_APP_ERROR_CODE.FORBIDDEN, 'Daemon is not bound to a server account');
   }
 
   const packed = await packMiniAppForDeploy(deps.store, params.appId);
@@ -794,7 +795,7 @@ export async function deployMiniAppToRemote(
             ? payload.message
             : `Remote deploy authority rejected (HTTP ${res.status})`;
           return {
-            result: { ok: false, error: new MiniAppError('forbidden', message) },
+            result: { ok: false, error: new MiniAppError(MINI_APP_ERROR_CODE.FORBIDDEN, message) },
             authorityInvalidated: true,
           };
         }
@@ -803,13 +804,13 @@ export async function deployMiniAppToRemote(
           const message = typeof payload?.message === 'string'
             ? payload.message
             : `Remote deploy failed (HTTP ${res.status})`;
-          if (rawCode === 'controlled_node_denied') throw new MiniAppError('controlled_node_denied', message);
-          if (rawCode === 'daemon_offline' || res.status === 503) throw new MiniAppError('daemon_offline', message);
-          if (rawCode === 'deploy_too_large' || res.status === 413) throw new MiniAppError('deploy_too_large', message);
-          if (rawCode === 'forbidden' || res.status === 403 || res.status === 401) throw new MiniAppError('forbidden', message);
-          if (rawCode === 'timeout' || res.status === 504) throw new MiniAppError('timeout', message);
-          if (rawCode === 'invalid_archive') throw new MiniAppError('invalid_archive', message);
-          throw new MiniAppError('deploy_failed', message);
+          if (rawCode === MINI_APP_ERROR_CODE.CONTROLLED_NODE_DENIED) throw new MiniAppError(MINI_APP_ERROR_CODE.CONTROLLED_NODE_DENIED, message);
+          if (rawCode === MINI_APP_ERROR_CODE.DAEMON_OFFLINE || res.status === 503) throw new MiniAppError(MINI_APP_ERROR_CODE.DAEMON_OFFLINE, message);
+          if (rawCode === MINI_APP_ERROR_CODE.DEPLOY_TOO_LARGE || res.status === 413) throw new MiniAppError(MINI_APP_ERROR_CODE.DEPLOY_TOO_LARGE, message);
+          if (rawCode === MINI_APP_ERROR_CODE.FORBIDDEN || res.status === 403 || res.status === 401) throw new MiniAppError(MINI_APP_ERROR_CODE.FORBIDDEN, message);
+          if (rawCode === MINI_APP_ERROR_CODE.TIMEOUT || res.status === 504) throw new MiniAppError(MINI_APP_ERROR_CODE.TIMEOUT, message);
+          if (rawCode === MINI_APP_ERROR_CODE.INVALID_ARCHIVE) throw new MiniAppError(MINI_APP_ERROR_CODE.INVALID_ARCHIVE, message);
+          throw new MiniAppError(MINI_APP_ERROR_CODE.DEPLOY_FAILED, message);
         }
         const data = payload.data as Partial<MiniAppDeployResult> | null | undefined;
         if (
@@ -822,7 +823,7 @@ export async function deployMiniAppToRemote(
           || !data.runtime
           || typeof data.runtime !== 'object'
         ) {
-          throw new MiniAppError('deploy_failed', 'Remote deploy returned an invalid or empty result payload');
+          throw new MiniAppError(MINI_APP_ERROR_CODE.DEPLOY_FAILED, 'Remote deploy returned an invalid or empty result payload');
         }
         return {
           result: { ok: true, data: data as MiniAppDeployResult },

@@ -247,7 +247,7 @@ miniAppsRoutes.post('/deploy', async (c) => {
       return c.json(
         {
           ok: false,
-          error: 'deploy_too_large',
+          error: MINI_APP_ERROR_CODE.DEPLOY_TOO_LARGE,
           message: `Deploy archive exceeds ${MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES} byte limit`,
         },
         413,
@@ -261,13 +261,13 @@ miniAppsRoutes.post('/deploy', async (c) => {
       return c.json(
         {
           ok: false,
-          error: 'deploy_too_large',
+          error: MINI_APP_ERROR_CODE.DEPLOY_TOO_LARGE,
           message: `Deploy archive exceeds ${MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES} byte limit`,
         },
         413,
       );
     }
-    return c.json({ ok: false, error: 'invalid_request', message: 'Failed to read deploy request body' }, 400);
+    return c.json({ ok: false, error: MINI_APP_ERROR_CODE.INVALID_REQUEST, message: 'Failed to read deploy request body' }, 400);
   }
   const rawText = readRes.text;
 
@@ -275,25 +275,25 @@ miniAppsRoutes.post('/deploy', async (c) => {
   try {
     const parsed = JSON.parse(rawText) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return c.json({ ok: false, error: 'invalid_request', message: 'JSON object required' }, 400);
+      return c.json({ ok: false, error: MINI_APP_ERROR_CODE.INVALID_REQUEST, message: 'JSON object required' }, 400);
     }
     body = parsed as Record<string, unknown>;
   } catch {
-    return c.json({ ok: false, error: 'invalid_request', message: 'Invalid JSON body' }, 400);
+    return c.json({ ok: false, error: MINI_APP_ERROR_CODE.INVALID_REQUEST, message: 'Invalid JSON body' }, 400);
   }
 
   const rawAppId = typeof body.appId === 'string' && body.appId.trim() ? body.appId.trim() : undefined;
   if (rawAppId !== undefined && !isValidMiniAppId(rawAppId)) {
-    return c.json({ ok: false, error: 'invalid_app_id', message: 'Invalid mini-app id' }, 400);
+    return c.json({ ok: false, error: MINI_APP_ERROR_CODE.INVALID_APP_ID, message: 'Invalid mini-app id' }, 400);
   }
   if (typeof body.archiveBase64 !== 'string' || !body.archiveBase64.trim()) {
-    return c.json({ ok: false, error: 'invalid_archive', message: 'archiveBase64 is required' }, 400);
+    return c.json({ ok: false, error: MINI_APP_ERROR_CODE.INVALID_ARCHIVE, message: 'archiveBase64 is required' }, 400);
   }
   if (body.archiveBase64.length > maxBase64Len) {
     return c.json(
       {
         ok: false,
-        error: 'deploy_too_large',
+        error: MINI_APP_ERROR_CODE.DEPLOY_TOO_LARGE,
         message: `Deploy archive exceeds ${MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES} byte limit`,
       },
       413,

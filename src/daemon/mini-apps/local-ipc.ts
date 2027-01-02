@@ -268,7 +268,7 @@ export async function executeMiniAppsRpc(
           ? rawRequest.targetServerId.trim()
           : '';
         if (!targetServerId) {
-          return { ok: false, code: 'invalid_request', error: 'targetServerId is required for deploy_remote' };
+          return { ok: false, code: MINI_APP_ERROR_CODE.INVALID_REQUEST, error: 'targetServerId is required for deploy_remote' };
         }
         const deploy = await manager.deployToRemote({
           appId: idCheck.value,
