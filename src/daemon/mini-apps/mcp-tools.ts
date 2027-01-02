@@ -7,6 +7,7 @@ import { z } from 'zod';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { McpServer, RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
+  MINI_APP_ERROR_CODE,
   MINI_APPS_LIMITS,
   MINI_APPS_MCP_ACTIONS,
   MINI_APPS_MCP_TOOL,
@@ -76,7 +77,7 @@ function mapRpcErrorReason(code: string): MCPErrorReason {
     case 'invalid_manifest':
     case 'invalid_path':
     case 'invalid_action':
-    case 'invalid_request':
+    case MINI_APP_ERROR_CODE.INVALID_REQUEST:
     case 'invalid_env_key':
     case 'symlink_escape':
       return MCP_ERROR_REASONS.VALIDATION_FAILED;

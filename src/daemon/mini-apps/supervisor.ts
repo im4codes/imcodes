@@ -9,6 +9,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import {
+  MINI_APP_ERROR_CODE,
   MINI_APPS_LIMITS,
   MINI_APPS_LOOPBACK_HOST,
   MiniAppError,
@@ -522,7 +523,7 @@ export class MiniAppSupervisor {
 
   private async startAppUnlocked(appId: string, opts?: { isAutoRestart?: boolean }): Promise<MiniAppRuntimeStatus> {
     if (this.shuttingDown) {
-      throw new MiniAppError('internal_error', 'Mini-apps runtime is shutting down');
+      throw new MiniAppError(MINI_APP_ERROR_CODE.INTERNAL_ERROR, 'Mini-apps runtime is shutting down');
     }
     const managed = this.getOrCreate(appId);
     if (managed.child && managed.state === 'healthy') {
@@ -571,7 +572,7 @@ export class MiniAppSupervisor {
     );
 
     if (this.shuttingDown || managed.intentionalStop) {
-      throw new MiniAppError('internal_error', 'Mini-app start aborted');
+      throw new MiniAppError(MINI_APP_ERROR_CODE.INTERNAL_ERROR, 'Mini-app start aborted');
     }
 
     const logRotator = new MiniAppLogRotator({
@@ -709,7 +710,7 @@ export class MiniAppSupervisor {
         managed.pid = null;
         managed.state = 'stopped';
         this.callbacks.onAppStopped?.(this.toStatus(managed));
-        throw new MiniAppError('internal_error', `Mini-app ${appId} start aborted`);
+        throw new MiniAppError(MINI_APP_ERROR_CODE.INTERNAL_ERROR, `Mini-app ${appId} start aborted`);
       }
 
       if (exited || managed.child !== child) {

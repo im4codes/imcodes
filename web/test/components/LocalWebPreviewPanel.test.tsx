@@ -30,6 +30,7 @@ vi.mock('../../src/api.js', () => ({
   },
   apiFetch: vi.fn(async () => ({ ok: true, bookmarks: [], revision: 0 })),
   getExpectedUserId: () => 'test-user',
+  subscribeAuthIdentityChange: () => () => {},
   onUserPrefChanged: () => () => {},
   requestLocalTcpTunnelTicket: (...args: unknown[]) => requestLocalTcpTunnelTicket(...args),
   buildLocalTcpTunnelWsUrl: (...args: unknown[]) => buildLocalTcpTunnelWsUrl(...args),

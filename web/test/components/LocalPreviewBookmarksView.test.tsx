@@ -47,6 +47,7 @@ vi.mock('../../src/api.js', () => ({
   },
   apiFetch: (...args: unknown[]) => apiMocks.apiFetch(...args),
   getExpectedUserId: () => activeUserId,
+  subscribeAuthIdentityChange: () => () => {},
   onUserPrefChanged: (cb: (key: string, value: unknown) => void) => {
     prefListeners.add(cb);
     return () => prefListeners.delete(cb);

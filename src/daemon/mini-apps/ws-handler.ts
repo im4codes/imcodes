@@ -5,6 +5,7 @@
  */
 import { readFileSync, statSync } from 'node:fs';
 import {
+  MINI_APP_ERROR_CODE,
   MINI_APPS_LIMITS,
   MINI_APPS_WS_MESSAGE_TYPES,
   MiniAppError,
@@ -151,8 +152,8 @@ function sendRpcReply(
 
   if (serializedBytes > MINI_APPS_LIMITS.WS_RESPONSE_MAX_BYTES && result.ok) {
     const fallbackError = action === MINI_APPS_WS_MESSAGE_TYPES.BACKUP
-      ? 'backup_too_large'
-      : 'internal_error';
+      ? MINI_APP_ERROR_CODE.BACKUP_TOO_LARGE
+      : MINI_APP_ERROR_CODE.INTERNAL_ERROR;
     const fallbackMessage = action === MINI_APPS_WS_MESSAGE_TYPES.BACKUP
       ? `Backup exceeds ${MINI_APPS_LIMITS.BACKUP_DOWNLOAD_MAX_BYTES} byte download limit`
       : 'Mini-app response exceeded transport queue budget';
@@ -172,8 +173,8 @@ function sendRpcReply(
   // send a tiny explicit error reply so the caller never hangs until RPC timeout.
   if (result.ok) {
     const fallbackError = action === MINI_APPS_WS_MESSAGE_TYPES.BACKUP
-      ? 'backup_too_large'
-      : 'internal_error';
+      ? MINI_APP_ERROR_CODE.BACKUP_TOO_LARGE
+      : MINI_APP_ERROR_CODE.INTERNAL_ERROR;
     deliverFrame(link, {
       type: MINI_APPS_WS_MESSAGE_TYPES.RPC_RESULT,
       requestId,
@@ -207,7 +208,7 @@ export async function handleMiniAppsWsRpcRequest(
   if (!action) {
     sendRpcReply(link, requestId, null, {
       ok: false,
-      error: 'invalid_request',
+      error: MINI_APP_ERROR_CODE.INVALID_REQUEST,
       message: 'Unsupported mini-apps RPC action',
     });
     return true;
@@ -423,7 +424,7 @@ export async function handleMiniAppsWsRpcRequest(
     logger.warn({ err, action, requestId }, 'mini-apps: ws rpc handler failed');
     sendRpcReply(link, requestId, action, {
       ok: false,
-      error: 'internal_error',
+      error: MINI_APP_ERROR_CODE.INTERNAL_ERROR,
       message,
     });
     return true;
@@ -431,7 +432,7 @@ export async function handleMiniAppsWsRpcRequest(
 
   sendRpcReply(link, requestId, action, {
     ok: false,
-    error: 'invalid_request',
+    error: MINI_APP_ERROR_CODE.INVALID_REQUEST,
     message: 'Unhandled mini-apps RPC action',
   });
   return true;

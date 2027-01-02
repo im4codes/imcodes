@@ -17,6 +17,7 @@ import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
 import type { MiniAppsRpcParams } from '../ws/mini-apps-rpc.js';
 import { resolveStandardServerTunnelAccess } from './share-http-auth.js';
 import {
+  MINI_APP_ERROR_CODE,
   MINI_APPS_LIMITS,
   MINI_APPS_WS_MESSAGE_TYPES,
   isValidMiniAppId,
@@ -64,7 +65,7 @@ miniAppsRoutes.use('/*', async (c, next) => {
 function errorStatusForCode(code: MiniAppErrorCode | undefined): 400 | 403 | 404 | 413 | 500 | 501 | 503 | 504 {
   switch (code) {
     case 'invalid_app_id':
-    case 'invalid_request':
+    case MINI_APP_ERROR_CODE.INVALID_REQUEST:
     case 'invalid_manifest':
     case 'invalid_path':
     case 'invalid_env_key':
@@ -107,7 +108,7 @@ async function authorizeMiniAppsOwner(
   if (!serverId) {
     return {
       ok: false,
-      response: c.json({ ok: false, error: 'invalid_request', message: 'serverId query parameter is required' }, 400),
+      response: c.json({ ok: false, error: MINI_APP_ERROR_CODE.INVALID_REQUEST, message: 'serverId query parameter is required' }, 400),
     };
   }
   const userId = c.get('userId');
@@ -189,7 +190,7 @@ function respondWithRpcOutcome(c: Context<MiniAppsAppEnv>, outcome: MiniAppWsRpc
   return c.json(
     {
       ok: false,
-      error: outcome.error ?? 'internal_error',
+      error: outcome.error ?? MINI_APP_ERROR_CODE.INTERNAL_ERROR,
       message: outcome.message ?? 'Mini-app operation failed',
       ...(outcome.data !== undefined ? { data: outcome.data } : {}),
     },
@@ -264,7 +265,7 @@ miniAppsRoutes.get('/:appId/logs', async (c) => {
   if (rawLines !== undefined && rawLines.trim() !== '') {
     const parsed = Number(rawLines);
     if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 1) {
-      return c.json({ ok: false, error: 'invalid_request', message: 'lines must be a positive integer' }, 400);
+      return c.json({ ok: false, error: MINI_APP_ERROR_CODE.INVALID_REQUEST, message: 'lines must be a positive integer' }, 400);
     }
     lines = Math.min(MINI_APPS_LIMITS.LOG_MAX_TAIL_LINES, parsed);
   }

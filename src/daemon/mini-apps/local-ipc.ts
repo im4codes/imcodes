@@ -7,6 +7,7 @@
  */
 import type http from 'node:http';
 import {
+  MINI_APP_ERROR_CODE,
   MINI_APPS_FILES,
   MINI_APPS_HOOK_MAX_BODY_BYTES,
   MINI_APPS_HOOK_PATH,
@@ -111,7 +112,7 @@ export async function executeMiniAppsRpc(
   rawRequest: unknown,
 ): Promise<MiniAppsRpcResponse> {
   if (!isPlainRecord(rawRequest)) {
-    return { ok: false, code: 'invalid_request', error: 'request body must be a JSON object' };
+    return { ok: false, code: MINI_APP_ERROR_CODE.INVALID_REQUEST, error: 'request body must be a JSON object' };
   }
   const action = typeof rawRequest.action === 'string' ? rawRequest.action.trim() : '';
   if (!ACTION_SET.has(action)) {
@@ -264,7 +265,7 @@ export async function executeMiniAppsRpc(
     if (err instanceof MiniAppError) {
       return { ok: false, code: err.code, error: err.message };
     }
-    return { ok: false, code: 'internal_error', error: err instanceof Error ? err.message : String(err) };
+    return { ok: false, code: MINI_APP_ERROR_CODE.INTERNAL_ERROR, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -318,7 +319,7 @@ export async function handleMiniAppsHookRequest(
     const parsed = JSON.parse(await options.readBody(req, MINI_APPS_HOOK_MAX_BODY_BYTES)) as unknown;
     if (!isPlainRecord(parsed)) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, code: 'invalid_request', error: 'JSON object required' }));
+      res.end(JSON.stringify({ ok: false, code: MINI_APP_ERROR_CODE.INVALID_REQUEST, error: 'JSON object required' }));
       return;
     }
     body = parsed;
@@ -353,7 +354,7 @@ export async function handleMiniAppsHookRequest(
     res.writeHead(500, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       ok: false,
-      code: 'internal_error',
+      code: MINI_APP_ERROR_CODE.INTERNAL_ERROR,
       error: err instanceof Error ? err.message : String(err),
     }));
   }

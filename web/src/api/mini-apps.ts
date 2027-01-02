@@ -4,6 +4,7 @@
  */
 import { COOKIE_CSRF, HEADER_CSRF } from '@shared/cookie-names.js';
 import {
+  MINI_APP_ERROR_CODE,
   MINI_APPS_API_PATH,
   MINI_APPS_LIMITS,
   sanitizeMiniAppDownloadFilename,
@@ -22,7 +23,7 @@ export type MiniAppUiErrorCode =
   | 'forbidden'
   | 'controlled_node_denied'
   | 'app_not_found'
-  | 'invalid_request'
+  | typeof MINI_APP_ERROR_CODE.INVALID_REQUEST
   | 'action_failed';
 
 export function miniAppRecordKey(serverId: string, appId: string): string {
@@ -76,7 +77,9 @@ export function mapMiniAppErrorCode(err: unknown): MiniAppUiErrorCode {
   if (status === 504 || lower.includes('timeout')) return 'timeout';
   if (status === 404 || lower.includes('app_not_found')) return 'app_not_found';
   if (status === 403 || status === 401 || lower.includes('forbidden')) return 'forbidden';
-  if (status === 400 || lower.includes('invalid_app_id') || lower.includes('invalid_request')) return 'invalid_request';
+  if (status === 400 || lower.includes(MINI_APP_ERROR_CODE.INVALID_APP_ID) || lower.includes(MINI_APP_ERROR_CODE.INVALID_REQUEST)) {
+    return MINI_APP_ERROR_CODE.INVALID_REQUEST;
+  }
   return 'action_failed';
 }
 

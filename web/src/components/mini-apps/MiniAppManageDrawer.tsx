@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
+  MINI_APP_ERROR_CODE,
   buildMiniAppLoopbackUrl,
   type MiniAppLogsResponse,
   type MiniAppRecord,
@@ -70,7 +71,7 @@ export function formatMiniAppError(
     case 'forbidden': return t('miniApps.error.forbidden');
     case 'controlled_node_denied': return t('miniApps.error.controlledNode');
     case 'app_not_found': return t('miniApps.error.notFound');
-    case 'invalid_request': return t('miniApps.error.invalidRequest');
+    case MINI_APP_ERROR_CODE.INVALID_REQUEST: return t('miniApps.error.invalidRequest');
     default: return t('miniApps.error.generic');
   }
 }

@@ -4,6 +4,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import {
+  MINI_APP_ERROR_CODE,
   MINI_APPS_ERROR_CODES,
   MINI_APPS_LIMITS,
   MINI_APPS_WS_MESSAGE_TYPES,
@@ -32,7 +33,7 @@ const pendingRpcs = new Map<string, PendingMiniAppsRpc>();
 function normalizeErrorCode(raw: unknown): MiniAppErrorCode {
   return typeof raw === 'string' && VALID_ERROR_CODES.has(raw)
     ? (raw as MiniAppErrorCode)
-    : 'internal_error';
+    : MINI_APP_ERROR_CODE.INTERNAL_ERROR;
 }
 
 export function forwardMiniAppsRpc(
@@ -111,7 +112,7 @@ export function handleMiniAppsWsMessage(
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     pending.resolve({
       ok: false,
-      error: 'internal_error',
+      error: MINI_APP_ERROR_CODE.INTERNAL_ERROR,
       message: 'Malformed daemon mini-apps reply',
     });
     return true;
