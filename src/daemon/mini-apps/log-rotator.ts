@@ -114,27 +114,40 @@ export class MiniAppLogRotator {
   }
 }
 
-export function readMiniAppLogTail(
+export interface MiniAppLogTailResult {
+  lines: string[];
+  hasMore: boolean;
+}
+
+export function readMiniAppLogTailWithMeta(
   appDirReal: string,
   maxLines: number = MINI_APPS_LIMITS.LOG_DEFAULT_TAIL_LINES,
   opts?: { maxFiles?: number; maxBytes?: number },
-): string[] {
+): MiniAppLogTailResult {
   const cappedLines = Math.max(1, Math.min(MINI_APPS_LIMITS.LOG_MAX_TAIL_LINES, Math.trunc(maxLines)));
   const maxFiles = Math.max(1, opts?.maxFiles ?? MINI_APPS_LIMITS.LOG_MAX_FILES);
   const maxBytes = Math.max(1024, opts?.maxBytes ?? MINI_APPS_LIMITS.LOG_TAIL_MAX_BYTES);
   const logsDir = assertNoSymlinkEscape(appDirReal, join(appDirReal, MINI_APPS_FILES.LOGS_DIR));
-  if (!existsSync(logsDir)) return [];
+  if (!existsSync(logsDir)) return { lines: [], hasMore: false };
 
   let budget = maxBytes;
+  let byteHasMore = false;
   const chunks: Buffer[] = [];
-  for (let idx = 0; idx < maxFiles && budget > 0; idx += 1) {
+  for (let idx = 0; idx < maxFiles; idx += 1) {
     const filePath = assertNoSymlinkEscape(appDirReal, logFilePath(logsDir, idx));
     if (!existsSync(filePath)) continue;
     let size = 0;
     try { size = statSync(filePath).size; } catch { continue; }
     if (size <= 0) continue;
+    if (budget <= 0) {
+      byteHasMore = true;
+      break;
+    }
     const toRead = Math.min(size, budget);
     const offset = size - toRead;
+    if (offset > 0) {
+      byteHasMore = true;
+    }
     const buf = Buffer.allocUnsafe(toRead);
     const fd = openSync(filePath, 'r');
     try {
@@ -145,9 +158,21 @@ export function readMiniAppLogTail(
       try { closeSync(fd); } catch { /* ignore */ }
     }
   }
-  if (chunks.length === 0) return [];
+  if (chunks.length === 0) return { lines: [], hasMore: false };
   const combined = Buffer.concat(chunks).toString('utf8');
   const lines = combined.split(/\r?\n/);
   if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-  return lines.slice(-cappedLines);
+  const lineHasMore = lines.length > cappedLines;
+  return {
+    lines: lines.slice(-cappedLines),
+    hasMore: lineHasMore || byteHasMore,
+  };
+}
+
+export function readMiniAppLogTail(
+  appDirReal: string,
+  maxLines: number = MINI_APPS_LIMITS.LOG_DEFAULT_TAIL_LINES,
+  opts?: { maxFiles?: number; maxBytes?: number },
+): string[] {
+  return readMiniAppLogTailWithMeta(appDirReal, maxLines, opts).lines;
 }

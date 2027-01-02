@@ -18,7 +18,7 @@ import {
 import { exportMiniAppBackup } from './backup.js';
 import { MiniAppBookmarkSync, type MiniAppBookmarkSyncOptions } from './bookmark-sync.js';
 import { fetchMiniAppSchema, probeMiniAppHealth } from './health-probe.js';
-import { readMiniAppLogTail } from './log-rotator.js';
+import { readMiniAppLogTail, readMiniAppLogTailWithMeta } from './log-rotator.js';
 import { assertLoopbackHost, MiniAppPortAllocator, type MiniAppPortProbe } from './port-allocator.js';
 import { MiniAppStore, type UpdateMiniAppPatch } from './store.js';
 import {
@@ -268,10 +268,18 @@ export class MiniAppsRuntimeManager {
   }
 
   isAppRunning(appId: string): boolean {
+    if (!this.supervisor.isLiveChild(appId)) return false;
     const status = this.supervisor.getAppStatus(appId);
-    return (status.state === 'healthy' || status.state === 'starting')
+    return (status.state === 'healthy' || status.state === 'starting' || status.state === 'unhealthy')
       && status.pid !== null
       && status.port !== null;
+  }
+
+  async refreshHealth(
+    appId: string,
+    opts?: { force?: boolean; dedupeMs?: number; timeoutMs?: number },
+  ): Promise<MiniAppRuntimeStatus> {
+    return await this.supervisor.refreshHealthForApp(appId, opts);
   }
 
   async startAutoStartApps(): Promise<void> {
@@ -317,6 +325,7 @@ export {
   exportMiniAppBackup,
   buildStarterTemplateFiles,
   readMiniAppLogTail,
+  readMiniAppLogTailWithMeta,
   probeMiniAppHealth,
   fetchMiniAppSchema,
 };

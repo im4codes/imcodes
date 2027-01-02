@@ -12,7 +12,8 @@ import type {
   LocalPreviewBookmarkSaveInput,
 } from '../api/local-preview-bookmarks.js';
 import { miniAppPortKey, miniAppRecordKey } from '../api/mini-apps.js';
-import { MiniAppStatusBadge } from './mini-apps/MiniAppStatusBadge.js';
+import type { MiniAppServerPollStatus } from '../hooks/useMiniApps.js';
+import { MiniAppStatusBadge, type MiniAppDisplayState } from './mini-apps/MiniAppStatusBadge.js';
 
 export function formatLocalPreviewBookmarkError(
   t: (key: string) => string,
@@ -317,6 +318,7 @@ export interface LocalPreviewBookmarksViewProps {
   onDelete: (bookmark: LocalPreviewBookmark) => void;
   miniAppsByKey?: Record<string, MiniAppRecord>;
   miniAppsByPortKey?: Record<string, MiniAppRecord>;
+  miniAppServerStatusById?: Record<string, MiniAppServerPollStatus>;
   onManageMiniApp?: (bookmark: LocalPreviewBookmark, appId: string, record: MiniAppRecord | null) => void;
 }
 
@@ -338,6 +340,7 @@ export function LocalPreviewBookmarksView({
   onDelete,
   miniAppsByKey,
   miniAppsByPortKey,
+  miniAppServerStatusById,
   onManageMiniApp,
 }: LocalPreviewBookmarksViewProps) {
   const { t } = useTranslation();
@@ -434,6 +437,19 @@ export function LocalPreviewBookmarksView({
               : (miniAppsByPortKey?.[miniAppPortKey(bm.serverId, bm.port)] ?? null);
             const managedAppId = bm.managedAppId || matchedMiniApp?.manifest.id || null;
             const isManagedMiniApp = Boolean(managedAppId);
+            const srvPollStatus = miniAppServerStatusById?.[bm.serverId];
+            // Never render a stale green Running badge or server-online dot on managed cards when unreachable/unknown.
+            const managedBadgeState: MiniAppDisplayState | null = !isManagedMiniApp
+              ? null
+              : (isMissing || isOffline || srvPollStatus === 'offline')
+                ? 'offline'
+                : srvPollStatus === 'unsupported'
+                  ? 'unsupported'
+                  : srvPollStatus === 'error'
+                    ? 'error'
+                    : matchedMiniApp
+                      ? matchedMiniApp.runtime.state
+                      : 'unknown';
 
             return (
               <div
@@ -453,13 +469,13 @@ export function LocalPreviewBookmarksView({
                     {isMissing && (
                       <span class="lpb-badge is-warn">{t('localWebPreview.bookmarks.serverUnavailable')}</span>
                     )}
-                    {!isMissing && isOffline && (
+                    {!isMissing && isOffline && !isManagedMiniApp && (
                       <span class="lpb-badge is-offline">{t('localWebPreview.bookmarks.serverOffline')}</span>
                     )}
                   </div>
                   <div class="lpb-card-meta">
-                    {matchedMiniApp ? (
-                      <MiniAppStatusBadge state={matchedMiniApp.runtime.state} compact />
+                    {managedBadgeState ? (
+                      <MiniAppStatusBadge state={managedBadgeState} compact />
                     ) : (
                       <span class={`lpb-dot ${statusClass}`} aria-hidden="true" />
                     )}

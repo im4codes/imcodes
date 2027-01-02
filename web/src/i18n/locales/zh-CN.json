@@ -10564,7 +10564,11 @@
       "starting": "启动中",
       "stopped": "已停止",
       "unhealthy": "异常",
-      "crashLoop": "崩溃退避"
+      "crashLoop": "崩溃退避",
+      "unknown": "检测中…",
+      "offline": "离线",
+      "unsupported": "不支持",
+      "error": "错误"
     },
     "meta": {
       "id": "应用 ID",
@@ -10573,7 +10577,8 @@
       "pid": "进程 PID",
       "uptime": "运行时长",
       "restarts": "重启次数",
-      "lastError": "最近错误"
+      "lastError": "最近错误",
+      "storage": "存储引擎"
     },
     "actionsTitle": "生命周期与数据",
     "actions": {
@@ -10585,7 +10590,9 @@
       "exportBackup": "导出备份",
       "uninstall": "卸载",
       "confirmUninstall": "确认卸载",
-      "copy": "复制"
+      "copy": "复制",
+      "saveBackup": "保存备份",
+      "dismiss": "忽略"
     },
     "crashLogTitle": "最近崩溃日志",
     "uninstallConfirmText": "将从此主机删除 {{name}} 及其本地应用数据，此操作无法撤销。",
@@ -10602,12 +10609,31 @@
       "daemonOffline": "目标守护进程离线，请在重连后重试。",
       "unsupported": "当前守护进程版本暂不支持微应用管理。",
       "timeout": "等待守护进程响应超时。",
-      "backupTooLarge": "备份超过 10 MB 在线下载上限，请在目标主机本地导出。",
+      "backupTooLarge": "备份超过 4 MB 在线下载上限，请在目标主机本地导出。",
       "forbidden": "仅主机所有者可管理微应用。",
       "controlledNode": "受控节点不支持微应用管理。",
       "notFound": "未在该主机找到此微应用。",
       "invalidRequest": "微应用请求参数无效。",
       "generic": "微应用操作失败，请重试。"
-    }
+    },
+    "storage": {
+      "sqlite": "SQLite",
+      "json": "JSON 文件",
+      "unknown": "未知"
+    },
+    "duration": {
+      "hms": "{{h}}小时 {{m}}分 {{s}}秒",
+      "ms": "{{m}}分 {{s}}秒",
+      "s": "{{s}}秒"
+    },
+    "size": {
+      "bytes": "{{value}} B",
+      "kb": "{{value}} KB",
+      "mb": "{{value}} MB"
+    },
+    "backupShared": "已调起系统保存/分享：{{filename}}（{{size}}）",
+    "backupReadyToSave": "备份已准备就绪（{{size}}），请点击“保存备份”完成导出。",
+    "backupCancelled": "已取消保存备份。",
+    "staleStatusHint": "当前显示的是上次已知状态，目标主机暂不可达或未同步。"
   }
 }

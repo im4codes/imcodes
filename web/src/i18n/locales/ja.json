@@ -10564,7 +10564,11 @@
       "starting": "起動中",
       "stopped": "停止",
       "unhealthy": "異常",
-      "crashLoop": "クラッシュ再試行"
+      "crashLoop": "クラッシュ再試行",
+      "unknown": "確認中…",
+      "offline": "オフライン",
+      "unsupported": "非対応",
+      "error": "エラー"
     },
     "meta": {
       "id": "アプリ ID",
@@ -10573,7 +10577,8 @@
       "pid": "PID",
       "uptime": "稼働時間",
       "restarts": "再起動回数",
-      "lastError": "直近のエラー"
+      "lastError": "直近のエラー",
+      "storage": "ストレージ"
     },
     "actionsTitle": "操作とデータ",
     "actions": {
@@ -10585,7 +10590,9 @@
       "exportBackup": "バックアップ保存",
       "uninstall": "アンインストール",
       "confirmUninstall": "削除を実行",
-      "copy": "コピー"
+      "copy": "コピー",
+      "saveBackup": "バックアップを保存",
+      "dismiss": "閉じる"
     },
     "crashLogTitle": "直近のクラッシュ出力",
     "uninstallConfirmText": "{{name}} とローカルデータをこのホストから削除します。この操作は取り消せません。",
@@ -10602,12 +10609,31 @@
       "daemonOffline": "対象デーモンがオフラインです。再接続後にお試しください。",
       "unsupported": "このデーモンバージョンはミニアプリ管理に未対応です。",
       "timeout": "デーモンの応答がタイムアウトしました。",
-      "backupTooLarge": "バックアップが 10 MB の直接ダウンロード上限を超えています。ホスト上でローカルエクスポートしてください。",
+      "backupTooLarge": "バックアップが 4 MB の直接ダウンロード上限を超えています。ホスト上でローカルエクスポートしてください。",
       "forbidden": "ミニアプリを管理できるのはホスト所有者のみです。",
       "controlledNode": "管理対象ノードではミニアプリはサポートされません。",
       "notFound": "このホストにミニアプリが見つかりません。",
       "invalidRequest": "無効なミニアプリリクエストです。",
       "generic": "操作に失敗しました。もう一度お試しください。"
-    }
+    },
+    "storage": {
+      "sqlite": "SQLite",
+      "json": "JSON ファイル",
+      "unknown": "不明"
+    },
+    "duration": {
+      "hms": "{{h}}時間 {{m}}分 {{s}}秒",
+      "ms": "{{m}}分 {{s}}秒",
+      "s": "{{s}}秒"
+    },
+    "size": {
+      "bytes": "{{value}} B",
+      "kb": "{{value}} KB",
+      "mb": "{{value}} MB"
+    },
+    "backupShared": "共有メニューを開きました: {{filename}} ({{size}})",
+    "backupReadyToSave": "バックアップの準備ができました（{{size}}）。「バックアップを保存」をタップしてください。",
+    "backupCancelled": "バックアップの保存をキャンセルしました。",
+    "staleStatusHint": "最後に確認された状態を表示しています。ホストに接続できません。"
   }
 }

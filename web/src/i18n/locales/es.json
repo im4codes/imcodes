@@ -10564,7 +10564,11 @@
       "starting": "Iniciando",
       "stopped": "Detenida",
       "unhealthy": "Con fallos",
-      "crashLoop": "Bucle de fallos"
+      "crashLoop": "Bucle de fallos",
+      "unknown": "Comprobando…",
+      "offline": "Desconectado",
+      "unsupported": "No compatible",
+      "error": "Error"
     },
     "meta": {
       "id": "ID de app",
@@ -10573,7 +10577,8 @@
       "pid": "PID",
       "uptime": "Activo",
       "restarts": "Reinicios",
-      "lastError": "Último error"
+      "lastError": "Último error",
+      "storage": "Almacenamiento"
     },
     "actionsTitle": "Ciclo de vida y datos",
     "actions": {
@@ -10585,7 +10590,9 @@
       "exportBackup": "Exportar copia",
       "uninstall": "Desinstalar",
       "confirmUninstall": "Confirmar desinstalación",
-      "copy": "Copiar"
+      "copy": "Copiar",
+      "saveBackup": "Guardar copia",
+      "dismiss": "Descartar"
     },
     "crashLogTitle": "Última salida de fallo",
     "uninstallConfirmText": "Se eliminará {{name}} y sus datos locales de este equipo. Esta acción no se puede deshacer.",
@@ -10602,12 +10609,31 @@
       "daemonOffline": "El daemon de destino está desconectado. Reintenta al reconectarse.",
       "unsupported": "Esta versión del daemon aún no admite la gestión de mini-apps.",
       "timeout": "Tiempo de espera agotado al responder el daemon.",
-      "backupTooLarge": "La copia supera el límite de descarga directa de 10 MB. Expórtala localmente en el equipo.",
+      "backupTooLarge": "La copia supera el límite de descarga directa de 4 MB. Expórtala localmente en el equipo.",
       "forbidden": "Solo el propietario del equipo puede administrar mini-apps.",
       "controlledNode": "Las mini-apps no son compatibles con nodos controlados.",
       "notFound": "No se encontró la mini-app en este equipo.",
       "invalidRequest": "Solicitud de mini-app no válida.",
       "generic": "La operación falló. Inténtalo de nuevo."
-    }
+    },
+    "storage": {
+      "sqlite": "SQLite",
+      "json": "Archivo JSON",
+      "unknown": "Desconocido"
+    },
+    "duration": {
+      "hms": "{{h}} h {{m}} m {{s}} s",
+      "ms": "{{m}} m {{s}} s",
+      "s": "{{s}} s"
+    },
+    "size": {
+      "bytes": "{{value}} B",
+      "kb": "{{value}} KB",
+      "mb": "{{value}} MB"
+    },
+    "backupShared": "Copia enviada al menú de compartir: {{filename}} ({{size}})",
+    "backupReadyToSave": "Copia lista ({{size}}). Pulsa Guardar copia para completar.",
+    "backupCancelled": "Guardado de la copia cancelado.",
+    "staleStatusHint": "Mostrando el último estado conocido. El equipo no responde o no está sincronizado."
   }
 }

@@ -12,14 +12,18 @@ html[data-theme="light"] .ma-status-badge.is-starting {
   color: #92400e;
 }
 
-html[data-theme="light"] .ma-status-badge.is-stopped {
+html[data-theme="light"] .ma-status-badge.is-stopped,
+html[data-theme="light"] .ma-status-badge.is-unknown,
+html[data-theme="light"] .ma-status-badge.is-offline,
+html[data-theme="light"] .ma-status-badge.is-unsupported {
   background: rgba(100, 116, 139, 0.12);
   border-color: rgba(100, 116, 139, 0.25);
   color: #475569;
 }
 
 html[data-theme="light"] .ma-status-badge.is-unhealthy,
-html[data-theme="light"] .ma-status-badge.is-crash-loop {
+html[data-theme="light"] .ma-status-badge.is-crash-loop,
+html[data-theme="light"] .ma-status-badge.is-error {
   background: rgba(220, 38, 38, 0.12);
   border-color: rgba(220, 38, 38, 0.32);
   color: #991b1b;
@@ -147,6 +151,18 @@ html[data-theme="light"] .ma-alert.is-success {
   background: #f0fdf4;
   border-color: rgba(22, 163, 74, 0.25);
   color: #166534;
+}
+
+html[data-theme="light"] .ma-alert.is-warn {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.3);
+  color: #92400e;
+}
+
+html[data-theme="light"] .ma-pending-backup {
+  background: #eff6ff;
+  border-color: rgba(37, 99, 235, 0.28);
+  color: #1e3a8a;
 }
 
 html[data-theme="light"] .ma-hint-banner {

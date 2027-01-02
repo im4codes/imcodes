@@ -102,6 +102,9 @@ interface ManagedMiniApp {
   consecutiveFailures: number;
   nextRetryAt: number | null;
   crashLogTail: string[];
+  storage: string | null;
+  lastLiveProbeAt: number;
+  inFlightLiveProbe: Promise<MiniAppRuntimeStatus> | null;
   appDirReal: string | null;
   child: ChildProcess | null;
   logRotator: MiniAppLogRotator | null;
@@ -150,6 +153,9 @@ function defaultManaged(appId: string): ManagedMiniApp {
     consecutiveFailures: 0,
     nextRetryAt: null,
     crashLogTail: [],
+    storage: null,
+    lastLiveProbeAt: 0,
+    inFlightLiveProbe: null,
     appDirReal: null,
     child: null,
     logRotator: null,
@@ -175,6 +181,15 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
     timer.unref?.();
     signal?.addEventListener('abort', finish, { once: true });
   });
+}
+
+function extractStorageFromHealthBody(body: unknown): string | null {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  const raw = (body as { storage?: unknown }).storage;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 32) return null;
+  return trimmed;
 }
 
 export class MiniAppSupervisor {
@@ -296,7 +311,108 @@ export class MiniAppSupervisor {
       restartCountInWindow: managed.restartTimestamps.length,
       nextRetryAt: managed.nextRetryAt,
       crashLogTail: [...managed.crashLogTail],
+      ...(managed.storage ? { storage: managed.storage } : {}),
     };
+  }
+
+  /**
+   * True only when this app owns a live child process that has not exited.
+   * Prevents probing stale ports retained after unexpected exit or crash loops.
+   */
+  isLiveChild(appId: string): boolean {
+    const managed = this.apps.get(appId);
+    if (!managed || !managed.child || managed.pid === null || managed.port === null) return false;
+    if (managed.child.exitCode !== null || managed.child.signalCode !== null) return false;
+    return managed.state === 'healthy' || managed.state === 'starting' || managed.state === 'unhealthy';
+  }
+
+  /**
+   * Refresh live health status for an already-running child process without
+   * altering restart/backoff timers. Deduplicated per app with a short TTL and
+   * guarded against process exit, restart, or port changes during the probe.
+   */
+  async refreshHealthForApp(
+    appId: string,
+    opts?: { force?: boolean; dedupeMs?: number; timeoutMs?: number },
+  ): Promise<MiniAppRuntimeStatus> {
+    const managed = this.apps.get(appId);
+    if (!managed) return this.toStatus(defaultManaged(appId));
+    if (
+      !managed.child
+      || managed.child.exitCode !== null
+      || managed.child.signalCode !== null
+      || managed.pid === null
+      || managed.port === null
+      || (managed.state !== 'healthy' && managed.state !== 'unhealthy')
+    ) {
+      return this.toStatus(managed);
+    }
+    const dedupeMs = Math.max(0, opts?.dedupeMs ?? MINI_APPS_LIMITS.HEALTH_LIVE_PROBE_DEDUPE_MS);
+    const now = Date.now();
+    if (!opts?.force && managed.lastLiveProbeAt > 0 && now - managed.lastLiveProbeAt < dedupeMs) {
+      return this.toStatus(managed);
+    }
+    if (managed.inFlightLiveProbe) {
+      return managed.inFlightLiveProbe;
+    }
+
+    const snapChild = managed.child;
+    const snapPid = managed.pid;
+    const snapPort = managed.port;
+    const snapStartedAt = managed.startedAt;
+
+    const task = (async (): Promise<MiniAppRuntimeStatus> => {
+      let healthPath: string = MINI_APPS_LIMITS.DEFAULT_HEALTH_PATH;
+      try {
+        const manifest = await this.store.getApp(appId);
+        healthPath = manifest.healthPath;
+      } catch {
+        // Use default healthPath if manifest cannot be read momentarily.
+      }
+      const probe = await probeMiniAppHealth(snapPort, healthPath, {
+        host: this.host,
+        timeoutMs: opts?.timeoutMs ?? this.healthProbeTimeoutMs,
+      });
+      // Discard stale probe results if the process exited, restarted, or changed port mid-probe.
+      if (
+        this.shuttingDown
+        || managed.intentionalStop
+        || managed.child !== snapChild
+        || managed.pid !== snapPid
+        || managed.port !== snapPort
+        || managed.startedAt !== snapStartedAt
+        || snapChild.exitCode !== null
+        || snapChild.signalCode !== null
+        || (managed.state !== 'healthy' && managed.state !== 'unhealthy')
+      ) {
+        return this.toStatus(managed);
+      }
+      managed.lastLiveProbeAt = Date.now();
+      const probedStorage = extractStorageFromHealthBody(probe.body);
+      if (probedStorage) {
+        managed.storage = probedStorage;
+      }
+      if (probe.ok) {
+        managed.state = 'healthy';
+        managed.lastHealthyAt = managed.lastLiveProbeAt;
+        if (managed.lastError && managed.lastError.startsWith('Health probe')) {
+          managed.lastError = null;
+        }
+      } else {
+        managed.state = 'unhealthy';
+        managed.lastError = `Health probe failed: ${probe.error ?? 'non-2xx response'}`;
+      }
+      return this.toStatus(managed);
+    })();
+
+    managed.inFlightLiveProbe = task;
+    try {
+      return await task;
+    } finally {
+      if (managed.inFlightLiveProbe === task) {
+        managed.inFlightLiveProbe = null;
+      }
+    }
   }
 
   getAppStatus(appId: string): MiniAppRuntimeStatus {
@@ -531,6 +647,7 @@ export class MiniAppSupervisor {
     const deadline = Date.now() + this.startupTimeoutMs;
     let healthy = false;
     let lastProbeError = '';
+    let lastStorage: string | null = null;
     try {
       while (!exited && managed.child === child && !startupAbort.signal.aborted && !managed.intentionalStop && !this.shuttingDown) {
         const remaining = deadline - Date.now();
@@ -550,6 +667,7 @@ export class MiniAppSupervisor {
           && managed.child === child
         ) {
           healthy = true;
+          lastStorage = extractStorageFromHealthBody(probe.body);
           break;
         }
         lastProbeError = probe.error ?? 'health check returned non-2xx';
@@ -562,6 +680,8 @@ export class MiniAppSupervisor {
         if (managed.activeAbort === startupAbort) managed.activeAbort = null;
         managed.state = 'healthy';
         managed.lastHealthyAt = Date.now();
+        managed.lastLiveProbeAt = managed.lastHealthyAt;
+        managed.storage = lastStorage ?? managed.storage;
         managed.nextRetryAt = null;
         if (managed.healthyResetTimer) clearTimeout(managed.healthyResetTimer);
         managed.healthyResetTimer = setTimeout(() => {
@@ -643,6 +763,8 @@ export class MiniAppSupervisor {
     this.closeLogRotator(managed);
     managed.pid = null;
     managed.state = 'stopped';
+    managed.storage = null;
+    managed.lastLiveProbeAt = 0;
     const status = this.toStatus(managed);
     this.callbacks.onAppStopped?.(status);
     return status;

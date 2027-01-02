@@ -111,10 +111,12 @@ export const MINI_APPS_LIMITS = {
   LOG_DEFAULT_TAIL_LINES: 100,
   LOG_MAX_TAIL_LINES: 500,
   LOG_TAIL_MAX_BYTES: 256 * 1024,
+  LIST_DESCRIPTION_MAX_LEN: 120,
   CRASH_LOG_TAIL_LINES: 50,
   HEALTH_PROBE_TIMEOUT_MS: 2_000,
   HEALTH_PROBE_MAX_BYTES: 64 * 1024,
   HEALTH_POLL_INTERVAL_MS: 250,
+  HEALTH_LIVE_PROBE_DEDUPE_MS: 2_500,
   STARTUP_TIMEOUT_MS: 15_000,
   STOP_GRACE_MS: 3_000,
   RESTART_BACKOFF_STEPS_MS: [1_000, 2_000, 4_000, 8_000, 16_000, 30_000] as const,
@@ -123,7 +125,9 @@ export const MINI_APPS_LIMITS = {
   HEALTHY_RESET_MS: 60_000,
   SSE_KEEPALIVE_INTERVAL_MS: 25_000,
   BACKUP_MAX_ARCHIVE_BYTES: 256 * 1024 * 1024,
-  BACKUP_DOWNLOAD_MAX_BYTES: 10 * 1024 * 1024,
+  // Base64 JSON expands raw archives by ~4/3x; 4 MiB keeps replies cleanly inside the 8 MiB CoreLaneSocket budget.
+  BACKUP_DOWNLOAD_MAX_BYTES: 4 * 1024 * 1024,
+  WS_RESPONSE_MAX_BYTES: 6 * 1024 * 1024,
   BACKUP_MAX_FILES: 10_000,
   BACKUP_MAX_SINGLE_FILE_BYTES: 128 * 1024 * 1024,
   RPC_TIMEOUT_MS: 30_000,
@@ -214,6 +218,7 @@ export interface MiniAppRuntimeStatus {
   restartCountInWindow: number;
   nextRetryAt: number | null;
   crashLogTail: string[];
+  storage?: string | null;
 }
 
 export interface MiniAppPortChangeEvent {

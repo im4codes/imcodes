@@ -10564,7 +10564,11 @@
       "starting": "Starting",
       "stopped": "Stopped",
       "unhealthy": "Unhealthy",
-      "crashLoop": "Crash loop"
+      "crashLoop": "Crash loop",
+      "unknown": "Checking…",
+      "offline": "Offline",
+      "unsupported": "Unsupported",
+      "error": "Error"
     },
     "meta": {
       "id": "App ID",
@@ -10573,7 +10577,8 @@
       "pid": "PID",
       "uptime": "Uptime",
       "restarts": "Restarts",
-      "lastError": "Last error"
+      "lastError": "Last error",
+      "storage": "Storage"
     },
     "actionsTitle": "Lifecycle & Data",
     "actions": {
@@ -10585,7 +10590,9 @@
       "exportBackup": "Export Backup",
       "uninstall": "Uninstall",
       "confirmUninstall": "Confirm Uninstall",
-      "copy": "Copy"
+      "copy": "Copy",
+      "saveBackup": "Save Backup",
+      "dismiss": "Dismiss"
     },
     "crashLogTitle": "Recent crash output",
     "uninstallConfirmText": "Remove {{name}} and its local app data from this host. This cannot be undone.",
@@ -10602,12 +10609,31 @@
       "daemonOffline": "Target daemon is offline. Please try again when it reconnects.",
       "unsupported": "This daemon version does not support Mini-Apps management yet.",
       "timeout": "Timed out waiting for the daemon response.",
-      "backupTooLarge": "Backup exceeds the 10 MB direct download limit. Export it locally on the host instead.",
+      "backupTooLarge": "Backup exceeds the 4 MB direct download limit. Export it locally on the host instead.",
       "forbidden": "Only the host owner can manage Mini-Apps.",
       "controlledNode": "Mini-Apps are not supported on controlled nodes.",
       "notFound": "Mini-app was not found on this host.",
       "invalidRequest": "Invalid mini-app request.",
       "generic": "Mini-app operation failed. Please try again."
-    }
+    },
+    "storage": {
+      "sqlite": "SQLite",
+      "json": "JSON file",
+      "unknown": "Unknown"
+    },
+    "duration": {
+      "hms": "{{h}}h {{m}}m {{s}}s",
+      "ms": "{{m}}m {{s}}s",
+      "s": "{{s}}s"
+    },
+    "size": {
+      "bytes": "{{value}} B",
+      "kb": "{{value}} KB",
+      "mb": "{{value}} MB"
+    },
+    "backupShared": "Backup ready in share sheet: {{filename}} ({{size}})",
+    "backupReadyToSave": "Backup ready ({{size}}). Tap Save Backup to finish.",
+    "backupCancelled": "Backup save cancelled.",
+    "staleStatusHint": "Showing last known status. Host is currently unreachable or out of sync."
   }
 }

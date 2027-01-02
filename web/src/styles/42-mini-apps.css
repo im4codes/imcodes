@@ -20,12 +20,16 @@
   animation: ma-dot-pulse 1.4s ease-in-out infinite;
 }
 
-.ma-status-dot.is-stopped {
+.ma-status-dot.is-stopped,
+.ma-status-dot.is-unknown,
+.ma-status-dot.is-offline,
+.ma-status-dot.is-unsupported {
   background: #94a3b8;
 }
 
 .ma-status-dot.is-unhealthy,
-.ma-status-dot.is-crash-loop {
+.ma-status-dot.is-crash-loop,
+.ma-status-dot.is-error {
   background: #ef4444;
 }
 
@@ -52,6 +56,7 @@
   line-height: 1;
   white-space: nowrap;
   flex-shrink: 0;
+  max-width: 100%;
   border: 1px solid transparent;
   box-sizing: border-box;
 }
@@ -75,14 +80,18 @@
   color: #fcd34d;
 }
 
-.ma-status-badge.is-stopped {
+.ma-status-badge.is-stopped,
+.ma-status-badge.is-unknown,
+.ma-status-badge.is-offline,
+.ma-status-badge.is-unsupported {
   background: rgba(148, 163, 184, 0.16);
   border-color: rgba(148, 163, 184, 0.28);
   color: #cbd5e1;
 }
 
 .ma-status-badge.is-unhealthy,
-.ma-status-badge.is-crash-loop {
+.ma-status-badge.is-crash-loop,
+.ma-status-badge.is-error {
   background: rgba(239, 68, 68, 0.16);
   border-color: rgba(239, 68, 68, 0.38);
   color: #fca5a5;
@@ -91,17 +100,40 @@
 .ma-status-badge-label {
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
 }
 
-/* Give managed mini-app cards generous desktop width so titles never crush against action icons. */
+/* Managed bookmark card containment so narrow mobile (375px) & long locales never overflow. */
+.lpb-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 @media (min-width: 640px) {
   .lpb-grid:has(.lpb-card.is-managed-app) {
     grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
   }
 }
 
+.lpb-card.is-managed-app {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
 .lpb-card.is-managed-app .lpb-card-meta {
   gap: 6px;
+  flex-wrap: wrap;
+  row-gap: 3px;
+  min-width: 0;
+}
+
+.lpb-card.is-managed-app .lpb-card-meta-text {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ma-card-manage-btn {
@@ -313,6 +345,20 @@
   overflow-wrap: anywhere;
 }
 
+/* Isolated 1Hz uptime leaf per WKWebView repaint guard. */
+.ma-uptime-leaf {
+  display: block;
+  width: 100%;
+  height: 1.4em;
+  line-height: 1.4em;
+  font-variant-numeric: tabular-nums;
+  contain: strict;
+  transform: translateZ(0);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .ma-mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
@@ -397,6 +443,25 @@
   width: 100%;
 }
 
+.ma-pending-backup {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  background: rgba(30, 58, 138, 0.24);
+  font-size: 12px;
+  color: #dbeafe;
+}
+
+.ma-pending-backup-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .ma-danger-zone {
   padding-top: 10px;
   border-top: 1px solid rgba(255, 255, 255, 0.09);
@@ -465,9 +530,19 @@
   color: #bbf7d0;
 }
 
+.ma-alert.is-warn {
+  background: rgba(120, 53, 15, 0.34);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.32);
+  color: #fde68a;
+}
+
 .ma-drawer-body .ma-alert {
   border-radius: 8px;
   border: 1px solid rgba(239, 68, 68, 0.32);
+}
+
+.ma-drawer-body .ma-alert.is-warn {
+  border-color: rgba(245, 158, 11, 0.32);
 }
 
 .ma-link-btn {
@@ -530,20 +605,18 @@
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11px;
   line-height: 1.5;
+  width: 100%;
   max-width: 100%;
   max-height: 55vh;
-  overflow: auto;
-  white-space: pre;
+  overflow-y: auto;
+  overflow-x: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   box-sizing: border-box;
 }
 
 .ma-code-viewer.is-compact {
   max-height: 140px;
-}
-
-.ma-code-viewer.is-wrapped {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }
 
 .ma-empty-box {
@@ -571,10 +644,21 @@
     border-left: none;
   }
 
-  .ma-meta-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .lpb-card.is-managed-app {
+    padding: 8px 6px 8px 8px;
+    gap: 4px;
   }
 
+  .lpb-card.is-managed-app .lpb-card-actions {
+    gap: 1px;
+  }
+
+  .lpb-card.is-managed-app .lpb-icon-btn {
+    width: 24px;
+    height: 24px;
+  }
+
+  .ma-meta-grid,
   .ma-action-buttons {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

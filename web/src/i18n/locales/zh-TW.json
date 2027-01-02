@@ -10564,7 +10564,11 @@
       "starting": "啟動中",
       "stopped": "已停止",
       "unhealthy": "異常",
-      "crashLoop": "崩潰退避"
+      "crashLoop": "崩潰退避",
+      "unknown": "檢測中…",
+      "offline": "離線",
+      "unsupported": "不支援",
+      "error": "錯誤"
     },
     "meta": {
       "id": "應用 ID",
@@ -10573,7 +10577,8 @@
       "pid": "程序 PID",
       "uptime": "執行時長",
       "restarts": "重啟次數",
-      "lastError": "最近錯誤"
+      "lastError": "最近錯誤",
+      "storage": "儲存引擎"
     },
     "actionsTitle": "生命週期與資料",
     "actions": {
@@ -10585,7 +10590,9 @@
       "exportBackup": "匯出備份",
       "uninstall": "解除安裝",
       "confirmUninstall": "確認解除安裝",
-      "copy": "複製"
+      "copy": "複製",
+      "saveBackup": "儲存備份",
+      "dismiss": "關閉"
     },
     "crashLogTitle": "最近崩潰日誌",
     "uninstallConfirmText": "將從此主機移除 {{name}} 及其本機應用資料，此操作無法復原。",
@@ -10602,12 +10609,31 @@
       "daemonOffline": "目標守護程序離線，請在重新連線後重試。",
       "unsupported": "目前守護程序版本尚未支援微應用管理。",
       "timeout": "等待守護程序回應逾時。",
-      "backupTooLarge": "備份超過 10 MB 直接下載上限，請在目標主機本機匯出。",
+      "backupTooLarge": "備份超過 4 MB 直接下載上限，請在目標主機本機匯出。",
       "forbidden": "僅主機擁有者可管理微應用。",
       "controlledNode": "受控節點不支援微應用管理。",
       "notFound": "未在此主機找到此微應用。",
       "invalidRequest": "微應用請求參數無效。",
       "generic": "微應用操作失敗，請重試。"
-    }
+    },
+    "storage": {
+      "sqlite": "SQLite",
+      "json": "JSON 檔案",
+      "unknown": "未知"
+    },
+    "duration": {
+      "hms": "{{h}}小時 {{m}}分 {{s}}秒",
+      "ms": "{{m}}分 {{s}}秒",
+      "s": "{{s}}秒"
+    },
+    "size": {
+      "bytes": "{{value}} B",
+      "kb": "{{value}} KB",
+      "mb": "{{value}} MB"
+    },
+    "backupShared": "已開啟系統儲存/分享：{{filename}}（{{size}}）",
+    "backupReadyToSave": "備份已備妥（{{size}}），請點擊「儲存備份」完成匯出。",
+    "backupCancelled": "已取消儲存備份。",
+    "staleStatusHint": "目前顯示上次已知狀態，目標主機暫時無法連線或未同步。"
   }
 }

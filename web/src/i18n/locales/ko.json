@@ -10564,7 +10564,11 @@
       "starting": "시작 중",
       "stopped": "중지됨",
       "unhealthy": "비정상",
-      "crashLoop": "충돌 재시도"
+      "crashLoop": "충돌 재시도",
+      "unknown": "확인 중…",
+      "offline": "오프라인",
+      "unsupported": "미지원",
+      "error": "오류"
     },
     "meta": {
       "id": "앱 ID",
@@ -10573,7 +10577,8 @@
       "pid": "PID",
       "uptime": "가동 시간",
       "restarts": "재시작",
-      "lastError": "최근 오류"
+      "lastError": "최근 오류",
+      "storage": "저장소"
     },
     "actionsTitle": "수명 주기 및 데이터",
     "actions": {
@@ -10585,7 +10590,9 @@
       "exportBackup": "백업 내보내기",
       "uninstall": "제거",
       "confirmUninstall": "제거 확인",
-      "copy": "복사"
+      "copy": "복사",
+      "saveBackup": "백업 저장",
+      "dismiss": "닫기"
     },
     "crashLogTitle": "최근 충돌 로그",
     "uninstallConfirmText": "이 호스트에서 {{name}} 및 로컬 앱 데이터를 삭제합니다. 되돌릴 수 없습니다.",
@@ -10602,12 +10609,31 @@
       "daemonOffline": "대상 데몬이 오프라인입니다. 다시 연결된 후 시도하세요.",
       "unsupported": "이 데몬 버전은 아직 미니앱 관리를 지원하지 않습니다.",
       "timeout": "데몬 응답 대기 시간이 초과되었습니다.",
-      "backupTooLarge": "백업이 10 MB 직접 다운로드 한도를 초과합니다. 호스트에서 로컬로 내보내세요.",
+      "backupTooLarge": "백업이 4 MB 직접 다운로드 한도를 초과합니다. 호스트에서 로컬로 내보내세요.",
       "forbidden": "호스트 소유자만 미니앱을 관리할 수 있습니다.",
       "controlledNode": "제어 노드는 미니앱을 지원하지 않습니다.",
       "notFound": "이 호스트에서 미니앱을 찾을 수 없습니다.",
       "invalidRequest": "잘못된 미니앱 요청입니다.",
       "generic": "미니앱 작업에 실패했습니다. 다시 시도하세요."
-    }
+    },
+    "storage": {
+      "sqlite": "SQLite",
+      "json": "JSON 파일",
+      "unknown": "알 수 없음"
+    },
+    "duration": {
+      "hms": "{{h}}시간 {{m}}분 {{s}}초",
+      "ms": "{{m}}분 {{s}}초",
+      "s": "{{s}}초"
+    },
+    "size": {
+      "bytes": "{{value}} B",
+      "kb": "{{value}} KB",
+      "mb": "{{value}} MB"
+    },
+    "backupShared": "공유 시트를 열었습니다: {{filename}} ({{size}})",
+    "backupReadyToSave": "백업이 준비되었습니다({{size}}). 백업 저장을 눌러 완료하세요.",
+    "backupCancelled": "백업 저장이 취소되었습니다.",
+    "staleStatusHint": "마지막으로 알려진 상태를 표시합니다. 호스트에 연결할 수 없습니다."
   }
 }

@@ -354,23 +354,102 @@ export function LocalWebPreviewPanel({
     ? { id: `${preview.tunnelId}:${reloadNonce}:${mountSeqRef.current}`, src: preview.previewUrl }
     : null;
 
+  const [manageTarget, setManageTarget] = useState<{ serverId: string; appId: string } | null>(null);
+  const manageTargetRef = useRef(manageTarget);
+  manageTargetRef.current = manageTarget;
+
+  const isBookmarksListVisible = !tunnelSupported || !(inPreviewMode && preview !== null);
+  const visibleBookmarksForPolling = useMemo(() => {
+    if (!isBookmarksListVisible) return [];
+    if (bookmarkFilter === 'current' && serverId) {
+      return bookmarksHook.bookmarks.filter((bm) => bm.serverId === serverId);
+    }
+    return bookmarksHook.bookmarks;
+  }, [isBookmarksListVisible, bookmarkFilter, serverId, bookmarksHook.bookmarks]);
+
   const miniAppsHook = useMiniApps({
-    bookmarks: bookmarksHook.bookmarks,
+    bookmarks: visibleBookmarksForPolling,
+    activeDrawerServerId: manageTarget?.serverId ?? null,
     servers: serverOptions,
     enabled: !isOffloaded,
     onAfterUninstall: () => {
       void bookmarksHook.refresh();
     },
   });
-  const [manageTarget, setManageTarget] = useState<{ serverId: string; appId: string } | null>(null);
   const managedKey = manageTarget ? miniAppRecordKey(manageTarget.serverId, manageTarget.appId) : '';
   const managedRecord = managedKey ? (miniAppsHook.appsByKey[managedKey] ?? null) : null;
+  const managedServerStatus = manageTarget ? miniAppsHook.serverStatusById[manageTarget.serverId] : undefined;
   const managedServerName = manageTarget
     ? (serverOptions.find((s) => s.id === manageTarget.serverId)?.name ?? manageTarget.serverId)
     : '';
   const openMiniAppDrawer = useCallback((bm: LocalPreviewBookmark, appId: string) => {
     setManageTarget({ serverId: bm.serverId, appId });
   }, []);
+  const closeMiniAppDrawer = useCallback(() => {
+    setManageTarget(null);
+  }, []);
+  const handleDrawerRefresh = useCallback(
+    () => (manageTarget ? miniAppsHook.refresh(manageTarget.serverId) : Promise.resolve()),
+    [manageTarget, miniAppsHook.refresh],
+  );
+  const handleDrawerLoadDetail = useCallback(
+    () => (manageTarget ? miniAppsHook.loadDetail(manageTarget.serverId, manageTarget.appId) : Promise.resolve(null)),
+    [manageTarget, miniAppsHook.loadDetail],
+  );
+  const handleDrawerStart = useCallback(
+    () => (manageTarget ? miniAppsHook.start(manageTarget.serverId, manageTarget.appId) : Promise.resolve(null)),
+    [manageTarget, miniAppsHook.start],
+  );
+  const handleDrawerStop = useCallback(
+    () => (manageTarget ? miniAppsHook.stop(manageTarget.serverId, manageTarget.appId) : Promise.resolve(null)),
+    [manageTarget, miniAppsHook.stop],
+  );
+  const handleDrawerRestart = useCallback(
+    () => (manageTarget ? miniAppsHook.restart(manageTarget.serverId, manageTarget.appId) : Promise.resolve(null)),
+    [manageTarget, miniAppsHook.restart],
+  );
+  const handleDrawerExportBackup = useCallback(
+    () => (
+      manageTarget
+        ? miniAppsHook.exportBackup(manageTarget.serverId, manageTarget.appId)
+        : Promise.reject(new Error('No mini-app selected'))
+    ),
+    [manageTarget, miniAppsHook.exportBackup],
+  );
+  const handleDrawerUninstall = useCallback(
+    (keepBookmark: boolean) => {
+      if (!manageTarget) return Promise.resolve(false);
+      const targetSrv = manageTarget.serverId;
+      const targetApp = manageTarget.appId;
+      return miniAppsHook.uninstall(targetSrv, targetApp, keepBookmark).then((ok) => {
+        if (ok && manageTargetRef.current?.serverId === targetSrv && manageTargetRef.current?.appId === targetApp) {
+          setManageTarget(null);
+        }
+        return ok;
+      });
+    },
+    [manageTarget, miniAppsHook.uninstall],
+  );
+  const handleDrawerLoadLogs = useCallback(
+    (lines?: number) => (
+      manageTarget
+        ? miniAppsHook.loadLogs(manageTarget.serverId, manageTarget.appId, lines)
+        : Promise.reject(new Error('No mini-app selected'))
+    ),
+    [manageTarget, miniAppsHook.loadLogs],
+  );
+  const handleDrawerLoadSchema = useCallback(
+    () => (
+      manageTarget
+        ? miniAppsHook.loadSchema(manageTarget.serverId, manageTarget.appId)
+        : Promise.reject(new Error('No mini-app selected'))
+    ),
+    [manageTarget, miniAppsHook.loadSchema],
+  );
+  const handleDrawerClearError = useCallback(() => {
+    if (manageTarget) miniAppsHook.clearError(manageTarget.serverId, manageTarget.appId);
+  }, [manageTarget, miniAppsHook.clearError]);
+
   const renderMiniAppDrawer = () => (
     <MiniAppManageDrawer
       open={manageTarget !== null}
@@ -378,36 +457,20 @@ export function LocalWebPreviewPanel({
       serverName={managedServerName}
       appId={manageTarget?.appId ?? ''}
       record={managedRecord}
+      serverStatus={managedServerStatus}
       busyAction={managedKey ? (miniAppsHook.busyByKey[managedKey] ?? null) : null}
       error={managedKey ? (miniAppsHook.errorByKey[managedKey] ?? null) : null}
-      onClose={() => setManageTarget(null)}
-      onRefresh={() => (manageTarget ? miniAppsHook.refresh(manageTarget.serverId) : Promise.resolve())}
-      onStart={() => (manageTarget ? miniAppsHook.start(manageTarget.serverId, manageTarget.appId) : Promise.resolve(null))}
-      onStop={() => (manageTarget ? miniAppsHook.stop(manageTarget.serverId, manageTarget.appId) : Promise.resolve(null))}
-      onRestart={() => (manageTarget ? miniAppsHook.restart(manageTarget.serverId, manageTarget.appId) : Promise.resolve(null))}
-      onExportBackup={() => (
-        manageTarget
-          ? miniAppsHook.exportBackup(manageTarget.serverId, manageTarget.appId)
-          : Promise.reject(new Error('No mini-app selected'))
-      )}
-      onUninstall={(keepBookmark) => (
-        manageTarget
-          ? miniAppsHook.uninstall(manageTarget.serverId, manageTarget.appId, keepBookmark)
-          : Promise.resolve(false)
-      )}
-      onLoadLogs={(lines) => (
-        manageTarget
-          ? miniAppsHook.loadLogs(manageTarget.serverId, manageTarget.appId, lines)
-          : Promise.reject(new Error('No mini-app selected'))
-      )}
-      onLoadSchema={() => (
-        manageTarget
-          ? miniAppsHook.loadSchema(manageTarget.serverId, manageTarget.appId)
-          : Promise.reject(new Error('No mini-app selected'))
-      )}
-      onClearError={() => {
-        if (manageTarget) miniAppsHook.clearError(manageTarget.serverId, manageTarget.appId);
-      }}
+      onClose={closeMiniAppDrawer}
+      onRefresh={handleDrawerRefresh}
+      onLoadDetail={handleDrawerLoadDetail}
+      onStart={handleDrawerStart}
+      onStop={handleDrawerStop}
+      onRestart={handleDrawerRestart}
+      onExportBackup={handleDrawerExportBackup}
+      onUninstall={handleDrawerUninstall}
+      onLoadLogs={handleDrawerLoadLogs}
+      onLoadSchema={handleDrawerLoadSchema}
+      onClearError={handleDrawerClearError}
     />
   );
   if (
@@ -919,6 +982,7 @@ export function LocalWebPreviewPanel({
           onDelete={(bm) => void bookmarksHook.deleteBookmark({ id: bm.id })}
           miniAppsByKey={miniAppsHook.appsByKey}
           miniAppsByPortKey={miniAppsHook.appsByPortKey}
+          miniAppServerStatusById={miniAppsHook.serverStatusById}
           onManageMiniApp={openMiniAppDrawer}
         />
 
@@ -1324,6 +1388,7 @@ export function LocalWebPreviewPanel({
           onDelete={(bm) => void bookmarksHook.deleteBookmark({ id: bm.id })}
           miniAppsByKey={miniAppsHook.appsByKey}
           miniAppsByPortKey={miniAppsHook.appsByPortKey}
+          miniAppServerStatusById={miniAppsHook.serverStatusById}
           onManageMiniApp={openMiniAppDrawer}
         />
       ) : (

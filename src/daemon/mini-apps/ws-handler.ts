@@ -13,6 +13,7 @@ import {
   sanitizeMiniAppDownloadFilename,
   type MiniAppBackupRpcPayload,
   type MiniAppLogsResponse,
+  type MiniAppRecord,
   type MiniAppSchemaResponse,
   type MiniAppWsRpcAction,
   type MiniAppWsRpcOutcome,
@@ -22,7 +23,7 @@ import { getActiveServerLink, type ActiveServerLink } from '../active-server-lin
 import {
   fetchMiniAppSchema,
   getMiniAppsRuntimeManager,
-  readMiniAppLogTail,
+  readMiniAppLogTailWithMeta,
   type MiniAppsRuntimeManager,
 } from './index.js';
 
@@ -31,6 +32,8 @@ export interface MiniAppsWsHandlerDeps {
   getServerLink?: () => ActiveServerLink | null;
   fetchSchema?: typeof fetchMiniAppSchema;
 }
+
+const MAX_LIST_HEALTH_CONCURRENCY = 4;
 
 function clampLogLines(raw: unknown): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw)) {
@@ -72,6 +75,41 @@ function enforceLogByteCap(
   return { lines, byteTruncated: false };
 }
 
+function compactRecordForList(record: MiniAppRecord): MiniAppRecord {
+  const description = record.manifest.description.length > MINI_APPS_LIMITS.LIST_DESCRIPTION_MAX_LEN
+    ? `${record.manifest.description.slice(0, MINI_APPS_LIMITS.LIST_DESCRIPTION_MAX_LEN - 1)}…`
+    : record.manifest.description;
+  return {
+    manifest: {
+      ...record.manifest,
+      description,
+      env: {},
+    },
+    runtime: {
+      ...record.runtime,
+      // Full crash logs are fetched on demand via GET /api/mini-apps/:appId.
+      crashLogTail: [],
+    },
+  };
+}
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIdx = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      await fn(items[idx]!);
+    }
+  });
+  await Promise.all(workers);
+}
+
 function resolveRpcAction(msg: Record<string, unknown>): MiniAppWsRpcAction | null {
   if (msg.type === MINI_APPS_WS_MESSAGE_TYPES.RPC_REQUEST) {
     return isMiniAppWsRpcAction(msg.action) ? msg.action : null;
@@ -79,9 +117,23 @@ function resolveRpcAction(msg: Record<string, unknown>): MiniAppWsRpcAction | nu
   return isMiniAppWsRpcAction(msg.type) ? msg.type : null;
 }
 
+function deliverFrame(link: ActiveServerLink, frame: object): boolean {
+  try {
+    if (link.trySend) {
+      return link.trySend(frame) !== false;
+    }
+    link.send(frame);
+    return true;
+  } catch (err) {
+    logger.warn({ err }, 'mini-apps: failed to deliver ws rpc frame');
+    return false;
+  }
+}
+
 function sendRpcReply(
   link: ActiveServerLink | null,
   requestId: string,
+  action: MiniAppWsRpcAction | null,
   result: MiniAppWsRpcOutcome,
 ): void {
   if (!link || !requestId) return;
@@ -90,14 +142,47 @@ function sendRpcReply(
     requestId,
     result,
   };
+  let serializedBytes = 0;
   try {
-    if (link.trySend) {
-      link.trySend(reply);
-    } else {
-      link.send(reply);
-    }
-  } catch (err) {
-    logger.warn({ err, requestId }, 'mini-apps: failed to send ws rpc result');
+    serializedBytes = Buffer.byteLength(JSON.stringify(reply), 'utf8');
+  } catch {
+    serializedBytes = MINI_APPS_LIMITS.WS_RESPONSE_MAX_BYTES + 1;
+  }
+
+  if (serializedBytes > MINI_APPS_LIMITS.WS_RESPONSE_MAX_BYTES && result.ok) {
+    const fallbackError = action === MINI_APPS_WS_MESSAGE_TYPES.BACKUP
+      ? 'backup_too_large'
+      : 'internal_error';
+    const fallbackMessage = action === MINI_APPS_WS_MESSAGE_TYPES.BACKUP
+      ? `Backup exceeds ${MINI_APPS_LIMITS.BACKUP_DOWNLOAD_MAX_BYTES} byte download limit`
+      : 'Mini-app response exceeded transport queue budget';
+    deliverFrame(link, {
+      type: MINI_APPS_WS_MESSAGE_TYPES.RPC_RESULT,
+      requestId,
+      result: { ok: false, error: fallbackError, message: fallbackMessage },
+    });
+    return;
+  }
+
+  if (deliverFrame(link, reply)) {
+    return;
+  }
+
+  // If delivery failed (for example, core lane queue temporarily full), immediately
+  // send a tiny explicit error reply so the caller never hangs until RPC timeout.
+  if (result.ok) {
+    const fallbackError = action === MINI_APPS_WS_MESSAGE_TYPES.BACKUP
+      ? 'backup_too_large'
+      : 'internal_error';
+    deliverFrame(link, {
+      type: MINI_APPS_WS_MESSAGE_TYPES.RPC_RESULT,
+      requestId,
+      result: {
+        ok: false,
+        error: fallbackError,
+        message: 'Response could not be queued on daemon link',
+      },
+    });
   }
 }
 
@@ -120,7 +205,7 @@ export async function handleMiniAppsWsRpcRequest(
 
   const action = resolveRpcAction(msg);
   if (!action) {
-    sendRpcReply(link, requestId, {
+    sendRpcReply(link, requestId, null, {
       ok: false,
       error: 'invalid_request',
       message: 'Unsupported mini-apps RPC action',
@@ -130,7 +215,7 @@ export async function handleMiniAppsWsRpcRequest(
 
   const manager = (deps.getManager ?? getMiniAppsRuntimeManager)();
   if (!manager) {
-    sendRpcReply(link, requestId, {
+    sendRpcReply(link, requestId, action, {
       ok: false,
       error: 'unsupported',
       message: 'Mini-Apps runtime is not initialized on this daemon',
@@ -141,13 +226,22 @@ export async function handleMiniAppsWsRpcRequest(
   try {
     if (action === MINI_APPS_WS_MESSAGE_TYPES.LIST) {
       const records = await manager.listApps();
-      sendRpcReply(link, requestId, { ok: true, data: records });
+      const refreshed: MiniAppRecord[] = records.map((rec) => ({ ...rec }));
+      if (typeof manager.refreshHealth === 'function') {
+        await runWithConcurrency(refreshed, MAX_LIST_HEALTH_CONCURRENCY, async (rec) => {
+          if (rec.runtime.state === 'healthy' || rec.runtime.state === 'unhealthy') {
+            rec.runtime = await manager.refreshHealth(rec.manifest.id);
+          }
+        });
+      }
+      const compacted = refreshed.map(compactRecordForList);
+      sendRpcReply(link, requestId, action, { ok: true, data: compacted });
       return true;
     }
 
     const appId = typeof msg.appId === 'string' ? msg.appId.trim() : '';
     if (!isValidMiniAppId(appId)) {
-      sendRpcReply(link, requestId, {
+      sendRpcReply(link, requestId, action, {
         ok: false,
         error: 'invalid_app_id',
         message: 'Invalid mini-app id',
@@ -156,61 +250,68 @@ export async function handleMiniAppsWsRpcRequest(
     }
 
     if (action === MINI_APPS_WS_MESSAGE_TYPES.GET) {
-      const record = await manager.getApp(appId);
-      sendRpcReply(link, requestId, { ok: true, data: record });
+      const rawRecord = await manager.getApp(appId);
+      let runtime = rawRecord.runtime;
+      if (
+        typeof manager.refreshHealth === 'function'
+        && (runtime.state === 'healthy' || runtime.state === 'unhealthy')
+      ) {
+        runtime = await manager.refreshHealth(appId);
+      }
+      const record: MiniAppRecord = { ...rawRecord, runtime };
+      sendRpcReply(link, requestId, action, { ok: true, data: record });
       return true;
     }
 
     if (action === MINI_APPS_WS_MESSAGE_TYPES.START) {
       const runtime = await manager.startApp(appId);
-      sendRpcReply(link, requestId, { ok: true, data: runtime });
+      sendRpcReply(link, requestId, action, { ok: true, data: runtime });
       return true;
     }
 
     if (action === MINI_APPS_WS_MESSAGE_TYPES.STOP) {
       const runtime = await manager.stopApp(appId);
-      sendRpcReply(link, requestId, { ok: true, data: runtime });
+      sendRpcReply(link, requestId, action, { ok: true, data: runtime });
       return true;
     }
 
     if (action === MINI_APPS_WS_MESSAGE_TYPES.RESTART) {
       const runtime = await manager.restartApp(appId);
-      sendRpcReply(link, requestId, { ok: true, data: runtime });
+      sendRpcReply(link, requestId, action, { ok: true, data: runtime });
       return true;
     }
 
     if (action === MINI_APPS_WS_MESSAGE_TYPES.LOGS) {
-      // Ensure the app exists before inspecting its log directory.
       await manager.getApp(appId);
       const requestedLines = clampLogLines(msg.lines);
-      const probeLines = requestedLines < MINI_APPS_LIMITS.LOG_MAX_TAIL_LINES
-        ? requestedLines + 1
-        : MINI_APPS_LIMITS.LOG_MAX_TAIL_LINES;
       const appDirReal = manager.store.resolveSafeAppDir(appId, { mustExist: true });
-      // Read slightly past the cap so trailing CRLF stripping never hides disk-level byte truncation.
-      const rawLines = readMiniAppLogTail(appDirReal, probeLines, {
+      const rawTail = readMiniAppLogTailWithMeta(appDirReal, requestedLines, {
         maxBytes: MINI_APPS_LIMITS.LOG_TAIL_MAX_BYTES + 1024,
       });
-      const lineTruncated = requestedLines < MINI_APPS_LIMITS.LOG_MAX_TAIL_LINES
-        && rawLines.length > requestedLines;
-      const sliced = lineTruncated ? rawLines.slice(-requestedLines) : rawLines;
       const { lines, byteTruncated } = enforceLogByteCap(
-        sliced,
+        rawTail.lines,
         MINI_APPS_LIMITS.LOG_TAIL_MAX_BYTES,
       );
       const payload: MiniAppLogsResponse = {
         appId,
         lines,
-        truncated: lineTruncated || byteTruncated,
+        truncated: rawTail.hasMore || byteTruncated,
         totalLines: lines.length,
       };
-      sendRpcReply(link, requestId, { ok: true, data: payload });
+      sendRpcReply(link, requestId, action, { ok: true, data: payload });
       return true;
     }
 
     if (action === MINI_APPS_WS_MESSAGE_TYPES.SCHEMA) {
       const record = await manager.getApp(appId);
-      if (record.runtime.port === null || record.runtime.state === 'stopped') {
+      const isRunning = typeof manager.isAppRunning === 'function'
+        ? manager.isAppRunning(appId)
+        : (
+            record.runtime.pid !== null
+            && record.runtime.port !== null
+            && (record.runtime.state === 'healthy' || record.runtime.state === 'starting')
+          );
+      if (!isRunning || record.runtime.pid === null || record.runtime.port === null) {
         const payload: MiniAppSchemaResponse = {
           appId,
           available: false,
@@ -218,14 +319,37 @@ export async function handleMiniAppsWsRpcRequest(
           statusCode: null,
           schema: null,
         };
-        sendRpcReply(link, requestId, { ok: true, data: payload });
+        sendRpcReply(link, requestId, action, { ok: true, data: payload });
         return true;
       }
+      const snapPid = record.runtime.pid;
+      const snapPort = record.runtime.port;
       const probe = deps.fetchSchema ?? fetchMiniAppSchema;
-      const res = await probe(record.runtime.port, record.manifest.schemaPath, {
+      const res = await probe(snapPort, record.manifest.schemaPath, {
         timeoutMs: MINI_APPS_LIMITS.HEALTH_PROBE_TIMEOUT_MS,
         maxBytes: MINI_APPS_LIMITS.HEALTH_PROBE_MAX_BYTES,
       });
+      // Re-verify the exact running instance after the probe so a stopped/replaced app never leaks stale schema.
+      const after = await manager.getApp(appId).catch(() => null);
+      const stillSameRunning = Boolean(
+        after
+        && (typeof manager.isAppRunning !== 'function' || manager.isAppRunning(appId))
+        && after.runtime.pid === snapPid
+        && after.runtime.port === snapPort,
+      );
+      if (!stillSameRunning) {
+        sendRpcReply(link, requestId, action, {
+          ok: true,
+          data: {
+            appId,
+            available: false,
+            reason: 'app_not_running',
+            statusCode: null,
+            schema: null,
+          } satisfies MiniAppSchemaResponse,
+        });
+        return true;
+      }
       const payload: MiniAppSchemaResponse = {
         appId,
         available: res.ok,
@@ -233,14 +357,14 @@ export async function handleMiniAppsWsRpcRequest(
         statusCode: res.statusCode,
         schema: res.ok ? res.body : null,
       };
-      sendRpcReply(link, requestId, { ok: true, data: payload });
+      sendRpcReply(link, requestId, action, { ok: true, data: payload });
       return true;
     }
 
     if (action === MINI_APPS_WS_MESSAGE_TYPES.BACKUP) {
       const result = await manager.exportBackup(appId);
       if (result.sizeBytes > MINI_APPS_LIMITS.BACKUP_DOWNLOAD_MAX_BYTES) {
-        sendRpcReply(link, requestId, {
+        sendRpcReply(link, requestId, action, {
           ok: false,
           error: 'backup_too_large',
           message: `Backup exceeds ${MINI_APPS_LIMITS.BACKUP_DOWNLOAD_MAX_BYTES} byte download limit`,
@@ -254,7 +378,7 @@ export async function handleMiniAppsWsRpcRequest(
       }
       const statSize = statSync(result.archivePath).size;
       if (statSize > MINI_APPS_LIMITS.BACKUP_DOWNLOAD_MAX_BYTES) {
-        sendRpcReply(link, requestId, {
+        sendRpcReply(link, requestId, action, {
           ok: false,
           error: 'backup_too_large',
           message: `Backup exceeds ${MINI_APPS_LIMITS.BACKUP_DOWNLOAD_MAX_BYTES} byte download limit`,
@@ -273,14 +397,14 @@ export async function handleMiniAppsWsRpcRequest(
         filename: sanitizeMiniAppDownloadFilename(appId, result.createdAt),
         dataBase64: archiveBytes.toString('base64'),
       };
-      sendRpcReply(link, requestId, { ok: true, data: payload });
+      sendRpcReply(link, requestId, action, { ok: true, data: payload });
       return true;
     }
 
     if (action === MINI_APPS_WS_MESSAGE_TYPES.UNINSTALL) {
       const keepBookmark = msg.keepBookmark === true;
       await manager.uninstallApp(appId, { keepBookmark });
-      sendRpcReply(link, requestId, {
+      sendRpcReply(link, requestId, action, {
         ok: true,
         data: { appId, keepBookmark },
       });
@@ -288,7 +412,7 @@ export async function handleMiniAppsWsRpcRequest(
     }
   } catch (err) {
     if (err instanceof MiniAppError) {
-      sendRpcReply(link, requestId, {
+      sendRpcReply(link, requestId, action, {
         ok: false,
         error: err.code,
         message: err.message,
@@ -297,7 +421,7 @@ export async function handleMiniAppsWsRpcRequest(
     }
     const message = err instanceof Error ? err.message : String(err);
     logger.warn({ err, action, requestId }, 'mini-apps: ws rpc handler failed');
-    sendRpcReply(link, requestId, {
+    sendRpcReply(link, requestId, action, {
       ok: false,
       error: 'internal_error',
       message,
@@ -305,7 +429,7 @@ export async function handleMiniAppsWsRpcRequest(
     return true;
   }
 
-  sendRpcReply(link, requestId, {
+  sendRpcReply(link, requestId, action, {
     ok: false,
     error: 'invalid_request',
     message: 'Unhandled mini-apps RPC action',

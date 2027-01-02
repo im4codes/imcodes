@@ -8,9 +8,19 @@ import {
   type MiniAppSchemaResponse,
 } from '@shared/mini-apps.js';
 import { mapMiniAppErrorCode, type MiniAppUiErrorCode } from '../../api/mini-apps.js';
-import { MiniAppStatusBadge } from './MiniAppStatusBadge.js';
+import { shareBlobOrDownload } from '../../browser-download.js';
+import type { MiniAppBackupExportResult, MiniAppServerPollStatus } from '../../hooks/useMiniApps.js';
+import { MiniAppStatusBadge, type MiniAppDisplayState } from './MiniAppStatusBadge.js';
 
 export type MiniAppDrawerTab = 'overview' | 'logs' | 'schema';
+
+const LOG_FOLLOW_INTERVAL_MS = 3_000;
+
+interface PendingBackupState {
+  filename: string;
+  sizeBytes: number;
+  blob: Blob;
+}
 
 export interface MiniAppManageDrawerProps {
   open: boolean;
@@ -18,14 +28,16 @@ export interface MiniAppManageDrawerProps {
   serverName: string;
   appId: string;
   record: MiniAppRecord | null;
+  serverStatus?: MiniAppServerPollStatus;
   busyAction: string | null;
   error: MiniAppUiErrorCode | null;
   onClose: () => void;
   onRefresh: () => Promise<void>;
+  onLoadDetail?: () => Promise<MiniAppRecord | null>;
   onStart: () => Promise<MiniAppRuntimeStatus | null>;
   onStop: () => Promise<MiniAppRuntimeStatus | null>;
   onRestart: () => Promise<MiniAppRuntimeStatus | null>;
-  onExportBackup: () => Promise<{ filename: string; sizeBytes: number }>;
+  onExportBackup: () => Promise<MiniAppBackupExportResult>;
   onUninstall: (keepBookmark: boolean) => Promise<boolean>;
   onLoadLogs: (lines?: number) => Promise<MiniAppLogsResponse>;
   onLoadSchema: () => Promise<MiniAppSchemaResponse>;
@@ -51,21 +63,72 @@ export function formatMiniAppError(
   }
 }
 
-export function formatMiniAppUptime(startedAt: number | null | undefined, now = Date.now()): string {
+export function formatMiniAppUptime(
+  t: (key: string, params?: Record<string, number>) => string,
+  startedAt: number | null | undefined,
+  now = Date.now(),
+): string {
   if (!startedAt || startedAt <= 0) return '—';
   const totalSec = Math.max(0, Math.floor((now - startedAt) / 1000));
   const h = Math.floor(totalSec / 3600);
   const m = Math.floor((totalSec % 3600) / 60);
   const s = totalSec % 60;
-  if (h > 0) return `${h}h ${m}m ${s}s`;
-  if (m > 0) return `${m}m ${s}s`;
-  return `${s}s`;
+  if (h > 0) return t('miniApps.duration.hms', { h, m, s });
+  if (m > 0) return t('miniApps.duration.ms', { m, s });
+  return t('miniApps.duration.s', { s });
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+function formatLocalizedBytes(
+  t: (key: string, params?: Record<string, string>) => string,
+  bytes: number,
+  locale?: string,
+): string {
+  const safeLocale = locale || undefined;
+  if (bytes < 1024) {
+    const value = new Intl.NumberFormat(safeLocale, { maximumFractionDigits: 0 }).format(bytes);
+    return t('miniApps.size.bytes', { value });
+  }
+  if (bytes < 1024 * 1024) {
+    const value = new Intl.NumberFormat(safeLocale, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(bytes / 1024);
+    return t('miniApps.size.kb', { value });
+  }
+  const value = new Intl.NumberFormat(safeLocale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(bytes / (1024 * 1024));
+  return t('miniApps.size.mb', { value });
+}
+
+function formatStorageLabel(
+  t: (key: string) => string,
+  storage: string | null | undefined,
+): string {
+  if (!storage) return t('miniApps.storage.unknown');
+  const lower = storage.trim().toLowerCase();
+  if (lower === 'sqlite') return t('miniApps.storage.sqlite');
+  if (lower === 'json') return t('miniApps.storage.json');
+  return storage;
+}
+
+function isLiveRunningRuntime(runtime: MiniAppRuntimeStatus | null | undefined, stale: boolean): boolean {
+  if (stale || !runtime) return false;
+  if (runtime.pid === null || typeof runtime.startedAt !== 'number' || runtime.startedAt <= 0) return false;
+  return runtime.state === 'healthy' || runtime.state === 'starting' || runtime.state === 'unhealthy';
+}
+
+function resolveDrawerBadgeState(
+  record: MiniAppRecord | null,
+  serverStatus: MiniAppServerPollStatus | undefined,
+): MiniAppDisplayState {
+  if (serverStatus === 'offline') return 'offline';
+  if (serverStatus === 'unsupported') return 'unsupported';
+  if (serverStatus === 'error') return 'error';
+  if (!record) return 'unknown';
+  return record.runtime.state;
+}
+
+function isAbortLikeError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { name?: unknown; message?: unknown };
+  if (rec.name === 'AbortError') return true;
+  return typeof rec.message === 'string' && /abort|cancel/i.test(rec.message);
 }
 
 async function copyText(text: string): Promise<boolean> {
@@ -80,16 +143,43 @@ async function copyText(text: string): Promise<boolean> {
   return false;
 }
 
+/** Isolated 1Hz uptime leaf: ticks only while drawer is open and app has a live non-stale runtime. */
+function MiniAppUptimeValue({
+  active,
+  startedAt,
+}: {
+  active: boolean;
+  startedAt: number | null | undefined;
+}) {
+  const { t } = useTranslation();
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!active || !startedAt || startedAt <= 0) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [active, startedAt]);
+
+  return (
+    <span class="ma-meta-value ma-mono ma-uptime-leaf" data-testid="ma-uptime-value">
+      {active ? formatMiniAppUptime(t, startedAt, now) : '—'}
+    </span>
+  );
+}
+
 export function MiniAppManageDrawer({
   open,
   serverId,
   serverName,
   appId,
   record,
+  serverStatus = 'idle',
   busyAction,
   error,
   onClose,
   onRefresh,
+  onLoadDetail,
   onStart,
   onStop,
   onRestart,
@@ -100,7 +190,7 @@ export function MiniAppManageDrawer({
   onClearError,
   initialTab = 'overview',
 }: MiniAppManageDrawerProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [tab, setTab] = useState<MiniAppDrawerTab>(initialTab);
   const [logs, setLogs] = useState<MiniAppLogsResponse | null>(null);
   const [logsLoading, setLogsLoading] = useState(false);
@@ -111,23 +201,71 @@ export function MiniAppManageDrawer({
   const [confirmUninstall, setConfirmUninstall] = useState(false);
   const [keepBookmark, setKeepBookmark] = useState(false);
   const [copiedTarget, setCopiedTarget] = useState<'logs' | 'schema' | null>(null);
-  const [backupNotice, setBackupNotice] = useState<string | null>(null);
+  const [backupNotice, setBackupNotice] = useState<{ kind: 'success' | 'warn'; text: string } | null>(null);
+  const [pendingBackup, setPendingBackup] = useState<PendingBackupState | null>(null);
+  const [savingPending, setSavingPending] = useState(false);
+
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const targetKey = `${serverId}\0${appId}`;
+  const activeTargetKeyRef = useRef(targetKey);
+  activeTargetKeyRef.current = targetKey;
+  const contextGenRef = useRef(0);
   const logsSeqRef = useRef(0);
   const schemaSeqRef = useRef(0);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const onLoadLogsRef = useRef(onLoadLogs);
+  onLoadLogsRef.current = onLoadLogs;
+  const onLoadSchemaRef = useRef(onLoadSchema);
+  onLoadSchemaRef.current = onLoadSchema;
+  const onLoadDetailRef = useRef(onLoadDetail);
+  onLoadDetailRef.current = onLoadDetail;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const isCurrentContext = useCallback((gen: number, key: string) => (
+    mountedRef.current
+    && openRef.current
+    && contextGenRef.current === gen
+    && activeTargetKeyRef.current === key
+  ), []);
 
   useEffect(() => {
-    if (!open) return;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      contextGenRef.current += 1;
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    contextGenRef.current += 1;
     logsSeqRef.current += 1;
     schemaSeqRef.current += 1;
-    setTab(initialTab);
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setPendingBackup(null);
+    setSavingPending(false);
     setConfirmUninstall(false);
     setKeepBookmark(false);
     setBackupNotice(null);
     setCopiedTarget(null);
     setLogs(null);
+    setLogsLoading(false);
     setLogsError(null);
     setSchemaData(null);
+    setSchemaLoading(false);
     setSchemaError(null);
+    if (!open) return;
+    setTab(initialTab);
+    if (serverId && appId && onLoadDetailRef.current) {
+      void onLoadDetailRef.current();
+    }
   }, [open, serverId, appId, initialTab]);
 
   useEffect(() => {
@@ -135,92 +273,221 @@ export function MiniAppManageDrawer({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  }, [open]);
 
-  const fetchLogs = useCallback(async () => {
+  const fetchLogs = useCallback(async (showSpinner = true) => {
+    const gen = contextGenRef.current;
+    const key = activeTargetKeyRef.current;
     const seq = ++logsSeqRef.current;
-    setLogsLoading(true);
+    if (showSpinner) setLogsLoading(true);
     setLogsError(null);
     try {
-      const res = await onLoadLogs(150);
-      if (seq !== logsSeqRef.current) return;
+      const res = await onLoadLogsRef.current(150);
+      if (!isCurrentContext(gen, key) || seq !== logsSeqRef.current) return;
       setLogs(res);
     } catch (err) {
-      if (seq !== logsSeqRef.current) return;
+      if (!isCurrentContext(gen, key) || seq !== logsSeqRef.current) return;
       setLogsError(mapMiniAppErrorCode(err));
     } finally {
-      if (seq === logsSeqRef.current) {
+      if (isCurrentContext(gen, key) && seq === logsSeqRef.current) {
         setLogsLoading(false);
       }
     }
-  }, [onLoadLogs]);
+  }, [isCurrentContext]);
 
   const fetchSchema = useCallback(async () => {
+    const gen = contextGenRef.current;
+    const key = activeTargetKeyRef.current;
     const seq = ++schemaSeqRef.current;
     setSchemaLoading(true);
     setSchemaError(null);
     try {
-      const res = await onLoadSchema();
-      if (seq !== schemaSeqRef.current) return;
+      const res = await onLoadSchemaRef.current();
+      if (!isCurrentContext(gen, key) || seq !== schemaSeqRef.current) return;
       setSchemaData(res);
     } catch (err) {
-      if (seq !== schemaSeqRef.current) return;
+      if (!isCurrentContext(gen, key) || seq !== schemaSeqRef.current) return;
       setSchemaError(mapMiniAppErrorCode(err));
     } finally {
-      if (seq === schemaSeqRef.current) {
+      if (isCurrentContext(gen, key) && seq === schemaSeqRef.current) {
         setSchemaLoading(false);
       }
     }
-  }, [onLoadSchema]);
+  }, [isCurrentContext]);
 
+  // Non-overlapping bounded log-follow loop while Logs tab is open & document is visible.
   useEffect(() => {
-    if (!open) return;
-    if (tab === 'logs') {
-      void fetchLogs();
-    } else if (tab === 'schema') {
-      void fetchSchema();
+    if (!open || tab !== 'logs' || !serverId || !appId) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const gen = contextGenRef.current;
+    const key = `${serverId}\0${appId}`;
+
+    const scheduleNext = () => {
+      if (cancelled || !isCurrentContext(gen, key)) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (cancelled || !isCurrentContext(gen, key)) return;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          scheduleNext();
+          return;
+        }
+        void fetchLogs(false).finally(scheduleNext);
+      }, LOG_FOLLOW_INTERVAL_MS);
+    };
+
+    void fetchLogs(true).finally(scheduleNext);
+
+    const onVisibility = () => {
+      if (
+        !cancelled
+        && isCurrentContext(gen, key)
+        && typeof document !== 'undefined'
+        && document.visibilityState === 'visible'
+      ) {
+        if (timer) clearTimeout(timer);
+        void fetchLogs(false).finally(scheduleNext);
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
     }
-  }, [open, tab, serverId, appId, fetchLogs, fetchSchema]);
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
+  }, [open, tab, serverId, appId, fetchLogs, isCurrentContext]);
+
+  // AI Schema stays strictly on-demand (loaded once per tab visit / target switch or manual Refresh).
+  useEffect(() => {
+    if (!open || tab !== 'schema' || !serverId || !appId) return;
+    void fetchSchema();
+  }, [open, tab, serverId, appId, fetchSchema]);
 
   const handleCopy = async (kind: 'logs' | 'schema', text: string) => {
     if (!text) return;
+    const gen = contextGenRef.current;
+    const key = activeTargetKeyRef.current;
     const ok = await copyText(text);
-    if (ok) {
-      setCopiedTarget(kind);
-      setTimeout(() => setCopiedTarget((prev) => (prev === kind ? null : prev)), 1800);
-    }
+    if (!ok || !isCurrentContext(gen, key)) return;
+    setCopiedTarget(kind);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      if (isCurrentContext(gen, key)) {
+        setCopiedTarget((prev) => (prev === kind ? null : prev));
+      }
+    }, 1800);
   };
 
   const handleExportBackup = async () => {
+    const gen = contextGenRef.current;
+    const key = activeTargetKeyRef.current;
     setBackupNotice(null);
+    setPendingBackup(null);
     try {
       const result = await onExportBackup();
-      setBackupNotice(t('miniApps.backupExported', {
-        filename: result.filename,
-        size: formatBytes(result.sizeBytes),
-      }));
+      if (!isCurrentContext(gen, key)) return;
+      const formattedSize = formatLocalizedBytes(t, result.sizeBytes, i18n?.language);
+      if (result.status === 'ready') {
+        setPendingBackup({
+          filename: result.filename,
+          sizeBytes: result.sizeBytes,
+          blob: result.blob,
+        });
+        setBackupNotice({
+          kind: 'warn',
+          text: t('miniApps.backupReadyToSave', { size: formattedSize }),
+        });
+      } else if (result.status === 'shared') {
+        setBackupNotice({
+          kind: 'success',
+          text: t('miniApps.backupShared', { filename: result.filename, size: formattedSize }),
+        });
+      } else if (result.status === 'downloaded') {
+        setBackupNotice({
+          kind: 'success',
+          text: t('miniApps.backupExported', { filename: result.filename, size: formattedSize }),
+        });
+      } else {
+        setBackupNotice({
+          kind: 'warn',
+          text: t('miniApps.backupCancelled'),
+        });
+      }
     } catch {
       // Error is surfaced through `error` prop from the hook.
     }
   };
 
+  // Fresh synchronous button click invokes `shareBlobOrDownload` with zero preceding await.
+  const handleSavePendingBackup = () => {
+    if (!pendingBackup || savingPending) return;
+    const gen = contextGenRef.current;
+    const key = activeTargetKeyRef.current;
+    const staged = pendingBackup;
+    setSavingPending(true);
+    const promise = shareBlobOrDownload(staged.blob, staged.filename);
+    void promise.then((delivery) => {
+      if (!isCurrentContext(gen, key)) return;
+      const formattedSize = formatLocalizedBytes(t, staged.sizeBytes, i18n?.language);
+      setPendingBackup(null);
+      setBackupNotice({
+        kind: 'success',
+        text: delivery === 'shared'
+          ? t('miniApps.backupShared', { filename: staged.filename, size: formattedSize })
+          : t('miniApps.backupExported', { filename: staged.filename, size: formattedSize }),
+      });
+    }).catch((err) => {
+      if (!isCurrentContext(gen, key)) return;
+      if (isAbortLikeError(err)) {
+        setBackupNotice({ kind: 'warn', text: t('miniApps.backupCancelled') });
+      } else {
+        setBackupNotice({ kind: 'warn', text: formatMiniAppError(t, mapMiniAppErrorCode(err)) ?? t('miniApps.error.generic') });
+      }
+    }).finally(() => {
+      if (isCurrentContext(gen, key)) {
+        setSavingPending(false);
+      }
+    });
+  };
+
   const handleConfirmUninstall = async () => {
+    const gen = contextGenRef.current;
+    const key = activeTargetKeyRef.current;
     const ok = await onUninstall(keepBookmark);
+    if (!isCurrentContext(gen, key)) return;
     if (ok) {
       setConfirmUninstall(false);
-      onClose();
+      onCloseRef.current();
     }
   };
 
-  const state = record?.runtime.state ?? 'stopped';
+  const handleRefresh = async () => {
+    await onRefresh();
+    if (onLoadDetailRef.current && openRef.current) {
+      await onLoadDetailRef.current();
+    }
+  };
+
+  const isStale = serverStatus === 'offline' || serverStatus === 'unsupported' || serverStatus === 'error';
+  const badgeState = resolveDrawerBadgeState(record, serverStatus);
   const port = record?.runtime.port ?? record?.manifest.port ?? null;
-  const isRunning = state === 'healthy' || state === 'starting' || state === 'unhealthy';
-  const isBusy = Boolean(busyAction);
+  const isRunning = Boolean(
+    record
+    && !isStale
+    && (record.runtime.state === 'healthy' || record.runtime.state === 'starting' || record.runtime.state === 'unhealthy'),
+  );
+  const uptimeActive = open && isLiveRunningRuntime(record?.runtime, isStale);
+  const isBusy = Boolean(busyAction) || savingPending;
   const formattedError = formatMiniAppError(t, error);
   const schemaText = schemaData?.schema !== undefined && schemaData?.schema !== null
     ? JSON.stringify(schemaData.schema, null, 2)
@@ -234,7 +501,7 @@ export function MiniAppManageDrawer({
       data-testid="ma-manage-drawer-overlay"
       aria-hidden={!open}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) onCloseRef.current();
       }}
     >
       <aside
@@ -248,7 +515,7 @@ export function MiniAppManageDrawer({
           <div class="ma-drawer-heading">
             <div class="ma-drawer-title-row">
               <h3 class="ma-drawer-title">{displayName}</h3>
-              <MiniAppStatusBadge state={state} />
+              <MiniAppStatusBadge state={badgeState} />
             </div>
             <div class="ma-drawer-subtitle">
               {`${serverName || serverId}${port ? ` · :${port}` : ''}`}
@@ -262,7 +529,7 @@ export function MiniAppManageDrawer({
               aria-label={t('miniApps.actions.refresh')}
               title={t('miniApps.actions.refresh')}
               disabled={isBusy}
-              onClick={() => void onRefresh()}
+              onClick={() => void handleRefresh()}
             >
               ↻
             </button>
@@ -272,7 +539,7 @@ export function MiniAppManageDrawer({
               data-testid="ma-close-btn"
               aria-label={t('common.close')}
               title={t('common.close')}
-              onClick={onClose}
+              onClick={() => onCloseRef.current()}
             >
               ✕
             </button>
@@ -314,7 +581,7 @@ export function MiniAppManageDrawer({
 
         {formattedError && (
           <div class="ma-alert is-error" role="alert" data-testid="ma-drawer-error">
-            <span>{formattedError}</span>
+            <span class="ma-alert-content">{formattedError}</span>
             <button type="button" class="ma-link-btn" onClick={onClearError}>
               {t('common.close')}
             </button>
@@ -322,8 +589,12 @@ export function MiniAppManageDrawer({
         )}
 
         {backupNotice && (
-          <div class="ma-alert is-success" role="status" data-testid="ma-backup-notice">
-            <span>{backupNotice}</span>
+          <div
+            class={`ma-alert ${backupNotice.kind === 'success' ? 'is-success' : 'is-warn'}`}
+            role="status"
+            data-testid="ma-backup-notice"
+          >
+            <span class="ma-alert-content">{backupNotice.text}</span>
           </div>
         )}
 
@@ -331,18 +602,52 @@ export function MiniAppManageDrawer({
           {tab === 'overview' && (
             <div class="ma-overview" data-testid="ma-panel-overview">
               {!record ? (
-                <div class="ma-empty-box">
+                <div class="ma-empty-box" data-testid="ma-unavailable-box">
                   <p>{t('miniApps.unavailableHint')}</p>
                   <button
                     type="button"
                     class="ma-btn"
-                    onClick={() => void onRefresh()}
+                    onClick={() => void handleRefresh()}
                   >
                     {t('miniApps.actions.refresh')}
                   </button>
                 </div>
               ) : (
                 <>
+                  {isStale && (
+                    <div class="ma-alert is-warn" role="status" data-testid="ma-stale-banner">
+                      <span class="ma-alert-content">{t('miniApps.staleStatusHint')}</span>
+                    </div>
+                  )}
+
+                  {pendingBackup && (
+                    <div class="ma-pending-backup" data-testid="ma-pending-backup">
+                      <span>{pendingBackup.filename}</span>
+                      <div class="ma-pending-backup-actions">
+                        <button
+                          type="button"
+                          class="ma-btn is-primary is-small"
+                          data-testid="ma-save-backup-btn"
+                          disabled={savingPending}
+                          onClick={handleSavePendingBackup}
+                        >
+                          {savingPending ? t('common.loading') : t('miniApps.actions.saveBackup')}
+                        </button>
+                        <button
+                          type="button"
+                          class="ma-btn is-small"
+                          disabled={savingPending}
+                          onClick={() => {
+                            setPendingBackup(null);
+                            setBackupNotice(null);
+                          }}
+                        >
+                          {t('miniApps.actions.dismiss')}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   <div class="ma-meta-grid">
                     <div class="ma-meta-item">
                       <span class="ma-meta-label">{t('miniApps.meta.id')}</span>
@@ -360,17 +665,21 @@ export function MiniAppManageDrawer({
                     </div>
                     <div class="ma-meta-item">
                       <span class="ma-meta-label">{t('miniApps.meta.pid')}</span>
-                      <span class="ma-meta-value ma-mono">{record.runtime.pid ?? '—'}</span>
+                      <span class="ma-meta-value ma-mono">{isStale ? '—' : (record.runtime.pid ?? '—')}</span>
                     </div>
                     <div class="ma-meta-item">
                       <span class="ma-meta-label">{t('miniApps.meta.uptime')}</span>
-                      <span class="ma-meta-value ma-mono">
-                        {formatMiniAppUptime(record.runtime.startedAt)}
-                      </span>
+                      <MiniAppUptimeValue active={uptimeActive} startedAt={record.runtime.startedAt} />
                     </div>
                     <div class="ma-meta-item">
                       <span class="ma-meta-label">{t('miniApps.meta.restarts')}</span>
                       <span class="ma-meta-value ma-mono">{record.runtime.restartCountInWindow}</span>
+                    </div>
+                    <div class="ma-meta-item">
+                      <span class="ma-meta-label">{t('miniApps.meta.storage')}</span>
+                      <span class="ma-meta-value" data-testid="ma-storage-value">
+                        {formatStorageLabel(t, record.runtime.storage)}
+                      </span>
                     </div>
                   </div>
 
@@ -390,7 +699,7 @@ export function MiniAppManageDrawer({
                   {record.runtime.crashLogTail.length > 0 && (
                     <div class="ma-crash-section">
                       <div class="ma-section-label">{t('miniApps.crashLogTitle')}</div>
-                      <pre class="ma-code-viewer is-compact is-wrapped" data-testid="ma-crash-log">
+                      <pre class="ma-code-viewer is-compact" data-testid="ma-crash-log">
                         {record.runtime.crashLogTail.join('\n')}
                       </pre>
                     </div>
@@ -412,7 +721,7 @@ export function MiniAppManageDrawer({
                         type="button"
                         class="ma-btn"
                         data-testid="ma-action-stop"
-                        disabled={isBusy || state === 'stopped'}
+                        disabled={isBusy || (!isStale && record.runtime.state === 'stopped')}
                         onClick={() => void onStop()}
                       >
                         {busyAction === 'stop' ? t('common.loading') : t('miniApps.actions.stop')}
@@ -500,7 +809,7 @@ export function MiniAppManageDrawer({
                     class="ma-btn is-small"
                     data-testid="ma-logs-refresh"
                     disabled={logsLoading}
-                    onClick={() => void fetchLogs()}
+                    onClick={() => void fetchLogs(true)}
                   >
                     {t('miniApps.actions.refresh')}
                   </button>
@@ -519,12 +828,14 @@ export function MiniAppManageDrawer({
                 <div class="ma-hint-banner">{t('miniApps.logsTruncated')}</div>
               )}
               {logsError && (
-                <div class="ma-alert is-error">{formatMiniAppError(t, logsError)}</div>
+                <div class="ma-alert is-error">
+                  <span class="ma-alert-content">{formatMiniAppError(t, logsError)}</span>
+                </div>
               )}
               {logsLoading && !logs ? (
                 <div class="ma-empty-box">{t('common.loading')}</div>
               ) : logsText ? (
-                <pre class="ma-code-viewer is-wrapped" data-testid="ma-logs-viewer">{logsText}</pre>
+                <pre class="ma-code-viewer" data-testid="ma-logs-viewer">{logsText}</pre>
               ) : (
                 <div class="ma-empty-box">{t('miniApps.logsEmpty')}</div>
               )}
@@ -557,7 +868,9 @@ export function MiniAppManageDrawer({
                 </div>
               </div>
               {schemaError && (
-                <div class="ma-alert is-error">{formatMiniAppError(t, schemaError)}</div>
+                <div class="ma-alert is-error">
+                  <span class="ma-alert-content">{formatMiniAppError(t, schemaError)}</span>
+                </div>
               )}
               {schemaLoading && !schemaData ? (
                 <div class="ma-empty-box">{t('common.loading')}</div>
