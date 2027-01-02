@@ -37,9 +37,10 @@ import {
 import { createMiniAppsMcpToolHandler } from '../../../src/daemon/mini-apps/mcp-tools.js';
 import { runMiniAppsCli } from '../../../src/cli/mini-apps.js';
 
+let nextTestPortCursor = 18850;
 async function reserveMiniAppPortPair(): Promise<[number, number]> {
   const found: number[] = [];
-  for (let candidate = 18850; candidate <= 18990 && found.length < 2; candidate += 1) {
+  for (let candidate = nextTestPortCursor; candidate <= 18990 && found.length < 2; candidate += 1) {
     const free = await new Promise<boolean>((resolve) => {
       const srv = net.createServer();
       srv.once('error', () => resolve(false));
@@ -47,7 +48,10 @@ async function reserveMiniAppPortPair(): Promise<[number, number]> {
         srv.close(() => resolve(true));
       });
     });
-    if (free) found.push(candidate);
+    if (free) {
+      found.push(candidate);
+      nextTestPortCursor = candidate + 1;
+    }
   }
   if (found.length < 2) throw new Error('Could not find 2 free ports in 18850-18990');
   return [found[0]!, found[1]!];
@@ -313,12 +317,31 @@ describe('Mini-Apps Phase 1B', () => {
       pinned: true,
     });
 
-    // Port change updates existing bookmark in place.
+    // Port change alone does NOT publish before GET /api/health passes on the new port.
+    const reqsBeforeUpdate = fakeServer.requests.length;
     await manager.updateApp('sync-demo', { port: maxPort });
-    await vi.waitFor(() => {
-      expect(fakeServer.getStore().items[0]?.port).toBe(maxPort);
-      expect(fakeServer.getStore().items[0]?.id).toBe(savedId);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(fakeServer.requests.length).toBe(reqsBeforeUpdate);
+    expect(fakeServer.getStore().items[0]?.port).toBe(minPort);
+
+    // Real port collision: stop sync-demo, occupy minPort, restart with healthy app -> bumps to maxPort and publishes on healthy.
+    await manager.stopApp('sync-demo');
+    const blocker = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      blocker.once('error', reject);
+      blocker.listen(minPort, '127.0.0.1', () => resolve());
     });
+    try {
+      const restarted = await manager.startApp('sync-demo');
+      expect(restarted.state).toBe('healthy');
+      expect(restarted.port).toBe(maxPort);
+      await vi.waitFor(() => {
+        expect(fakeServer.getStore().items[0]?.port).toBe(maxPort);
+        expect(fakeServer.getStore().items[0]?.id).toBe(savedId);
+      });
+    } finally {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    }
 
     // Stale bookmarkId (404) retries once without id and updates manifest.
     fakeServer.setReturn404OnceForId(savedId);
@@ -597,5 +620,274 @@ describe('Mini-Apps Phase 1B', () => {
     expect(stopped.exitCode).toBe(0);
     const uninst = await runMiniAppsCli(['uninstall', 'cli-app', '--keep-bookmark', '--json'], { invokeRpc: invokeOnline });
     expect(uninst.exitCode).toBe(0);
+  });
+
+  it('closes Round 1 P0s: no blind delete, link-open retry, no stale-port overwrite, live participant gate, owner fence, stopped probes, and CLI relative --out', async () => {
+    const [p1, p2] = await reserveMiniAppPortPair();
+    const minPort = Math.min(p1, p2);
+    const maxPort = Math.max(p1, p2);
+
+    // P0 #2: Manual bookmark at same port is never deleted when disabled/unstarted app is uninstalled.
+    const fakeServer = makeFakeBookmarkServer();
+    let endpoint: MiniAppBookmarkEndpoint | null = {
+      serverId: 'srv_local',
+      workerUrl: 'https://example.test',
+      token: 'tok_test',
+    };
+    const manualSeed = await fakeServer.fetchImpl(`https://example.test${LOCAL_PREVIEW_BOOKMARKS_API_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serverId: 'srv_local', port: minPort, path: '/', title: 'Manual' }),
+    });
+    expect(manualSeed.status).toBe(200);
+    fakeServer.requests.length = 0;
+
+    manager = new MiniAppsRuntimeManager({
+      minPort,
+      maxPort,
+      startupTimeoutMs: 10_000,
+      bookmarkSync: {
+        getEndpoint: () => endpoint,
+        fetchImpl: fakeServer.fetchImpl,
+      },
+    });
+
+    await manager.createApp({
+      id: 'disabled-same-port',
+      name: 'Disabled App',
+      port: minPort,
+      bookmark: { enabled: false },
+    });
+    await manager.uninstallApp('disabled-same-port');
+    expect(fakeServer.requests.filter((r) => r.method === 'DELETE')).toHaveLength(0);
+    expect(fakeServer.getStore().items).toHaveLength(1);
+
+    // P0 #3 & #4: First notifyServerLinkOpen() flushes offline queue; overlapping open during failing POST triggers retry;
+    // concurrent newer port sync on B is never overwritten by a stale retry flush.
+    const gate = {
+      blockA: null as (() => void) | null,
+      aBlocked: new Promise<void>((res) => { /* replaced below */ res(); }),
+      failAOnce: false,
+      aPostCount: 0,
+      bPorts: [] as number[],
+    };
+    let releaseA: (() => void) | null = null;
+    let aEntered: (() => void) | null = null;
+    const aEnteredPromise = new Promise<void>((res) => { aEntered = res; });
+    const aBlockedPromise = new Promise<void>((res) => { releaseA = res; });
+    let bCurrentPort = minPort;
+    let appALivePort = maxPort;
+    let failFirstA = true;
+    const storeOnly = manager.store;
+    const runtimeStatusMap = new Map<string, ReturnType<typeof manager.supervisor.getAppStatus>>();
+    const makeHealthy = (id: string, port: number) => ({
+      id,
+      state: 'healthy' as const,
+      pid: 12345,
+      port,
+      url: `http://127.0.0.1:${port}`,
+      startedAt: Date.now(),
+      lastHealthyAt: Date.now(),
+      lastExitCode: null,
+      lastExitSignal: null,
+      lastError: null,
+      restartCountInWindow: 0,
+      nextRetryAt: null,
+      crashLogTail: [],
+    });
+
+    await storeOnly.createApp({ id: 'race-a', name: 'Race A', port: maxPort, files: { 'server.mjs': 'export {};' } });
+    await storeOnly.createApp({ id: 'race-b', name: 'Race B', port: minPort, files: { 'server.mjs': 'export {};' } });
+    runtimeStatusMap.set('race-a', makeHealthy('race-a', appALivePort));
+    runtimeStatusMap.set('race-b', makeHealthy('race-b', bCurrentPort));
+
+    const raceSync = new MiniAppBookmarkSync({
+      store: storeOnly,
+      getRuntimeStatus: (id) => runtimeStatusMap.get(id) ?? makeHealthy(id, minPort),
+      getEndpoint: () => endpoint,
+      fetchImpl: async (input, init) => {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (body.managedAppId === 'race-a') {
+          gate.aPostCount += 1;
+          if (failFirstA) {
+            failFirstA = false;
+            aEntered?.();
+            await aBlockedPromise;
+            throw new Error('timed out');
+          }
+          return new Response(JSON.stringify({ ok: true, bookmark: { id: 'bm_race_a', managedAppId: 'race-a', port: body.port } }), { status: 200 });
+        }
+        if (body.managedAppId === 'race-b') {
+          gate.bPorts.push(body.port as number);
+          return new Response(JSON.stringify({ ok: true, bookmark: { id: 'bm_race_b', managedAppId: 'race-b', port: body.port } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, deleted: true }), { status: 200 });
+      },
+    });
+
+    // Offline enqueue A and B, then first open flushes both.
+    const aSyncPromise = raceSync.syncApp('race-a');
+    await aEnteredPromise;
+    // While A's old POST is still hanging, B moves to maxPort and syncs successfully,
+    // AND server-link opens again before A's old POST times out!
+    bCurrentPort = maxPort;
+    runtimeStatusMap.set('race-b', makeHealthy('race-b', bCurrentPort));
+    await raceSync.syncApp('race-b');
+    const openDuringFailure = raceSync.notifyServerLinkOpen();
+    releaseA!();
+    await aSyncPromise;
+    await openDuringFailure;
+    // Give the microtask-scheduled retry for A a tick to finish.
+    await vi.waitFor(() => {
+      expect(gate.aPostCount).toBe(2);
+      expect(raceSync.getPendingAppIds()).toEqual([]);
+    });
+    expect(gate.bPorts).toEqual([maxPort]);
+
+    // P0 #5: Same MCP handler instance evaluates live participantTurnRequired per call (fails closed on error).
+    let liveTurn: 'owner' | 'participant' | 'throw' = 'owner';
+    const liveHandler = createMiniAppsMcpToolHandler(
+      { sessionName: 'deck_live', isParticipantTurn: false },
+      {
+        participantTurnRequired: async () => {
+          if (liveTurn === 'throw') throw new Error('hook down');
+          return liveTurn === 'participant';
+        },
+        invokeRpc: async () => ({ ok: true as const, apps: [] }),
+      },
+    );
+    expect((await liveHandler({ action: 'list' })).status).toBe('ok');
+    liveTurn = 'participant';
+    expect((await liveHandler({ action: 'list' })).reason).toBe('scope_forbidden');
+    liveTurn = 'throw';
+    expect((await liveHandler({ action: 'list' })).reason).toBe('scope_forbidden');
+
+    // Hook-server IPC rejects participant turn even when authorized via daemon token if x-imcodes-session is present.
+    const tok = 'daemon-tok-r2';
+    const partOut: { status?: number; body?: string } = {};
+    await handleMiniAppsHookRequest(
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${tok}`,
+          'x-imcodes-session': 'deck_part_token',
+        },
+      } as never,
+      {
+        writeHead: (code: number) => { partOut.status = code; },
+        end: (payload: string) => { partOut.body = payload; },
+      } as never,
+      {
+        authorityHome: tempHome,
+        expectedToken: tok,
+        readBody: async () => JSON.stringify({ action: 'list' }),
+        readToken: () => tok,
+        isParticipantTurn: (s) => s === 'deck_part_token',
+        manageMiniApps: async () => ({ ok: true as const }),
+      },
+    );
+    expect(partOut.status).toBe(403);
+    expect(JSON.parse(partOut.body ?? '{}').code).toBe('scope_forbidden');
+
+    // P0 #6: Legacy hook-port without sidecar (unverified owner) refuses to send credentials or invoke fetch.
+    const legacyHome = makeTempDir('imcodes-legacy-hook-');
+    try {
+      const dummyServer = net.createServer();
+      await new Promise<void>((resolve) => dummyServer.listen(0, '127.0.0.1', () => resolve()));
+      const dummyPort = (dummyServer.address() as net.AddressInfo).port;
+      writeFileSync(join(legacyHome, 'hook-port'), `${dummyPort}\n`, 'utf8');
+      writeFileSync(join(legacyHome, 'server.json'), JSON.stringify({ token: 'secret-tok' }), 'utf8');
+      const fetchSpy = vi.fn(async () => new Response('{}', { status: 200 }));
+      try {
+        const unverified = await callMiniAppsHookRpc({ action: 'list' }, { home: legacyHome, fetchImpl: fetchSpy });
+        expect(unverified.ok).toBe(false);
+        if (!unverified.ok) expect(unverified.code).toBe('daemon_unavailable');
+        expect(fetchSpy).not.toHaveBeenCalled();
+      } finally {
+        await new Promise<void>((resolve) => dummyServer.close(() => resolve()));
+      }
+    } finally {
+      rmSync(legacyHome, { recursive: true, force: true });
+    }
+
+    // P0 #7: Stopped app health & schema never probe a recycled/rebound port.
+    // Note: use a fresh port pair because race-a/race-b manifests reserved minPort/maxPort above.
+    const [sp1, sp2] = await reserveMiniAppPortPair();
+    const stopPortMin = Math.min(sp1, sp2);
+    const stopPortMax = Math.max(sp1, sp2);
+    const stopManager = new MiniAppsRuntimeManager({
+      minPort: stopPortMin,
+      maxPort: stopPortMax,
+      startupTimeoutMs: 10_000,
+      bookmarkSync: null,
+    });
+    try {
+      await stopManager.createApp({
+        id: 'stop-probe',
+        name: 'Stop Probe',
+        port: stopPortMin,
+        files: {
+          'server.mjs': `
+            import http from 'node:http';
+            const srv = http.createServer((req, res) => {
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ ok: true }));
+            });
+            srv.listen(Number(process.env.PORT), '127.0.0.1');
+          `,
+        },
+        startImmediately: true,
+      });
+      await stopManager.stopApp('stop-probe');
+      let probeHits = 0;
+      const impostor = net.createServer((sock) => {
+        probeHits += 1;
+        sock.end('HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{"ok":true}');
+      });
+      await new Promise<void>((resolve, reject) => {
+        impostor.once('error', reject);
+        impostor.listen(stopPortMin, '127.0.0.1', () => resolve());
+      });
+      try {
+        const h = await executeMiniAppsRpc(stopManager, { action: 'health', appId: 'stop-probe' });
+        expect(h.ok && h.running === false).toBe(true);
+        const s = await executeMiniAppsRpc(stopManager, { action: 'schema', appId: 'stop-probe' });
+        expect(!s.ok && s.code === 'app_not_running').toBe(true);
+        expect(probeHits).toBe(0);
+      } finally {
+        await new Promise<void>((resolve) => impostor.close(() => resolve()));
+      }
+    } finally {
+      await stopManager.stopAllApps();
+    }
+
+    // P0 #8: Relative --out resolves against caller cwd (online RPC and offline fallback use same absolute path).
+    const callerCwd = makeTempDir('imcodes-cli-cwd-');
+    try {
+      const seenPaths: string[] = [];
+      await runMiniAppsCli(
+        ['backup', 'stop-probe', '--out', 'nested/rel-backup.tar.gz', '--json'],
+        {
+          cwd: callerCwd,
+          invokeRpc: async (req) => {
+            seenPaths.push(String(req.outputPath));
+            return { ok: true as const, backup: { archivePath: String(req.outputPath), sizeBytes: 1, fileCount: 1 } };
+          },
+        },
+      );
+      expect(seenPaths[0]).toBe(join(callerCwd, 'nested/rel-backup.tar.gz'));
+      const offlineRel = await runMiniAppsCli(
+        ['backup', 'stop-probe', '--out', 'nested/offline-rel.tar.gz', '--json'],
+        {
+          cwd: callerCwd,
+          invokeRpc: async () => ({ ok: false as const, code: 'daemon_unavailable', error: 'offline' }),
+        },
+      );
+      expect(offlineRel.exitCode).toBe(0);
+      expect(existsSync(join(callerCwd, 'nested/offline-rel.tar.gz'))).toBe(true);
+    } finally {
+      rmSync(callerCwd, { recursive: true, force: true });
+    }
   });
 });

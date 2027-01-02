@@ -1445,12 +1445,14 @@ export async function startup(): Promise<DaemonContext> {
     // was down is silently dropped (control-plane, no replay), leaving the
     // server + every browser rendering the session "working" forever. After
     // each RE-connect, re-broadcast every transport session's current state.
+    serverLink.onOpen(() => {
+      void getMiniAppsRuntimeManager()?.notifyServerLinkOpen();
+    });
     setServerLinkReconnectResyncHandler(() => {
       resyncTransportSessionStatesAfterLinkRestore();
       sessionPersistQueue?.flushOnReconnect();
       void reconcileDurableTransportQueues();
       void drainPendingCollabOnReconnect(serverLink ?? null);
-      void getMiniAppsRuntimeManager()?.flushPendingBookmarkSyncs();
       // Sub-sessions need the same treatment.
       //
       // The server drops its `activeSubSessions` map when the daemon socket

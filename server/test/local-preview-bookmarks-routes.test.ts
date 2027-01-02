@@ -576,4 +576,114 @@ describe('local preview bookmarks routes', () => {
     const clearJson = await clearRes.json() as { bookmark: Record<string, unknown> };
     expect('managedAppId' in clearJson.bookmark).toBe(false);
   });
+
+  it('supports PATCH managedAppId updates, ownership conflict guards, and guarded DELETE expectedManagedAppId', async () => {
+    const { db } = makeMemDb([
+      { id: 'srv-1', user_id: 'user-1', name: 'Office Mac', node_role: 'full', revoked_at: null },
+    ]);
+    const env = makeEnv(db);
+    const app = buildApp(env);
+    const headers = humanHeaders('user-1');
+
+    // Create manual unlinked bookmark at :18550/app.
+    const manualRes = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: 'bm-manual', serverId: 'srv-1', port: 18550, path: '/app', title: 'Manual Card' }),
+    }, env);
+    expect(manualRes.status).toBe(200);
+
+    // Managed app without explicit card id cannot hijack an existing unlinked manual card.
+    const hijackManual = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ serverId: 'srv-1', port: 18550, path: '/app', title: 'Auto App', managedAppId: 'app-a' }),
+    }, env);
+    expect(hijackManual.status).toBe(409);
+
+    // PATCH empty body rejected.
+    expect((await app.request(`${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/bm-manual`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({}),
+    }, env)).status).toBe(400);
+
+    // PATCH invalid managedAppId rejected.
+    expect((await app.request(`${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/bm-manual`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ managedAppId: 'BAD ID' }),
+    }, env)).status).toBe(400);
+
+    // PATCH managedAppId alone links card.
+    const patchLink = await app.request(`${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/bm-manual`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ managedAppId: 'app-a' }),
+    }, env);
+    expect(patchLink.status).toBe(200);
+    expect(((await patchLink.json()) as { bookmark: { managedAppId?: string; pinned: boolean } }).bookmark).toMatchObject({
+      managedAppId: 'app-a',
+      pinned: false,
+    });
+
+    // Another app cannot overwrite app-a's card via POST.
+    const overwriteOtherApp = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ serverId: 'srv-1', port: 18550, path: '/app', managedAppId: 'app-b' }),
+    }, env);
+    expect(overwriteOtherApp.status).toBe(409);
+
+    // Create a second card and verify PATCH duplicate managedAppId returns 409.
+    await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: 'bm-other', serverId: 'srv-1', port: 18551, path: '/', title: 'Other' }),
+    }, env);
+    expect((await app.request(`${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/bm-other`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ managedAppId: 'app-a' }),
+    }, env)).status).toBe(409);
+
+    // PATCH pinned alone preserves managedAppId.
+    const patchPin = await app.request(`${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/bm-manual`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ pinned: true }),
+    }, env);
+    expect(patchPin.status).toBe(200);
+    expect(((await patchPin.json()) as { bookmark: { managedAppId?: string; pinned: boolean } }).bookmark).toMatchObject({
+      managedAppId: 'app-a',
+      pinned: true,
+    });
+
+    // Guarded DELETE with wrong expectedManagedAppId leaves the bookmark intact.
+    const wrongDel = await app.request(`${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/bm-manual?expectedManagedAppId=app-b`, {
+      method: 'DELETE',
+      headers,
+    }, env);
+    expect(wrongDel.status).toBe(200);
+    expect(((await wrongDel.json()) as { deleted: boolean; bookmarks: Array<{ id: string }> }).deleted).toBe(false);
+
+    // PATCH pinned + managedAppId=null atomically unpins and clears link.
+    const patchBoth = await app.request(`${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/bm-manual`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ pinned: false, managedAppId: null }),
+    }, env);
+    expect(patchBoth.status).toBe(200);
+    const patchBothBm = ((await patchBoth.json()) as { bookmark: Record<string, unknown> }).bookmark;
+    expect(patchBothBm.pinned).toBe(false);
+    expect('managedAppId' in patchBothBm).toBe(false);
+
+    // Guarded DELETE after link was cleared also preserves the manual bookmark.
+    const clearedDel = await app.request(`${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/bm-manual?expectedManagedAppId=app-a`, {
+      method: 'DELETE',
+      headers,
+    }, env);
+    expect(clearedDel.status).toBe(200);
+    expect(((await clearedDel.json()) as { deleted: boolean; bookmarks: Array<{ id: string }> }).deleted).toBe(false);
+  });
 });

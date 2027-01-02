@@ -201,7 +201,7 @@ export async function executeMiniAppsRpc(
         const idCheck = requireAppId(rawRequest.appId);
         if (!idCheck.ok) return idCheck.response;
         const app = await manager.getApp(idCheck.value);
-        if (app.runtime.port === null) {
+        if (!manager.isAppRunning(idCheck.value) || app.runtime.port === null) {
           return {
             ok: true,
             appId: idCheck.value,
@@ -231,7 +231,7 @@ export async function executeMiniAppsRpc(
         const idCheck = requireAppId(rawRequest.appId);
         if (!idCheck.ok) return idCheck.response;
         const app = await manager.getApp(idCheck.value);
-        if (app.runtime.port === null) {
+        if (!manager.isAppRunning(idCheck.value) || app.runtime.port === null) {
           return { ok: false, code: 'app_not_running', error: `Mini-app "${idCheck.value}" is not running` };
         }
         const schema = await fetchMiniAppSchema(app.runtime.port, app.manifest.schemaPath);
@@ -304,8 +304,10 @@ export async function handleMiniAppsHookRequest(
     return;
   }
 
-  // Fail closed for participant turns arriving over a session-scoped credential.
-  if (!tokenAuthorized && senderSessionName && options.isParticipantTurn?.(senderSessionName)) {
+  // Independently of how the request authenticated (daemon token or session credential),
+  // any request carrying a session header must pass the live participant-turn check.
+  // Standalone CLI invocations omit `x-imcodes-session` and remain owner-authorized.
+  if (senderSessionName && options.isParticipantTurn?.(senderSessionName)) {
     res.writeHead(403, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: false, code: 'scope_forbidden', error: 'mini-apps are owner-scoped and forbidden during participant turns' }));
     return;
@@ -364,11 +366,13 @@ export async function callMiniAppsHookRpc(
   let port: number;
   try {
     const resolved = await resolveHookAuthority(options.home ? { home: options.home } : undefined);
-    if (!resolved.ok) {
+    if (!resolved.ok || !resolved.owner) {
       return {
         ok: false,
         code: 'daemon_unavailable',
-        error: resolved.detail ? `${resolved.reason}: ${resolved.detail}` : resolved.reason,
+        error: resolved.ok
+          ? 'hook_owner_unverified: refusing to send credentials to an unverified daemon listener'
+          : (resolved.detail ? `${resolved.reason}: ${resolved.detail}` : resolved.reason),
       };
     }
     port = resolved.port;

@@ -23,6 +23,8 @@ export interface MiniAppsMcpToolDeps {
   invokeRpc?: (request: Record<string, unknown>) => Promise<MiniAppsRpcResponse>;
   /** Optional `IMCODES_HOME` override for isolated test daemons. */
   authorityHome?: string;
+  /** Live per-call participant-turn resolver (fails closed on true or error). */
+  participantTurnRequired?: () => Promise<boolean>;
 }
 
 type ToolResult = Record<string, unknown>;
@@ -105,6 +107,20 @@ export function createMiniAppsMcpToolHandler(
           MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
           'mini-apps are owner-scoped and forbidden during participant turns',
         );
+      }
+      if (deps.participantTurnRequired) {
+        let isParticipant = true;
+        try {
+          isParticipant = await deps.participantTurnRequired();
+        } catch {
+          isParticipant = true;
+        }
+        if (isParticipant) {
+          return errorResult(
+            MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+            'mini-apps are owner-scoped and forbidden during participant turns',
+          );
+        }
       }
 
       if (!input || typeof input !== 'object' || Array.isArray(input)) {

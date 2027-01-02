@@ -1,11 +1,18 @@
 /**
  * Automatic Local Preview Bookmark synchronization for daemon-managed Mini-Apps.
  *
- * - Upserts a pinned bookmark with `managedAppId` once `GET /api/health` passes.
- * - Updates the bookmark port when port collision auto-bumping changes it.
- * - Never throws or blocks app startup when the daemon is unbound or offline;
- *   pending syncs are retained and retried on server reconnect.
- * - Best-effort deletes the linked bookmark on uninstall (unless `keepBookmark`).
+ * Key invariants:
+ * - Only publishes once the app is genuinely healthy on its live bound port
+ *   (never on pre-health port allocation events).
+ * - Pending sync queue stores only intent/generation, NEVER stale port numbers;
+ *   each serialized sync reads the live manifest + live healthy runtime port.
+ * - Tracks `linkGeneration` across every server-link `open` (including the first)
+ *   so an `open` arriving while an old HTTP POST is in flight triggers one
+ *   bounded retry after the old attempt settles.
+ * - Only deletes a bookmark on uninstall when a reliable owned `bookmarkId`
+ *   exists (after settling any in-flight sync for that app), passing
+ *   `?expectedManagedAppId=<appId>` so newer servers verify ownership inside
+ *   the DB transaction. Never blind-deletes by `(serverId, port, path)`.
  */
 import {
   LOCAL_PREVIEW_BOOKMARKS_API_PATH,
@@ -14,7 +21,7 @@ import {
 } from '../../../shared/local-preview-bookmarks.js';
 import { daemonServerAuthHeaders } from '../../../shared/daemon-server-auth.js';
 import { daemonApiUrl } from '../../../shared/daemon-token-routes.js';
-import { isValidMiniAppPort, MiniAppError } from '../../../shared/mini-apps.js';
+import { isValidMiniAppPort, MiniAppError, type MiniAppRuntimeStatus } from '../../../shared/mini-apps.js';
 import logger from '../../util/logger.js';
 import {
   isSharedMachineAuthorityInvalidationResponse,
@@ -33,6 +40,8 @@ export interface MiniAppBookmarkEndpoint {
 
 export interface MiniAppBookmarkSyncOptions {
   store: MiniAppStore;
+  /** Live runtime status reader (used to enforce healthy-only publish and live port lookup). */
+  getRuntimeStatus?: (appId: string) => MiniAppRuntimeStatus;
   /** When provided (even as `null`), skips bound-credential lookup. */
   getEndpoint?: () => Promise<MiniAppBookmarkEndpoint | null> | MiniAppBookmarkEndpoint | null;
   fetchImpl?: typeof fetch;
@@ -51,8 +60,6 @@ export interface MiniAppBookmarkSyncResult {
 
 export interface MiniAppBookmarkDeleteSnapshot {
   bookmarkId?: string;
-  port?: number;
-  path?: string;
 }
 
 export interface MiniAppBookmarkDeleteResult {
@@ -93,22 +100,42 @@ async function parseJsonSafe(res: Response): Promise<unknown> {
 
 export class MiniAppBookmarkSync {
   private readonly store: MiniAppStore;
+  private readonly getRuntimeStatus?: (appId: string) => MiniAppRuntimeStatus;
   private readonly getEndpoint: () => Promise<MiniAppBookmarkEndpoint | null> | MiniAppBookmarkEndpoint | null;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly loadSharedMachineAuthority?: () => Promise<string | null>;
   private readonly refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
-  private readonly pendingSyncApps = new Map<string, number | undefined>();
+
+  /** Maps appId -> monotonic sync intent generation (no stale port stored). */
+  private readonly pendingSyncIntent = new Map<string, number>();
+  /** Maps appId -> monotonic lifecycle generation (incremented on uninstall/recreate). */
+  private readonly appLifecycleGen = new Map<string, number>();
+  /** Tracks last confirmed bookmarkId created/linked by this app instance. */
+  private readonly confirmedBookmarkIds = new Map<string, string>();
   private readonly appQueues = new Map<string, Promise<unknown>>();
+  private syncSeq = 0;
+  private linkGeneration = 0;
   private flushing = false;
+  private flushRequestedAgain = false;
 
   constructor(options: MiniAppBookmarkSyncOptions) {
     this.store = options.store;
+    this.getRuntimeStatus = options.getRuntimeStatus;
     this.getEndpoint = options.getEndpoint ?? loadBoundDaemonEndpoint;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_SYNC_TIMEOUT_MS;
     this.loadSharedMachineAuthority = options.loadSharedMachineAuthority;
     this.refreshSharedMachineAuthority = options.refreshSharedMachineAuthority;
+  }
+
+  private nextSyncSeq(): number {
+    this.syncSeq += 1;
+    return this.syncSeq;
+  }
+
+  private currentLifecycleGen(appId: string): number {
+    return this.appLifecycleGen.get(appId) ?? 0;
   }
 
   private runAppSerial<T>(appId: string, fn: () => Promise<T>): Promise<T> {
@@ -123,7 +150,17 @@ export class MiniAppBookmarkSync {
   }
 
   getPendingAppIds(): string[] {
-    return Array.from(this.pendingSyncApps.keys());
+    return Array.from(this.pendingSyncIntent.keys());
+  }
+
+  getLinkGeneration(): number {
+    return this.linkGeneration;
+  }
+
+  /** Called when an app is uninstalled/reset so stale queued syncs cannot resurrect bookmarks. */
+  markAppLifecycleReset(appId: string): void {
+    this.appLifecycleGen.set(appId, this.currentLifecycleGen(appId) + 1);
+    this.pendingSyncIntent.delete(appId);
   }
 
   private async resolveEndpoint(): Promise<MiniAppBookmarkEndpoint | null> {
@@ -192,32 +229,78 @@ export class MiniAppBookmarkSync {
     }
   }
 
-  async syncApp(appId: string, actualPort?: number): Promise<MiniAppBookmarkSyncResult> {
+  private scheduleLinkOpenRetry(): void {
+    queueMicrotask(() => {
+      void this.flushPendingOnReconnect();
+    });
+  }
+
+  /**
+   * Synchronize the bookmark for `appId`. When `getRuntimeStatus` is wired,
+   * strictly publishes ONLY when the live runtime is `healthy` with an active port,
+   * ignoring any stale port argument supplied by an older caller/retry.
+   */
+  async syncApp(appId: string, requestedPort?: number): Promise<MiniAppBookmarkSyncResult> {
+    const lifecycleAtSchedule = this.currentLifecycleGen(appId);
+    const intentSeq = this.nextSyncSeq();
+    this.pendingSyncIntent.set(appId, intentSeq);
+
     return this.runAppSerial(appId, async () => {
+      // Abort if app was uninstalled/reset while waiting for earlier work.
+      if (this.currentLifecycleGen(appId) !== lifecycleAtSchedule) {
+        return { synced: false, skipped: true };
+      }
+      // If a newer sync intent replaced this one while queued, let the newer turn run.
+      const latestIntent = this.pendingSyncIntent.get(appId);
+      if (latestIntent !== undefined && latestIntent > intentSeq) {
+        return { synced: false, skipped: true };
+      }
+
       let manifest;
       try {
         manifest = await this.store.getApp(appId);
       } catch (err) {
         if (err instanceof MiniAppError && err.code === 'app_not_found') {
-          this.pendingSyncApps.delete(appId);
+          if (this.pendingSyncIntent.get(appId) === intentSeq) {
+            this.pendingSyncIntent.delete(appId);
+          }
           return { synced: false, skipped: true };
         }
         return { synced: false, error: err instanceof Error ? err.message : String(err) };
       }
 
       if (manifest.bookmark?.enabled === false) {
-        this.pendingSyncApps.delete(appId);
+        if (this.pendingSyncIntent.get(appId) === intentSeq) {
+          this.pendingSyncIntent.delete(appId);
+        }
         return { synced: false, skipped: true };
       }
 
-      const effectivePort = actualPort !== undefined ? actualPort : manifest.port;
+      let effectivePort: number | null | undefined;
+      if (this.getRuntimeStatus) {
+        const live = this.getRuntimeStatus(appId);
+        if (live.state !== 'healthy' || live.pid === null || live.port === null) {
+          // Do not publish a bookmark for a stopped/starting/failed app.
+          if (this.pendingSyncIntent.get(appId) === intentSeq) {
+            this.pendingSyncIntent.delete(appId);
+          }
+          return { synced: false, skipped: true };
+        }
+        effectivePort = live.port;
+      } else {
+        effectivePort = requestedPort !== undefined ? requestedPort : manifest.port;
+      }
+
       if (!isValidMiniAppPort(effectivePort)) {
+        if (this.pendingSyncIntent.get(appId) === intentSeq) {
+          this.pendingSyncIntent.delete(appId);
+        }
         return { synced: false, skipped: true };
       }
 
       const endpoint = await this.resolveEndpoint();
       if (!endpoint) {
-        this.pendingSyncApps.set(appId, effectivePort);
+        // Keep intent pending for next server-link open.
         logger.debug({ appId, port: effectivePort }, 'Mini-app bookmark sync deferred (daemon unbound)');
         return { synced: false, queued: true, error: 'daemon_unbound' };
       }
@@ -230,48 +313,81 @@ export class MiniAppBookmarkSync {
         pinned: manifest.bookmark?.pinned ?? true,
         managedAppId: manifest.id,
       };
+      const knownId = manifest.bookmarkId ?? this.confirmedBookmarkIds.get(appId);
+      const withIdPayload = knownId ? { ...basePayload, id: knownId } : basePayload;
 
-      const withIdPayload = manifest.bookmarkId
-        ? { ...basePayload, id: manifest.bookmarkId }
-        : basePayload;
-
+      const attemptLinkGen = this.linkGeneration;
       let res = await this.postUpsert(endpoint, withIdPayload);
       // If the previously linked bookmark was deleted out-of-band, retry once without `id`
-      // so the server matches by `managedAppId`/target or creates a replacement card.
-      if (!res.ok && res.status === 404 && manifest.bookmarkId) {
+      // so the server matches by `managedAppId` or creates a replacement card.
+      if (!res.ok && res.status === 404 && knownId) {
         res = await this.postUpsert(endpoint, basePayload);
       }
 
       if (!res.ok) {
-        this.pendingSyncApps.set(appId, effectivePort);
+        // Preserve intent for reconnect retry. Note: do not clear a newer intent if one arrived.
+        const currentIntent = this.pendingSyncIntent.get(appId);
+        if (currentIntent === undefined) {
+          this.pendingSyncIntent.set(appId, intentSeq);
+        }
         logger.warn({ appId, port: effectivePort, status: res.status, error: res.error }, 'Mini-app bookmark sync failed; queued for reconnect retry');
+        // If a server-link `open` arrived while this old request was still in flight,
+        // kick one bounded retry immediately instead of waiting for another disconnect.
+        if (this.linkGeneration > attemptLinkGen && this.currentLifecycleGen(appId) === lifecycleAtSchedule) {
+          this.scheduleLinkOpenRetry();
+        }
         return { synced: false, queued: true, error: res.error };
       }
 
-      this.pendingSyncApps.delete(appId);
-      const returnedId = typeof res.bookmark?.id === 'string' && res.bookmark.id.trim()
-        ? res.bookmark.id.trim()
+      // Confirm ownership before caching/persisting the returned bookmarkId.
+      const returnedBookmark = res.bookmark;
+      const returnedId = typeof returnedBookmark?.id === 'string' && returnedBookmark.id.trim()
+        ? returnedBookmark.id.trim()
         : undefined;
-      if (returnedId && returnedId !== manifest.bookmarkId) {
-        try {
-          await this.store.updateApp(appId, { bookmarkId: returnedId });
-        } catch (err) {
-          logger.warn({ appId, bookmarkId: returnedId, err }, 'Failed to persist bookmarkId to mini-app manifest');
+      const returnedOwnerMatches = returnedBookmark?.managedAppId === undefined
+        || returnedBookmark.managedAppId === appId;
+
+      if (returnedId && returnedOwnerMatches) {
+        this.confirmedBookmarkIds.set(appId, returnedId);
+        if (this.currentLifecycleGen(appId) === lifecycleAtSchedule && returnedId !== manifest.bookmarkId) {
+          try {
+            await this.store.updateApp(appId, { bookmarkId: returnedId });
+          } catch (err) {
+            logger.warn({ appId, bookmarkId: returnedId, err }, 'Failed to persist bookmarkId to mini-app manifest');
+          }
         }
       }
-      return { synced: true, ...(returnedId ? { bookmarkId: returnedId } : {}) };
+
+      // Only clear pending intent if no newer sync intent superseded this one during the POST.
+      if (this.pendingSyncIntent.get(appId) === intentSeq) {
+        this.pendingSyncIntent.delete(appId);
+      }
+      return { synced: true, ...(returnedId && returnedOwnerMatches ? { bookmarkId: returnedId } : {}) };
     });
   }
 
-  async deleteBookmarkForApp(
+  /**
+   * Wait for any in-flight sync for `appId` to settle, cancel queued syncs,
+   * and delete ONLY the bookmark reliably linked to `appId` (via `bookmarkId`
+   * + `?expectedManagedAppId=<appId>`). Never blind-deletes by address.
+   */
+  async settleAndDeleteForApp(
     appId: string,
-    snapshot: MiniAppBookmarkDeleteSnapshot,
+    fallbackSnapshot: MiniAppBookmarkDeleteSnapshot,
+    options: { keepBookmark?: boolean } = {},
   ): Promise<MiniAppBookmarkDeleteResult> {
+    this.markAppLifecycleReset(appId);
     return this.runAppSerial(appId, async () => {
-      this.pendingSyncApps.delete(appId);
-      const hasId = Boolean(snapshot.bookmarkId && snapshot.bookmarkId.trim());
-      const hasTarget = isValidMiniAppPort(snapshot.port);
-      if (!hasId && !hasTarget) {
+      const reliableBookmarkId = this.confirmedBookmarkIds.get(appId)
+        ?? (fallbackSnapshot.bookmarkId?.trim() || undefined);
+      this.confirmedBookmarkIds.delete(appId);
+      this.pendingSyncIntent.delete(appId);
+
+      if (options.keepBookmark === true) {
+        return { deleted: false, skipped: true };
+      }
+      if (!reliableBookmarkId) {
+        // Zero blind deletes by `(serverId, port, path)` when no bookmark link was ever established.
         return { deleted: false, skipped: true };
       }
 
@@ -291,27 +407,14 @@ export class MiniAppBookmarkSync {
             refreshSharedMachineAuthority: this.refreshSharedMachineAuthority,
           },
           async (authority) => {
-            const pathSuffix = hasId ? `/${encodeURIComponent(snapshot.bookmarkId!.trim())}` : '';
-            const payload = hasId
-              ? undefined
-              : {
-                  serverId: endpoint.serverId,
-                  port: snapshot.port,
-                  path: snapshot.path ?? '/',
-                };
             const headers = daemonServerAuthHeaders(
               { serverId: endpoint.serverId, token: endpoint.token, sharedMachineAuthority: authority },
-              payload ? { 'Content-Type': 'application/json' } : undefined,
             );
-            const url = daemonApiUrl(
-              cleanBaseUrl(endpoint.workerUrl),
-              'DELETE',
-              `${LOCAL_PREVIEW_BOOKMARKS_API_PATH}${pathSuffix}`,
-            );
+            const path = `${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/${encodeURIComponent(reliableBookmarkId)}?expectedManagedAppId=${encodeURIComponent(appId)}`;
+            const url = daemonApiUrl(cleanBaseUrl(endpoint.workerUrl), 'DELETE', path);
             const res = await this.fetchImpl(url, {
               method: 'DELETE',
               headers,
-              ...(payload ? { body: JSON.stringify(payload) } : {}),
               signal: controller.signal,
             });
             const body = await parseJsonSafe(res);
@@ -341,14 +444,36 @@ export class MiniAppBookmarkSync {
     });
   }
 
+  /** Backward-compatible helper delegating to `settleAndDeleteForApp`. */
+  async deleteBookmarkForApp(
+    appId: string,
+    snapshot: MiniAppBookmarkDeleteSnapshot,
+  ): Promise<MiniAppBookmarkDeleteResult> {
+    return this.settleAndDeleteForApp(appId, snapshot, { keepBookmark: false });
+  }
+
+  /** Called on EVERY server-link `open` (including the first connection). */
+  async notifyServerLinkOpen(): Promise<void> {
+    this.linkGeneration += 1;
+    await this.flushPendingOnReconnect();
+  }
+
   async flushPendingOnReconnect(): Promise<void> {
-    if (this.flushing || this.pendingSyncApps.size === 0) return;
+    if (this.flushing) {
+      this.flushRequestedAgain = true;
+      return;
+    }
     this.flushing = true;
     try {
-      const entries = Array.from(this.pendingSyncApps.entries());
-      for (const [appId, port] of entries) {
-        await this.syncApp(appId, port);
-      }
+      do {
+        this.flushRequestedAgain = false;
+        const appIds = Array.from(this.pendingSyncIntent.keys());
+        for (const appId of appIds) {
+          // Only replay if this app still has a pending intent (skip apps that already succeeded).
+          if (!this.pendingSyncIntent.has(appId)) continue;
+          await this.syncApp(appId);
+        }
+      } while (this.flushRequestedAgain);
     } finally {
       this.flushing = false;
     }

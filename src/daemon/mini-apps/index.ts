@@ -74,35 +74,22 @@ export class MiniAppsRuntimeManager {
     } else {
       this.bookmarkSync = new MiniAppBookmarkSync({
         store: this.store,
+        getRuntimeStatus: (appId) => this.supervisor.getAppStatus(appId),
         ...options.bookmarkSync,
       });
     }
     const emitPortChanged = (event: MiniAppPortChangeEvent) => {
       options.onPortChanged?.(event);
       options.callbacks?.onAppPortChanged?.(event);
-      if (this.bookmarkSync) {
-        const status = this.supervisor.getAppStatus(event.appId);
-        // Sync immediately when an already-healthy or previously-bookmarked app changes port.
-        if (status.state === 'healthy') {
-          void this.bookmarkSync.syncApp(event.appId, event.port);
-        } else {
-          void this.store.getApp(event.appId)
-            .then((manifest) => {
-              if (manifest.bookmarkId && manifest.bookmark?.enabled !== false) {
-                return this.bookmarkSync?.syncApp(event.appId, event.port);
-              }
-              return undefined;
-            })
-            .catch(() => undefined);
-        }
-      }
+      // Never publish a bookmark before GET /api/health passes on the new port.
+      // `onAppHealthy` publishes once the newly bound process is actually healthy.
     };
     const callbacks: MiniAppSupervisorCallbacks = {
       ...options.callbacks,
       onAppHealthy: (status) => {
         options.callbacks?.onAppHealthy?.(status);
         if (this.bookmarkSync && status.port !== null) {
-          void this.bookmarkSync.syncApp(status.id, status.port);
+          void this.bookmarkSync.syncApp(status.id);
         }
       },
       onAppPortChanged: emitPortChanged,
@@ -250,28 +237,41 @@ export class MiniAppsRuntimeManager {
   }
 
   async uninstallApp(appId: string, options: UninstallMiniAppOptions = {}): Promise<void> {
-    let bookmarkSnapshot: { bookmarkId?: string; port?: number; path?: string } = {};
+    let savedBookmarkId: string | undefined;
     try {
       const existing = await this.store.getApp(appId);
-      bookmarkSnapshot = {
-        ...(existing.bookmarkId ? { bookmarkId: existing.bookmarkId } : {}),
-        ...(existing.port !== undefined ? { port: existing.port } : {}),
-        ...(existing.bookmark?.path ? { path: existing.bookmark.path } : {}),
-      };
+      savedBookmarkId = existing.bookmarkId;
     } catch {
       // Proceed even if manifest is corrupt/missing so broken apps can still be removed.
     }
+    // Mark lifecycle reset immediately so no stale queued sync resurrects the bookmark.
+    this.bookmarkSync?.markAppLifecycleReset(appId);
     await this.supervisor.stopAndRunLocked(appId, async () => {
       await this.store.removeAppDir(appId);
       this.supervisor.forgetApp(appId);
     });
-    if (this.bookmarkSync && options.keepBookmark !== true) {
-      await this.bookmarkSync.deleteBookmarkForApp(appId, bookmarkSnapshot);
+    if (this.bookmarkSync) {
+      await this.bookmarkSync.settleAndDeleteForApp(
+        appId,
+        { ...(savedBookmarkId ? { bookmarkId: savedBookmarkId } : {}) },
+        { keepBookmark: options.keepBookmark === true },
+      );
     }
+  }
+
+  async notifyServerLinkOpen(): Promise<void> {
+    await this.bookmarkSync?.notifyServerLinkOpen();
   }
 
   async flushPendingBookmarkSyncs(): Promise<void> {
     await this.bookmarkSync?.flushPendingOnReconnect();
+  }
+
+  isAppRunning(appId: string): boolean {
+    const status = this.supervisor.getAppStatus(appId);
+    return (status.state === 'healthy' || status.state === 'starting')
+      && status.pid !== null
+      && status.port !== null;
   }
 
   async startAutoStartApps(): Promise<void> {

@@ -30,7 +30,7 @@ import {
   normalizeLocalPreviewBookmarkPath,
   normalizeLocalPreviewBookmarkServerId,
   normalizeLocalPreviewBookmarkStore,
-  setLocalPreviewBookmarkPinned,
+  updateLocalPreviewBookmarkMetadata,
   upsertLocalPreviewBookmark,
   type LocalPreviewBookmark,
   type LocalPreviewBookmarkStore,
@@ -379,7 +379,7 @@ localPreviewBookmarksRoutes.post('/', async (c) => {
   });
 });
 
-/** PATCH /api/local-preview-bookmarks/:id — atomic single-field pin toggle (never resurrects or overwrites). */
+/** PATCH /api/local-preview-bookmarks/:id — atomic metadata update (`pinned` and/or `managedAppId`). */
 localPreviewBookmarksRoutes.patch('/:id', async (c) => {
   const userId = c.get('userId' as never) as string;
   const authority = c.get('daemonCallerAuthority');
@@ -397,10 +397,24 @@ localPreviewBookmarksRoutes.patch('/:id', async (c) => {
     return c.json({ error: 'invalid_json' }, 400);
   }
 
-  if (typeof body.pinned !== 'boolean') {
+  const hasPinned = body.pinned !== undefined;
+  if (hasPinned && typeof body.pinned !== 'boolean') {
     return c.json({ error: 'invalid_pinned' }, 400);
   }
-  const nextPinned = body.pinned;
+  const hasManagedAppId = Object.prototype.hasOwnProperty.call(body, 'managedAppId') && body.managedAppId !== undefined;
+  let managedAppIdPatch: string | null | undefined;
+  if (body.managedAppId === null) {
+    managedAppIdPatch = null;
+  } else if (body.managedAppId !== undefined) {
+    const cleanManagedAppId = normalizeLocalPreviewBookmarkManagedAppId(body.managedAppId);
+    if (!cleanManagedAppId) {
+      return c.json({ error: LOCAL_PREVIEW_BOOKMARK_ERRORS.INVALID_MANAGED_APP_ID }, 400);
+    }
+    managedAppIdPatch = cleanManagedAppId;
+  }
+  if (!hasPinned && !hasManagedAppId) {
+    return c.json({ error: 'invalid_payload' }, 400);
+  }
 
   const txOutcome = await withOwnerBookmarksTransaction(c.env.DB, userId, async (tx) => {
     const current = await readLocalPreviewBookmarkStore(tx, userId);
@@ -420,11 +434,17 @@ localPreviewBookmarksRoutes.patch('/:id', async (c) => {
       };
     }
 
-    const updated = setLocalPreviewBookmarkPinned(current, id, nextPinned);
+    const updated = updateLocalPreviewBookmarkMetadata(current, id, {
+      ...(hasPinned ? { pinned: body.pinned as boolean } : {}),
+      ...(hasManagedAppId ? { managedAppId: managedAppIdPatch } : {}),
+    });
     if (!updated.ok) {
+      const status = updated.error === LOCAL_PREVIEW_BOOKMARK_ERRORS.CONFLICT
+        ? 409
+        : (updated.error === LOCAL_PREVIEW_BOOKMARK_ERRORS.INVALID_MANAGED_APP_ID ? 400 : 404);
       return {
         ok: false as const,
-        status: 404,
+        status,
         body: { error: updated.error },
       };
     }
@@ -437,7 +457,7 @@ localPreviewBookmarksRoutes.patch('/:id', async (c) => {
   });
 
   if (!txOutcome.ok) {
-    return c.json(txOutcome.body, txOutcome.status as 400 | 403 | 404);
+    return c.json(txOutcome.body, txOutcome.status as 400 | 403 | 404 | 409);
   }
 
   await publishBookmarkStoreUpdate(c.env.DB, userId, txOutcome.store);
@@ -455,7 +475,7 @@ async function handleDelete(
     env: Env;
     json: (data: unknown, status?: number) => Response;
   },
-  selector: { id?: unknown; serverId?: unknown; port?: unknown; path?: unknown },
+  selector: { id?: unknown; serverId?: unknown; port?: unknown; path?: unknown; expectedManagedAppId?: unknown },
 ): Promise<Response> {
   const userId = c.get('userId') as string;
   const authority = c.get('daemonCallerAuthority') as Extract<DaemonCallerAuthority, { ok: true }> | undefined;
@@ -463,6 +483,12 @@ async function handleDelete(
   const id = selector.id !== undefined ? normalizeLocalPreviewBookmarkId(selector.id) : undefined;
   if (selector.id !== undefined && !id) {
     return c.json({ error: 'invalid_id' }, 400);
+  }
+  const expectedManagedAppId = selector.expectedManagedAppId !== undefined
+    ? normalizeLocalPreviewBookmarkManagedAppId(selector.expectedManagedAppId)
+    : undefined;
+  if (selector.expectedManagedAppId !== undefined && !expectedManagedAppId) {
+    return c.json({ error: LOCAL_PREVIEW_BOOKMARK_ERRORS.INVALID_MANAGED_APP_ID }, 400);
   }
 
   const rawServerId = selector.serverId !== undefined
@@ -492,6 +518,7 @@ async function handleDelete(
       ...(serverId ? { serverId } : {}),
       ...(port !== null && port !== undefined ? { port } : {}),
       ...(typeof selector.path === 'string' ? { path: selector.path } : {}),
+      ...(expectedManagedAppId ? { expectedManagedAppId } : {}),
     });
     if (!res.ok) {
       return { ok: false as const, status: 400, body: { error: res.error } };
@@ -520,7 +547,11 @@ async function handleDelete(
 
 /** DELETE /api/local-preview-bookmarks/:id */
 localPreviewBookmarksRoutes.delete('/:id', async (c) => {
-  return handleDelete(c as never, { id: c.req.param('id') });
+  const queryExpectedApp = c.req.query('expectedManagedAppId');
+  return handleDelete(c as never, {
+    id: c.req.param('id'),
+    ...(queryExpectedApp !== undefined ? { expectedManagedAppId: queryExpectedApp } : {}),
+  });
 });
 
 /** DELETE /api/local-preview-bookmarks (accepts JSON body or query params for id or serverId+port+path) */
@@ -529,12 +560,14 @@ localPreviewBookmarksRoutes.delete('/', async (c) => {
   const queryServerId = c.req.query('serverId');
   const queryPort = c.req.query('port');
   const queryPath = c.req.query('path');
+  const queryExpectedApp = c.req.query('expectedManagedAppId');
   if (queryId !== undefined || queryServerId !== undefined || queryPort !== undefined) {
     return handleDelete(c as never, {
       ...(queryId !== undefined ? { id: queryId } : {}),
       ...(queryServerId !== undefined ? { serverId: queryServerId } : {}),
       ...(queryPort !== undefined ? { port: queryPort } : {}),
       ...(queryPath !== undefined ? { path: queryPath } : {}),
+      ...(queryExpectedApp !== undefined ? { expectedManagedAppId: queryExpectedApp } : {}),
     });
   }
   const body = await c.req.json().catch(() => null);

@@ -789,6 +789,7 @@ export function createMemoryMcpServer(
       : {}),
   } satisfies LocalPreviewBookmarksMcpToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerMiniAppsMcpTools(server, caller, {
+    ...(toolDeps.participantTurnRequired ? { participantTurnRequired: toolDeps.participantTurnRequired } : {}),
     ...(toolDeps.miniAppsToolDeps ? toolDeps.miniAppsToolDeps : {}),
   } satisfies MiniAppsMcpToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerMobileAssistantMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);

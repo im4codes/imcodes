@@ -7,6 +7,7 @@
  * can ever occur. Read-only `list`, `logs`, and `backup` gracefully fall back
  * to offline local-store access when the daemon is not running.
  */
+import { resolve } from 'node:path';
 import {
   MINI_APPS_LIMITS,
   isValidMiniAppId,
@@ -26,6 +27,7 @@ export interface MiniAppsCliResult {
 
 export interface RunMiniAppsCliOptions {
   home?: string;
+  cwd?: string;
   invokeRpc?: (request: Record<string, unknown>) => Promise<MiniAppsRpcResponse>;
 }
 
@@ -341,7 +343,10 @@ export async function runMiniAppsCli(
         if (arg === '--out' || arg.startsWith('--out=')) {
           const parsed = takeFlagValue(flagArgs, i, '--out');
           if (!parsed.ok) return formatError(json, 'invalid_args', parsed.error);
-          outputPath = parsed.value;
+          if (!parsed.value.trim() || /[\x00-\x1f\x7f]/.test(parsed.value)) {
+            return formatError(json, 'invalid_path', 'Backup --out path must be non-empty without control characters');
+          }
+          outputPath = resolve(options.cwd ?? process.cwd(), parsed.value);
           i = parsed.nextIndex;
         } else {
           return formatError(json, 'invalid_args', `Unknown flag for backup: ${arg}`);
