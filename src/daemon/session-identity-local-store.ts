@@ -1153,6 +1153,17 @@ export interface LocalIdentityDeleteExpected {
   expectedContentHash?: string | null;
 }
 
+let localUserIdentityDeletionSeq = 0;
+
+/**
+ * Monotonic counter bumped whenever the local `user` identity row is actually
+ * deleted and committed, including local MCP clears whose server report omits
+ * echoing a delete push back to this originating daemon.
+ */
+export function getLocalUserIdentityDeletionSeq(): number {
+  return localUserIdentityDeletionSeq;
+}
+
 export async function removeLocalSessionIdentityProfileQuiet(
   scope: SessionIdentityScope,
   scopeKey: string,
@@ -1190,6 +1201,9 @@ export async function removeLocalSessionIdentityProfileQuiet(
       db.exec('COMMIT');
       const existed = Number(result.changes) > 0;
       if (existed) {
+        if (scope === SESSION_IDENTITY_SCOPES.USER && scopeKey === '') {
+          localUserIdentityDeletionSeq += 1;
+        }
         maybeBoundedIncrementalVacuum(db);
         checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
       }

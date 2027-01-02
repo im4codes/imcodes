@@ -26,6 +26,7 @@ import type { ServerLink } from './server-link.js';
 import {
   applyCanonicalProjectCloudSync,
   getLocalSessionIdentityProfile,
+  getLocalUserIdentityDeletionSeq,
   isSessionIdentityMigrated,
   listLocalSessionIdentityMetadata,
   markSessionIdentityMigrated,
@@ -111,11 +112,19 @@ export async function handleSessionIdentityLocalRequest(cmd: Record<string, unkn
 const identityPushQueues = new Map<string, Promise<void>>();
 const USER_PUSH_QUEUE_KEY = 'user\0';
 
-let lastAcceptedPlainUserPush: { revision: number; updatedAt: number } | null = null;
+let lastAcceptedPlainUserPush: { revision: number; updatedAt: number; deleteSeq: number } | null = null;
 
 /** Reset the in-memory plain USER push watermark (for isolated unit tests). */
 export function resetUserPushWatermarkForTests(): void {
   lastAcceptedPlainUserPush = null;
+}
+
+function recordAcceptedPlainUserPush(revision: number, updatedAt: number, deleteSeqBefore: number): void {
+  if (getLocalUserIdentityDeletionSeq() === deleteSeqBefore) {
+    lastAcceptedPlainUserPush = { revision, updatedAt, deleteSeq: deleteSeqBefore };
+  } else {
+    lastAcceptedPlainUserPush = null;
+  }
 }
 
 function enqueueIdentityPush(queueKey: string, fn: () => Promise<void>): Promise<void> {
@@ -230,6 +239,7 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
           ? Math.trunc(cmd.aclEpoch)
           : undefined;
 
+        const deleteSeqBefore = getLocalUserIdentityDeletionSeq();
         const isPlainPersonalPush = pushEpoch === undefined
           && parsedEntries.length === 0
           && !hasNonEmptyRawProtectedEntries
@@ -238,9 +248,18 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
           && !explicitOverlay;
 
         if (isPlainPersonalPush) {
+          // Reject empty or whitespace-only plain pushes before mutating SQLite, overlay, or watermark.
+          if (!stripped) {
+            return;
+          }
           // Plain personal USER pushes omit aclEpoch/authorizedSessionNames and must continue syncing
           // even after ACL invalidations raised currentGlobalEpoch/seqBefore. Guard strictly against
           // delayed out-of-order server pushes without comparing against local source='mcp' revisions.
+          // If the local user row was deleted since the watermark was recorded (e.g. local MCP clear
+          // whose server report is not echoed back to this daemon), invalidate the stale watermark.
+          if (lastAcceptedPlainUserPush && lastAcceptedPlainUserPush.deleteSeq !== deleteSeqBefore) {
+            lastAcceptedPlainUserPush = null;
+          }
           if (
             lastAcceptedPlainUserPush
             && (
@@ -258,7 +277,7 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
             scope: SESSION_IDENTITY_SCOPES.USER, scopeKey: '', content: stripped, contentHash: effectiveContentHash,
             revision: cmd.revision, updatedAt: cmd.updatedAt, source: 'web',
           });
-          lastAcceptedPlainUserPush = { revision: cmd.revision, updatedAt: cmd.updatedAt };
+          recordAcceptedPlainUserPush(cmd.revision, cmd.updatedAt, deleteSeqBefore);
           await syncSessionIdentities();
           return;
         }
@@ -303,7 +322,7 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
           scope: SESSION_IDENTITY_SCOPES.USER, scopeKey: '', content: stripped, contentHash: effectiveContentHash,
           revision: cmd.revision, updatedAt: cmd.updatedAt, source: 'web',
         });
-        lastAcceptedPlainUserPush = { revision: cmd.revision, updatedAt: cmd.updatedAt };
+        recordAcceptedPlainUserPush(cmd.revision, cmd.updatedAt, deleteSeqBefore);
         if (getGlobalAclInvalidationSeq() !== globalSeqBefore) {
           setLiveProtectedUserIdentityOverlay(null);
         }

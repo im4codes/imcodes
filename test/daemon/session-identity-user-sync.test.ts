@@ -10,6 +10,7 @@ import {
   getLocalSessionIdentityProfile,
   localSessionIdentityDbPath,
   putLocalSessionIdentityProfileExact,
+  removeLocalSessionIdentityProfile,
   resetIdentityStoreCacheForTests,
   setSessionIdentityReportSender,
 } from '../../src/daemon/session-identity-local-store.js';
@@ -166,6 +167,135 @@ describe('cross-machine plain personal USER identity push sync with ACL epoch wa
       updatedAt: 11_000,
       source: 'web',
     });
+  });
+
+  it('resets plain USER push watermark after local delete even when server does not echo a delete frame', async () => {
+    vi.spyOn(sessionIdentitySync, 'syncSessionIdentities').mockResolvedValue();
+    const sentReports: Array<Record<string, unknown>> = [];
+    setSessionIdentityReportSender(async (msg) => {
+      sentReports.push(msg as Record<string, unknown>);
+    });
+    invalidateSharedMemoryAcl(12);
+
+    // Accept server rev 9 first
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'server-rev-9',
+      contentHash: sha256('server-rev-9'),
+      revision: 9,
+      updatedAt: 9_000,
+    });
+    // Without deletion, delayed rev 8 is still suppressed
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'stale-rev-8',
+      contentHash: sha256('stale-rev-8'),
+      revision: 8,
+      updatedAt: 10_000,
+    });
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({
+      content: 'server-rev-9',
+      revision: 9,
+    });
+
+    // Clear locally via MCP-equivalent path; server excludes originator so NO deleted:true push frame arrives
+    const existed = await removeLocalSessionIdentityProfile('user', '');
+    expect(existed).toBe(true);
+    expect(sentReports).toEqual([{ type: SESSION_IDENTITY_WS.USER_REPORT, deleted: true }]);
+    expect(await getLocalSessionIdentityProfile('user', '')).toBeNull();
+
+    // Another machine recreates the personal profile starting at rev 1
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'recreated-from-peer-rev-1',
+      contentHash: sha256('recreated-from-peer-rev-1'),
+      revision: 1,
+      updatedAt: 20_000,
+    });
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({
+      content: 'recreated-from-peer-rev-1',
+      revision: 1,
+      updatedAt: 20_000,
+      source: 'web',
+    });
+
+    // Subsequent out-of-order delayed frame older than rev 1 is suppressed again
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'stale-rev-1-older-ts',
+      contentHash: sha256('stale-rev-1-older-ts'),
+      revision: 1,
+      updatedAt: 19_999,
+    });
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({
+      content: 'recreated-from-peer-rev-1',
+      revision: 1,
+      updatedAt: 20_000,
+    });
+  });
+
+  it('ignores empty and whitespace-only plain USER pushes without wiping saved rules or advancing watermark', async () => {
+    const syncSpy = vi.spyOn(sessionIdentitySync, 'syncSessionIdentities').mockResolvedValue();
+    invalidateSharedMemoryAcl(15);
+
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'keep my personal rule',
+      contentHash: sha256('keep my personal rule'),
+      revision: 9,
+      updatedAt: 9_000,
+    });
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+
+    // Empty string at rev 10 must be ignored safely
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: '',
+      contentHash: sha256(''),
+      revision: 10,
+      updatedAt: 10_000,
+    });
+    // Whitespace-only string at rev 11 must be ignored safely
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: '   \n\t\r\n  ',
+      contentHash: sha256('   \n\t\r\n  '),
+      revision: 11,
+      updatedAt: 11_000,
+    });
+
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({
+      content: 'keep my personal rule',
+      contentHash: sha256('keep my personal rule'),
+      revision: 9,
+      updatedAt: 9_000,
+      source: 'web',
+    });
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+
+    // Because watermark stayed at rev 9, a valid rev 10 push must still be accepted
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'valid-rev-10',
+      contentHash: sha256('valid-rev-10'),
+      revision: 10,
+      updatedAt: 12_000,
+    });
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({
+      content: 'valid-rev-10',
+      revision: 10,
+      updatedAt: 12_000,
+      source: 'web',
+    });
+    expect(syncSpy).toHaveBeenCalledTimes(2);
   });
 
   it('keeps protected CloudDoc ACL invariants intact: plain push does not wipe active overlay, and un-epoched protected/target pushes stay rejected', async () => {
