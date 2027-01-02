@@ -10117,7 +10117,7 @@
       "option_a_desc": "Sin tokens, URLs ni plantillas JSON.",
       "option_a_step1": "Abre Atajos → Automatización → + → Mensaje.",
       "option_a_step2": "Deja Remitente vacío (o elige algunos), marca Ejecutar inmediatamente y pulsa Siguiente.",
-      "option_a_step3": "Añade \"IM.codes: Reenviar SMS a IM.codes\", pulsa Mensaje → Entrada de atajo → Contenido y Remitente → Entrada de atajo → Remitente (tras enlazar aparece el icono azul 💬; deja Adjuntos vacío para SMS solo texto).",
+      "option_a_step3": "Añade \"IM.codes: Reenviar SMS a IM.codes\", pulsa Mensaje → Entrada de atajo → Contenido y Remitente → Entrada de atajo → Remitente (confirma que aparece el icono azul 💬) y guarda.",
       "option_a_step4": "Guarda y prueba enviando un SMS real (pulsar ▶ en el editor envía una entrada vacía y muestra mensaje vacío).",
       "option_a_filter_note": "Todo el filtrado se gestiona aquí mismo en IM.codes.",
       "option_b_title": "Opción B — iPhone secundario sin app (Webhook)",

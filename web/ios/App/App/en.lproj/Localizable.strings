@@ -1,9 +1,9 @@
 "Forward SMS to IM.codes" = "Forward SMS to IM.codes";
-"Forward a received SMS message or files to your IM.codes assistant in the background." = "Forward a received SMS message or files to your IM.codes assistant in the background.";
+"Forward a received SMS message to your IM.codes assistant in the background." = "Forward a received SMS message to your IM.codes assistant in the background.";
 "Sender" = "Sender";
 "Sender phone number or name" = "Sender phone number or name";
 "Message" = "Message";
-"SMS text or optional note" = "SMS text or optional note";
+"SMS text content" = "SMS text content";
 "Attachments" = "Attachments";
 "Optional photos, PDFs, or files to forward" = "Optional photos, PDFs, or files to forward";
 "Device Name" = "Device Name";
@@ -19,6 +19,7 @@
 "sms.intent.duplicate" = "Already recorded by IM.codes.";
 "sms.intent.not_signed_in" = "Please open IM.codes and sign in first.";
 "sms.intent.empty_body" = "Message and attachments cannot both be empty.";
+"sms.intent.empty_sms_body" = "SMS message cannot be empty.";
 "sms.intent.too_many_attachments" = "Too many attachments (maximum %d files).";
 "sms.intent.attachment_empty" = "Empty attachment files cannot be forwarded.";
 "sms.intent.attachment_too_large" = "Attachments exceed size limits (max 15 MB per file, 25 MB total).";

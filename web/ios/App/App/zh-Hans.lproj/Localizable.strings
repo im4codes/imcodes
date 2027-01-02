@@ -1,9 +1,9 @@
 "Forward SMS to IM.codes" = "转发短信到 IM.codes";
-"Forward a received SMS message or files to your IM.codes assistant in the background." = "在后台将收到的短信或文件附件转发给您的 IM.codes 助理。";
+"Forward a received SMS message to your IM.codes assistant in the background." = "在后台将收到的短信转发给您的 IM.codes 助理。";
 "Sender" = "发件人";
 "Sender phone number or name" = "发件人号码或名称";
 "Message" = "内容";
-"SMS text or optional note" = "短信正文或可选备注";
+"SMS text content" = "短信正文内容";
 "Attachments" = "附件";
 "Optional photos, PDFs, or files to forward" = "可选的图片、PDF 或任意文件";
 "Device Name" = "设备名称";
@@ -19,6 +19,7 @@
 "sms.intent.duplicate" = "IM.codes 已记录该短信。";
 "sms.intent.not_signed_in" = "请先打开 IM.codes 并登录账号。";
 "sms.intent.empty_body" = "短信内容和附件不能同时为空。";
+"sms.intent.empty_sms_body" = "短信内容不能为空。";
 "sms.intent.too_many_attachments" = "附件数量超出上限（最多 %d 个文件）。";
 "sms.intent.attachment_empty" = "无法转发空附件文件。";
 "sms.intent.attachment_too_large" = "附件超出大小限制（单文件最多 15 MB，总计最多 25 MB）。";

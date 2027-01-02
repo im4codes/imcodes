@@ -61,7 +61,6 @@ struct ImcodesSmsRawAttachmentInput {
 }
 
 enum ImcodesShortcutAttachmentAction: Sendable, Equatable {
-    case forwardSms(body: String?)
     case sendMessage(message: String)
     case forwardEvent(title: String, body: String?)
     case sendMedia(prompt: String?)
@@ -300,8 +299,6 @@ enum ImcodesSmsForwarder {
     /// are never silently truncated.
     static func shouldIgnoreEmptyAttachments(for action: ImcodesShortcutAttachmentAction) -> Bool {
         switch action {
-        case .forwardSms(let body):
-            return normalizeBody(body) != nil
         case .sendMessage(let message):
             return !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .forwardEvent(let title, let body):
@@ -736,6 +733,51 @@ enum ImcodesSmsForwarder {
         return (data, status)
     }
 
+    static func emptySmsBodyResult() -> ImcodesSmsForwardResult {
+        ImcodesSmsForwardResult(
+            ok: false,
+            outcome: .emptyBody,
+            dialog: localized("sms.intent.empty_sms_body", fallback: "SMS message cannot be empty."),
+            accepted: 0,
+            duplicates: 0,
+            filteredCount: 0
+        )
+    }
+
+    static func validateSmsBodyOnly(_ body: String?) -> ImcodesSmsForwardResult? {
+        normalizeBody(body) == nil ? emptySmsBodyResult() : nil
+    }
+
+    /// Pure text-only SMS forwarding entrypoint used by `ForwardSmsToImcodesIntent`.
+    /// Rejects missing or whitespace-only bodies with `sms.intent.empty_sms_body` before any I/O.
+    static func forwardSmsOnly(
+        sender: String?,
+        body: String?,
+        deviceName: String?,
+        fallbackDeviceName: String = "iPhone",
+        registeredDeviceId: String? = nil,
+        loadCredentials: CredentialsLoader,
+        transport: Transport = defaultTransport,
+        defaults: UserDefaults = .standard,
+        nowMs: @Sendable () -> Int64 = { Int64((Date().timeIntervalSince1970 * 1000.0).rounded()) }
+    ) async -> ImcodesSmsForwardResult {
+        if let error = validateSmsBodyOnly(body) {
+            return error
+        }
+        return await forward(
+            sender: sender,
+            body: body,
+            attachments: [],
+            deviceName: deviceName,
+            fallbackDeviceName: fallbackDeviceName,
+            registeredDeviceId: registeredDeviceId,
+            loadCredentials: loadCredentials,
+            transport: transport,
+            defaults: defaults,
+            nowMs: nowMs
+        )
+    }
+
     static func forward(
         sender: String?,
         body: String?,
@@ -879,7 +921,7 @@ func loadIntentAttachmentPayloads(
 @available(iOS 16.0, *)
 struct ForwardSmsToImcodesIntent: AppIntent {
     static var title: LocalizedStringResource = "Forward SMS to IM.codes"
-    static var description = IntentDescription("Forward a received SMS message or files to your IM.codes assistant in the background.")
+    static var description = IntentDescription("Forward a received SMS message to your IM.codes assistant in the background.")
     static var openAppWhenRun: Bool = false
     static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
 
@@ -888,26 +930,16 @@ struct ForwardSmsToImcodesIntent: AppIntent {
 
     @Parameter(
         title: "Message",
-        description: "SMS text or optional note",
+        description: "SMS text content",
         inputConnectionBehavior: .connectToPreviousIntentResult
     )
     var body: String?
-
-    // Use compile-time literal `supportedTypeIdentifiers` because `supportedContentTypes`
-    // on `IntentParameter` requires iOS 18.0+ while the app targets iOS 17.0.
-    @Parameter(
-        title: "Attachments",
-        description: "Optional photos, PDFs, or files to forward",
-        supportedTypeIdentifiers: ["public.item"]
-    )
-    var attachments: [IntentFile]?
 
     @Parameter(title: "Device Name", description: "Optional phone label")
     var deviceName: String?
 
     static var parameterSummary: some ParameterSummary {
         Summary("Forward SMS \(\.$body) from \(\.$sender)") {
-            \.$attachments
             \.$deviceName
         }
     }
@@ -919,14 +951,9 @@ struct ForwardSmsToImcodesIntent: AppIntent {
         let fallbackDeviceName = "iPhone"
         #endif
 
-        let attachmentPayloads = try loadIntentAttachmentPayloads(
-            from: attachments,
-            for: .forwardSms(body: body)
-        )
-        let result = await ImcodesSmsForwarder.forward(
+        let result = await ImcodesSmsForwarder.forwardSmsOnly(
             sender: sender,
             body: body,
-            attachments: attachmentPayloads,
             deviceName: deviceName,
             fallbackDeviceName: fallbackDeviceName,
             loadCredentials: {
