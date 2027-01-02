@@ -11,6 +11,7 @@ import {
   LOCAL_PREVIEW_BOOKMARKS_LIMITS,
   LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL,
   LOCAL_PREVIEW_UI_ENTRY_HINT,
+  LOCAL_PREVIEW_UI_ENTRY_PHRASE,
   type LocalPreviewBookmark,
 } from '../../shared/local-preview-bookmarks.js';
 import { parseTcpTunnelPort } from '../../shared/local-tcp-tunnel.js';
@@ -50,8 +51,7 @@ export interface LocalPreviewBookmarksMcpToolDeps {
 type ToolResult = Record<string, unknown>;
 type ToolHandler = (input?: unknown) => Promise<ToolResult>;
 
-const TOOL_DESCRIPTION =
-  'Save/list/delete synced Local Web Preview cards (opened via top-right 🌐 Local Web Preview → Bookmarks).';
+const TOOL_DESCRIPTION = `Save/list/delete cards: ${LOCAL_PREVIEW_UI_ENTRY_PHRASE}.`;
 
 export const localPreviewBookmarksMcpInputSchema = z.strictObject({
   action: z.enum(['list', 'save', 'delete']),

@@ -11,7 +11,10 @@ import { WORK_PLAN_MCP_TOOL_NAME_LIST } from './work-plans.js';
 import { P2P_MCP_TOOL_NAME_LIST } from './p2p-mcp-tools.js';
 import { REMOTE_EXEC_MAX_TIMEOUT_MS } from './remote-exec.js';
 import { VOICE_HOTWORDS_MCP_TOOLS } from './voice-hotwords.js';
-import { LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL } from './local-preview-bookmarks.js';
+import {
+  LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL,
+  LOCAL_PREVIEW_UI_ENTRY_PHRASE,
+} from './local-preview-bookmarks.js';
 import { MINI_APPS_MCP_GROUP, MINI_APPS_MCP_TOOL } from './mini-apps.js';
 import { COLLAB_MCP_TOOL_NAME_LIST } from './cross-server-collab.js';
 import { QUICK_COLLAB_MCP_TOOL_NAME_LIST } from './quick-collab-agents.js';
@@ -228,7 +231,7 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
       '本地预览',
       '端口收藏',
     ]),
-    summary: 'Open, list, and close E2E TCP port-forwarding tunnels and manage synced cards opened via top-right 🌐 Local Web Preview → Bookmarks (port_forward_*, local_preview_bookmarks_manage).',
+    summary: `Open, list, and close E2E TCP port-forwarding tunnels and manage synced cards opened via ${LOCAL_PREVIEW_UI_ENTRY_PHRASE} (port_forward_*, local_preview_bookmarks_manage).`,
     tools: Object.freeze([
       MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
       MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST,
@@ -300,7 +303,7 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
   Object.freeze({
     id: MINI_APPS_MCP_GROUP,
     aliases: Object.freeze(['mini app', 'mini apps', 'mini-app', 'mini-apps', 'local app', 'local apps', 'imcodes apps', '小应用', '本地应用', '自建应用']),
-    summary: 'Create, start, stop, inspect, backup, deploy_remote, and uninstall daemon-supervised local Mini-Apps; open via top-right 🌐 Local Web Preview → Bookmarks (mini_apps_manage).',
+    summary: `Create, start, stop, inspect, backup, deploy_remote, and uninstall daemon-supervised local Mini-Apps; open via ${LOCAL_PREVIEW_UI_ENTRY_PHRASE} (mini_apps_manage).`,
     tools: Object.freeze([MINI_APPS_MCP_TOOL]),
   }),
 ]);

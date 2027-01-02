@@ -9,6 +9,7 @@ import {
   LOCAL_PREVIEW_BOOKMARKS_API_PATH,
   LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH,
   LOCAL_PREVIEW_UI_ENTRY_HINT,
+  LOCAL_PREVIEW_UI_ENTRY_PHRASE,
   deleteLocalPreviewBookmark,
   normalizeLocalPreviewBookmarkStore,
   updateLocalPreviewBookmarkMetadata,
@@ -461,7 +462,7 @@ describe('Mini-Apps Phase 1B', () => {
     const group = getMcpToolGroupById(MINI_APPS_MCP_GROUP);
     expect(group?.tools).toContain(MINI_APPS_MCP_TOOL);
     expect(group?.summary).toContain('deploy_remote');
-    expect(group?.summary).toContain('top-right 🌐 Local Web Preview → Bookmarks');
+    expect(group?.summary).toContain(LOCAL_PREVIEW_UI_ENTRY_PHRASE);
     expect(MCP_TOOL_GROUPS.some((g) => g.id === MINI_APPS_MCP_GROUP)).toBe(true);
 
     // Discoverable via mcp_tool_search.

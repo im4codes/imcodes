@@ -3,6 +3,7 @@ import {
   LOCAL_PREVIEW_BOOKMARKS_API_PATH,
   LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL,
   LOCAL_PREVIEW_UI_ENTRY_HINT,
+  LOCAL_PREVIEW_UI_ENTRY_PHRASE,
 } from '../../shared/local-preview-bookmarks.js';
 import { MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE, MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
@@ -13,7 +14,7 @@ describe('local_preview_bookmarks_manage MCP tool', () => {
     const group = MCP_TOOL_GROUPS.find((g) => g.id === 'port-forwarding');
     expect(group?.tools).toContain(LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL);
     expect(group?.aliases).toEqual(expect.arrayContaining(['bookmark', 'bookmarks', 'local preview', '收藏夹', '本地预览']));
-    expect(group?.summary).toContain('top-right 🌐 Local Web Preview → Bookmarks');
+    expect(group?.summary).toContain(LOCAL_PREVIEW_UI_ENTRY_PHRASE);
     expect(MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE).not.toContain(LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL);
   });
 

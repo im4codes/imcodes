@@ -14,7 +14,10 @@ import {
   MINI_APPS_PORT_RANGE,
   isValidMiniAppId,
 } from '../../../shared/mini-apps.js';
-import { LOCAL_PREVIEW_UI_ENTRY_HINT } from '../../../shared/local-preview-bookmarks.js';
+import {
+  LOCAL_PREVIEW_UI_ENTRY_HINT,
+  LOCAL_PREVIEW_UI_ENTRY_PHRASE,
+} from '../../../shared/local-preview-bookmarks.js';
 import { HOOK_SESSION_CREDENTIAL_ERROR } from '../../../shared/hook-session-credential.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../../shared/mcp-error-sanitize.js';
@@ -41,8 +44,7 @@ export interface MiniAppsMcpToolDeps {
 type ToolResult = Record<string, unknown>;
 type ToolHandler = (input?: unknown) => Promise<ToolResult>;
 
-const TOOL_DESCRIPTION =
-  'Manage local Mini-Apps (`imcodes apps`); open pinned cards via top-right 🌐 Local Web Preview → Bookmarks.';
+const TOOL_DESCRIPTION = `Manage Mini-Apps: ${LOCAL_PREVIEW_UI_ENTRY_PHRASE}.`;
 
 export const miniAppsMcpInputSchema = z.strictObject({
   action: z.enum(MINI_APPS_MCP_ACTIONS),
