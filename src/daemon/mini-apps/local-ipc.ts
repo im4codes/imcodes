@@ -20,11 +20,14 @@ import {
   type MiniAppMcpAction,
 } from '../../../shared/mini-apps.js';
 import {
-  getEffectiveHookCredential,
   hookCredentialMatches,
   sameHookCredential,
 } from '../hook-session-credential.js';
-import { HOOK_SESSION_CREDENTIAL_HEADER } from '../../../shared/hook-session-credential.js';
+import {
+  HOOK_SESSION_CREDENTIAL_ERROR,
+  HOOK_SESSION_CREDENTIAL_HEADER,
+  hookCredentialHeaders,
+} from '../../../shared/hook-session-credential.js';
 import { readLocalDaemonServerToken, resolveHookAuthority } from '../hook-port.js';
 import { fetchMiniAppSchema, probeMiniAppHealth } from './health-probe.js';
 import { getMiniAppsRuntimeManager, type MiniAppsRuntimeManager } from './index.js';
@@ -38,6 +41,10 @@ export interface MiniAppsHookClientOptions {
   sessionName?: string;
   token?: string;
   hookCredential?: string;
+  /** Caller environment supplying `IMCODES_HOOK_CREDENTIAL` for scoped session calls. */
+  env?: NodeJS.ProcessEnv;
+  /** Trusted in-process hook port resolver (used by the HTTP MCP bridge). */
+  resolveHookPort?: () => Promise<number | null>;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }
@@ -386,17 +393,29 @@ export async function callMiniAppsHookRpc(
 ): Promise<MiniAppsRpcResponse> {
   let port: number;
   try {
-    const resolved = await resolveHookAuthority(options.home ? { home: options.home } : undefined);
-    if (!resolved.ok || !resolved.owner) {
-      return {
-        ok: false,
-        code: 'daemon_unavailable',
-        error: resolved.ok
-          ? 'hook_owner_unverified: refusing to send credentials to an unverified daemon listener'
-          : (resolved.detail ? `${resolved.reason}: ${resolved.detail}` : resolved.reason),
-      };
+    if (options.resolveHookPort) {
+      const resolvedPort = await options.resolveHookPort();
+      if (!resolvedPort) {
+        return {
+          ok: false,
+          code: 'daemon_unavailable',
+          error: 'IM.codes daemon is not running',
+        };
+      }
+      port = resolvedPort;
+    } else {
+      const resolved = await resolveHookAuthority(options.home ? { home: options.home } : undefined);
+      if (!resolved.ok || !resolved.owner) {
+        return {
+          ok: false,
+          code: 'daemon_unavailable',
+          error: resolved.ok
+            ? 'hook_owner_unverified: refusing to send credentials to an unverified daemon listener'
+            : (resolved.detail ? `${resolved.reason}: ${resolved.detail}` : resolved.reason),
+        };
+      }
+      port = resolved.port;
     }
-    port = resolved.port;
   } catch (err) {
     return {
       ok: false,
@@ -410,8 +429,10 @@ export async function callMiniAppsHookRpc(
   };
 
   const sessionName = options.sessionName?.trim() || undefined;
-  const hookCredential = options.hookCredential?.trim()
-    || (sessionName ? getEffectiveHookCredential(sessionName) : undefined);
+  const envHookCredential = sessionName
+    ? (hookCredentialHeaders(options.env ?? process.env)[HOOK_SESSION_CREDENTIAL_HEADER]?.trim() || undefined)
+    : undefined;
+  const hookCredential = options.hookCredential?.trim() || envHookCredential;
   const daemonToken = options.token?.trim()
     || readLocalDaemonServerToken(options.home)
     || undefined;
@@ -450,7 +471,16 @@ export async function callMiniAppsHookRpc(
       parsed = null;
     }
     if (isPlainRecord(parsed) && typeof parsed.ok === 'boolean') {
-      return parsed as MiniAppsRpcResponse;
+      if (parsed.ok) {
+        return parsed as MiniAppsRpcResponse;
+      }
+      const error = typeof parsed.error === 'string' && parsed.error.trim().length > 0
+        ? parsed.error
+        : `Mini-apps daemon IPC failed (HTTP ${res.status})`;
+      const code = typeof parsed.code === 'string' && parsed.code.trim().length > 0
+        ? parsed.code
+        : (error === HOOK_SESSION_CREDENTIAL_ERROR ? HOOK_SESSION_CREDENTIAL_ERROR : `http_${res.status}`);
+      return { ok: false, code, error };
     }
     return {
       ok: false,

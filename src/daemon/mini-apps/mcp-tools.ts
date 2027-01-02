@@ -14,6 +14,7 @@ import {
   MINI_APPS_PORT_RANGE,
   isValidMiniAppId,
 } from '../../../shared/mini-apps.js';
+import { HOOK_SESSION_CREDENTIAL_ERROR } from '../../../shared/hook-session-credential.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../../shared/mcp-error-sanitize.js';
 import type { McpRuntimeCaller } from '../memory-mcp-caller.js';
@@ -26,6 +27,14 @@ export interface MiniAppsMcpToolDeps {
   authorityHome?: string;
   /** Live per-call participant-turn resolver (fails closed on true or error). */
   participantTurnRequired?: () => Promise<boolean>;
+  /** Optional per-call hook credential resolver (used by HTTP MCP bridge). */
+  resolveHookCredential?: () => string | undefined;
+  /** Optional environment snapshot or resolver supplying `IMCODES_HOOK_CREDENTIAL`. */
+  env?: NodeJS.ProcessEnv | (() => NodeJS.ProcessEnv);
+  /** Optional trusted in-process hook port resolver (used by HTTP MCP bridge). */
+  resolveHookPort?: () => Promise<number | null>;
+  /** Optional fetch implementation override (tests). */
+  fetchImpl?: typeof fetch;
 }
 
 type ToolResult = Record<string, unknown>;
@@ -87,6 +96,8 @@ function mapRpcErrorReason(code: string): MCPErrorReason {
     case 'scope_forbidden':
     case 'unauthorized':
       return MCP_ERROR_REASONS.SCOPE_FORBIDDEN;
+    case HOOK_SESSION_CREDENTIAL_ERROR:
+      return MCP_ERROR_REASONS.IDENTITY_REJECTED;
     default:
       return MCP_ERROR_REASONS.INTERNAL_ERROR;
   }
@@ -158,12 +169,25 @@ export function createMiniAppsMcpToolHandler(
       }
 
       const request: Record<string, unknown> = { ...args };
-      const response = deps.invokeRpc
-        ? await deps.invokeRpc(request)
-        : await callMiniAppsHookRpc(request, {
-            ...(deps.authorityHome ? { home: deps.authorityHome } : {}),
-            ...(caller.sessionName ? { sessionName: caller.sessionName } : {}),
-          });
+      let response: MiniAppsRpcResponse;
+      if (deps.invokeRpc) {
+        response = await deps.invokeRpc(request);
+      } else {
+        const resolvedHookCredential = deps.resolveHookCredential
+          ? deps.resolveHookCredential()
+          : undefined;
+        const resolvedEnv = typeof deps.env === 'function'
+          ? deps.env()
+          : deps.env;
+        response = await callMiniAppsHookRpc(request, {
+          ...(deps.authorityHome ? { home: deps.authorityHome } : {}),
+          ...(caller.sessionName ? { sessionName: caller.sessionName } : {}),
+          ...(resolvedHookCredential ? { hookCredential: resolvedHookCredential } : {}),
+          ...(resolvedEnv ? { env: resolvedEnv } : {}),
+          ...(deps.resolveHookPort ? { resolveHookPort: deps.resolveHookPort } : {}),
+          ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+        });
+      }
 
       if (!response.ok) {
         return errorResult(mapRpcErrorReason(response.code), response.error, response.code);

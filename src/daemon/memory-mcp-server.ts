@@ -166,7 +166,7 @@ import {
   REMOTE_EXEC_MAX_TIMEOUT_MS,
   REMOTE_EXEC_MIN_TIMEOUT_MS,
 } from '../../shared/remote-exec.js';
-import { HOOK_SESSION_CREDENTIAL_ENV } from '../../shared/hook-session-credential.js';
+import { HOOK_SESSION_CREDENTIAL_ENV, envWithoutAmbientHookCredential } from '../../shared/hook-session-credential.js';
 import {
   PARTICIPANT_TURN_TOOL_REFUSAL,
   isToolAllowedInParticipantTurn,
@@ -1119,6 +1119,20 @@ export function mergeDefaultToolDeps(
       loadSharedMachineAuthority,
       ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
       ...toolDeps.localPreviewBookmarksClientOptions,
+    },
+    miniAppsToolDeps: {
+      ...(bridgeDeps.env ? { authorityHome: imcodesStateDir(bridgeDeps.env) } : {}),
+      env: () => {
+        const hasBridgeCred = bridgeDeps.hookCredential !== undefined;
+        const base = bridgeDeps.env ?? (hasBridgeCred ? {} : process.env);
+        const cred = typeof bridgeDeps.hookCredential === 'function'
+          ? bridgeDeps.hookCredential()
+          : bridgeDeps.hookCredential;
+        if (cred) return { ...base, [HOOK_SESSION_CREDENTIAL_ENV]: cred };
+        return hasBridgeCred ? envWithoutAmbientHookCredential(base) : base;
+      },
+      ...(bridgeDeps.resolveHookPort ? { resolveHookPort: bridgeDeps.resolveHookPort } : {}),
+      ...toolDeps.miniAppsToolDeps,
     },
     memorySearchOptions: {
       loadSharedMachineAuthority,
