@@ -9955,6 +9955,20 @@
       "replyTo": "Ответ в",
       "senderSession": "Сессия отправителя",
       "rawPayload": "Исходное сообщение протокола"
+    },
+    "dispatchStrip": {
+      "expand": "Развернуть поручения",
+      "collapse": "Свернуть поручения",
+      "dismiss": "Скрыть",
+      "extraCount": "+{{count}}"
+    },
+    "reportCard": {
+      "badge": "Отчёт отдела",
+      "replyBadge": "Ответ отдела",
+      "fromUnit": "Отдел",
+      "statusLabel": "Статус",
+      "dispatchIdLabel": "ID поручения",
+      "taskIdLabel": "ID задачи"
     }
   },
   "mobile_assistant_sms": {

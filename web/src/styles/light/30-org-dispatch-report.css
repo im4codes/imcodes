@@ -1,0 +1,68 @@
+/* Upward department dispatch report & direct reply cards — Light Theme Overrides */
+
+html[data-theme="light"] .chat-user:has(> .opc-report-card),
+html[data-theme="light"] .chat-user.chat-user-origin-agent:has(> .opc-report-card),
+html[data-theme="light"] .chat-user.chat-user-origin-system:has(> .opc-report-card),
+html[data-theme="light"] .chat-user.chat-user-origin-user:has(> .opc-report-card) {
+  background: transparent;
+  background-image: none;
+  border: 0;
+  border-radius: 0;
+  overflow: visible;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .opc-report-card {
+  border-color: rgba(22, 163, 74, 0.3);
+  border-left-color: #16a34a;
+  background:
+    radial-gradient(circle at 100% 0, rgba(16, 185, 129, 0.08), transparent 48%),
+    linear-gradient(135deg, #f0fdf4 0%, #f8fafc 70%, #ffffff 100%);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .opc-report-card.is-needs_decision {
+  border-color: rgba(217, 119, 6, 0.4);
+  border-left-color: #d97706;
+  background: linear-gradient(135deg, #fffbeb 0%, #ffffff 100%);
+}
+
+html[data-theme="light"] .opc-report-card.is-cancelled {
+  border-color: rgba(220, 38, 38, 0.32);
+  border-left-color: #dc2626;
+  background: linear-gradient(135deg, #fef2f2 0%, #ffffff 100%);
+}
+
+html[data-theme="light"] .opc-report-card.is-reply {
+  border-color: rgba(79, 70, 229, 0.3);
+  border-left-color: #4f46e5;
+  background: linear-gradient(135deg, #eef2ff 0%, #f8fafc 70%, #ffffff 100%);
+}
+
+html[data-theme="light"] .opc-report-card-header {
+  border-bottom-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .opc-report-badge {
+  background: #dcfce7;
+  border-color: #86efac;
+  color: #166534;
+}
+
+html[data-theme="light"] .opc-report-badge.is-reply {
+  background: #e0e7ff;
+  border-color: #a5b4fc;
+  color: #3730a3;
+}
+
+html[data-theme="light"] .opc-report-sender {
+  color: #1e293b;
+}
+
+html[data-theme="light"] .opc-report-title {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .opc-report-details {
+  color: #334155;
+}

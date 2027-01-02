@@ -9955,6 +9955,20 @@
       "replyTo": "報告先",
       "senderSession": "送信元セッション",
       "rawPayload": "元のプロトコル本文"
+    },
+    "dispatchStrip": {
+      "expand": "指示を展開",
+      "collapse": "指示を折りたたむ",
+      "dismiss": "非表示",
+      "extraCount": "+{{count}}"
+    },
+    "reportCard": {
+      "badge": "部門報告",
+      "replyBadge": "部門返信",
+      "fromUnit": "報告部門",
+      "statusLabel": "ステータス",
+      "dispatchIdLabel": "指示 ID",
+      "taskIdLabel": "タスク ID"
     }
   },
   "mobile_assistant_sms": {

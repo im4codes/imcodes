@@ -3244,6 +3244,7 @@ export interface SubSessionData {
   runtimeEpoch?: string | null;
   serverId: string;
   type: string;
+  state?: string | null;
   runtimeType?: 'process' | 'transport' | null;
   providerId?: string | null;
   providerSessionId?: string | null;
@@ -3310,6 +3311,7 @@ export async function listSubSessions(
     description: string | null; cc_preset_id: string | null;
     requested_model: string | null; active_model: string | null; effort: import('../../shared/effort-levels.js').TransportEffortLevel | null;
     transport_config: Record<string, unknown> | string | null;
+    state?: string | null;
   }> }>(
     `/api/server/${serverId}/sub-sessions`,
     options && 'accountUserId' in options ? { accountUserId: options.accountUserId } : undefined,
@@ -3325,6 +3327,7 @@ export async function listSubSessions(
     parentSession: s.parent_session,
     description: s.description,
     ccPresetId: s.cc_preset_id,
+    ...(typeof s.state === 'string' && s.state ? { state: s.state } : {}),
     requestedModel: s.requested_model,
     activeModel: s.active_model,
     modelDisplay: s.active_model,

@@ -346,6 +346,7 @@ import { OrgUnitsModalsHost } from './components/OrgUnitsModalsHost.js';
 import { acquireOpcServerWs } from './components/opc/opc-server-ws.js';
 import { closeOrgUnitsModals, openOpcHub } from './stores/org-units-modal-store.js';
 import { notifyOpcAggregateChanged, pinOpcPrimaryTargets, registerOpcAppBridge, removeOpcOwnerAlert, upsertOpcOwnerAlert } from './stores/opc-hub-store.js';
+import { publishOpcSessionRuntimes, resolveOpcSessionLiveRuntime } from './stores/opc-session-runtime-store.js';
 import { SubSessionBar, SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY, SUBSESSION_BAR_COLLAPSED_STORAGE_KEY } from './components/SubSessionBar.js';
 import { SubSessionRenameDialog } from './components/SubSessionRenameDialog.js';
 import {
@@ -763,6 +764,7 @@ import {
   clearCompanionAccountState,
   fetchCompanionTokens,
   resolveExplicitTargetAccountScope,
+  fetchServerSessions,
   setCompanionControlledNodeOwners,
   setCompanionServerOwners,
   setSelectedServerAccountScope,
@@ -9056,6 +9058,32 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           setSelectedServerId(targetServerId);
         }
       },
+      getSessionLiveRuntime: (serverId, sessionName) => resolveOpcSessionLiveRuntime(serverId, sessionName),
+      getActiveServerId: () => selectedServerIdRef.current ?? null,
+      acquireServerWs: (serverId) => acquireOpcServerWs({
+        serverId,
+        baseUrl: authRef.current?.baseUrl,
+        accountUserId: ownedServerIdsRef.current.has(serverId)
+          ? null
+          : (serversRef.current.find((srv) => srv.id === serverId)?.accountUserId ?? null),
+        getExistingWs: (id) => getCurrentBoundWsRef.current(id),
+      }),
+      fetchRemoteServerSessions: (serverId) => fetchServerSessions(serverId, {
+        accountUserId: ownedServerIdsRef.current.has(serverId)
+          ? null
+          : (serversRef.current.find((srv) => srv.id === serverId)?.accountUserId ?? null),
+      }),
+      fetchRemoteServerSubSessions: async (serverId) => {
+        const rows = await listSubSessions(serverId, {
+          accountUserId: ownedServerIdsRef.current.has(serverId)
+            ? null
+            : (serversRef.current.find((srv) => srv.id === serverId)?.accountUserId ?? null),
+        });
+        return rows.map((row) => ({
+          sessionName: row.id.startsWith('deck_sub_') ? row.id : `deck_sub_${row.id}`,
+          state: row.state ?? null,
+        }));
+      },
       openMcpSettings: () => {
         closeOrgUnitsModals();
         dismissNotificationBlockingViewsRef.current();
@@ -11804,6 +11832,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     () => applyPendingDaemonModelSwitches(rawScopedSubSessions, activePendingDaemonModelSwitches),
     [activePendingDaemonModelSwitches, rawScopedSubSessions],
   );
+  useEffect(() => {
+    const activeSid = selectedServerId && sessionsServerIdRef.current === selectedServerId
+      ? selectedServerId
+      : null;
+    publishOpcSessionRuntimes({
+      activeServerId: activeSid,
+      servers,
+      sessions: activeSid ? sessions : [],
+      subSessions: selectedServerId && subSessionsScopedToServer
+        ? subSessions.map((s) => ({
+            serverId: selectedServerId,
+            sessionName: s.sessionName,
+            state: s.state,
+          }))
+        : [],
+    });
+  }, [selectedServerId, servers, sessions, subSessions, subSessionsScopedToServer]);
   useEffect(() => {
     if (!selectedServerId) return;
     const prefix = buildPaneSessionKey(selectedServerId, '', activeAggregateRelayUrl);

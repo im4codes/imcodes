@@ -119,7 +119,12 @@ subSessionRoutes.get('/:id/sub-sessions', async (c) => {
   // Normal sub-session listing surface: execution clones are excluded (default)
   // so ephemeral clone workers never clutter the normal sub-session list.
   const subSessions = (await getSubSessionsByServer(c.env.DB, serverId, { includeExecutionClones: false })) ?? [];
-  if (member.ok) return c.json({ subSessions });
+  const bridge = WsBridge.find?.(serverId);
+  const withLiveState = (rows: typeof subSessions) => rows.map((sub) => {
+    const liveState = bridge?.getActiveSubSessionState?.(`deck_sub_${sub.id}`) ?? null;
+    return liveState ? { ...sub, state: liveState } : sub;
+  });
+  if (member.ok) return c.json({ subSessions: withLiveState(subSessions) });
   const visible = (await Promise.all(subSessions.map(async (sub) => {
     const access = await resolveHttpShareAccessForCoveredSession(c.env.DB, {
       serverId,
@@ -128,7 +133,7 @@ subSessionRoutes.get('/:id/sub-sessions', async (c) => {
     });
     return access.actor.kind === 'share' ? sub : null;
   }))).filter((sub): sub is NonNullable<typeof sub> => sub !== null);
-  return c.json({ subSessions: visible });
+  return c.json({ subSessions: withLiveState(visible) });
 });
 
 /** POST /api/server/:id/sub-sessions — create sub-session */

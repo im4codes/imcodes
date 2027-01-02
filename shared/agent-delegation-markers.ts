@@ -58,11 +58,11 @@ const SENDER_LEADING_RE = new RegExp(
 );
 
 const V2_TRAILING_RE = new RegExp(
-  `\\n\\n${escapeRegExp(AGENT_DELEGATION_STRUCTURED_REPLY_INSTRUCTION_MARKER)} (\\{.*\\})(?:\\n(\\{.*\\}))?$`,
+  `(?:^|\\n\\n)${escapeRegExp(AGENT_DELEGATION_STRUCTURED_REPLY_INSTRUCTION_MARKER)} (\\{.*\\})(?:\\n(\\{.*\\}))?$`,
 );
 
 const V1_TRAILING_RE = new RegExp(
-  `\\n\\n${escapeRegExp(AGENT_DELEGATION_REPLY_INSTRUCTION_MARKER)}\\nAfter completing the above task, send your response using: imcodes send ("(?:[^"\\\\]|\\\\.)*") "(?:[^"\\\\]|\\\\.)*"$`,
+  `(?:^|\\n\\n)${escapeRegExp(AGENT_DELEGATION_REPLY_INSTRUCTION_MARKER)}\\nAfter completing the above task, send your response using: imcodes send ("(?:[^"\\\\]|\\\\.)*") "(?:[^"\\\\]|\\\\.)*"$`,
 );
 
 export function parseDelegationProtocolMessage(text: string): ParsedDelegationMessage {

@@ -9955,6 +9955,20 @@
       "replyTo": "Reply to",
       "senderSession": "Sender session",
       "rawPayload": "Raw protocol message"
+    },
+    "dispatchStrip": {
+      "expand": "Expand dispatches",
+      "collapse": "Collapse dispatches",
+      "dismiss": "Hide",
+      "extraCount": "+{{count}}"
+    },
+    "reportCard": {
+      "badge": "Department Report",
+      "replyBadge": "Department Reply",
+      "fromUnit": "From Unit",
+      "statusLabel": "Status",
+      "dispatchIdLabel": "Dispatch ID",
+      "taskIdLabel": "Task ID"
     }
   },
   "mobile_assistant_sms": {

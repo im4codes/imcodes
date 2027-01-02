@@ -5,6 +5,7 @@ import {
   ORG_DISPATCH_RECEIPT_AUTO_NOTIFY_LINE,
   ORG_DISPATCH_RECEIPT_FOOTER_LINE,
   ORG_DISPATCH_REPORT_ACTION,
+  ORG_DISPATCH_REPORT_FOOTER_LINE,
   ORG_DISPATCH_REPORT_IDEMPOTENCY_PREFIX,
   ORG_DISPATCH_REPORT_PREFIX,
   ORG_DISPATCH_STATUS,
@@ -14,10 +15,12 @@ import {
   formatOrgDispatchEnvelope,
   formatOrgDispatchPreviewText,
   formatOrgDispatchReportMessage,
+  formatOrgDispatchReportPreviewText,
   isOrgDispatchStatus,
   isOrgDispatchTerminalStatus,
   parseOrgDispatchDeliveryMessage,
   parseOrgDispatchEnvelope,
+  parseOrgDispatchReportMessage,
 } from '../../shared/org-dispatches.js';
 
 describe('shared/org-dispatches', () => {
@@ -333,5 +336,141 @@ describe('shared/org-dispatches', () => {
     expect(k1).not.toBe(k2);
     expect(k1).not.toBe(k3);
     expect(k1.length).toBeLessThan(64);
+  });
+
+  it('round-trips upward [OrgDispatchReport] messages across real/escaped newlines, multi-line markdown, parens in unit names, and rejects non-reports', () => {
+    const raw = formatOrgDispatchReportMessage({
+      dispatchId: 'od_round_1',
+      targetUnitId: 'ou_fin',
+      targetUnitName: 'Finance Dept (Global)',
+      title: 'Q4 Close Status',
+      status: ORG_DISPATCH_STATUS.COMPLETED,
+      needsDecision: false,
+      resultSummary: '- Ledger reconciled\n- **Variance**: 0\nSee note below.',
+      taskId: 'tsk_fin_1',
+    });
+    const parsed = parseOrgDispatchReportMessage(raw);
+    expect(parsed).toEqual({
+      status: 'completed',
+      title: 'Q4 Close Status',
+      fromUnitName: 'Finance Dept (Global)',
+      fromUnitId: 'ou_fin',
+      dispatchId: 'od_round_1',
+      taskId: 'tsk_fin_1',
+      summary: '- Ledger reconciled\n- **Variance**: 0\nSee note below.',
+      raw,
+    });
+    expect(formatOrgDispatchReportPreviewText(parsed!)).toBe(
+      'Finance Dept (Global): Q4 Close Status — - Ledger reconciled - **Variance**: 0 See note below.',
+    );
+
+    // Escaped newlines (serialized timeline form).
+    const escaped = [
+      `${ORG_DISPATCH_REPORT_PREFIX} needs_decision — Budget Check`,
+      'From Unit: ou_ops',
+      'Dispatch ID: od_esc_1',
+      'Status: needs_decision',
+      'Summary: Line 1\\nLine 2',
+      ORG_DISPATCH_REPORT_FOOTER_LINE,
+    ].join('\\n');
+    const parsedEscaped = parseOrgDispatchReportMessage(escaped);
+    expect(parsedEscaped).toMatchObject({
+      status: 'needs_decision',
+      title: 'Budget Check',
+      fromUnitId: 'ou_ops',
+      dispatchId: 'od_esc_1',
+      summary: 'Line 1\nLine 2',
+    });
+    expect(parsedEscaped?.fromUnitName).toBeUndefined();
+
+    // Mentioning the footer inside multi-line summary (not last line) must keep user content intact.
+    const internalMention = [
+      `${ORG_DISPATCH_REPORT_PREFIX} completed — Format doc`,
+      'From Unit: Docs (ou_docs)',
+      'Dispatch ID: od_doc_1',
+      'Status: completed',
+      `Summary: Quoted example:\n${ORG_DISPATCH_REPORT_FOOTER_LINE}\nUser continuation stays visible.`,
+      ORG_DISPATCH_REPORT_FOOTER_LINE,
+    ].join('\n');
+    const parsedMention = parseOrgDispatchReportMessage(internalMention);
+    expect(parsedMention?.summary).toContain('User continuation stays visible.');
+    expect(parsedMention?.summary).toContain(ORG_DISPATCH_REPORT_FOOTER_LINE);
+
+    // Ordinary prose, mid-message mentions, and incomplete/mismatched reports return null.
+    expect(parseOrgDispatchReportMessage('Regular chat message')).toBeNull();
+    expect(parseOrgDispatchReportMessage(`FYI:\n${raw}`)).toBeNull();
+    expect(parseOrgDispatchReportMessage(`${ORG_DISPATCH_REPORT_PREFIX} completed — Missing ids`)).toBeNull();
+    expect(parseOrgDispatchReportMessage(`${ORG_DISPATCH_REPORT_PREFIX} completed — Mismatch\nFrom Unit: u1\nDispatch ID: d1\nStatus: cancelled`)).toBeNull();
+    expect(parseOrgDispatchReportMessage(null)).toBeNull();
+  });
+
+  it('strictly rejects malformed [OrgDispatchReport] variants (real and escaped newlines) and preserves summary-less / quoted-protocol reports', () => {
+    const validNoSummary = formatOrgDispatchReportMessage({
+      dispatchId: 'od_min_1',
+      targetUnitId: 'ou_eng',
+      targetUnitName: 'Engineering',
+      title: 'Minimal report',
+      status: ORG_DISPATCH_STATUS.COMPLETED,
+      needsDecision: false,
+      resultSummary: null,
+      taskId: null,
+    });
+    expect(parseOrgDispatchReportMessage(validNoSummary)).toMatchObject({
+      status: 'completed',
+      title: 'Minimal report',
+      fromUnitId: 'ou_eng',
+      fromUnitName: 'Engineering',
+      dispatchId: 'od_min_1',
+      summary: '',
+    });
+
+    const header = `${ORG_DISPATCH_REPORT_PREFIX} completed — Audit title`;
+    const malformedCases = [
+      // Deleted Status line
+      [header, 'From Unit: Eng (ou_eng)', 'Dispatch ID: od_1', ORG_DISPATCH_REPORT_FOOTER_LINE],
+      // Empty Status line
+      [header, 'From Unit: Eng (ou_eng)', 'Dispatch ID: od_1', 'Status:   ', ORG_DISPATCH_REPORT_FOOTER_LINE],
+      // Plain prose instead of Summary:
+      [header, 'From Unit: Eng (ou_eng)', 'Dispatch ID: od_1', 'Status: completed', 'User prose without prefix', ORG_DISPATCH_REPORT_FOOTER_LINE],
+      // Duplicate From Unit line
+      [header, 'From Unit: Eng (ou_eng)', 'Dispatch ID: od_1', 'Status: completed', 'From Unit: Fake (ou_fake)', 'Summary: hi', ORG_DISPATCH_REPORT_FOOTER_LINE],
+      // Unknown metadata line before Summary
+      [header, 'From Unit: Eng (ou_eng)', 'Dispatch ID: od_1', 'Status: completed', 'Extra: unexpected', 'Summary: hi', ORG_DISPATCH_REPORT_FOOTER_LINE],
+      // Empty Task ID
+      [header, 'From Unit: Eng (ou_eng)', 'Dispatch ID: od_1', 'Status: completed', 'Task ID:   ', 'Summary: hi', ORG_DISPATCH_REPORT_FOOTER_LINE],
+      // Empty Summary
+      [header, 'From Unit: Eng (ou_eng)', 'Dispatch ID: od_1', 'Status: completed', 'Summary:   ', ORG_DISPATCH_REPORT_FOOTER_LINE],
+      // Missing footer line
+      [header, 'From Unit: Eng (ou_eng)', 'Dispatch ID: od_1', 'Status: completed', 'Summary: No footer'],
+      // Trailing text after footer line
+      [header, 'From Unit: Eng (ou_eng)', 'Dispatch ID: od_1', 'Status: completed', 'Summary: ok', ORG_DISPATCH_REPORT_FOOTER_LINE, 'Trailing prose'],
+      // Empty From Unit / Dispatch ID
+      [header, 'From Unit:   ', 'Dispatch ID: od_1', 'Status: completed', ORG_DISPATCH_REPORT_FOOTER_LINE],
+      [header, 'From Unit: Eng (ou_eng)', 'Dispatch ID:   ', 'Status: completed', ORG_DISPATCH_REPORT_FOOTER_LINE],
+      // Mismatched header vs Status
+      [header, 'From Unit: Eng (ou_eng)', 'Dispatch ID: od_1', 'Status: cancelled', ORG_DISPATCH_REPORT_FOOTER_LINE],
+    ];
+
+    for (const lines of malformedCases) {
+      expect(parseOrgDispatchReportMessage(lines.join('\n'))).toBeNull();
+      expect(parseOrgDispatchReportMessage(lines.join('\\n'))).toBeNull();
+    }
+
+    // Internal protocol lines quoted inside Summary must be preserved verbatim.
+    const quotedSummary = [
+      header,
+      'From Unit: Eng (ou_eng)',
+      'Dispatch ID: od_q_1',
+      'Status: completed',
+      `Summary: Line 1\nFrom Unit: Quoted (ou_other)\nStatus: cancelled\n${ORG_DISPATCH_REPORT_FOOTER_LINE}\nLine 5`,
+      ORG_DISPATCH_REPORT_FOOTER_LINE,
+    ].join('\n');
+    const parsedQuoted = parseOrgDispatchReportMessage(quotedSummary);
+    expect(parsedQuoted).not.toBeNull();
+    expect(parsedQuoted?.fromUnitId).toBe('ou_eng');
+    expect(parsedQuoted?.status).toBe('completed');
+    expect(parsedQuoted?.summary).toContain('From Unit: Quoted (ou_other)');
+    expect(parsedQuoted?.summary).toContain('Status: cancelled');
+    expect(parsedQuoted?.summary).toContain('Line 5');
   });
 });

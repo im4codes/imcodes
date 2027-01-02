@@ -545,6 +545,13 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.opc-dispatch-card-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
   flex-wrap: wrap;
 }
 
@@ -594,6 +601,14 @@
   font-size: 12px;
   color: #cbd5e1;
   overflow-wrap: anywhere;
+}
+
+.opc-dispatch-card-body.is-clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  line-height: 1.45;
 }
 
 .opc-dispatch-card-foot {
@@ -690,10 +705,165 @@
 }
 
 .opc-chat-dispatch-strip {
+  flex: 0 0 auto;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 6px 12px 2px;
+  margin: 4px 10px 2px;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.opc-chat-dispatch-strip.is-expanded {
+  /* Cap the entire strip (header bar + expanded scrollable panel + divider) so
+     the chat scroll region always keeps at least 60% of the viewport height. */
+  max-height: min(34vh, 260px);
+  overflow: hidden;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+/* Keep the dispatch strip aligned clear of a docked task-pair panel (same rule as .chat-pinned-last-sent). */
+.chat-view-wrap > .chat-main:has(> .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .opc-chat-dispatch-strip {
+  margin-right: calc(var(--task-pair-panel-width) + 12px);
+}
+
+.layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .opc-chat-dispatch-strip,
+.layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .chat-titlebar > .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .opc-chat-dispatch-strip {
+  margin-right: calc(min(var(--task-pair-panel-width, 240px), 46vw) + 12px);
+}
+
+.opc-chat-dispatch-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
+  padding: 4px 6px;
+  border-radius: 9px;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: rgba(15, 23, 42, 0.88);
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.opc-chat-dispatch-bar-main {
+  flex: 1 1 0%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  border: 0;
+  background: transparent;
+  color: #e2e8f0;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.opc-chat-dispatch-bar-main:focus-visible,
+.opc-dispatch-icon-btn:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 1px;
+}
+
+.opc-dispatch-dept-badge.is-bar {
+  max-width: 108px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.opc-chat-dispatch-count {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #bae6fd;
+  background: rgba(2, 132, 199, 0.28);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  white-space: nowrap;
+}
+
+.opc-chat-dispatch-bar-title {
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.opc-dispatch-strip-chevron {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  color: #94a3b8;
+  transition: transform 0.15s ease;
+}
+
+.opc-dispatch-strip-chevron.is-expanded {
+  transform: rotate(180deg);
+}
+
+.opc-chat-dispatch-bar-jump {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.opc-dispatch-icon-btn {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.opc-dispatch-icon-btn:hover {
+  background: rgba(148, 163, 184, 0.18);
+  color: #f8fafc;
+}
+
+.opc-chat-dispatch-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+
+.opc-dispatch-card.is-compact {
+  flex: 0 0 auto;
+  padding: 8px 10px;
+  gap: 4px;
+}
+
+@media (max-width: 480px) {
+  .opc-chat-dispatch-strip {
+    margin: 4px 6px 2px;
+  }
+
+  .opc-dispatch-dept-badge.is-bar {
+    max-width: 78px;
+  }
 }
 
 @media (max-width: 640px) {

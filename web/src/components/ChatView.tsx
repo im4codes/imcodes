@@ -162,12 +162,19 @@ import {
 import { isInteractiveNonBlockingAskEvent, resolveAskQuestionAnswerMap } from '../find-pending-question.js';
 import { parseDelegationProtocolMessage } from '@shared/agent-delegation-markers.js';
 import { parseCollabInboundMessage, type CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
-import { parseOrgDispatchDeliveryMessage } from '@shared/org-dispatches.js';
+import {
+  parseOrgDispatchDeliveryMessage,
+  parseOrgDispatchReportMessage,
+} from '@shared/org-dispatches.js';
 import { parseQuickCollabInboundMessage } from '@shared/quick-collab-agents.js';
 import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-message-origin.js';
 import { CollabMessageCard } from './CollabMessageCard.js';
 import { QuickCollabInboundCard } from './QuickCollabInboundCard.js';
 import { OrgDispatchInboundCard } from './opc/OrgDispatchInboundCard.js';
+import {
+  OrgDepartmentReplySlot,
+  OrgDispatchReportCard,
+} from './opc/OrgDispatchReportCard.js';
 import { extractOrgDispatchPreviewFromMessage } from './opc/org-dispatch-display.js';
 import { formatChatDateTime, formatChatMediumDateTime, formatChatMonthDayTime, resolveI18nLocale } from '../util/chat-datetime.js';
 import { ChatVisibilityContext, createMessageImagePathMatcher } from '../util/chat-visibility-context.js';
@@ -12420,11 +12427,35 @@ const ChatEvent = memo(function ChatEvent({
       const orgDispatchInbound = delegationParsed
         ? parseOrgDispatchDeliveryMessage(parseTimelineDisplayText(delegationParsed.prose))
         : null;
+      const orgDispatchReport = delegationParsed && !orgDispatchInbound
+        ? parseOrgDispatchReportMessage(parseTimelineDisplayText(delegationParsed.prose))
+        : null;
+      const renderPlainUserMessage = (text: string) => (
+        <UserMessageText
+          text={text}
+          visible={visible}
+          onPathClick={onPathClick}
+          onCloudDocClick={onCloudDocClick}
+          onRemoteDesktopClick={onRemoteDesktopClick}
+          onRemoteDesktopQuote={onRemoteDesktopQuote}
+          onCollabJump={onCollabJump}
+          onUrlClick={onUrlClick}
+          onDownload={onDownload}
+          onHtmlPreview={onHtmlPreview}
+          onImagePreview={onImagePreview}
+          onOpenLocalWebPreview={onOpenLocalWebPreview}
+          isAgent={isAgent}
+          compactPathBadge={origin === CHAT_MESSAGE_ORIGINS.USER}
+          collapseLeadingQuotes={origin === CHAT_MESSAGE_ORIGINS.USER}
+          beforeFooter={embeddedDeliverables}
+          footerRight={timeAndStatus}
+        />
+      );
       return (
         // data-event-id lets the pinned-last-message banner target this bubble
         // with an IntersectionObserver so the banner only shows when the real
         // bubble has scrolled off the top of the viewport.
-        <div class={`chat-event chat-user${originClass}${stateClass}${orgDispatchInbound ? ' chat-user-org-dispatch' : ''}`} data-event-id={event.eventId} data-message-origin={origin}>
+        <div class={`chat-event chat-user${originClass}${stateClass}${orgDispatchInbound || orgDispatchReport ? ' chat-user-org-dispatch' : ''}`} data-event-id={event.eventId} data-message-origin={origin}>
           {sharedActorLabel && (
             <div class="chat-shared-actor-label" title={sharedActorLabel}>
               {sharedActorLabel}
@@ -12466,10 +12497,46 @@ const ChatEvent = memo(function ChatEvent({
                 />
               )}
             </>
-          ) : userText && (
-            <UserMessageText
-              text={userText}
+          ) : orgDispatchReport && delegationParsed ? (
+            <>
+              <OrgDispatchReportCard
+                parsed={orgDispatchReport}
+                leadingSender={delegationParsed.leadingSender}
+                currentServerId={serverId}
+                eventId={event.eventId}
+                visible={visible}
+                beforeFooter={embeddedDeliverables}
+                footerRight={timeAndStatus}
+                onPathClick={onPathClick}
+                onCloudDocClick={onCloudDocClick}
+                onRemoteDesktopClick={onRemoteDesktopClick}
+                onRemoteDesktopQuote={onRemoteDesktopQuote}
+                onCollabJump={onCollabJump}
+                onUrlClick={onUrlClick}
+                onDownload={onDownload}
+                onHtmlPreview={onHtmlPreview}
+                onImagePreview={onImagePreview}
+                onOpenLocalWebPreview={onOpenLocalWebPreview}
+              />
+              {delegationParsed.trailingReply && (
+                <DelegationReplyInstructionCardView
+                  card={delegationParsed.trailingReply}
+                  targetLabel={delegationParsed.leadingSender && delegationParsed.leadingSender.sessionName === delegationParsed.trailingReply.target
+                    ? delegationParsed.leadingSender.label
+                    : undefined}
+                />
+              )}
+            </>
+          ) : userText && delegationParsed?.leadingSender ? (
+            <OrgDepartmentReplySlot
+              leadingSender={delegationParsed.leadingSender}
+              currentServerId={serverId}
+              currentSessionName={sessionName}
+              proseText={delegationParsed.prose}
+              eventId={event.eventId}
               visible={visible}
+              beforeFooter={embeddedDeliverables}
+              footerRight={timeAndStatus}
               onPathClick={onPathClick}
               onCloudDocClick={onCloudDocClick}
               onRemoteDesktopClick={onRemoteDesktopClick}
@@ -12480,13 +12547,17 @@ const ChatEvent = memo(function ChatEvent({
               onHtmlPreview={onHtmlPreview}
               onImagePreview={onImagePreview}
               onOpenLocalWebPreview={onOpenLocalWebPreview}
-              isAgent={isAgent}
-              compactPathBadge={origin === CHAT_MESSAGE_ORIGINS.USER}
-              collapseLeadingQuotes={origin === CHAT_MESSAGE_ORIGINS.USER}
-              beforeFooter={embeddedDeliverables}
-              footerRight={timeAndStatus}
+              trailingReplyCard={delegationParsed.trailingReply ? (
+                <DelegationReplyInstructionCardView
+                  card={delegationParsed.trailingReply}
+                  targetLabel={delegationParsed.leadingSender && delegationParsed.leadingSender.sessionName === delegationParsed.trailingReply.target
+                    ? delegationParsed.leadingSender.label
+                    : undefined}
+                />
+              ) : undefined}
+              renderFallback={() => renderPlainUserMessage(userText)}
             />
-          )}
+          ) : userText && renderPlainUserMessage(userText)}
           {!userText && embeddedDeliverables}
           {!userText && timeAndStatus}
         </div>

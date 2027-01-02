@@ -9955,6 +9955,20 @@
       "replyTo": "회신 대상",
       "senderSession": "발신 세션",
       "rawPayload": "원본 프로토콜 메시지"
+    },
+    "dispatchStrip": {
+      "expand": "배정 펼치기",
+      "collapse": "배정 접기",
+      "dismiss": "숨기기",
+      "extraCount": "+{{count}}"
+    },
+    "reportCard": {
+      "badge": "부서 보고",
+      "replyBadge": "부서 회신",
+      "fromUnit": "보고 부서",
+      "statusLabel": "상태",
+      "dispatchIdLabel": "배정 ID",
+      "taskIdLabel": "작업 ID"
     }
   },
   "mobile_assistant_sms": {

@@ -5,7 +5,10 @@ import {
   type CollabJumpTarget,
   type ParsedCollabInboundMessage,
 } from '@shared/cross-server-collab-markers.js';
-import { parseOrgDispatchDeliveryMessage } from '@shared/org-dispatches.js';
+import {
+  parseOrgDispatchDeliveryMessage,
+  parseOrgDispatchReportMessage,
+} from '@shared/org-dispatches.js';
 import { formatReadableSessionDisplayName } from '@shared/sanitize-project-name.js';
 import type { ChatLocalImagePreviewLoader } from './ChatLocalImagePreview.js';
 import type { ChatPathDownloadHandler } from '../chat-path-actions.js';
@@ -15,6 +18,10 @@ import { useMessageLineFold } from '../util/message-fold.js';
 import { ChatMarkdown } from './ChatMarkdown.js';
 import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
 import { OrgDispatchInboundBody } from './opc/OrgDispatchInboundCard.js';
+import {
+  OrgDispatchReportBody,
+  OrgDispatchReportProtocolRows,
+} from './opc/OrgDispatchReportCard.js';
 
 const COLLAB_MESSAGE_COLLAPSE_LINE_LIMIT = 10;
 
@@ -70,6 +77,7 @@ export function CollabMessageCard({
 
   const displayBody = parseTimelineDisplayText(message.body);
   const dispatchMessage = parseOrgDispatchDeliveryMessage(displayBody);
+  const reportMessage = dispatchMessage ? null : parseOrgDispatchReportMessage(displayBody);
   const {
     shouldFold,
     measuring,
@@ -78,10 +86,10 @@ export function CollabMessageCard({
     toggleExpanded,
   } = useMessageLineFold(
     bodyRef,
-    dispatchMessage ? '' : displayBody,
+    dispatchMessage || reportMessage ? '' : displayBody,
     COLLAB_MESSAGE_COLLAPSE_LINE_LIMIT,
     visible,
-    Boolean(dispatchMessage),
+    Boolean(dispatchMessage || reportMessage),
   );
 
   const safeIdSuffix = (eventId || message.messageId || 'msg').replace(/[^a-zA-Z0-9_-]/gu, '-');
@@ -158,6 +166,24 @@ export function CollabMessageCard({
           onImagePreview={onImagePreview}
           onOpenLocalWebPreview={onOpenLocalWebPreview}
         />
+      ) : reportMessage ? (
+        <OrgDispatchReportBody
+          parsed={reportMessage}
+          eventId={eventId}
+          visible={visible}
+          showFoldToggle
+          showMetaRow
+          onPathClick={onPathClick}
+          onCloudDocClick={onCloudDocClick}
+          onRemoteDesktopClick={onRemoteDesktopClick}
+          onRemoteDesktopQuote={onRemoteDesktopQuote}
+          onCollabJump={onCollabJump}
+          onUrlClick={onUrlClick}
+          onDownload={onDownload}
+          onHtmlPreview={onHtmlPreview}
+          onImagePreview={onImagePreview}
+          onOpenLocalWebPreview={onOpenLocalWebPreview}
+        />
       ) : displayBody && (
         <div
           class={`chat-collab-card-body-wrap${shouldFold ? ' is-foldable' : ''}${folded ? ' is-folded' : ''}${measuring ? ' is-measuring' : ''}`}
@@ -186,7 +212,7 @@ export function CollabMessageCard({
 
       <footer class="chat-collab-card-footer" data-copy-ignore="true">
         <div class="chat-collab-card-footer-actions">
-          {!dispatchMessage && shouldFold && (
+          {!dispatchMessage && !reportMessage && shouldFold && (
             <button
               type="button"
               class="chat-user-message-fold-toggle"
@@ -269,8 +295,14 @@ export function CollabMessageCard({
               </div>
             )}
           </div>
-          <div class="chat-collab-card-raw-label">{t('collab.card.detail_raw_envelope')}</div>
-          <pre class="chat-collab-card-raw">{message.rawEnvelope}</pre>
+          {reportMessage ? (
+            <OrgDispatchReportProtocolRows parsed={reportMessage} />
+          ) : (
+            <>
+              <div class="chat-collab-card-raw-label">{t('collab.card.detail_raw_envelope')}</div>
+              <pre class="chat-collab-card-raw">{message.rawEnvelope}</pre>
+            </>
+          )}
         </div>
       )}
     </section>

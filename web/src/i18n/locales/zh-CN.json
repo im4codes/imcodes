@@ -9955,6 +9955,20 @@
       "replyTo": "回报目标",
       "senderSession": "发起会话",
       "rawPayload": "原始协议内容"
+    },
+    "dispatchStrip": {
+      "expand": "展开派单",
+      "collapse": "收起派单",
+      "dismiss": "隐藏",
+      "extraCount": "+{{count}}"
+    },
+    "reportCard": {
+      "badge": "部门回报",
+      "replyBadge": "部门回复",
+      "fromUnit": "回报部门",
+      "statusLabel": "状态",
+      "dispatchIdLabel": "派单编号",
+      "taskIdLabel": "任务编号"
     }
   },
   "mobile_assistant_sms": {

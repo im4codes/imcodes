@@ -9955,6 +9955,20 @@
       "replyTo": "回報目標",
       "senderSession": "發起會話",
       "rawPayload": "原始協議內容"
+    },
+    "dispatchStrip": {
+      "expand": "展開派單",
+      "collapse": "收起派單",
+      "dismiss": "隱藏",
+      "extraCount": "+{{count}}"
+    },
+    "reportCard": {
+      "badge": "部門回報",
+      "replyBadge": "部門回覆",
+      "fromUnit": "回報部門",
+      "statusLabel": "狀態",
+      "dispatchIdLabel": "派單編號",
+      "taskIdLabel": "任務編號"
     }
   },
   "mobile_assistant_sms": {

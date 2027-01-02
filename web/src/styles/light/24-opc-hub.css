@@ -157,3 +157,36 @@ html[data-theme="light"] .opc-chairman-starter-card .ask-option-desc {
 html[data-theme="light"] .opc-chairman-starter-card .opc-muted {
   color: #475569;
 }
+
+html[data-theme="light"] .opc-chat-dispatch-strip.is-expanded {
+  border-bottom-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .opc-chat-dispatch-bar {
+  background: #f0f9ff;
+  border-color: rgba(2, 132, 199, 0.3);
+}
+
+html[data-theme="light"] .opc-chat-dispatch-bar-main {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .opc-chat-dispatch-bar-title {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .opc-chat-dispatch-count {
+  color: #0369a1;
+  background: #e0f2fe;
+  border-color: #7dd3fc;
+}
+
+html[data-theme="light"] .opc-dispatch-strip-chevron,
+html[data-theme="light"] .opc-dispatch-icon-btn {
+  color: #64748b;
+}
+
+html[data-theme="light"] .opc-dispatch-icon-btn:hover {
+  background: rgba(15, 23, 42, 0.08);
+  color: #0f172a;
+}

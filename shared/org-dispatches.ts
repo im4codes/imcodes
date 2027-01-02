@@ -56,6 +56,7 @@ export const ORG_DISPATCH_ENVELOPE_START = '<!-- IMCODES_ORG_DISPATCH_START' as 
 export const ORG_DISPATCH_ENVELOPE_END = 'IMCODES_ORG_DISPATCH_END -->' as const;
 export const ORG_DISPATCH_REPORT_PREFIX = '[OrgDispatchReport]' as const;
 export const ORG_DISPATCH_REPORT_IDEMPOTENCY_PREFIX = 'odr_' as const;
+export const ORG_DISPATCH_REPORT_FOOTER_LINE = 'This is an upward status report. Do not re-dispatch on this report; summarize or decide directly.' as const;
 export const ORG_DISPATCH_RECEIPT_FOOTER_LINE = 'Never mark blockers or escalations as completed, and never re-dispatch on receipts.' as const;
 export const ORG_DISPATCH_RECEIPT_AUTO_NOTIFY_LINE = 'Submitting report_dispatch automatically notifies the originating dispatcher; do not send a duplicate direct report when notified or queued (use direct messages only for follow-up).' as const;
 
@@ -117,6 +118,150 @@ export interface ParsedOrgDispatchDeliveryMessage {
   details: string;
   receiptProtocol?: string;
   raw: string;
+}
+
+export type OrgDispatchReportStatus =
+  | OrgDispatchStatus
+  | typeof ORG_DISPATCH_DERIVED_BADGE.NEEDS_DECISION;
+
+export interface ParsedOrgDispatchReportMessage {
+  status: OrgDispatchReportStatus;
+  title: string;
+  fromUnitName?: string;
+  fromUnitId: string;
+  dispatchId: string;
+  taskId?: string;
+  summary: string;
+  raw: string;
+}
+
+const REPORT_HEADER_RE = /^\[OrgDispatchReport\]\s+(completed|cancelled|needs_decision|dispatched)\s+—\s*(.+)$/u;
+const REPORT_FROM_UNIT_WITH_NAME_RE = /^(.+?)\s*\(([^()]+)\)$/u;
+
+function isOrgDispatchReportStatus(raw: string): raw is OrgDispatchReportStatus {
+  return raw === ORG_DISPATCH_STATUS.COMPLETED
+    || raw === ORG_DISPATCH_STATUS.CANCELLED
+    || raw === ORG_DISPATCH_DERIVED_BADGE.NEEDS_DECISION
+    || raw === ORG_DISPATCH_STATUS.DISPATCHED;
+}
+
+/**
+ * Strictly parse an upward `[OrgDispatchReport]` notification anchored at the
+ * trimmed start of `text`. Handles both real newlines and timeline-escaped `\n`
+ * sequences, preserves multi-line markdown summaries, and strips only the exact
+ * trailing `ORG_DISPATCH_REPORT_FOOTER_LINE`. Returns `null` for ordinary prose
+ * or malformed reports.
+ */
+export function parseOrgDispatchReportMessage(
+  text: string | null | undefined,
+): ParsedOrgDispatchReportMessage | null {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith(ORG_DISPATCH_REPORT_PREFIX)) return null;
+
+  const normalized = trimmed.includes('\n')
+    ? trimmed.replace(/\r\n?/gu, '\n')
+    : trimmed.replace(/\\r\\n|\\n/gu, '\n');
+
+  const lines = normalized.split('\n');
+  // Require the exact trailing protocol footer line as the last non-empty line.
+  let endIdx = lines.length;
+  while (endIdx > 0 && !(lines[endIdx - 1] ?? '').trim()) endIdx -= 1;
+  if (endIdx < 5 || (lines[endIdx - 1] ?? '').trim() !== ORG_DISPATCH_REPORT_FOOTER_LINE) {
+    return null;
+  }
+  const bodyLines = lines.slice(0, endIdx - 1);
+
+  const headerLine = (bodyLines[0] ?? '').trim();
+  const headerMatch = REPORT_HEADER_RE.exec(headerLine);
+  if (!headerMatch) return null;
+
+  const headerStatus = headerMatch[1] ?? '';
+  const title = (headerMatch[2] ?? '').trim();
+  if (!isOrgDispatchReportStatus(headerStatus) || !title) return null;
+
+  // Strictly validate required metadata lines in canonical formatter order,
+  // rejecting missing, empty, duplicate, mismatched, or unknown metadata lines.
+  const fromLine = (bodyLines[1] ?? '').trim();
+  if (!fromLine.startsWith('From Unit:')) return null;
+  const fromUnitRaw = fromLine.slice('From Unit:'.length).trim();
+  if (!fromUnitRaw) return null;
+
+  const dispatchLine = (bodyLines[2] ?? '').trim();
+  if (!dispatchLine.startsWith('Dispatch ID:')) return null;
+  const dispatchId = dispatchLine.slice('Dispatch ID:'.length).trim();
+  if (!dispatchId) return null;
+
+  const statusLine = (bodyLines[3] ?? '').trim();
+  if (!statusLine.startsWith('Status:')) return null;
+  const bodyStatus = statusLine.slice('Status:'.length).trim();
+  if (!bodyStatus || bodyStatus !== headerStatus) return null;
+
+  let nextIdx = 4;
+  let taskId: string | undefined;
+  const maybeTaskLine = (bodyLines[nextIdx] ?? '').trim();
+  if (maybeTaskLine.startsWith('Task ID:')) {
+    const parsedTaskId = maybeTaskLine.slice('Task ID:'.length).trim();
+    if (!parsedTaskId) return null;
+    taskId = parsedTaskId;
+    nextIdx += 1;
+  }
+
+  let summary = '';
+  if (nextIdx < bodyLines.length) {
+    const rawSummaryStart = bodyLines[nextIdx] ?? '';
+    if (!rawSummaryStart.startsWith('Summary:')) {
+      return null;
+    }
+    const summaryLines = bodyLines.slice(nextIdx);
+    summaryLines[0] = rawSummaryStart.slice('Summary:'.length).replace(/^[ \t]/u, '');
+    summary = summaryLines.join('\n').trim();
+    if (!summary) return null;
+  }
+
+  let fromUnitId = fromUnitRaw;
+  let fromUnitName: string | undefined;
+  const fromMatch = REPORT_FROM_UNIT_WITH_NAME_RE.exec(fromUnitRaw);
+  if (fromMatch) {
+    const candidateName = (fromMatch[1] ?? '').trim();
+    const candidateId = (fromMatch[2] ?? '').trim();
+    if (candidateId) {
+      fromUnitId = candidateId;
+      if (candidateName) fromUnitName = candidateName;
+    }
+  }
+
+  return {
+    status: headerStatus,
+    title,
+    ...(fromUnitName ? { fromUnitName } : {}),
+    fromUnitId,
+    dispatchId,
+    ...(taskId ? { taskId } : {}),
+    summary,
+    raw: trimmed,
+  };
+}
+
+/**
+ * Format a parsed upward `[OrgDispatchReport]` as a concise single-line plain
+ * summary suitable for pinned previews, quotes, and notifications.
+ */
+export function formatOrgDispatchReportPreviewText(
+  parsed: ParsedOrgDispatchReportMessage,
+  maxSummaryChars = 120,
+): string {
+  const cleanTitle = parsed.title.replace(/\s+/gu, ' ').trim();
+  const unitPrefix = parsed.fromUnitName?.trim();
+  const head = unitPrefix ? `${unitPrefix}: ${cleanTitle}` : cleanTitle;
+  if (!parsed.summary) return head;
+  const compactSummary = parsed.summary.replace(/\s+/gu, ' ').trim();
+  if (!compactSummary) return head;
+  const chars = [...compactSummary];
+  const clipped = chars.length > maxSummaryChars
+    ? `${chars.slice(0, Math.max(1, maxSummaryChars - 1)).join('')}…`
+    : compactSummary;
+  return `${head} — ${clipped}`;
 }
 
 const KNOWN_RECEIPT_BULLET_RE = /^-\s+(?:Completed|Blocked(?:\s*\(keep open\))?|Escalation\s*\/\s*decision needed(?:\s*\(keep open\))?):\s*dispatch=\{[\s\S]*\}\s*$/u;
@@ -365,7 +510,7 @@ export function formatOrgDispatchReportMessage(
     `Status: ${statusLabel}`,
     ...(taskId ? [`Task ID: ${taskId}`] : []),
     ...(summary ? [`Summary: ${summary}`] : []),
-    'This is an upward status report. Do not re-dispatch on this report; summarize or decide directly.',
+    ORG_DISPATCH_REPORT_FOOTER_LINE,
   ].join('\n');
 }
 

@@ -100,6 +100,20 @@ describe('parseDelegationProtocolMessage', () => {
     expect(parsed.trailingReply).toMatchObject({ version: 'v2', replyTool: 'delegation_reply' });
   });
 
+  it('extracts a trailing reply instruction when leading sender leaves empty prose', () => {
+    const senderLine = buildAgentDelegationSenderLine('deck_proj_brain', 'Brain');
+    const v1 = parseDelegationProtocolMessage(`${senderLine}\n\n${buildAgentDelegationReplyInstruction('deck_proj_brain')}`);
+    expect(v1.leadingSender).toEqual({ kind: 'sender', sessionName: 'deck_proj_brain', label: 'Brain' });
+    expect(v1.prose).toBe('');
+    expect(v1.trailingReply).toMatchObject({ version: 'v1', target: 'deck_proj_brain' });
+
+    const authority: AgentDelegationReplyAuthority = { delegationId: 'del_empty_1' };
+    const v2 = parseDelegationProtocolMessage(`${senderLine}\n\n${buildAgentDelegationReplyInstruction('deck_proj_brain', authority)}`);
+    expect(v2.leadingSender).toEqual({ kind: 'sender', sessionName: 'deck_proj_brain', label: 'Brain' });
+    expect(v2.prose).toBe('');
+    expect(v2.trailingReply).toMatchObject({ version: 'v2', replyTool: 'delegation_reply', target: 'deck_proj_brain' });
+  });
+
   it('does not match a message that merely mentions the marker text without the exact composed shape', () => {
     const parsed = parseDelegationProtocolMessage('here is a doc explaining <imcodes-agent-delegation-sender-v1> format');
     expect(parsed.leadingSender).toBeUndefined();

@@ -9955,6 +9955,20 @@
       "replyTo": "Responder a",
       "senderSession": "Sesión origen",
       "rawPayload": "Mensaje de protocolo original"
+    },
+    "dispatchStrip": {
+      "expand": "Expandir asignaciones",
+      "collapse": "Contraer asignaciones",
+      "dismiss": "Ocultar",
+      "extraCount": "+{{count}}"
+    },
+    "reportCard": {
+      "badge": "Informe de departamento",
+      "replyBadge": "Respuesta de departamento",
+      "fromUnit": "Departamento",
+      "statusLabel": "Estado",
+      "dispatchIdLabel": "ID de asignación",
+      "taskIdLabel": "ID de tarea"
     }
   },
   "mobile_assistant_sms": {

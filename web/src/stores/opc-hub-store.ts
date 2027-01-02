@@ -7,6 +7,8 @@
  */
 import { useEffect, useState } from 'preact/hooks';
 import { WORKSPACE_AGGREGATE_MAX_ITEMS } from '@shared/workspace-aggregate.js';
+import type { OrgDispatchLiveRuntime } from '@shared/org-dispatches.js';
+import type { ServerMessage } from '../ws-client.js';
 import {
   normalizeWorkspaceAggregateItems,
   workspaceAggregateItemKey,
@@ -15,10 +17,29 @@ import {
 } from '../workspace-aggregate.js';
 import { registerAuthScopedCleanup } from './auth-scope.js';
 
+export interface OpcRemoteWsLike {
+  readonly connected?: boolean;
+  onMessage(handler: (msg: ServerMessage) => void): () => void;
+  requestSessionList?(): void;
+}
+
+export interface AcquiredOpcRemoteWs {
+  ws: OpcRemoteWsLike | null;
+  release: () => void;
+}
+
 export interface OpcAppBridge {
   pinTargetsToAggregate?: (items: readonly WorkspaceAggregateItemInput[], activateView?: boolean) => void;
   isAggregateItemPinned?: (serverId: string, sessionName: string) => boolean;
   jumpToSession?: (serverId: string, sessionName: string) => void;
+  getSessionLiveRuntime?: (
+    serverId: string | null | undefined,
+    sessionName: string | null | undefined,
+  ) => OrgDispatchLiveRuntime | undefined;
+  getActiveServerId?: () => string | null;
+  acquireServerWs?: (serverId: string) => Promise<AcquiredOpcRemoteWs>;
+  fetchRemoteServerSessions?: (serverId: string) => Promise<readonly { name: string; state: string }[]>;
+  fetchRemoteServerSubSessions?: (serverId: string) => Promise<readonly { sessionName: string; state?: string | null }[]>;
   openMcpSettings?: (initialQuery: string) => void;
   openEnterpriseConsole?: () => void;
 }
