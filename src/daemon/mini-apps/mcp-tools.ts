@@ -7,6 +7,7 @@ import { z } from 'zod';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { McpServer, RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
+  MINI_APP_AI_INTEGRATION_HINT,
   MINI_APP_ERROR_CODE,
   MINI_APPS_LIMITS,
   MINI_APPS_MCP_ACTIONS,
@@ -82,6 +83,11 @@ const ACTIONS_WITH_UI_ENTRY_HINT: ReadonlySet<string> = new Set([
   'deploy_remote',
   'get',
   'list',
+]);
+const ACTIONS_WITH_AI_INTEGRATION_HINT: ReadonlySet<string> = new Set([
+  'create',
+  'schema',
+  'get',
 ]);
 
 function errorResult(reason: MCPErrorReason, message: string, code?: string): ToolResult {
@@ -208,6 +214,7 @@ export function createMiniAppsMcpToolHandler(
         status: 'ok',
         ...rest,
         ...(ACTIONS_WITH_UI_ENTRY_HINT.has(args.action) ? { uiEntry: LOCAL_PREVIEW_UI_ENTRY_HINT } : {}),
+        ...(ACTIONS_WITH_AI_INTEGRATION_HINT.has(args.action) ? { aiIntegration: MINI_APP_AI_INTEGRATION_HINT } : {}),
       };
     } catch (err) {
       return errorResult(

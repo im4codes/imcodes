@@ -4,7 +4,7 @@
  * enforces strict 127.0.0.1 binding and loopback-only CORS, exposes standard
  * health/schema/CRUD/SSE/version endpoints, and ships a clean responsive UI.
  */
-import { MINI_APPS_LIMITS } from '../../../shared/mini-apps.js';
+import { MINI_APP_AI_INTEGRATION_HINT, MINI_APPS_LIMITS } from '../../../shared/mini-apps.js';
 
 export interface MiniAppTemplateOptions {
   appId: string;
@@ -25,6 +25,7 @@ export function buildStarterServerMjs(options: MiniAppTemplateOptions): string {
   const safeAppId = JSON.stringify(options.appId);
   const safeName = JSON.stringify(options.name);
   const safeDescription = JSON.stringify(options.description ?? '');
+  const safeAiIntegration = JSON.stringify(MINI_APP_AI_INTEGRATION_HINT);
   const keepaliveMs = MINI_APPS_LIMITS.SSE_KEEPALIVE_INTERVAL_MS;
 
   return `import http from 'node:http';
@@ -369,6 +370,7 @@ const schemaDoc = {
   version: APP_VERSION,
   description: APP_DESCRIPTION,
   storage: storage.kind,
+  aiIntegration: ${safeAiIntegration},
   resources: {
     items: {
       fields: {

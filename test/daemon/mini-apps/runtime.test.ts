@@ -21,6 +21,7 @@ import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  MINI_APP_AI_INTEGRATION_HINT,
   MiniAppError,
   type MiniAppPortChangeEvent,
 } from '../../../shared/mini-apps.js';
@@ -465,7 +466,9 @@ describe('Mini-Apps Runtime (Phase 1A)', () => {
 
     const schema = await httpRequest(port, '/api/schema');
     expect(schema.status).toBe(200);
-    expect(JSON.parse(schema.text).resources.items).toBeDefined();
+    const schemaJson = JSON.parse(schema.text);
+    expect(schemaJson.resources.items).toBeDefined();
+    expect(schemaJson.aiIntegration).toBe(MINI_APP_AI_INTEGRATION_HINT);
 
     // Dashboard HTML has no fake AI chat box.
     const htmlRes = await httpRequest(port, '/');

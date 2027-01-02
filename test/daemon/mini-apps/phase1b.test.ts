@@ -17,6 +17,7 @@ import {
   emptyLocalPreviewBookmarkStore,
 } from '../../../shared/local-preview-bookmarks.js';
 import {
+  MINI_APP_AI_INTEGRATION_HINT,
   MINI_APPS_HOOK_PATH,
   MINI_APPS_MCP_GROUP,
   MINI_APPS_MCP_TOOL,
@@ -504,23 +505,38 @@ describe('Mini-Apps Phase 1B', () => {
     const okRes = await ownerHandler({ action: 'list' });
     expect(okRes.status).toBe('ok');
     expect(okRes.uiEntry).toBe(LOCAL_PREVIEW_UI_ENTRY_HINT);
+    expect('aiIntegration' in okRes).toBe(false);
     expect(ownerRpc).toHaveBeenCalledWith({ action: 'list' });
 
     for (const actionArgs of [
       { action: 'get', appId: 'valid-app' },
       { action: 'create', appId: 'valid-app' },
-      { action: 'deploy_remote', appId: 'valid-app', targetServerId: 'srv-target' },
     ]) {
       const actionRes = await ownerHandler(actionArgs);
       expect(actionRes.status).toBe('ok');
       expect(actionRes.uiEntry).toBe(LOCAL_PREVIEW_UI_ENTRY_HINT);
+      expect(actionRes.aiIntegration).toBe(MINI_APP_AI_INTEGRATION_HINT);
       expect(actionRes.echoed).toEqual(actionArgs);
     }
+
+    const schemaRes = await ownerHandler({ action: 'schema', appId: 'valid-app' });
+    expect(schemaRes.status).toBe('ok');
+    expect('uiEntry' in schemaRes).toBe(false);
+    expect(schemaRes.aiIntegration).toBe(MINI_APP_AI_INTEGRATION_HINT);
+    expect(schemaRes.echoed).toEqual({ action: 'schema', appId: 'valid-app' });
+
+    const deployRes = await ownerHandler({ action: 'deploy_remote', appId: 'valid-app', targetServerId: 'srv-target' });
+    expect(deployRes.status).toBe('ok');
+    expect(deployRes.uiEntry).toBe(LOCAL_PREVIEW_UI_ENTRY_HINT);
+    expect('aiIntegration' in deployRes).toBe(false);
+    expect(deployRes.echoed).toEqual({ action: 'deploy_remote', appId: 'valid-app', targetServerId: 'srv-target' });
 
     const stopRes = await ownerHandler({ action: 'stop', appId: 'valid-app' });
     expect(stopRes.status).toBe('ok');
     expect('uiEntry' in stopRes).toBe(false);
+    expect('aiIntegration' in stopRes).toBe(false);
     expect('uiEntry' in denied).toBe(false);
+    expect('aiIntegration' in denied).toBe(false);
   });
 
   it('serves all 11 actions over authenticated loopback hook-server IPC and blocks unauthorized/participant callers', async () => {
