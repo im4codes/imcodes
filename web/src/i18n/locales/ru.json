@@ -9983,10 +9983,10 @@
       "desc": "Единый фильтр для Android, команд iPhone и webhook.",
       "android_synced": "Синхронизировано с Android",
       "mode_label": "Режим фильтра",
-      "mode_blacklist": "Чёрный список (отбрасывать лишнее)",
-      "mode_blacklist_desc": "Сохранять всё, кроме OTP, запрещённых номеров и слов.",
-      "mode_whitelist": "Белый список (только нужное)",
-      "mode_whitelist_desc": "Сохранять только совпадения по белому списку.",
+      "mode_blacklist": "Чёрный список",
+      "mode_blacklist_desc": "Блокировать только OTP и чёрный список.",
+      "mode_whitelist": "Белый список",
+      "mode_whitelist_desc": "Оставлять только белый список.",
       "whitelist_empty_warning": "Выбран белый список без записей — все новые SMS будут отбрасываться.",
       "block_otp": "Блокировать коды подтверждения (OTP)",
       "block_otp_hint": "Блокирует коды входа и 2FA; уведомления банков и посылок сохраняются.",
@@ -10136,7 +10136,11 @@
       "app_placeholder": "напр. Gmail, Банк",
       "title_chip": "Заголовок: {{value}}",
       "app_chip": "Приложение: {{value}}",
-      "conditions_toggle": "Условия отбора (необязательно, пусто — всё)"
+      "conditions_toggle": "Условия отбора (необязательно)",
+      "conditions_summary_all": "Если пусто — пересылаются все сообщения",
+      "conditions_summary_skip_otp": "Пропуск OTP; остальное пересылается",
+      "conditions_summary_filtered_skip_otp": "С фильтром и пропуском OTP",
+      "conditions_summary_filtered": "Пересылать только совпадения"
     },
     "inbox": {
       "title": "Входящие",

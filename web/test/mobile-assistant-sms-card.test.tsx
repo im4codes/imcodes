@@ -435,6 +435,27 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
             updatedAt: 1,
           },
           {
+            id: 'r-otp',
+            userId: 'u-1',
+            name: 'Skip OTP only',
+            enabled: true,
+            deviceId: null,
+            webhookId: null,
+            categories: null,
+            titleContains: null,
+            appContains: null,
+            senderContains: null,
+            bodyContains: null,
+            skipOtp: true,
+            targetServerId: 'srv-1',
+            targetSessionName: 'deck_proj_brain',
+            prompt: 'Forward non-OTP',
+            triggerCount: 0,
+            lastTriggeredAt: null,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+          {
             id: 'r-all',
             userId: 'u-1',
             name: 'Forward all',
@@ -446,7 +467,7 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
             appContains: null,
             senderContains: null,
             bodyContains: null,
-            skipOtp: true,
+            skipOtp: false,
             targetServerId: 'srv-1',
             targetSessionName: 'deck_proj_brain',
             prompt: 'Triage everything',
@@ -479,25 +500,46 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
     expect(row.textContent).toContain('mobile_assistant_sms.rules.title_chip');
     expect(row.textContent).toContain('mobile_assistant_sms.rules.app_chip');
 
-    // Editing a rule with existing conditions auto-expands the disclosure and preserves name.
+    // Editing a rule with existing conditions (2 cats + title + app + skipOtp) auto-expands with badge 5.
     const editBtn = Array.from(row.querySelectorAll('button')).find((b) => b.textContent === 'mobile_assistant_geofences.edit')!;
     fireEvent.click(editBtn);
     expect(getByTestId('mas-rule-conditions-toggle').getAttribute('aria-expanded')).toBe('true');
     expect((getByTestId('mas-rule-name-input') as HTMLInputElement).value).toBe('Pay alert');
-    expect(getByTestId('mas-rule-conditions-toggle').textContent).toContain('4');
+    expect(getByTestId('mas-rule-conditions-toggle').textContent).toContain('5');
+    expect(getByTestId('mas-rule-conditions-toggle').textContent).toContain('mobile_assistant_sms.rules.conditions_summary_filtered_skip_otp');
     fireEvent.click(getByTestId('mas-rule-modal').querySelector('.mag-close-btn')!);
 
-    // Editing a forward-all rule keeps optional conditions collapsed.
+    // Editing an OTP-only rule (skipOtp: true, no other filters) auto-expands with badge 1, and toggling skipOtp off/on updates badge & summary.
+    const otpRow = getByTestId('mas-rule-row-r-otp');
+    const editOtpBtn = Array.from(otpRow.querySelectorAll('button')).find((b) => b.textContent === 'mobile_assistant_geofences.edit')!;
+    fireEvent.click(editOtpBtn);
+    expect(getByTestId('mas-rule-conditions-toggle').getAttribute('aria-expanded')).toBe('true');
+    expect(getByTestId('mas-rule-conditions-toggle').textContent).toContain('1');
+    expect(getByTestId('mas-rule-conditions-toggle').textContent).toContain('mobile_assistant_sms.rules.conditions_summary_skip_otp');
+    const skipOtpCheckbox = getByTestId('mas-rule-conditions-body').querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(skipOtpCheckbox.checked).toBe(true);
+    fireEvent.click(skipOtpCheckbox);
+    expect(getByTestId('mas-rule-conditions-toggle').querySelector('.mas-badge')).toBeNull();
+    expect(getByTestId('mas-rule-conditions-toggle').textContent).toContain('mobile_assistant_sms.rules.conditions_summary_all');
+    fireEvent.click(skipOtpCheckbox);
+    expect(getByTestId('mas-rule-conditions-toggle').textContent).toContain('1');
+    fireEvent.click(getByTestId('mas-rule-modal').querySelector('.mag-close-btn')!);
+
+    // Editing a truly unfiltered rule (skipOtp: false, no other filters) stays collapsed with no badge.
     const allRow = getByTestId('mas-rule-row-r-all');
     const editAllBtn = Array.from(allRow.querySelectorAll('button')).find((b) => b.textContent === 'mobile_assistant_geofences.edit')!;
     fireEvent.click(editAllBtn);
     expect(getByTestId('mas-rule-conditions-toggle').getAttribute('aria-expanded')).toBe('false');
+    expect(getByTestId('mas-rule-conditions-toggle').querySelector('.mas-badge')).toBeNull();
+    expect(getByTestId('mas-rule-conditions-toggle').textContent).toContain('mobile_assistant_sms.rules.conditions_summary_all');
     fireEvent.click(getByTestId('mas-rule-modal').querySelector('.mag-close-btn')!);
 
-    // New rule modal opens with conditions collapsed and core fields ordered FIRST.
+    // New rule modal opens collapsed with skipOtp=true reflected by badge 1 & accurate summary.
     fireEvent.click(getByTestId('mas-rule-add-btn'));
     const modal = getByTestId('mas-rule-modal');
     expect(getByTestId('mas-rule-conditions-toggle').getAttribute('aria-expanded')).toBe('false');
+    expect(getByTestId('mas-rule-conditions-toggle').textContent).toContain('1');
+    expect(getByTestId('mas-rule-conditions-toggle').textContent).toContain('mobile_assistant_sms.rules.conditions_summary_skip_otp');
     expect(queryByTestId('mas-rule-conditions-body')).toBeNull();
     const nameEl = getByTestId('mas-rule-name-input');
     const sessionEl = getByTestId('mas-rule-session-trigger');

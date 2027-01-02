@@ -9983,10 +9983,10 @@
       "desc": "Android 동기화, iPhone 단축어, 웹훅에 공통 적용됩니다.",
       "android_synced": "Android 동기화됨",
       "mode_label": "필터 모드",
-      "mode_blacklist": "블랙리스트 (원치 않는 문자 차단)",
-      "mode_blacklist_desc": "OTP, 차단 발신자/키워드를 제외하고 저장합니다.",
-      "mode_whitelist": "화이트리스트 (필요한 문자만 저장)",
-      "mode_whitelist_desc": "허용 발신자 또는 키워드와 일치하는 문자만 저장합니다.",
+      "mode_blacklist": "블랙리스트",
+      "mode_blacklist_desc": "OTP와 차단 항목만 제외합니다.",
+      "mode_whitelist": "화이트리스트",
+      "mode_whitelist_desc": "허용 항목만 저장합니다.",
       "whitelist_empty_warning": "화이트리스트가 비어 있어 항목을 추가하기 전까지 모든 새 SMS가 차단됩니다.",
       "block_otp": "인증번호(OTP) 자동 차단",
       "block_otp_hint": "로그인/2FA 코드는 차단하며 택배 픽업 및 은행 거래 알림은 유지합니다.",
@@ -10136,7 +10136,11 @@
       "app_placeholder": "예: Gmail, 은행",
       "title_chip": "제목: {{value}}",
       "app_chip": "앱: {{value}}",
-      "conditions_toggle": "일치 조건 (선택, 비우면 모두 전달)"
+      "conditions_toggle": "일치 조건 (선택)",
+      "conditions_summary_all": "비워두면 모든 메시지와 이벤트를 전달",
+      "conditions_summary_skip_otp": "OTP 제외, 나머지는 모두 전달",
+      "conditions_summary_filtered_skip_otp": "필터 적용 및 OTP 제외",
+      "conditions_summary_filtered": "조건에 일치하는 항목만 전달"
     },
     "inbox": {
       "title": "최근 수신함",

@@ -340,6 +340,7 @@
   .mas-card .mas-token-textarea,
   .maa-card .mas-token-textarea {
     min-height: 36px;
+    resize: none;
     line-height: 1.4;
   }
 

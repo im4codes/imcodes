@@ -9983,10 +9983,10 @@
       "desc": "Se aplica por igual a Android, atajos de iPhone y webhooks.",
       "android_synced": "Sincronizado con Android",
       "mode_label": "Modo de filtro",
-      "mode_blacklist": "Lista negra (descartar no deseados)",
-      "mode_blacklist_desc": "Conserva los SMS salvo OTP, remitentes o palabras bloqueadas.",
-      "mode_whitelist": "Lista blanca (solo útiles)",
-      "mode_whitelist_desc": "Descarta todo excepto remitentes o palabras permitidas.",
+      "mode_blacklist": "Lista negra",
+      "mode_blacklist_desc": "Omitir solo OTP y bloqueados.",
+      "mode_whitelist": "Lista blanca",
+      "mode_whitelist_desc": "Conservar solo permitidos.",
       "whitelist_empty_warning": "Modo lista blanca sin remitentes ni palabras permitidas: se descartarán todos los SMS nuevos.",
       "block_otp": "Bloquear códigos de verificación (OTP)",
       "block_otp_hint": "Filtra códigos de inicio de sesión y 2FA; mantiene avisos bancarios y de paquetes.",
@@ -10136,7 +10136,11 @@
       "app_placeholder": "p. ej. Gmail, Banco",
       "title_chip": "Título: {{value}}",
       "app_chip": "App: {{value}}",
-      "conditions_toggle": "Condiciones (opcional, vacío reenvía todo)"
+      "conditions_toggle": "Condiciones (opcional)",
+      "conditions_summary_all": "Vacío reenvía todos los mensajes y eventos",
+      "conditions_summary_skip_otp": "Omitiendo códigos OTP; lo demás se reenvía",
+      "conditions_summary_filtered_skip_otp": "Filtrado y omitiendo códigos OTP",
+      "conditions_summary_filtered": "Solo se reenvían los coincidentes"
     },
     "inbox": {
       "title": "Bandeja reciente",

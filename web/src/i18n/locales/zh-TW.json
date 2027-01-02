@@ -9983,10 +9983,10 @@
       "desc": "統一套用於 Android 同步、iPhone 捷徑與備用機 Webhook。",
       "android_synced": "已同步至 Android",
       "mode_label": "過濾模式",
-      "mode_blacklist": "黑名單模式（攔截不需要的）",
-      "mode_blacklist_desc": "預設保留所有簡訊，僅攔截驗證碼、黑名單號碼與攔截關鍵字。",
-      "mode_whitelist": "白名單模式（僅保留有用的）",
-      "mode_whitelist_desc": "僅保留符合白名單號碼或白名單關鍵字的簡訊。",
+      "mode_blacklist": "黑名單模式",
+      "mode_blacklist_desc": "僅攔截驗證碼與黑名單，其餘保留。",
+      "mode_whitelist": "白名單模式",
+      "mode_whitelist_desc": "僅保留白名單符合內容。",
       "whitelist_empty_warning": "目前為白名單模式且號碼與關鍵字皆為空，新增項目之前所有新簡訊都會被捨棄。",
       "block_otp": "自動攔截驗證碼（OTP）",
       "block_otp_hint": "自動過濾登入/雙重驗證/付款驗證碼；取件碼與銀行入帳通知仍會保留。",
@@ -10136,7 +10136,11 @@
       "app_placeholder": "例如 Gmail, 銀行 App",
       "title_chip": "標題：{{value}}",
       "app_chip": "應用：{{value}}",
-      "conditions_toggle": "符合條件（選填，留空則轉發全部）"
+      "conditions_toggle": "符合條件（選填）",
+      "conditions_summary_all": "留空則轉發全部簡訊與事件",
+      "conditions_summary_skip_otp": "已開啟略過驗證碼，其餘全部轉發",
+      "conditions_summary_filtered_skip_otp": "已設篩選條件並略過驗證碼",
+      "conditions_summary_filtered": "僅轉發符合條件的簡訊與事件"
     },
     "inbox": {
       "title": "近期收件匣",

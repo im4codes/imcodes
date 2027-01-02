@@ -9983,10 +9983,10 @@
       "desc": "统一作用于 Android 同步、iPhone 快捷指令与备用机 Webhook。",
       "android_synced": "已同步到 Android",
       "mode_label": "过滤模式",
-      "mode_blacklist": "黑名单模式（拦截不需要的）",
-      "mode_blacklist_desc": "默认保留所有短信，仅拦截验证码、黑名单号码与拦截关键词。",
-      "mode_whitelist": "白名单模式（仅保留有用的）",
-      "mode_whitelist_desc": "仅保留命中白名单号码或白名单关键词的短信。",
+      "mode_blacklist": "黑名单模式",
+      "mode_blacklist_desc": "仅拦截验证码与黑名单，其余保留。",
+      "mode_whitelist": "白名单模式",
+      "mode_whitelist_desc": "仅保留白名单匹配内容。",
       "whitelist_empty_warning": "当前处于白名单模式且白名单号码与关键词均为空，在添加条目之前所有新短信都会被丢弃。",
       "block_otp": "自动拦截验证码（OTP）",
       "block_otp_hint": "自动过滤登录/二次验证/支付验证码；快递取件码与银行动账提醒仍会正常保留。",
@@ -10136,7 +10136,11 @@
       "app_placeholder": "如 支付宝, Gmail",
       "title_chip": "标题：{{value}}",
       "app_chip": "应用：{{value}}",
-      "conditions_toggle": "匹配条件（可选，留空则转发全部）"
+      "conditions_toggle": "匹配条件（可选）",
+      "conditions_summary_all": "留空则转发全部短信与事件",
+      "conditions_summary_skip_otp": "已开启跳过验证码，其余全部转发",
+      "conditions_summary_filtered_skip_otp": "已设筛选条件并跳过验证码",
+      "conditions_summary_filtered": "仅转发匹配条件的短信与事件"
     },
     "inbox": {
       "title": "近期收件箱",

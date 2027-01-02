@@ -9983,10 +9983,10 @@
       "desc": "Applied uniformly to Android sync, iPhone Shortcuts, and webhooks.",
       "android_synced": "Synced to Android",
       "mode_label": "Filter mode",
-      "mode_blacklist": "Blacklist (Drop unwanted)",
-      "mode_blacklist_desc": "Keep incoming SMS unless blocked by OTP, sender, or keyword rules.",
-      "mode_whitelist": "Whitelist (Keep only useful)",
-      "mode_whitelist_desc": "Drop everything except SMS matching your allowed senders or keywords.",
+      "mode_blacklist": "Blacklist",
+      "mode_blacklist_desc": "Keep all except OTP & blocked items.",
+      "mode_whitelist": "Whitelist",
+      "mode_whitelist_desc": "Keep only matching allow-list items.",
       "whitelist_empty_warning": "Whitelist mode is selected with no allowed senders or keywords — all incoming SMS will be dropped until you add at least one entry.",
       "block_otp": "Block verification codes (OTP)",
       "block_otp_hint": "Drops login/2FA/payment OTP codes automatically. Parcel pickup codes and bank transaction alerts still pass.",
@@ -10136,7 +10136,11 @@
       "app_placeholder": "e.g. Gmail, Bank",
       "title_chip": "Title: {{value}}",
       "app_chip": "App: {{value}}",
-      "conditions_toggle": "Match conditions (optional, leave empty to forward all)"
+      "conditions_toggle": "Match conditions (optional)",
+      "conditions_summary_all": "Leave empty to forward all messages & events",
+      "conditions_summary_skip_otp": "Skipping OTP codes; all other messages forward",
+      "conditions_summary_filtered_skip_otp": "Filtered & skipping OTP codes",
+      "conditions_summary_filtered": "Forwarding only matching messages & events"
     },
     "inbox": {
       "title": "Recent Inbox",

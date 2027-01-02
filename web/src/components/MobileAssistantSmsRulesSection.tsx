@@ -33,6 +33,24 @@ export interface MobileAssistantSmsRulesSectionProps {
   onDelete: (id: string) => Promise<void>;
 }
 
+function countRuleConditions(opts: {
+  sourceScope: string;
+  categories: readonly string[];
+  titleContains: string;
+  appContains: string;
+  senderContains: string;
+  bodyContains: string;
+  skipOtp: boolean;
+}): number {
+  return (opts.sourceScope ? 1 : 0)
+    + opts.categories.length
+    + (parseSmsMatchTokens(opts.titleContains).length > 0 ? 1 : 0)
+    + (parseSmsMatchTokens(opts.appContains).length > 0 ? 1 : 0)
+    + (parseSmsMatchTokens(opts.senderContains).length > 0 ? 1 : 0)
+    + (parseSmsMatchTokens(opts.bodyContains).length > 0 ? 1 : 0)
+    + (opts.skipOtp ? 1 : 0);
+}
+
 export function MobileAssistantSmsRulesSection({
   rules,
   devices,
@@ -116,20 +134,25 @@ export function MobileAssistantSmsRulesSection({
     setName(rule.name);
     const scope = rule.deviceId ? `dev:${rule.deviceId}` : rule.webhookId ? `wh:${rule.webhookId}` : '';
     const cats = Array.isArray(rule.categories) ? [...rule.categories] : [];
-    const hasMatchConditions = Boolean(
-      scope
-      || cats.length > 0
-      || (rule.titleContains && rule.titleContains.trim())
-      || (rule.appContains && rule.appContains.trim())
-      || (rule.senderContains && rule.senderContains.trim())
-      || (rule.bodyContains && rule.bodyContains.trim()),
-    );
+    const nextTitle = rule.titleContains ?? '';
+    const nextApp = rule.appContains ?? '';
+    const nextSender = rule.senderContains ?? '';
+    const nextBody = rule.bodyContains ?? '';
+    const hasMatchConditions = countRuleConditions({
+      sourceScope: scope,
+      categories: cats,
+      titleContains: nextTitle,
+      appContains: nextApp,
+      senderContains: nextSender,
+      bodyContains: nextBody,
+      skipOtp: rule.skipOtp,
+    }) > 0;
     setSourceScope(scope);
     setSelectedCategories(cats);
-    setTitleContains(rule.titleContains ?? '');
-    setAppContains(rule.appContains ?? '');
-    setSenderContains(rule.senderContains ?? '');
-    setBodyContains(rule.bodyContains ?? '');
+    setTitleContains(nextTitle);
+    setAppContains(nextApp);
+    setSenderContains(nextSender);
+    setBodyContains(nextBody);
     setSkipOtp(rule.skipOtp);
     setSelectedSession(
       resolveSelectedSessionOption(
@@ -215,13 +238,24 @@ export function MobileAssistantSmsRulesSection({
     }
   };
 
-  const activeConditionCount =
-    (sourceScope ? 1 : 0)
-    + selectedCategories.length
-    + (parseSmsMatchTokens(titleContains).length > 0 ? 1 : 0)
-    + (parseSmsMatchTokens(appContains).length > 0 ? 1 : 0)
-    + (parsedSenderTokens.length > 0 ? 1 : 0)
-    + (parsedBodyTokens.length > 0 ? 1 : 0);
+  const activeConditionCount = countRuleConditions({
+    sourceScope,
+    categories: selectedCategories,
+    titleContains,
+    appContains,
+    senderContains,
+    bodyContains,
+    skipOtp,
+  });
+
+  const nonOtpConditionCount = activeConditionCount - (skipOtp ? 1 : 0);
+  const conditionsSummary = activeConditionCount === 0
+    ? t('mobile_assistant_sms.rules.conditions_summary_all')
+    : nonOtpConditionCount === 0
+      ? t('mobile_assistant_sms.rules.conditions_summary_skip_otp')
+      : skipOtp
+        ? t('mobile_assistant_sms.rules.conditions_summary_filtered_skip_otp')
+        : t('mobile_assistant_sms.rules.conditions_summary_filtered');
 
   const modalNode = editorOpen ? (
     <div
@@ -295,6 +329,7 @@ export function MobileAssistantSmsRulesSection({
             open={conditionsOpen}
             onToggle={() => setConditionsOpen((prev) => !prev)}
             title={t('mobile_assistant_sms.rules.conditions_toggle')}
+            summary={conditionsSummary}
             badge={activeConditionCount > 0 ? String(activeConditionCount) : undefined}
             testId="mas-rule-conditions-toggle"
             bodyTestId="mas-rule-conditions-body"

@@ -203,14 +203,16 @@
   flex-direction: row;
   align-items: center;
   justify-content: center;
-  padding: 7px 10px;
+  padding: 7px 8px;
   border-radius: 7px;
   border-color: transparent;
   background: transparent;
   font-size: 12.5px;
   font-weight: 600;
+  line-height: 1.25;
   text-align: center;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .mas-mode-btn.is-compact.is-active {
@@ -443,9 +445,16 @@
   height: 36px;
   min-height: 36px;
   max-height: 96px;
-  resize: vertical;
+  resize: none;
+  overflow-y: auto;
   line-height: 1.4;
   font-family: inherit;
+}
+
+.mas-token-textarea::placeholder {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .mas-btn-compact {
@@ -1003,9 +1012,18 @@
 }
 
 @media (max-width: 640px) {
-  .mas-mode-switch,
+  .mas-mode-switch:not(.mas-mode-switch-compact),
   .mas-grid-2 {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mas-mode-switch.mas-mode-switch-compact {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .mas-mode-btn.is-compact {
+    padding: 7px 6px;
+    font-size: 12px;
   }
 
   .mas-section {
@@ -1032,5 +1050,11 @@
     height: 15px;
     padding: 0 3px;
     font-size: 9.5px;
+  }
+}
+
+@media (max-width: 359px) {
+  .mas-toggle-row-compact {
+    flex-wrap: wrap;
   }
 }

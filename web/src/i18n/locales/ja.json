@@ -9983,10 +9983,10 @@
       "desc": "Android 同期、iPhone ショートカット、Webhook に共通適用されます。",
       "android_synced": "Android に同期済み",
       "mode_label": "フィルタモード",
-      "mode_blacklist": "ブラックリスト（不要な SMS を除外）",
-      "mode_blacklist_desc": "OTP・拒否送信元・拒否キーワード以外を保存します。",
-      "mode_whitelist": "ホワイトリスト（必要な SMS のみ保存）",
-      "mode_whitelist_desc": "許可された送信元またはキーワードに一致するもののみ保存します。",
+      "mode_blacklist": "ブラックリスト",
+      "mode_blacklist_desc": "OTP と拒否項目のみ除外します。",
+      "mode_whitelist": "ホワイトリスト",
+      "mode_whitelist_desc": "許可項目のみ保存します。",
       "whitelist_empty_warning": "ホワイトリストが空のため、項目を追加するまですべての SMS が除外されます。",
       "block_otp": "認証コード（OTP）を自動ブロック",
       "block_otp_hint": "ログイン/2FA コードを除外し、宅配通知や銀行明細は保持します。",
@@ -10136,7 +10136,11 @@
       "app_placeholder": "例: Gmail, 銀行",
       "title_chip": "タイトル：{{value}}",
       "app_chip": "アプリ：{{value}}",
-      "conditions_toggle": "一致条件（任意・空欄ならすべて転送）"
+      "conditions_toggle": "一致条件（任意）",
+      "conditions_summary_all": "空欄ならすべてのメッセージとイベントを転送",
+      "conditions_summary_skip_otp": "OTP を除外し、それ以外をすべて転送",
+      "conditions_summary_filtered_skip_otp": "条件絞り込み＋OTP 除外",
+      "conditions_summary_filtered": "条件に一致するもののみ転送"
     },
     "inbox": {
       "title": "最近の受信箱",
