@@ -6,6 +6,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
+  CONVERGENCE_WAIT_TIMEOUT_MS,
+  GIT_PROBE_TIMEOUT_MS,
+  LIVE_LEASE_WAIT_TIMEOUT_MS,
+  MALFORMED_LEASE_WAIT_TIMEOUT_MS,
+  WORKTREE_ADD_TIMEOUT_MS,
   ensureSupervisionAssignmentWorktree,
   resolveSupervisionWorktreeBase,
 } from '../../src/daemon/supervision-worktree-provision.js';
@@ -284,6 +289,67 @@ describe('supervision assignment worktree provisioning', () => {
       ok: true, worktreePath, baseRevision: shape.baseRevision, created: true,
     });
     expect(observedBeforeOwnerRelease).toBe(true);
+  });
+
+  it('budgets live-owner wait beyond worktree add + probes while failing malformed leases promptly', async () => {
+    expect(LIVE_LEASE_WAIT_TIMEOUT_MS).toBeGreaterThanOrEqual(WORKTREE_ADD_TIMEOUT_MS + GIT_PROBE_TIMEOUT_MS);
+    expect(CONVERGENCE_WAIT_TIMEOUT_MS).toBeGreaterThanOrEqual(GIT_PROBE_TIMEOUT_MS);
+    expect(MALFORMED_LEASE_WAIT_TIMEOUT_MS).toBeLessThan(LIVE_LEASE_WAIT_TIMEOUT_MS);
+
+    const shape = fixture();
+    const liveAssignmentId = 'supervision_assignment_live_lease_timeout';
+    const liveRoot = join(shape.root, 'worktrees', 'imcodes', 'deck_sub_worker', liveAssignmentId);
+    const liveWorktreePath = join(liveRoot, 'repo');
+    mkdirSync(liveRoot, { recursive: true });
+    writeFileSync(join(liveRoot, '.worktree-provision.lock'), `${JSON.stringify({
+      version: 1,
+      token: 'hung-live-owner-token',
+      fingerprint: JSON.stringify({
+        projectRoot: resolve(shape.source),
+        sessionName: 'deck_sub_worker',
+        assignmentId: liveAssignmentId,
+        baseRevision: shape.baseRevision,
+        worktreePath: resolve(liveWorktreePath),
+      }),
+      pid: process.pid,
+      processStartedAt: Math.floor(Date.now() - process.uptime() * 1_000),
+      acquiredAt: Date.now(),
+    })}\n`);
+
+    await expect(ensureSupervisionAssignmentWorktree({
+      projectRoot: shape.source,
+      sessionName: 'deck_sub_worker',
+      assignmentId: liveAssignmentId,
+      baseRevision: shape.baseRevision,
+      worktreePath: liveWorktreePath,
+      leaseWaitTimeoutMs: 120,
+    })).resolves.toEqual({
+      ok: false,
+      reason: 'create_failed',
+      detail: 'timed out waiting for the same worktree provision owner',
+    });
+
+    const malformedAssignmentId = 'supervision_assignment_malformed_lease';
+    const malformedRoot = join(shape.root, 'worktrees', 'imcodes', 'deck_sub_worker', malformedAssignmentId);
+    const malformedWorktreePath = join(malformedRoot, 'repo');
+    mkdirSync(malformedRoot, { recursive: true });
+    writeFileSync(join(malformedRoot, '.worktree-provision.lock'), '{not-json\n');
+
+    const startedAt = Date.now();
+    await expect(ensureSupervisionAssignmentWorktree({
+      projectRoot: shape.source,
+      sessionName: 'deck_sub_worker',
+      assignmentId: malformedAssignmentId,
+      baseRevision: shape.baseRevision,
+      worktreePath: malformedWorktreePath,
+      leaseWaitTimeoutMs: 5_000,
+      malformedLeaseWaitTimeoutMs: 120,
+    })).resolves.toEqual({
+      ok: false,
+      reason: 'existing_unsafe',
+      detail: 'worktree provision lease is malformed',
+    });
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
   });
 
   it('waits at entry for an existing index lock and never removes its live owner sentinel', async () => {

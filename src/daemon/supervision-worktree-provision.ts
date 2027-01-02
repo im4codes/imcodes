@@ -10,9 +10,14 @@ const JOURNAL_NAME = '.worktree-provision.json';
 const LEASE_NAME = '.worktree-provision.lock';
 const LEASE_VERSION = 1 as const;
 const PROCESS_STARTED_AT = Math.floor(Date.now() - process.uptime() * 1_000);
-const CONVERGENCE_ATTEMPTS = 200;
 const CONVERGENCE_INTERVAL_MS = 25;
 export const GIT_PROBE_TIMEOUT_MS = 15_000;
+export const WORKTREE_ADD_TIMEOUT_MS = 20_000;
+// Must exceed a live owner's worktree-list + worktree-add + post-checkout probes
+// so slow disk I/O (e.g. macOS APFS/CI contention) never aborts a healthy waiter.
+export const LIVE_LEASE_WAIT_TIMEOUT_MS = 45_000;
+export const MALFORMED_LEASE_WAIT_TIMEOUT_MS = 5_000;
+export const CONVERGENCE_WAIT_TIMEOUT_MS = 15_000;
 
 interface InFlightProvision {
   fingerprint: string;
@@ -69,7 +74,7 @@ function within(root: string, candidate: string): boolean {
   return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..');
 }
 
-async function git(cwd: string, args: string[], timeout = 20_000): Promise<string> {
+async function git(cwd: string, args: string[], timeout = WORKTREE_ADD_TIMEOUT_MS): Promise<string> {
   const { stdout } = await execFileAsync('git', args, {
     cwd, timeout, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,
   });
@@ -296,13 +301,16 @@ async function convergeConcurrentProvision(input: {
   assignmentRoot: string;
   sourceCommonDir: string;
   baseRevision: string;
+  timeoutMs?: number;
 }): Promise<SupervisionWorktreeProvisionResult | undefined> {
   // A separate process can win `git worktree add` after our command has
   // already observed its destination. Give that exact winner a bounded window
   // to finish checkout, then validate the same base/common-dir/cleanliness
   // contract as an ordinary replay. Nothing is removed while waiting.
+  const timeoutMs = input.timeoutMs ?? CONVERGENCE_WAIT_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
   let latest: SupervisionWorktreeProvisionResult | undefined;
-  for (let attempt = 0; attempt < CONVERGENCE_ATTEMPTS; attempt += 1) {
+  while (true) {
     const inspected = await inspectExistingWorktree(input);
     if (inspected?.ok) return inspected;
     if (inspected && !inspected.ok
@@ -310,7 +318,9 @@ async function convergeConcurrentProvision(input: {
       return inspected;
     }
     latest = inspected;
-    await new Promise((resolveWait) => setTimeout(resolveWait, CONVERGENCE_INTERVAL_MS));
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((resolveWait) => setTimeout(resolveWait, Math.min(CONVERGENCE_INTERVAL_MS, remaining)));
   }
   return latest;
 }
@@ -322,9 +332,15 @@ async function acquireProvisionLease(input: {
   assignmentRoot: string;
   sourceCommonDir: string;
   baseRevision: string;
+  liveLeaseWaitTimeoutMs?: number;
+  malformedLeaseWaitTimeoutMs?: number;
 }): Promise<ProvisionLeaseAdmission> {
+  const liveWaitTimeoutMs = input.liveLeaseWaitTimeoutMs ?? LIVE_LEASE_WAIT_TIMEOUT_MS;
+  const malformedWaitTimeoutMs = input.malformedLeaseWaitTimeoutMs ?? MALFORMED_LEASE_WAIT_TIMEOUT_MS;
+  const startedAt = Date.now();
+  let malformedSince: number | null = null;
   let latest: SupervisionWorktreeProvisionResult | undefined;
-  for (let attempt = 0; attempt < CONVERGENCE_ATTEMPTS; attempt += 1) {
+  while (true) {
     try {
       return { acquired: true, lease: await writeProvisionLease(input.leasePath, input.fingerprint) };
     } catch (error) {
@@ -340,19 +356,34 @@ async function acquireProvisionLease(input: {
       }
     }
     const current = await readProvisionLease(input.leasePath);
-    if (current.kind === 'missing') continue;
+    const now = Date.now();
+    if (current.kind === 'missing') {
+      malformedSince = null;
+      latest = undefined;
+      if (now - startedAt >= liveWaitTimeoutMs) break;
+      continue;
+    }
     if (current.kind !== 'valid') {
       // O_EXCL reserves the pathname before writeFile finishes publishing its
       // JSON bytes. Treat an unreadable/partial lease as a bounded transient;
-      // a persistently malformed foreign file still fails closed at timeout.
+      // a persistently malformed foreign file still fails closed promptly.
+      malformedSince ??= now;
       latest = {
         ok: false,
         reason: SUPERVISION_WORKTREE_PROVISION_REASONS.EXISTING_UNSAFE,
         detail: 'worktree provision lease is malformed',
       };
-      await new Promise((resolveWait) => setTimeout(resolveWait, CONVERGENCE_INTERVAL_MS));
+      const malformedRemaining = malformedWaitTimeoutMs - (now - malformedSince);
+      const liveRemaining = liveWaitTimeoutMs - (now - startedAt);
+      const waitBudget = Math.min(malformedRemaining, liveRemaining);
+      if (waitBudget <= 0) {
+        return { acquired: false, result: latest };
+      }
+      await new Promise((resolveWait) => setTimeout(resolveWait, Math.min(CONVERGENCE_INTERVAL_MS, waitBudget)));
       continue;
     }
+    malformedSince = null;
+    latest = undefined;
     if (current.lease.fingerprint !== input.fingerprint) {
       return {
         acquired: false,
@@ -364,14 +395,21 @@ async function acquireProvisionLease(input: {
       };
     }
     if (!isLeaseOwnerAlive(current.lease)) {
-      await retireDeadProvisionLease(input.leasePath, current.lease);
+      const retired = await retireDeadProvisionLease(input.leasePath, current.lease);
+      const remaining = liveWaitTimeoutMs - (Date.now() - startedAt);
+      if (remaining <= 0) break;
+      if (!retired) {
+        await new Promise((resolveWait) => setTimeout(resolveWait, Math.min(CONVERGENCE_INTERVAL_MS, remaining)));
+      }
       continue;
     }
     // The live owner exclusively controls this tuple. Even read-only Git
     // inspection can race its checkout/index initialization and make the
     // owner's `worktree add` report a partial failure. Wait for lease release,
     // then acquire and inspect the fully materialized result ourselves.
-    await new Promise((resolveWait) => setTimeout(resolveWait, CONVERGENCE_INTERVAL_MS));
+    const remaining = liveWaitTimeoutMs - (now - startedAt);
+    if (remaining <= 0) break;
+    await new Promise((resolveWait) => setTimeout(resolveWait, Math.min(CONVERGENCE_INTERVAL_MS, remaining)));
   }
   return {
     acquired: false,
@@ -451,6 +489,8 @@ export async function ensureSupervisionAssignmentWorktree(input: {
   baseRevision: string;
   worktreePath?: string;
   env?: NodeJS.ProcessEnv;
+  leaseWaitTimeoutMs?: number;
+  malformedLeaseWaitTimeoutMs?: number;
 }): Promise<SupervisionWorktreeProvisionResult> {
   const worktreePath = resolve(input.worktreePath ?? resolveSupervisionAssignmentWorktree(input));
   const fingerprint = JSON.stringify({
@@ -492,6 +532,8 @@ async function ensureSupervisionAssignmentWorktreeOnce(input: {
   worktreePath: string;
   fingerprint: string;
   env?: NodeJS.ProcessEnv;
+  leaseWaitTimeoutMs?: number;
+  malformedLeaseWaitTimeoutMs?: number;
 }): Promise<SupervisionWorktreeProvisionResult> {
   const worktreePath = input.worktreePath;
   const assignmentRoot = dirname(worktreePath);
@@ -516,6 +558,10 @@ async function ensureSupervisionAssignmentWorktreeOnce(input: {
     assignmentRoot,
     sourceCommonDir,
     baseRevision: input.baseRevision,
+    ...(input.leaseWaitTimeoutMs !== undefined ? { liveLeaseWaitTimeoutMs: input.leaseWaitTimeoutMs } : {}),
+    ...(input.malformedLeaseWaitTimeoutMs !== undefined
+      ? { malformedLeaseWaitTimeoutMs: input.malformedLeaseWaitTimeoutMs }
+      : {}),
   });
   if (!leaseAdmission.acquired) return leaseAdmission.result;
   try {
