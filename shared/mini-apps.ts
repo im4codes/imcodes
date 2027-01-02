@@ -17,6 +17,8 @@ export const MINI_APPS_HOOK_PATH = '/mini-apps/rpc' as const;
 export const MINI_APPS_HOOK_MAX_BODY_BYTES = 2 * 1024 * 1024;
 export const MINI_APPS_MCP_TOOL = 'mini_apps_manage' as const;
 export const MINI_APPS_MCP_GROUP = 'mini-apps' as const;
+export const MINI_APP_AI_INTEGRATION_PHRASE =
+  'default AI: loopback HTTP/JSON + /api/schema for IM.codes AI, no in-app AI chat/LLM client' as const;
 export const MINI_APP_AI_INTEGRATION_HINT =
   'AI-ready by default: expose loopback HTTP/JSON APIs plus GET /api/schema so IM.codes AI can read/write/control this app from chat. Do NOT embed an AI chat input or direct LLM API client in the app UI.' as const;
 

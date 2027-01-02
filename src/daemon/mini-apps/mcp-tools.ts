@@ -8,6 +8,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { McpServer, RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
   MINI_APP_AI_INTEGRATION_HINT,
+  MINI_APP_AI_INTEGRATION_PHRASE,
   MINI_APP_ERROR_CODE,
   MINI_APPS_LIMITS,
   MINI_APPS_MCP_ACTIONS,
@@ -45,7 +46,7 @@ export interface MiniAppsMcpToolDeps {
 type ToolResult = Record<string, unknown>;
 type ToolHandler = (input?: unknown) => Promise<ToolResult>;
 
-const TOOL_DESCRIPTION = `Manage Mini-Apps: ${LOCAL_PREVIEW_UI_ENTRY_PHRASE}.`;
+const TOOL_DESCRIPTION = `Mini-Apps: ${LOCAL_PREVIEW_UI_ENTRY_PHRASE}; ${MINI_APP_AI_INTEGRATION_PHRASE}.`;
 
 export const miniAppsMcpInputSchema = z.strictObject({
   action: z.enum(MINI_APPS_MCP_ACTIONS),

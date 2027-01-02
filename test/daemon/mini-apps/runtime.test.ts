@@ -464,6 +464,9 @@ describe('Mini-Apps Runtime (Phase 1A)', () => {
     expect(version.status).toBe(200);
     expect(JSON.parse(version.text)).toMatchObject({ appId: 'starter-demo', version: '1.0.0', storage: 'sqlite' });
 
+    const starterFiles = buildStarterTemplateFiles({ appId: 'starter-demo', name: 'Starter Demo' });
+    expect(starterFiles['server.mjs']?.split('\n')[0]).toBe(`// ${MINI_APP_AI_INTEGRATION_HINT}`);
+
     const schema = await httpRequest(port, '/api/schema');
     expect(schema.status).toBe(200);
     const schemaJson = JSON.parse(schema.text);

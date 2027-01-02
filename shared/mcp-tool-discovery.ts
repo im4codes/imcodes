@@ -15,7 +15,11 @@ import {
   LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL,
   LOCAL_PREVIEW_UI_ENTRY_PHRASE,
 } from './local-preview-bookmarks.js';
-import { MINI_APPS_MCP_GROUP, MINI_APPS_MCP_TOOL } from './mini-apps.js';
+import {
+  MINI_APP_AI_INTEGRATION_PHRASE,
+  MINI_APPS_MCP_GROUP,
+  MINI_APPS_MCP_TOOL,
+} from './mini-apps.js';
 import { COLLAB_MCP_TOOL_NAME_LIST } from './cross-server-collab.js';
 import { QUICK_COLLAB_MCP_TOOL_NAME_LIST } from './quick-collab-agents.js';
 import { ADVISORY_COUNCIL_MCP_GROUP_ID, ADVISORY_COUNCIL_MCP_TOOL } from './advisory-council.js';
@@ -303,7 +307,7 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
   Object.freeze({
     id: MINI_APPS_MCP_GROUP,
     aliases: Object.freeze(['mini app', 'mini apps', 'mini-app', 'mini-apps', 'local app', 'local apps', 'imcodes apps', '小应用', '本地应用', '自建应用']),
-    summary: `Create, start, stop, inspect, backup, deploy_remote, uninstall local Mini-Apps: ${LOCAL_PREVIEW_UI_ENTRY_PHRASE} (mini_apps_manage).`,
+    summary: `Mini-Apps (incl. deploy_remote): ${LOCAL_PREVIEW_UI_ENTRY_PHRASE}; ${MINI_APP_AI_INTEGRATION_PHRASE}.`,
     tools: Object.freeze([MINI_APPS_MCP_TOOL]),
   }),
 ]);

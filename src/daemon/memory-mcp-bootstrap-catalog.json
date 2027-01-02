@@ -9300,7 +9300,7 @@
     },
     {
       "name": "local_preview_bookmarks_manage",
-      "description": "Save/list/delete cards: top-right 🌐 Local Web Preview → Bookmarks.",
+      "description": "Cards: top-right 🌐 Local Web Preview → Bookmarks.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -9313,13 +9313,11 @@
             ]
           },
           "id": {
-            "description": "Bookmark id.",
             "type": "string",
             "minLength": 1,
             "maxLength": 64
           },
           "title": {
-            "description": "Card title.",
             "type": "string",
             "minLength": 1,
             "maxLength": 48
@@ -9342,7 +9340,6 @@
             "maxLength": 512
           },
           "pinned": {
-            "description": "Pin to top.",
             "type": "boolean"
           }
         },
@@ -9358,7 +9355,7 @@
     },
     {
       "name": "mini_apps_manage",
-      "description": "Manage Mini-Apps: top-right 🌐 Local Web Preview → Bookmarks.",
+      "description": "Mini-Apps: top-right 🌐 Local Web Preview → Bookmarks; default AI: loopback HTTP/JSON + /api/schema for IM.codes AI, no in-app AI chat/LLM client.",
       "inputSchema": {
         "type": "object",
         "properties": {

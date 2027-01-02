@@ -28,7 +28,8 @@ export function buildStarterServerMjs(options: MiniAppTemplateOptions): string {
   const safeAiIntegration = JSON.stringify(MINI_APP_AI_INTEGRATION_HINT);
   const keepaliveMs = MINI_APPS_LIMITS.SSE_KEEPALIVE_INTERVAL_MS;
 
-  return `import http from 'node:http';
+  return `// ${MINI_APP_AI_INTEGRATION_HINT}
+import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';

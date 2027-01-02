@@ -12,6 +12,7 @@ import { WORK_REPORT_MCP_TOOL_NAME_LIST } from '../../shared/work-reports.js';
 import { WORK_PLAN_MCP_TOOL_NAME_LIST } from '../../shared/work-plans.js';
 import { RECENT_TOPIC_MCP_TOOLS, RECENT_TOPIC_MCP_TOOL_NAME_LIST } from '../../shared/recent-topics.js';
 import { LOCAL_PREVIEW_UI_ENTRY_PHRASE } from '../../shared/local-preview-bookmarks.js';
+import { MINI_APP_AI_INTEGRATION_PHRASE } from '../../shared/mini-apps.js';
 
 async function liveCatalog(mode?: 'static_full') {
   const server = createMemoryMcpServerFromEnv({
@@ -141,14 +142,15 @@ describe('memory MCP bootstrap catalog', () => {
     expect(brief?.description).toContain('verified Proven files/logs, step-by-step Plan');
     expect(brief?.description).toContain('"- [ ][ ]"');
     expect(brief?.description).toContain('required when audited');
-    // Measured after shortening lazy tool descriptions with shared LOCAL_PREVIEW_UI_ENTRY_PHRASE
-    // so full stdio tool surface stays within 112,800 raw / 98,700 authored budgets.
+    // Measured after surfacing both UI entry and default AI-integration contract pre-call:
+    // keeps static_full <= 110,800 raw / 96,800 authored and full stdio <= 112,800 / 98,700.
     expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(110_800);
     expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(96_800);
     const localPreviewTool = catalog.static_full.find((entry) => entry.name === 'local_preview_bookmarks_manage') as { description?: string } | undefined;
     const miniAppsTool = catalog.static_full.find((entry) => entry.name === 'mini_apps_manage') as { description?: string } | undefined;
     expect(localPreviewTool?.description).toContain(LOCAL_PREVIEW_UI_ENTRY_PHRASE);
     expect(miniAppsTool?.description).toContain(LOCAL_PREVIEW_UI_ENTRY_PHRASE);
+    expect(miniAppsTool?.description).toContain(MINI_APP_AI_INTEGRATION_PHRASE);
     const cronCreateSelfCatalog = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF) as {
       description?: string;
       inputSchema?: { properties?: { preCheck?: { description?: string; properties?: Record<string, { description?: string }> } } };

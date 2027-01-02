@@ -18,6 +18,7 @@ import {
 } from '../../../shared/local-preview-bookmarks.js';
 import {
   MINI_APP_AI_INTEGRATION_HINT,
+  MINI_APP_AI_INTEGRATION_PHRASE,
   MINI_APPS_HOOK_PATH,
   MINI_APPS_MCP_GROUP,
   MINI_APPS_MCP_TOOL,
@@ -464,6 +465,7 @@ describe('Mini-Apps Phase 1B', () => {
     expect(group?.tools).toContain(MINI_APPS_MCP_TOOL);
     expect(group?.summary).toContain('deploy_remote');
     expect(group?.summary).toContain(LOCAL_PREVIEW_UI_ENTRY_PHRASE);
+    expect(group?.summary).toContain(MINI_APP_AI_INTEGRATION_PHRASE);
     expect(MCP_TOOL_GROUPS.some((g) => g.id === MINI_APPS_MCP_GROUP)).toBe(true);
 
     // Discoverable via mcp_tool_search.

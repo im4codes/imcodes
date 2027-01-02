@@ -51,22 +51,19 @@ export interface LocalPreviewBookmarksMcpToolDeps {
 type ToolResult = Record<string, unknown>;
 type ToolHandler = (input?: unknown) => Promise<ToolResult>;
 
-const TOOL_DESCRIPTION = `Save/list/delete cards: ${LOCAL_PREVIEW_UI_ENTRY_PHRASE}.`;
+const TOOL_DESCRIPTION = `Cards: ${LOCAL_PREVIEW_UI_ENTRY_PHRASE}.`;
 
 export const localPreviewBookmarksMcpInputSchema = z.strictObject({
   action: z.enum(['list', 'save', 'delete']),
-  id: z.string().min(1).max(LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_ID_CHARS).optional()
-    .describe('Bookmark id.'),
-  title: z.string().min(1).max(LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_TITLE_CHARS).optional()
-    .describe('Card title.'),
+  id: z.string().min(1).max(LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_ID_CHARS).optional(),
+  title: z.string().min(1).max(LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_TITLE_CHARS).optional(),
   serverId: z.string().min(1).max(LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_SERVER_ID_CHARS).optional()
     .describe('Server id (default: current).'),
   port: z.number().int().min(1).max(65_535).optional()
     .describe('Loopback port.'),
   path: z.string().max(LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_PATH_CHARS).optional()
     .describe('Path (default "/").'),
-  pinned: z.boolean().optional()
-    .describe('Pin to top.'),
+  pinned: z.boolean().optional(),
 });
 
 function errorResult(reason: MCPErrorReason, message: string): ToolResult {
