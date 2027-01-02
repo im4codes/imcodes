@@ -1,4 +1,5 @@
 import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
+import { resolveDaemonRootSessionName } from './shared-machine-authority-context.js';
 import { CHAT_MESSAGE_ORIGINS } from '../../shared/chat-message-origin.js';
 import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
 import { isLegacyDispatchInertProject, isPairsEngineProject, isTaskPairEngineActive, projectBrainSession } from './task-pairs/engine.js';
@@ -3263,6 +3264,7 @@ export async function dispatchSendMessage(
               ...(actorOption.sharedActor?.effectiveActorRole !== 'participant'
                 && !actorOption.ownerMachineAuthority
                 && input.internalOwnerMachineAuthority
+                && (!caller.sessionName || resolveDaemonRootSessionName(caller.sessionName) === resolveDaemonRootSessionName(target.name))
                 ? { ownerMachineAuthority: input.internalOwnerMachineAuthority }
                 : {}),
             }),
@@ -6045,6 +6047,7 @@ async function dispatchCommandSend(
               ...(actorOption.sharedActor?.effectiveActorRole !== 'participant'
                 && !actorOption.ownerMachineAuthority
                 && input.internalOwnerMachineAuthority
+                && (!caller.sessionName || resolveDaemonRootSessionName(caller.sessionName) === resolveDaemonRootSessionName(target.name))
                 ? { ownerMachineAuthority: input.internalOwnerMachineAuthority }
                 : {}),
             }),

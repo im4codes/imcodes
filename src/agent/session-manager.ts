@@ -3887,6 +3887,17 @@ export function scrubTransportRuntimeTurnAuthorities(): void {
   }
 }
 
+/** Scrub a single evicted owner turn grant from transport runtimes belonging to one root tree. */
+export function scrubTransportRuntimeOwnerAuthorityForTree(
+  rootSessionName: string,
+  usedAuthority: string,
+): void {
+  for (const [sessionName, runtime] of transportRuntimes.entries()) {
+    if (resolveDaemonRootSessionName(sessionName) !== rootSessionName) continue;
+    runtime.scrubMatchingOwnerAuthority(usedAuthority);
+  }
+}
+
 /**
  * Clear stale `AUTH_FAILED` error states on idle/error transport runtimes for
  * the given provider after login succeeded, returning them to `idle` without

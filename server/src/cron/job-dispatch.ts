@@ -337,6 +337,7 @@ async function issueCronDispatchAuthority(
     sessionName: targetSessionName,
     actionId,
     signingKey: env.JWT_SIGNING_KEY,
+    skipMintWhenCliControlEnabled: true,
   });
   if (token && (!bridge.isDaemonConnected() || (expectedGen !== undefined && bridge.daemonConnectionGeneration?.() !== expectedGen))) {
     revokeTurnAuthorityGrantByToken(job.server_id, token);

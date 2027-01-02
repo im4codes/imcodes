@@ -213,13 +213,14 @@ describe('dispatch of a participant-stamped message', () => {
     mocks.runtimes.set(brain.name, senderRuntime([], null, 'owner-jwt-1'));
     expect(readSenderOwnerMachineAuthority(brain.name)).toBe('owner-jwt-1');
 
-    // Main brain -> worker w1 (non-sub-session) still forwards ownerMachineAuthority without forcing sharedActor
-    const worker = record('deck_proj_w1', { runtimeType: 'transport' });
+    // Main brain -> same-tree worker w1 forwards ownerMachineAuthority without forcing sharedActor
+    const worker = record('deck_proj_w1', { runtimeType: 'transport', parentSession: brain.name });
+    mocks.sessions.set(worker.name, worker);
     const stampBrainToWorker = buildServerMemberSharedActorOption(
       { userId: 'owner', sessionName: brain.name, projectName: 'proj', projectRoot: '/repo' },
       brain, worker, 'msg-ow-1', 1000,
     );
-    expect(stampBrainToWorker.sharedActor).toBeUndefined();
+    expect(stampBrainToWorker.sharedActor).toMatchObject({ effectiveActorRole: 'server-member' });
     expect(stampBrainToWorker.ownerMachineAuthority).toBe('owner-jwt-1');
 
     // Transport target append receives ownerMachineAuthority
@@ -244,7 +245,7 @@ describe('dispatch of a participant-stamped message', () => {
     expect((send.mock.calls[0] as unknown[])[4]).toMatchObject({ ownerMachineAuthority: 'owner-jwt-1' });
 
     // Process target receives ownerMachineAuthority binding
-    const procTarget = record('deck_proj_w4', { runtimeType: 'process', agentType: 'claude-code' });
+    const procTarget = record('deck_proj_w4', { runtimeType: 'process', agentType: 'claude-code', parentSession: brain.name });
     mocks.sessions.set(procTarget.name, procTarget);
     await dispatchSessionMessage(procTarget, 'run proc task', {
       dispatchId: 'd-ow-3' as never, messageId: 'm-ow-3' as never, ...stampBrainToWorker,
@@ -252,7 +253,8 @@ describe('dispatch of a participant-stamped message', () => {
     expect(readProcessSharedMachineAuthority(procTarget.name, { sessionInstanceId: procTarget.sessionInstanceId!, runtimeEpoch: procTarget.runtimeEpoch! }))
       .toEqual({ required: false, actorKind: 'owner', authority: 'owner-jwt-1' });
 
-    // Participant turn never leaks ownerMachineAuthority
+    // Participant turn never leaks ownerMachineAuthority (reset tree state to model a clean participant turn)
+    clearProcessSharedMachineAuthoritiesForTests();
     mocks.runtimes.set(brain.name, senderRuntime(['participant-1'], 'part-jwt-1', 'owner-jwt-1'));
     expect(readSenderOwnerMachineAuthority(brain.name)).toBeNull();
     const partStamp = buildServerMemberSharedActorOption(
@@ -520,5 +522,88 @@ describe('dispatch of a participant-stamped message', () => {
       actorUserId: AMBIGUOUS_PARTICIPANT_ACTOR,
       authority: null,
     });
+  });
+
+  it('never copies ownerMachineAuthority across distinct root trees while preserving same-tree owner and cross-tree participant propagation', async () => {
+    const { dispatchSendMessage } = await import('../../src/daemon/send-tool.js');
+    const studioBrain = record('deck_video_studio_brain', { projectName: 'video_studio', role: 'brain' });
+    const studioSub = record('deck_sub_studio_w1', { projectName: 'video_studio', role: 'w1', parentSession: studioBrain.name });
+    const cdBrain = record('deck_cd_brain', { projectName: 'cd', role: 'brain' });
+    mocks.sessions.set(studioBrain.name, studioBrain);
+    mocks.sessions.set(studioSub.name, studioSub);
+    mocks.sessions.set(cdBrain.name, cdBrain);
+
+    const cdSend = vi.fn((): 'sent' => 'sent');
+    const subSend = vi.fn((): 'sent' => 'sent');
+    mocks.runtimes.set(studioBrain.name, senderRuntime([], null, 'trg_studio_owner'));
+    mocks.runtimes.set(cdBrain.name, { providerSessionId: 'p-cd', send: cdSend });
+    mocks.runtimes.set(studioSub.name, { providerSessionId: 'p-sub', send: subSend });
+
+    // Cross-tree owner stamp omits ownerMachineAuthority
+    const crossTreeStamp = buildServerMemberSharedActorOption(
+      { userId: 'owner-1', sessionName: studioBrain.name, projectName: 'video_studio', projectRoot: '/video' },
+      studioBrain,
+      cdBrain,
+      'msg-cross-owner',
+      2000,
+    );
+    expect(crossTreeStamp.ownerMachineAuthority).toBeUndefined();
+
+    // Same-tree owner stamp preserves ownerMachineAuthority
+    const sameTreeStamp = buildServerMemberSharedActorOption(
+      { userId: 'owner-1', sessionName: studioBrain.name, projectName: 'video_studio', projectRoot: '/video' },
+      studioBrain,
+      studioSub,
+      'msg-same-owner',
+      2001,
+    );
+    expect(sameTreeStamp.ownerMachineAuthority).toBe('trg_studio_owner');
+
+    // dispatchSendMessage internalOwnerMachineAuthority is also blocked across trees and allowed within the same tree
+    await dispatchSendMessage(
+      { userId: 'owner-1', sessionName: studioBrain.name, projectName: 'video_studio', projectRoot: '/video' },
+      { target: cdBrain.name, message: 'cross tree ping', force: true, internalOwnerMachineAuthority: 'trg_studio_owner' },
+      {
+        listSessions: () => [studioBrain, studioSub, cdBrain],
+        getSession: (name: string) => mocks.sessions.get(name) as SessionRecord | undefined,
+        dispatchMessage: dispatchSessionMessage,
+        isDispatchEnabled: () => true,
+        now: () => 2002,
+      },
+    );
+    expect(cdSend).toHaveBeenCalledTimes(1);
+    const cdMeta = cdSend.mock.calls.at(-1)![4] as Record<string, unknown>;
+    expect(cdMeta.ownerMachineAuthority).toBeUndefined();
+
+    await dispatchSendMessage(
+      { userId: 'owner-1', sessionName: studioBrain.name, projectName: 'video_studio', projectRoot: '/video' },
+      { target: studioSub.name, message: 'same tree ping', internalOwnerMachineAuthority: 'trg_studio_owner' },
+      {
+        listSessions: () => [studioBrain, studioSub, cdBrain],
+        getSession: (name: string) => mocks.sessions.get(name) as SessionRecord | undefined,
+        dispatchMessage: dispatchSessionMessage,
+        isDispatchEnabled: () => true,
+        now: () => 2003,
+      },
+    );
+    expect(subSend).toHaveBeenCalledTimes(1);
+    const subMeta = subSend.mock.calls.at(-1)![4] as Record<string, unknown>;
+    expect(subMeta.ownerMachineAuthority).toBe('trg_studio_owner');
+
+    // Cross-tree real-human participant turn MUST still propagate participant scope and token
+    mocks.runtimes.set(studioBrain.name, senderRuntime(['human-collab-x'], 'trg_part_cross', 'trg_studio_owner'));
+    const crossPartStamp = buildServerMemberSharedActorOption(
+      { userId: 'owner-1', sessionName: studioBrain.name, projectName: 'video_studio', projectRoot: '/video' },
+      studioBrain,
+      cdBrain,
+      'msg-cross-part',
+      2004,
+    );
+    expect(crossPartStamp.sharedActor).toMatchObject({
+      actorUserId: 'human-collab-x',
+      effectiveActorRole: 'participant',
+    });
+    expect(crossPartStamp.sharedMachineAuthority).toBe('trg_part_cross');
+    expect(crossPartStamp.ownerMachineAuthority).toBeUndefined();
   });
 });

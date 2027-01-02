@@ -1381,4 +1381,41 @@ describe('task-pairs machine authority capture, private persistence, and deliver
       authority: null,
     });
   });
+
+  it('evicts only matching owner authority tokens from TaskPairStore and TransportSessionRuntime without touching participant or newer owner grants', () => {
+    const store = getTaskPairStore();
+    store.recordPrivateAuthority(PROJECT, 'tsk_ev_stale', { kind: 'owner', authority: 'trg_stale_ev', updatedAt: 1 });
+    store.recordPrivateAuthority(PROJECT, 'tsk_ev_fresh', { kind: 'owner', authority: 'trg_fresh_ev', updatedAt: 2 });
+    store.recordPrivateAuthority(PROJECT, 'tsk_ev_part', { kind: 'participant', actorUserId: 'p-1', authority: 'trg_stale_ev', updatedAt: 3 });
+
+    expect(store.evictInMemoryOwnerAuthority('trg_stale_ev')).toBe(1);
+    expect(store.getPrivateAuthority(PROJECT, 'tsk_ev_stale')).toBeUndefined();
+    expect(store.getPrivateAuthority(PROJECT, 'tsk_ev_fresh')).toMatchObject({ kind: 'owner', authority: 'trg_fresh_ev' });
+    expect(store.getPrivateAuthority(PROJECT, 'tsk_ev_part')).toMatchObject({ kind: 'participant', authority: 'trg_stale_ev' });
+
+    const rt = Object.create(TransportSessionRuntime.prototype) as Record<string, unknown>;
+    const staleEntry = { ownerMachineAuthority: 'trg_stale_ev' };
+    const freshEntry = { ownerMachineAuthority: 'trg_fresh_ev' };
+    const pendingStale = { ownerMachineAuthority: 'trg_stale_ev' };
+    const pendingPart = { ownerMachineAuthority: 'trg_stale_ev', sharedMachineAuthority: 'trg_part_keep' };
+    const unackEntry = { ownerMachineAuthority: 'trg_stale_ev' };
+    const inflightEntry = { ownerMachineAuthority: 'trg_stale_ev' };
+    const appendedEntry = { ownerMachineAuthority: 'trg_stale_ev' };
+    rt._activeDispatchEntries = [staleEntry, freshEntry];
+    rt._pendingMessages = [pendingStale];
+    rt._unacknowledgedActiveAppends = [{ entry: unackEntry }];
+    rt._inFlightActiveAppends = new Map([['b1', [inflightEntry]]]);
+    rt._appendedTurnOrigins = { entries: [appendedEntry, pendingPart] };
+
+    const scrub = (TransportSessionRuntime.prototype.scrubMatchingOwnerAuthority as (t: string) => boolean).bind(rt);
+    expect(scrub('trg_stale_ev')).toBe(true);
+    expect(staleEntry.ownerMachineAuthority).toBeUndefined();
+    expect(freshEntry.ownerMachineAuthority).toBe('trg_fresh_ev');
+    expect(pendingStale.ownerMachineAuthority).toBeUndefined();
+    expect(unackEntry.ownerMachineAuthority).toBeUndefined();
+    expect(inflightEntry.ownerMachineAuthority).toBeUndefined();
+    expect(appendedEntry.ownerMachineAuthority).toBeUndefined();
+    expect(pendingPart.sharedMachineAuthority).toBe('trg_part_keep');
+    expect(scrub('trg_stale_ev')).toBe(false);
+  });
 });

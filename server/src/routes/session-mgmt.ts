@@ -2699,6 +2699,7 @@ async function relayAuthorizedSessionCommand(
         sessionName: targetSessionName,
         actionId: actionIdFromBody(input.rawBody),
         signingKey: c.env.JWT_SIGNING_KEY,
+        skipMintWhenCliControlEnabled: true,
       })
     : null;
   const currentGen = typeof ownerBridge?.daemonConnectionGeneration === 'function'

@@ -1683,7 +1683,8 @@ async function refreshLiveSessionSharedMachineAuthority(params: {
   verifyCliControl?: () => Promise<CliControlVerifyResult>;
 }) {
   if (!params.sessionName) return { ok: false as const };
-  const { getTransportRuntime } = await import('../agent/session-manager.js');
+  const { getTransportRuntime, scrubTransportRuntimeOwnerAuthorityForTree } = await import('../agent/session-manager.js');
+  const { getTaskPairStore } = await import('./task-pairs/store.js');
   const readVerifiedRuntime = () => {
     const session = getSession(params.sessionName);
     if (
@@ -1720,6 +1721,14 @@ async function refreshLiveSessionSharedMachineAuthority(params: {
     runtime: initialRuntime.runtime,
     getRuntime: getTransportRuntime,
     verifyRuntimeIdentity: readVerifiedRuntime,
+    scrubOwnerAuthorityToken: (rootSessionName, usedAuthority) => {
+      scrubTransportRuntimeOwnerAuthorityForTree(rootSessionName, usedAuthority);
+      try {
+        getTaskPairStore().evictInMemoryOwnerAuthority(usedAuthority);
+      } catch {
+        // Task-pair store may not be open in isolated hook-server tests.
+      }
+    },
     ...(params.verifyCliControl ? { verifyCliControl: params.verifyCliControl } : {}),
   });
   return { ok: true as const, result };
@@ -2532,37 +2541,6 @@ export async function startHookServer(
       return;
     }
 
-    if (url === SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH) {
-      const senderHeader = req.headers['x-imcodes-session'];
-      const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
-      try {
-        const body = JSON.parse(await readBody(req, 8192)) as Record<string, unknown>;
-        const expectedInstanceId = typeof body.sessionInstanceId === 'string' ? body.sessionInstanceId : '';
-        const expectedRuntimeEpoch = typeof body.runtimeEpoch === 'string' ? body.runtimeEpoch : '';
-        const usedAuthority = typeof body.usedAuthority === 'string' && body.usedAuthority.trim()
-          ? body.usedAuthority.trim()
-          : null;
-        const refreshed = await refreshLiveSessionSharedMachineAuthority({
-          sessionName: senderSessionName ?? '',
-          expectedInstanceId,
-          expectedRuntimeEpoch,
-          usedAuthority,
-          ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
-        });
-        if (!refreshed.ok) {
-          res.writeHead(409, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR }));
-          return;
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, ...refreshed.result }));
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'malformed' }));
-      }
-      return;
-    }
-
     if (url === '/capability-identity') {
       const senderHeader = req.headers['x-imcodes-session'];
       const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
@@ -2586,37 +2564,6 @@ export async function startHookServer(
           namespace: capabilityNamespaceForSession(session, ownerId),
           ...(projectDir ? { projectDir } : {}),
         }));
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'malformed' }));
-      }
-      return;
-    }
-
-    if (url === SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH) {
-      const senderHeader = req.headers['x-imcodes-session'];
-      const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
-      try {
-        const body = JSON.parse(await readBody(req, 8192)) as Record<string, unknown>;
-        const expectedInstanceId = typeof body.sessionInstanceId === 'string' ? body.sessionInstanceId : '';
-        const expectedRuntimeEpoch = typeof body.runtimeEpoch === 'string' ? body.runtimeEpoch : '';
-        const usedAuthority = typeof body.usedAuthority === 'string' && body.usedAuthority.trim()
-          ? body.usedAuthority.trim()
-          : null;
-        const refreshed = await refreshLiveSessionSharedMachineAuthority({
-          sessionName: senderSessionName ?? '',
-          expectedInstanceId,
-          expectedRuntimeEpoch,
-          usedAuthority,
-          ...(options.verifyCliControl ? { verifyCliControl: options.verifyCliControl } : {}),
-        });
-        if (!refreshed.ok) {
-          res.writeHead(409, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR }));
-          return;
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, ...refreshed.result }));
       } catch {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'malformed' }));

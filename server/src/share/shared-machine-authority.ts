@@ -29,6 +29,7 @@ import {
   type ControlledMachineOperatorAccessRow,
 } from './machine-access.js';
 import {
+  isHostCliControlEnabled,
   resolveHostCliControlPolicy,
   resolveHostCliControlPolicyForAdmission,
   resolveHostCliControlPolicyFresh,
@@ -244,6 +245,25 @@ export function hasActiveParticipantGrantForTree(
   const treeSet = hashesByTree.get(treeKey(serverId, rootSessionName));
   if (!treeSet || treeSet.size === 0) return false;
   for (const tokenHash of [...treeSet]) {
+    const grant = grantsByHash.get(tokenHash);
+    if (!grant) continue;
+    if (grant.expiresAt !== null && grant.expiresAt <= now) {
+      deleteGrantByHash(tokenHash);
+      continue;
+    }
+    if (grant.kind === 'participant') return true;
+  }
+  return false;
+}
+
+export function hasActiveParticipantGrantForServer(
+  serverId: string,
+  now = Date.now(),
+): boolean {
+  const { grantsByHash, hashesByServer } = getGrantStore();
+  const serverSet = hashesByServer.get(serverId);
+  if (!serverSet || serverSet.size === 0) return false;
+  for (const tokenHash of [...serverSet]) {
     const grant = grantsByHash.get(tokenHash);
     if (!grant) continue;
     if (grant.expiresAt !== null && grant.expiresAt <= now) {
@@ -679,6 +699,12 @@ export async function issueOwnerMachineAuthorityForSession(
     now?: number;
     /** Optional synchronous pre-commit guard checked atomically right before replacing any live tree grant. */
     shouldCommit?: () => boolean;
+    /**
+     * When true and Host CLI Control is enabled for the owner on `sourceServerId`,
+     * skip minting an ephemeral single-pod RAM `trg_` token (still revoking any prior
+     * tree grant so owner takeover immediately invalidates prior participant tokens).
+     */
+    skipMintWhenCliControlEnabled?: boolean;
   },
 ): Promise<string | null> {
   const now = input.now ?? Date.now();
@@ -691,6 +717,14 @@ export async function issueOwnerMachineAuthorityForSession(
     : null;
   if (input.shouldCommit && !input.shouldCommit()) return null;
   const rootSessionName = binding?.rootSessionName ?? input.sessionName;
+  if (
+    input.skipMintWhenCliControlEnabled
+    && await isHostCliControlEnabled(db, input.sourceServerId, input.actorUserId, 'owner')
+  ) {
+    if (input.shouldCommit && !input.shouldCommit()) return null;
+    revokeTurnAuthorityGrantsForTree(input.sourceServerId, rootSessionName);
+    return null;
+  }
   const resolvedProjectName = hasExplicitProjectName
     ? input.projectName!
     : (binding?.projectName ?? '');

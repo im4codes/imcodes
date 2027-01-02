@@ -105,6 +105,7 @@ import { MemoryRateLimiter } from './rate-limiter.js';
 import { SHARE_MESSAGE_LANE, SHARE_MESSAGE_LANE_MAX_PENDING, shareBrowserMessageLane, type ShareMessageLane } from './share-lanes.js';
 import { randomHex, sha256Hex } from '../security/crypto.js';
 import {
+  hasActiveParticipantGrantForServer,
   hasActiveParticipantGrantForTree,
   isTokenHashParticipantGrant,
   isTurnAuthorityGrantActive,
@@ -12323,6 +12324,7 @@ export class WsBridge {
         actionId,
         signingKey: this.directFileTransferTicketSigningKey,
         shouldCommit: isSameBoundConnection,
+        skipMintWhenCliControlEnabled: true,
       });
     } catch (err) {
       logger.warn({ err, serverId: this.serverId, sessionName }, 'Failed to mint owner machine authority');
@@ -12403,9 +12405,11 @@ export class WsBridge {
     const now = shareClockNow();
     if (
       cached
+      && cached.token !== null
       && now >= cached.at
       && now - cached.at < SHARE_INPUT_AUTHORITY_REUSE_MS
-      && (cached.token === null || isTurnAuthorityGrantActive(cached.token, now))
+      && isTurnAuthorityGrantActive(cached.token, now)
+      && !hasActiveParticipantGrantForServer(this.serverId, now)
     ) return cached.token;
     const inFlight = this.ownerInputAuthorityMints.get(ws)?.get(sessionName);
     if (inFlight) return inFlight;
@@ -12426,6 +12430,7 @@ export class WsBridge {
       signingKey,
       now,
       shouldCommit: isSameInputConnection,
+      skipMintWhenCliControlEnabled: true,
     })
       .catch(() => null)
       .then((token) => {
@@ -12433,7 +12438,13 @@ export class WsBridge {
           revokeTurnAuthorityGrantByToken(this.serverId, token);
           return null;
         }
-        perSession.set(sessionName, { token, at: shareClockNow() });
+        // Never cache null: toggling cli_control_enabled off or introducing a
+        // participant grant must immediately re-evaluate and mint/revoke on the next turn.
+        if (token !== null) {
+          perSession.set(sessionName, { token, at: shareClockNow() });
+        } else {
+          perSession.delete(sessionName);
+        }
         return token;
       })
       .finally(() => {

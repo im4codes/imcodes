@@ -24,7 +24,7 @@ import { createSupervisionSessionPresentationResolver } from './supervision-sess
 import { createSupervisionPairRefreshScheduler } from './supervision-pair-refresh.js';
 import { loadStore, flushStore, listSessions, getSession, upsertSession, removeSession, markSessionStoreAuthoritative, configureSessionStoreWriteAuthority, type SessionRecord } from '../store/session-store.js';
 import { markDaemonProcess } from './process-role.js';
-import { stopProject, restoreFromStore, setSessionEventCallback, setSessionPersistCallback, setSessionInfoModelSyncCallback, setTransportSessionRestoredCallback, restartSession, respawnSession, initOnStartup, rebuildProviderRoutes, getTransportRuntime, scrubTransportRuntimeTurnAuthorities, unregisterProviderRoute, resyncTransportSessionStatesAfterLinkRestore, ensureTransportRuntimeForPendingResend, type SessionPersistOptions } from '../agent/session-manager.js';
+import { stopProject, restoreFromStore, setSessionEventCallback, setSessionPersistCallback, setSessionInfoModelSyncCallback, setTransportSessionRestoredCallback, restartSession, respawnSession, initOnStartup, rebuildProviderRoutes, getTransportRuntime, scrubTransportRuntimeTurnAuthorities, scrubTransportRuntimeOwnerAuthorityForTree, unregisterProviderRoute, resyncTransportSessionStatesAfterLinkRestore, ensureTransportRuntimeForPendingResend, type SessionPersistOptions } from '../agent/session-manager.js';
 import { beginUpgradeReadinessTracking, markGracefulShutdownStarted, markStartupPhaseDone } from './upgrade-readiness.js';
 import {
   captureRestartContinuationsBeforeShutdownDetailed,
@@ -100,6 +100,7 @@ import {
   readTimelineEventActivityEpoch,
   registerTreeSessionActivityProbe,
   releaseProcessSharedMachineAuthority,
+  setOwnerAuthorityScrubHook,
 } from './shared-machine-authority-context.js';
 import { hasInFlightTaskPairMessageForSession } from './task-pairs/delivery.js';
 import { isDuplicateTimelineForward } from './timeline-forward-dedup.js';
@@ -1318,6 +1319,14 @@ export async function startup(): Promise<DaemonContext> {
       serverId,
       capabilityServicesByOwner,
       capabilitySyncServicesByOwner,
+    });
+    setOwnerAuthorityScrubHook((rootSessionName, usedAuthority) => {
+      scrubTransportRuntimeOwnerAuthorityForTree(rootSessionName, usedAuthority);
+      try {
+        getTaskPairStore().evictInMemoryOwnerAuthority(usedAuthority);
+      } catch {
+        // Task-pair store may not be open in minimal lifecycle harnesses.
+      }
     });
     setServerLinkDisconnectSecurityHandler(() => {
       disconnectSecurityCleanup();

@@ -15,6 +15,7 @@ import {
   refreshOwnerTurnAuthorityForSession,
   releaseProcessSharedMachineAuthority,
   resolveSessionEffectiveSharedMachineAuthority,
+  setOwnerAuthorityScrubHook,
 } from '../../src/daemon/shared-machine-authority-context.js';
 import { SHARED_MACHINE_ACTIVITY_KIND, type SharedMachineActivity } from '../../shared/shared-machine-authority.js';
 import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
@@ -711,6 +712,111 @@ describe('process session: origin chain rows', () => {
       expect(readActiveTreeAuthorityForSession(SESSION)).toBeNull();
     } finally {
       removeSession(SESSION);
+      resetDaemonCliControlState();
+    }
+  });
+
+  it('tracks multi-root owner lineage without clobbering, preserves pure-owner lineage across disconnect, purges on participant/removal, and invokes scrub hooks', async () => {
+    const ROOT_A = 'deck_root_a';
+    const ROOT_B = 'deck_root_b';
+    const idA = { sessionInstanceId: 'inst-a', runtimeEpoch: 'ep-a' };
+    const idB = { sessionInstanceId: 'inst-b', runtimeEpoch: 'ep-b' };
+    const recA = { ...idA, state: 'idle' };
+    const recB = { ...idB, state: 'idle' };
+    const scrubbed: Array<{ root: string; authority: string }> = [];
+    setOwnerAuthorityScrubHook((root, authority) => scrubbed.push({ root, authority }));
+    try {
+      upsertSession({
+        name: ROOT_A, projectName: 'proj-a', projectDir: '/tmp/a', agentType: 'claude-code', role: 'brain',
+        state: 'running', createdAt: 1, updatedAt: 1, ...idA,
+      });
+      upsertSession({
+        name: ROOT_B, projectName: 'proj-b', projectDir: '/tmp/b', agentType: 'claude-code', role: 'brain',
+        state: 'running', createdAt: 1, updatedAt: 1, ...idB,
+      });
+
+      // Same owner trg_ hash bound to two roots must retain independent lineage entries
+      bindProcessSharedMachineCommand(ROOT_A, recA, { data: 'a\r', ownerMachineAuthority: 'trg_shared_hash' }, 1_000);
+      bindProcessSharedMachineCommand(ROOT_B, recB, { data: 'b\r', ownerMachineAuthority: 'trg_shared_hash' }, 1_010);
+      // Same-hash owner re-bind refreshes lineage cleanly
+      bindProcessSharedMachineCommand(ROOT_A, recA, { data: 'a2\r', ownerMachineAuthority: 'trg_shared_hash' }, 1_020);
+
+      // Disconnect scrubs live tree authorities while preserving pure-owner lineage
+      clearAllDaemonTurnAuthoritiesOnDisconnect();
+      expect(readActiveTreeAuthorityForSession(ROOT_A)).toBeNull();
+      expect(readActiveTreeAuthorityForSession(ROOT_B)).toBeNull();
+
+      // Post-disconnect refresh on both roots recovers via absent_fallback (NOT unverified_owner_origin)
+      const resA = await refreshOwnerTurnAuthorityForSession({
+        sessionName: ROOT_A,
+        identity: idA,
+        usedAuthority: 'trg_shared_hash',
+        sessionRunning: true,
+        requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
+      });
+      const resB = await refreshOwnerTurnAuthorityForSession({
+        sessionName: ROOT_B,
+        identity: idB,
+        usedAuthority: 'trg_shared_hash',
+        sessionRunning: true,
+        requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
+      });
+      expect(resA).toEqual({ retry: true, authority: null, source: 'absent_fallback' });
+      expect(resB).toEqual({ retry: true, authority: null, source: 'absent_fallback' });
+      expect(scrubbed).toContainEqual({ root: ROOT_A, authority: 'trg_shared_hash' });
+      expect(scrubbed).toContainEqual({ root: ROOT_B, authority: 'trg_shared_hash' });
+
+      // Explicit root removal after disconnect still purges lineage and fails closed
+      removeSession(ROOT_A);
+      const afterRemove = await refreshOwnerTurnAuthorityForSession({
+        sessionName: ROOT_A,
+        identity: idA,
+        usedAuthority: 'trg_shared_hash',
+        sessionRunning: true,
+        requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
+      });
+      expect(afterRemove).toEqual({ retry: false, reason: 'unverified_owner_origin' });
+
+      // Root B lineage was unaffected by Root A removal
+      const stillValidB = await refreshOwnerTurnAuthorityForSession({
+        sessionName: ROOT_B,
+        identity: idB,
+        usedAuthority: 'trg_shared_hash',
+        sessionRunning: true,
+        requestWsRefresh: async () => ({ ok: false, reason: 'ws_unavailable' }),
+      });
+      expect(stillValidB).toEqual({ retry: true, authority: null, source: 'absent_fallback' });
+
+      // Human participant entry purges lineage on Root B and fails closed
+      bindProcessSharedMachineCommand(ROOT_B, recB, {
+        data: 'p\r',
+        sharedActor: { actorUserId: 'human-1', effectiveActorRole: 'participant' },
+        sharedMachineAuthority: 'trg_part_b',
+      }, 1_100);
+      const duringParticipant = await refreshOwnerTurnAuthorityForSession({
+        sessionName: ROOT_B,
+        identity: idB,
+        usedAuthority: 'trg_shared_hash',
+        sessionRunning: true,
+        requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
+      });
+      expect(duringParticipant).toEqual({ retry: false, reason: 'participant_turn_forbidden' });
+
+      // Even after settling and starting a new owner turn, the purged lineage fails closed
+      releaseProcessSharedMachineAuthority(ROOT_B, { now: 1_100 + PROCESS_SHARED_MACHINE_IDLE_GUARD_MS + 10, forceSettle: true });
+      bindProcessSharedMachineCommand(ROOT_B, recB, { data: 'after\r', ownerMachineAuthority: 'trg_post_part_b' }, 1_100 + PROCESS_SHARED_MACHINE_IDLE_GUARD_MS + 20);
+      const afterParticipant = await refreshOwnerTurnAuthorityForSession({
+        sessionName: ROOT_B,
+        identity: idB,
+        usedAuthority: 'trg_shared_hash',
+        sessionRunning: true,
+        requestWsRefresh: async () => ({ ok: true, mode: 'absent_owner' }),
+      });
+      expect(afterParticipant).toEqual({ retry: false, reason: 'unverified_owner_origin' });
+    } finally {
+      setOwnerAuthorityScrubHook(null);
+      removeSession(ROOT_A);
+      removeSession(ROOT_B);
       resetDaemonCliControlState();
     }
   });

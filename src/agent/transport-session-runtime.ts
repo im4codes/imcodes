@@ -2802,6 +2802,31 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._activeTreeGeneration = null;
   }
 
+  /**
+   * Remove one server-rejected owner token from active/queued/appended turn entries
+   * without disturbing participant grants or newer owner grants.
+   */
+  scrubMatchingOwnerAuthority(usedAuthority: string): boolean {
+    if (!usedAuthority) return false;
+    let scrubbed = false;
+    const clearIfMatch = (entry: Pick<PendingTransportMessage, 'ownerMachineAuthority'>): void => {
+      if (entry.ownerMachineAuthority === usedAuthority) {
+        delete entry.ownerMachineAuthority;
+        scrubbed = true;
+      }
+    };
+    for (const entry of this._activeDispatchEntries) clearIfMatch(entry);
+    for (const entry of this._pendingMessages) clearIfMatch(entry);
+    for (const item of this._unacknowledgedActiveAppends) clearIfMatch(item.entry);
+    for (const batch of this._inFlightActiveAppends.values()) {
+      for (const entry of batch) clearIfMatch(entry);
+    }
+    if (this._appendedTurnOrigins) {
+      for (const entry of this._appendedTurnOrigins.entries) clearIfMatch(entry);
+    }
+    return scrubbed;
+  }
+
   private notifyTurnAdmitted(): void {
     if (!this._onTurnAdmitted) return;
     try {

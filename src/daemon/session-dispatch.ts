@@ -15,6 +15,7 @@ import {
   allocateTurnAuthorityIssueSeq,
   bindProcessSharedMachineActivity,
   captureTurnAuthorityFence,
+  resolveDaemonRootSessionName,
 } from './shared-machine-authority-context.js';
 import { SHARED_MACHINE_ACTIVITY_KIND } from '../../shared/shared-machine-authority.js';
 import { createSendDispatchId, createSendMessageId, type SendDispatchId, type SendMessageId } from '../../shared/send-message-id.js';
@@ -298,7 +299,8 @@ export function buildServerMemberSharedActorOption(
       };
     }
   }
-  const ownerAuthority = readSenderOwnerMachineAuthority(caller.sessionName);
+  const sameRootTree = resolveDaemonRootSessionName(caller.sessionName) === resolveDaemonRootSessionName(target.name);
+  const ownerAuthority = sameRootTree ? readSenderOwnerMachineAuthority(caller.sessionName) : undefined;
   const attachActor = shouldAttachServerMemberActor(caller.sessionName, callerRecord, target);
   if (!attachActor && !ownerAuthority) return {};
   return {

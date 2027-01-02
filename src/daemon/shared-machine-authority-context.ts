@@ -116,14 +116,21 @@ type CoalescedWsRefreshOutcome = {
   wsBoundAuthority: string | null;
 };
 
-interface OwnerGrantLineage {
-  rootSessionName: string;
+interface OwnerGrantRootLineage {
   issueSeq: number;
   linkGeneration?: number;
 }
 
 const MAX_OWNER_LINEAGE_HASHES = 256;
-const ownerGrantLineageByHash = new Map<string, OwnerGrantLineage>();
+const MAX_OWNER_LINEAGE_ROOTS_PER_HASH = 32;
+const ownerGrantLineageByHash = new Map<string, Map<string, OwnerGrantRootLineage>>();
+
+type OwnerAuthorityScrubHook = (rootSessionName: string, usedAuthority: string) => void;
+let defaultOwnerAuthorityScrubHook: OwnerAuthorityScrubHook | null = null;
+
+export function setOwnerAuthorityScrubHook(hook: OwnerAuthorityScrubHook | null): void {
+  defaultOwnerAuthorityScrubHook = hook;
+}
 
 function recordOwnerGrantLineage(
   rootSessionName: string,
@@ -131,19 +138,31 @@ function recordOwnerGrantLineage(
   issueSeq: number,
   linkGeneration?: number,
 ): void {
-  if (!tokenHash) return;
-  if (ownerGrantLineageByHash.has(tokenHash)) {
+  if (!tokenHash || !rootSessionName) return;
+  let roots = ownerGrantLineageByHash.get(tokenHash);
+  if (roots) {
     ownerGrantLineageByHash.delete(tokenHash);
-  } else if (ownerGrantLineageByHash.size >= MAX_OWNER_LINEAGE_HASHES) {
-    const oldest = ownerGrantLineageByHash.keys().next().value;
-    if (oldest !== undefined) ownerGrantLineageByHash.delete(oldest);
+  } else {
+    if (ownerGrantLineageByHash.size >= MAX_OWNER_LINEAGE_HASHES) {
+      const oldest = ownerGrantLineageByHash.keys().next().value;
+      if (oldest !== undefined) ownerGrantLineageByHash.delete(oldest);
+    }
+    roots = new Map();
   }
-  ownerGrantLineageByHash.set(tokenHash, { rootSessionName, issueSeq, linkGeneration });
+  if (roots.has(rootSessionName)) {
+    roots.delete(rootSessionName);
+  } else if (roots.size >= MAX_OWNER_LINEAGE_ROOTS_PER_HASH) {
+    const oldestRoot = roots.keys().next().value;
+    if (oldestRoot !== undefined) roots.delete(oldestRoot);
+  }
+  roots.set(rootSessionName, { issueSeq, linkGeneration });
+  ownerGrantLineageByHash.set(tokenHash, roots);
 }
 
 function purgeOwnerGrantLineageForTree(rootSessionName: string): void {
-  for (const [hash, entry] of ownerGrantLineageByHash.entries()) {
-    if (entry.rootSessionName === rootSessionName) {
+  for (const [hash, roots] of [...ownerGrantLineageByHash.entries()]) {
+    roots.delete(rootSessionName);
+    if (roots.size === 0) {
       ownerGrantLineageByHash.delete(hash);
     }
   }
@@ -793,6 +812,10 @@ export function bindTreeTurnAuthority(
         if (existing.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName)) {
           recordOwnerGrantLineage(rootSessionName, incomingHash, incomingIssueSeq, currentLinkGeneration);
         }
+      } else if (incomingHash && incomingHash === existing.tokenHash) {
+        if (existing.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName)) {
+          recordOwnerGrantLineage(rootSessionName, incomingHash, existing.tokenIssueSeq, currentLinkGeneration);
+        }
       } else if (incomingAuthority && !existing.authority) {
         existing.authority = incomingAuthority;
         existing.tokenHash = incomingHash;
@@ -1436,6 +1459,9 @@ export function cleanupSessionSharedMachineAuthorityOnRemoval(
     }
     return;
   }
+  if (!sessionName.startsWith('deck_sub_')) {
+    purgeOwnerGrantLineageForTree(sessionName);
+  }
 
   for (const [rootSessionName, entry] of [...treeAuthorities.entries()]) {
     const isDescendant = entry.activeSessions.has(sessionName)
@@ -1507,7 +1533,11 @@ export function clearAllDaemonTurnAuthoritiesOnDisconnect(hooks?: {
     entry.pendingRevokeHashes.clear();
     if (entry.kind === 'owner' || !isAnyTreeSessionStillActive(rootSessionName, entry)) {
       treeAuthorities.delete(rootSessionName);
-      purgeOwnerGrantLineageForTree(rootSessionName);
+      // Preserve pure-owner grant lineage across WS disconnect/reconnect so in-flight
+      // owner calls holding a pre-disconnect trg_ can verify origin and recover cleanly.
+      if (entry.kind !== 'owner') {
+        purgeOwnerGrantLineageForTree(rootSessionName);
+      }
     } else {
       entry.authority = null;
       entry.tokenHash = null;
@@ -1986,6 +2016,7 @@ export interface RefreshOwnerTurnAuthorityInput {
   getRuntime?: (sessionName: string) => CanonicalRuntimeAuthorityAdapter | null | undefined;
   verifyRuntimeIdentity?: () => RefreshOwnerTurnAuthorityRuntimeCheck;
   verifyCliControl?: () => Promise<CliControlVerifyResult>;
+  scrubOwnerAuthorityToken?: (rootSessionName: string, usedAuthority: string) => void;
   requestWsRefresh?: (params: {
     sessionName: string;
     rootSessionName: string;
@@ -1999,6 +2030,7 @@ function beginOwnerAuthorityRefreshIfMatches(
   usedHash: string,
   originSessionName: string,
   originIdentity: RuntimeIdentity | null,
+  scrubHook?: (rootSessionName: string, usedAuthority: string) => void,
 ): number | null {
   const entry = treeAuthorities.get(rootSessionName);
   if (entry && entry.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName)) {
@@ -2032,6 +2064,7 @@ function beginOwnerAuthorityRefreshIfMatches(
         window.ownerAuthority = null;
       }
     }
+    (scrubHook ?? defaultOwnerAuthorityScrubHook)?.(rootSessionName, usedAuthority);
   }
   return entry?.generation ?? null;
 }
@@ -2042,6 +2075,7 @@ function finalizeOwnerAuthorityRefreshIfMatches(
   usedAuthority: string | null,
   outcomeState: 'confirmed_absent' | 'denied',
   reason?: string,
+  scrubHook?: (rootSessionName: string, usedAuthority: string) => void,
 ): void {
   const entry = treeAuthorities.get(rootSessionName);
   const canFinalize = Boolean(
@@ -2072,6 +2106,7 @@ function finalizeOwnerAuthorityRefreshIfMatches(
         window.ownerAuthority = null;
       }
     }
+    (scrubHook ?? defaultOwnerAuthorityScrubHook)?.(rootSessionName, usedAuthority);
   }
 }
 
@@ -2162,8 +2197,8 @@ export async function refreshOwnerTurnAuthorityForSession(
     }
   }
 
-  const initialLineage = ownerGrantLineageByHash.get(usedHash);
-  if (!initialLineage || initialLineage.rootSessionName !== rootSessionName) {
+  const initialLineage = ownerGrantLineageByHash.get(usedHash)?.get(rootSessionName);
+  if (!initialLineage) {
     return { retry: false, reason: 'unverified_owner_origin' };
   }
 
@@ -2210,6 +2245,7 @@ export async function refreshOwnerTurnAuthorityForSession(
         usedHash,
         input.sessionName,
         preRuntime.identity ?? input.identity,
+        input.scrubOwnerAuthorityToken,
       );
 
       let wsResult: { ok: boolean; mode?: 'trg' | 'absent_owner'; authority?: string; reason?: string };
@@ -2320,8 +2356,8 @@ export async function refreshOwnerTurnAuthorityForSession(
     return { retry: false, reason: 'ws_disconnected' };
   }
 
-  const liveLineage = ownerGrantLineageByHash.get(usedHash);
-  if (!liveLineage || liveLineage.rootSessionName !== rootSessionName) {
+  const liveLineage = ownerGrantLineageByHash.get(usedHash)?.get(rootSessionName);
+  if (!liveLineage) {
     return { retry: false, reason: 'participant_turn_forbidden' };
   }
 
@@ -2420,7 +2456,7 @@ export async function refreshOwnerTurnAuthorityForSession(
       if (!waiterFence.isCurrent()) {
         return { retry: false, reason: 'ws_disconnected' };
       }
-      if (!ownerGrantLineageByHash.has(usedHash)) {
+      if (!ownerGrantLineageByHash.get(usedHash)?.has(rootSessionName)) {
         return { retry: false, reason: 'participant_turn_forbidden' };
       }
       const afterCli = readLive();
@@ -2443,6 +2479,8 @@ export async function refreshOwnerTurnAuthorityForSession(
       outcome.evictedGeneration,
       normalizedUsed,
       'confirmed_absent',
+      undefined,
+      input.scrubOwnerAuthorityToken,
     );
     return { retry: true, authority: null, source: 'ws_refresh' };
   }
@@ -2498,7 +2536,7 @@ export async function refreshOwnerTurnAuthorityForSession(
   if (!waiterFence.isCurrent()) {
     return { retry: false, reason: 'ws_disconnected' };
   }
-  if (!ownerGrantLineageByHash.has(usedHash)) {
+  if (!ownerGrantLineageByHash.get(usedHash)?.has(rootSessionName)) {
     return { retry: false, reason: 'participant_turn_forbidden' };
   }
   const afterFallback = readLive();
@@ -2524,6 +2562,8 @@ export async function refreshOwnerTurnAuthorityForSession(
     outcome.evictedGeneration,
     normalizedUsed,
     'confirmed_absent',
+    undefined,
+    input.scrubOwnerAuthorityToken,
   );
   return { retry: true, authority: null, source: 'absent_fallback' };
 }

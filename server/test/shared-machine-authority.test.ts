@@ -2,10 +2,18 @@ import { activeUserAnswer } from './helpers/user-status.js';
 import { describe, expect, it } from 'vitest';
 import type { Database } from '../src/db/client.js';
 import {
+  clearTurnAuthorityGrantsForTests,
+  hasActiveParticipantGrantForServer,
+  hasActiveParticipantGrantForTree,
   issueOwnerMachineAuthority,
+  issueOwnerMachineAuthorityForSession,
   issueSharedMachineAuthority,
+  issueSharedMachineAuthorityForSession,
   resolveMachineOperationalUser,
 } from '../src/share/shared-machine-authority.js';
+import { WsBridge } from '../src/ws/bridge.js';
+import { NODE_ROLE } from '../../shared/remote-exec.js';
+import { TURN_AUTHORITY_REVOKE_CAPABILITY_V1 } from '../../shared/shared-machine-authority.js';
 import {
   OWNER_MACHINE_AUTHORITY_TYPE,
   SHARED_MACHINE_AUTHORITY_TYPE,
@@ -177,5 +185,125 @@ describe('shared-session machine authority', () => {
       token: staleLegacyParticipant, signingKey: KEY, authenticatedSourceServerId: 'source-1',
       sourceOwnerUserId: 'owner-1', now: Date.now(),
     })).resolves.toBeNull();
+  });
+
+  it('skips minting ephemeral owner trg_ tokens when Host CLI Control is enabled, revokes prior participant grants, and never caches null', async () => {
+    clearTurnAuthorityGrantsForTests();
+    let cliControlEnabled = true;
+    const db: Database = {
+      queryOne: async (sql: string) => {
+        const normalized = sql.replace(/\s+/g, ' ');
+        if (normalized.includes('cli_control_enabled')) {
+          return {
+            id: 'source-cli',
+            user_id: 'owner-1',
+            node_role: NODE_ROLE.HOST,
+            revoked_at: null,
+            cli_control_enabled: cliControlEnabled,
+            owner_status: 'active',
+          };
+        }
+        if (normalized.includes('FROM servers')) {
+          return { user_id: 'owner-1', user_status: 'active' };
+        }
+        if (normalized.includes('FROM users')) return { status: 'active' };
+        if (normalized.includes('FROM sessions')) return { project_name: 'project-a' };
+        if (normalized.includes('SELECT EXISTS')) return { exists: true };
+        return null;
+      },
+      query: async (sql: string) => {
+        if (sql.includes('FROM server_shares')) return [{ shared: false }];
+        if (sql.includes('FROM session_shares')) {
+          return [{
+            target_kind: 'main', id: 'share-1', server_id: 'source-cli', session_name: 'deck_a',
+            sub_session_id: null, target_user_id: 'participant-1', role: 'participant', created_by: 'owner-1',
+            created_at: 1, updated_at: 1, expires_at: null, revoked_at: null,
+          }];
+        }
+        return [];
+      },
+    } as unknown as Database;
+
+    try {
+      const now = Date.now();
+      const partTok = await issueSharedMachineAuthorityForSession(db, {
+        actorUserId: 'participant-1',
+        sourceServerId: 'source-cli',
+        sessionName: 'deck_a',
+        shareTarget: { kind: 'main', serverId: 'source-cli', sessionName: 'deck_a' },
+        actionId: 'part-1',
+        signingKey: KEY,
+        now,
+      });
+      expect(partTok).toMatch(/^trg_/);
+      expect(hasActiveParticipantGrantForTree('source-cli', 'deck_a', now)).toBe(true);
+      expect(hasActiveParticipantGrantForServer('source-cli', now)).toBe(true);
+
+      // Owner turn on CLI-control-enabled host skips minting trg_, yet revokes prior participant grant.
+      const skipped = await issueOwnerMachineAuthorityForSession(db, {
+        actorUserId: 'owner-1',
+        sourceServerId: 'source-cli',
+        sessionName: 'deck_a',
+        actionId: 'owner-1',
+        signingKey: KEY,
+        now,
+        skipMintWhenCliControlEnabled: true,
+      });
+      expect(skipped).toBeNull();
+      expect(hasActiveParticipantGrantForTree('source-cli', 'deck_a', now)).toBe(false);
+      expect(hasActiveParticipantGrantForServer('source-cli', now)).toBe(false);
+
+      // WsBridge.ownerInputMachineAuthority and mintOwnerTurnAuthority skip minting and never cache null.
+      const fakeWs = {} as WebSocket;
+      const fakeBridge = Object.create(WsBridge.prototype) as Record<string, unknown>;
+      fakeBridge.db = db;
+      fakeBridge.serverId = 'source-cli';
+      fakeBridge.directFileTransferTicketSigningKey = KEY;
+      fakeBridge.daemonWs = fakeWs;
+      fakeBridge.daemonGeneration = 1;
+      fakeBridge.activeMainSessions = new Map([['deck_a', { project: 'project-a' }]]);
+      fakeBridge.ownerInputAuthorityTokens = new WeakMap();
+      fakeBridge.ownerInputAuthorityMints = new WeakMap();
+      fakeBridge.isDaemonConnected = () => true;
+      fakeBridge.hasDaemonCapability = (cap: string) => cap === TURN_AUTHORITY_REVOKE_CAPABILITY_V1;
+      fakeBridge.daemonConnectionGeneration = () => 1;
+
+      const mintOwner = (fakeBridge as { mintOwnerTurnAuthority: (u: string, s: string, a: string) => Promise<string | null> }).mintOwnerTurnAuthority.bind(fakeBridge);
+      const inputOwner = (fakeBridge as { ownerInputMachineAuthority: (w: WebSocket, u: string, s: string) => Promise<string | null> }).ownerInputMachineAuthority.bind(fakeBridge);
+      expect(await mintOwner('owner-1', 'deck_a', 'act-mint-1')).toBeNull();
+      expect(await inputOwner(fakeWs, 'owner-1', 'deck_a')).toBeNull();
+
+      // Toggling cli_control_enabled off resumes minting immediately (no stale cached null).
+      cliControlEnabled = false;
+      const mintedAfterDisable = await inputOwner(fakeWs, 'owner-1', 'deck_a');
+      expect(mintedAfterDisable).toMatch(/^trg_/);
+
+      // Introducing a participant grant on the same server invalidates reuse of cached owner token.
+      await issueSharedMachineAuthorityForSession(db, {
+        actorUserId: 'participant-1',
+        sourceServerId: 'source-cli',
+        sessionName: 'deck_a',
+        shareTarget: { kind: 'main', serverId: 'source-cli', sessionName: 'deck_a' },
+        actionId: 'part-2',
+        signingKey: KEY,
+        now: Date.now(),
+      });
+      expect(hasActiveParticipantGrantForServer('source-cli', Date.now())).toBe(true);
+      const refreshedOwner = await inputOwner(fakeWs, 'owner-1', 'deck_a');
+      expect(refreshedOwner).toMatch(/^trg_/);
+      expect(refreshedOwner).not.toBe(mintedAfterDisable);
+      expect(hasActiveParticipantGrantForTree('source-cli', 'deck_a', Date.now())).toBe(false);
+
+      // Unknown opaque trg_ tokens remain rejected (fail closed).
+      await expect(resolveMachineOperationalUser(db, {
+        token: 'trg_unknown_opaque_token',
+        signingKey: KEY,
+        authenticatedSourceServerId: 'source-cli',
+        sourceOwnerUserId: 'owner-1',
+        now: Date.now(),
+      })).resolves.toBeNull();
+    } finally {
+      clearTurnAuthorityGrantsForTests();
+    }
   });
 });

@@ -1808,6 +1808,19 @@ export class TaskPairStore {
     this.#inMemoryPrivateAuthorities.clear();
   }
 
+  evictInMemoryOwnerAuthority(usedAuthority: string): number {
+    const target = usedAuthority.trim();
+    if (!target) return 0;
+    let evicted = 0;
+    for (const [key, val] of this.#inMemoryPrivateAuthorities.entries()) {
+      if (val.kind === 'owner' && val.authority === target) {
+        this.#inMemoryPrivateAuthorities.delete(key);
+        evicted += 1;
+      }
+    }
+    return evicted;
+  }
+
   getPrivateAuthority(project: string, taskId: string): TaskPairPrivateAuthority | undefined {
     const key = pairKey(project, taskId);
     const row = this.#db.prepare('SELECT kind, actor_user_id, updated_at FROM task_pair_private_authority WHERE project = ? AND task_id = ?')

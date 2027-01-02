@@ -538,26 +538,22 @@ export function createSessionSharedMachineAuthorityRefresher(
     if (resolution.ok) return resolution.port;
     throw new HookAuthorityUnavailableError(resolution.reason, operation, resolution.detail);
   });
+  const postHook = createResourceOwnerHookWithEpochRefresh({
+    resourceOwner: effectiveOwner,
+    callerSessionName: callerName,
+    hookPath: SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH,
+    timeoutMs: SHARED_MACHINE_AUTHORITY_REQUEST_TIMEOUT_MS,
+    staleRuntimeError: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR,
+    rejectStopped: true,
+    env: env as NodeJS.ProcessEnv,
+    requireHookPort,
+  });
   return async (usedAuthority: string | null) => {
     if (!usedAuthority || !usedAuthority.trim()) {
       return { retry: false, reason: 'no_stale_authority' };
     }
     try {
-      const port = await requireHookPort(SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH);
-      const pinnedEpoch = latestOwnerRuntimeEpoch.get(effectiveOwner) ?? effectiveOwner.runtimeEpoch;
-      const answer = await postHookSend(
-        port,
-        {
-          usedAuthority: usedAuthority.trim(),
-          sessionInstanceId: effectiveOwner.sessionInstanceId,
-          runtimeEpoch: pinnedEpoch,
-        },
-        SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH,
-        callerName,
-        SHARED_MACHINE_AUTHORITY_REQUEST_TIMEOUT_MS,
-        false,
-        env as NodeJS.ProcessEnv,
-      );
+      const answer = await postHook({ usedAuthority: usedAuthority.trim() });
       return sharedMachineAuthorityRefreshFromHookResponse(answer);
     } catch {
       return { retry: false, reason: 'refresh_hook_failed' };

@@ -1,4 +1,7 @@
 import http from 'node:http';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { execRemote } from '../../src/daemon/machine-exec-client.js';
 import { computerUseCall } from '../../src/daemon/computer-use-client.js';
@@ -8,8 +11,9 @@ import {
   SHARED_MACHINE_AUTHORITY_HEADER,
   SHARED_MACHINE_AUTHORITY_HOOK_PATH,
   SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH,
+  SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR,
 } from '../../shared/shared-machine-authority.js';
-import { HOOK_AUTHORITY_ERROR } from '../../shared/hook-authority.js';
+import { HOOK_AUTHORITY_ERROR, HOOK_IDENTITY_HOOK_PATH } from '../../shared/hook-authority.js';
 import { HookAuthorityUnavailableError } from '../../src/daemon/hook-port.js';
 import {
   DaemonSharedMachineAuthorityError,
@@ -380,6 +384,59 @@ describe('daemon shared machine authority clients', () => {
       expect(epoch409Hits).toBe(1);
     } finally {
       await new Promise<void>((resolve, reject) => epoch409Server.close((e) => (e ? reject(e) : resolve())));
+    }
+  });
+
+  it('recovers across a bumped runtimeEpoch via createResourceOwnerHookWithEpochRefresh in refresh hook callers', async () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), 'imcodes-epoch-refresh-'));
+    writeFileSync(join(tmpHome, 'sessions.json'), JSON.stringify({
+      sessions: {
+        deck_proj_brain: {
+          state: 'running',
+          sessionInstanceId: 'inst-1',
+          runtimeEpoch: 'ep-2',
+        },
+      },
+    }));
+    const seenEpochs: string[] = [];
+    const server = http.createServer((req, res) => {
+      if (req.url === SHARED_MACHINE_AUTHORITY_REFRESH_HOOK_PATH) {
+        const chunks: Buffer[] = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { runtimeEpoch?: string };
+          seenEpochs.push(String(payload.runtimeEpoch ?? ''));
+          if (payload.runtimeEpoch === 'ep-1') {
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, retry: true, authority: null }));
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') throw new Error('expected TCP port');
+      const refresher = createSessionSharedMachineAuthorityRefresher({
+        callerSessionName: 'deck_proj_brain',
+        resourceOwner: { sessionName: 'deck_proj_brain', sessionInstanceId: 'inst-1', runtimeEpoch: 'ep-1' },
+        env: { IMCODES_HOME: tmpHome },
+        resolveHookAuthority: async () => ({ ok: true, port: addr.port, owner: null }),
+      });
+      await expect(refresher('trg_stale_epoch')).resolves.toEqual({ retry: true, authority: null });
+      expect(seenEpochs).toEqual(['ep-1', 'ep-2']);
+      // Subsequent calls reuse the refreshed runtimeEpoch without hitting 409 again.
+      await expect(refresher('trg_stale_epoch')).resolves.toEqual({ retry: true, authority: null });
+      expect(seenEpochs).toEqual(['ep-1', 'ep-2', 'ep-2']);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+      rmSync(tmpHome, { recursive: true, force: true });
     }
   });
 });
