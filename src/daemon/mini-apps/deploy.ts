@@ -415,10 +415,13 @@ export async function deployMiniAppFromArchive(
     const targetDir = assertNoSymlinkEscape(rootReal, join(rootReal, appId));
 
     mkdirSync(stagingDir, { recursive: true });
+    let stopEntered = false;
     let rollbackCreated = false;
     let swapped = false;
+    let registryMutated = false;
     let committed = false;
     let restored = false;
+    let rollbackAttempted = false;
     let previousRegistryEntry: MiniAppRegistryEntry | null = null;
     let previousManifest: MiniAppManifest | null = null;
     let wasRunningBefore = false;
@@ -426,40 +429,50 @@ export async function deployMiniAppFromArchive(
     let finalManifest!: MiniAppManifest;
 
     const rollbackPrevious = async (opts: { restartIfPreviouslyRunning: boolean }): Promise<{ ok: boolean; error?: string }> => {
+      rollbackAttempted = true;
       const problems: string[] = [];
-      try {
-        await supervisor.stopAndRunLocked(appId, async () => {
-          if (swapped && existsSync(targetDir)) {
-            try {
-              renameSync(targetDir, brokenDir);
-              swapped = false;
-            } catch (mvErr) {
-              problems.push(`failed to isolate broken dir: ${mvErr instanceof Error ? mvErr.message : String(mvErr)}`);
-              return;
+      const needsDirOrRegistryRollback = swapped || rollbackCreated || registryMutated;
+      if (needsDirOrRegistryRollback) {
+        try {
+          await supervisor.stopAndRunLocked(appId, async () => {
+            if (swapped && existsSync(targetDir)) {
+              try {
+                renameSync(targetDir, brokenDir);
+                swapped = false;
+              } catch (mvErr) {
+                problems.push(`failed to isolate broken dir: ${mvErr instanceof Error ? mvErr.message : String(mvErr)}`);
+                return;
+              }
             }
-          }
-          if (rollbackCreated && existsSync(rollbackDir) && !existsSync(targetDir)) {
-            try {
-              renameSync(rollbackDir, targetDir);
-              rollbackCreated = false;
+            if (rollbackCreated && existsSync(rollbackDir) && !existsSync(targetDir)) {
+              try {
+                renameSync(rollbackDir, targetDir);
+                rollbackCreated = false;
+                restored = true;
+              } catch (rvErr) {
+                problems.push(`failed to restore previous dir: ${rvErr instanceof Error ? rvErr.message : String(rvErr)}`);
+                return;
+              }
+            } else if (!rollbackCreated) {
               restored = true;
-            } catch (rvErr) {
-              problems.push(`failed to restore previous dir: ${rvErr instanceof Error ? rvErr.message : String(rvErr)}`);
-              return;
             }
-          } else if (!rollbackCreated) {
-            restored = true;
-          }
-          try {
-            await store.restoreRegistryEntry(appId, previousRegistryEntry);
-          } catch (regErr) {
-            problems.push(`failed to restore registry entry: ${regErr instanceof Error ? regErr.message : String(regErr)}`);
-            restored = false;
-          }
-          supervisor.forgetApp(appId);
-        });
-      } catch (lockErr) {
-        problems.push(`failed during rollback lock: ${lockErr instanceof Error ? lockErr.message : String(lockErr)}`);
+            if (registryMutated) {
+              try {
+                await store.restoreRegistryEntry(appId, previousRegistryEntry);
+                registryMutated = false;
+              } catch (regErr) {
+                problems.push(`failed to restore registry entry: ${regErr instanceof Error ? regErr.message : String(regErr)}`);
+                restored = false;
+              }
+            }
+            supervisor.forgetApp(appId);
+          });
+        } catch (lockErr) {
+          problems.push(`failed during rollback lock: ${lockErr instanceof Error ? lockErr.message : String(lockErr)}`);
+        }
+      } else {
+        // Disk directory and registry were never modified (e.g. initial rename threw EBUSY).
+        restored = true;
       }
       if (problems.length > 0) {
         return { ok: false, error: problems.join('; ') };
@@ -491,10 +504,12 @@ export async function deployMiniAppFromArchive(
 
       // Capture live running state BEFORE stopAndRunLocked stops the existing app.
       if (existsSync(targetDir)) {
+        upgraded = true;
         wasRunningBefore = supervisor.isLiveChild(appId)
           || supervisor.getAppStatus(appId).state === 'healthy';
       }
 
+      stopEntered = true;
       await supervisor.stopAndRunLocked(appId, async () => {
         const existingDirExists = existsSync(targetDir);
         upgraded = existingDirExists;
@@ -563,6 +578,7 @@ export async function deployMiniAppFromArchive(
           renameSync(stagingDir, targetDir);
           swapped = true;
           await store.registerDeployedManifest(finalManifest);
+          registryMutated = true;
         };
 
         if (previousManifest?.port) {
@@ -653,7 +669,7 @@ export async function deployMiniAppFromArchive(
         deployedAt: Date.now(),
       };
     } catch (err) {
-      if (!committed && (swapped || rollbackCreated)) {
+      if (!committed && !rollbackAttempted && (stopEntered || swapped || rollbackCreated || registryMutated)) {
         const rb = await rollbackPrevious({ restartIfPreviouslyRunning: true });
         if (!rb.ok) {
           const recoveryNote = rollbackCreated && existsSync(rollbackDir)

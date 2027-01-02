@@ -258,7 +258,18 @@ export interface MiniAppRemoteDeployOptions {
 }
 
 async function blobToBase64(blob: Blob): Promise<string> {
-  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let arrayBuf: ArrayBuffer;
+  if (typeof blob.arrayBuffer === 'function') {
+    arrayBuf = await blob.arrayBuffer();
+  } else {
+    arrayBuf = await new Promise<ArrayBuffer>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as ArrayBuffer);
+      reader.onerror = () => reject(reader.error ?? new Error('Failed to read backup blob'));
+      reader.readAsArrayBuffer(blob);
+    });
+  }
+  const bytes = new Uint8Array(arrayBuf);
   const chunkSize = 0x8000;
   let binary = '';
   for (let i = 0; i < bytes.length; i += chunkSize) {

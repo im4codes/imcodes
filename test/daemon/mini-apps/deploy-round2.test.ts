@@ -161,6 +161,106 @@ describe('Mini-Apps Phase 3 Round 2 regression suite', () => {
     expect(h).toEqual({ ok: true, version: 'v1', marker: 'old-durable-marker' });
   }, 20_000);
 
+  it('restarts previous app on initial rename EBUSY and persistent ENOSPC, and leaves previously stopped apps stopped', async () => {
+    const fsMod = await import('node:fs');
+    const v1 = makeArchive(
+      'ebusy-app',
+      buildHealthyServerCode('v1'),
+      [{ relPath: 'data/marker.txt', data: 'durable-ebusy' }],
+      { version: '1.0.0' },
+    );
+    const installed = await manager.deployFromArchive({ archiveBuffer: v1, startImmediately: true });
+    const port = installed.runtime.port!;
+    const v2 = makeArchive(
+      'ebusy-app',
+      buildHealthyServerCode('v2'),
+      [{ relPath: 'data/marker.txt', data: 'new-ebusy' }],
+      { version: '2.0.0' },
+    );
+
+    // 1. Persistent ENOSPC on EVERY writeRegistryUnlocked call must still restore dir and restart healthy v1 without calling restoreRegistryEntry.
+    const restoreSpy = vi.spyOn(manager.store, 'restoreRegistryEntry');
+    const writeSpy = vi.spyOn(
+      manager.store as unknown as { writeRegistryUnlocked: (r: unknown) => void },
+      'writeRegistryUnlocked',
+    ).mockImplementation(() => {
+      throw Object.assign(new Error('disk permanently full'), { code: 'ENOSPC' });
+    });
+    await expect(
+      manager.deployFromArchive({ archiveBuffer: v2, expectedAppId: 'ebusy-app', preserveData: false, startImmediately: true }),
+    ).rejects.toMatchObject({ code: 'deploy_failed' });
+    expect(restoreSpy).not.toHaveBeenCalled();
+    expect((await manager.store.getApp('ebusy-app')).version).toBe('1.0.0');
+    expect(await (await fetch(`http://127.0.0.1:${port}/api/health`)).json()).toEqual({
+      ok: true,
+      version: 'v1',
+      marker: 'durable-ebusy',
+    });
+    writeSpy.mockRestore();
+    restoreSpy.mockRestore();
+
+    // 2. Failure inside stopAndRunLocked BEFORE targetDir rename/swap must restart healthy v1 (stop=1, start=1).
+    const { deployMiniAppFromArchive } = await import('../../../src/daemon/mini-apps/deploy.js');
+    let stopCalls = 0;
+    let startCalls = 0;
+    let running = true;
+    const mockSupervisor = {
+      isLiveChild: () => running,
+      getAppStatus: () => ({ id: 'ebusy-app', state: running ? 'healthy' : 'stopped', port, pid: running ? 12345 : null }),
+      getRuntimeSnapshot: () => ({}),
+      stopAndRunLocked: async (_id: string, fn: () => Promise<void>) => {
+        stopCalls += 1;
+        running = false;
+        await fn();
+      },
+      startApp: async () => {
+        startCalls += 1;
+        running = true;
+        return { id: 'ebusy-app', state: 'healthy', port, pid: 12346 };
+      },
+      forgetApp: () => { /* noop */ },
+    };
+    const readRegSpy = vi.spyOn(manager.store, 'readRegistry').mockImplementationOnce(async () => {
+      throw Object.assign(new Error('resource busy or locked'), { code: 'EBUSY' });
+    });
+    await expect(
+      deployMiniAppFromArchive(
+        {
+          store: manager.store,
+          portAllocator: manager.portAllocator,
+          supervisor: mockSupervisor as never,
+          bookmarkSync: null,
+        },
+        { archiveBuffer: v2, expectedAppId: 'ebusy-app', preserveData: false, startImmediately: true },
+      ),
+    ).rejects.toMatchObject({ code: 'deploy_failed' });
+    readRegSpy.mockRestore();
+    expect(stopCalls).toBe(1);
+    expect(startCalls).toBe(1);
+
+    // 3. Previously stopped app failing before swap MUST stay stopped (startCalls=0).
+    running = false;
+    stopCalls = 0;
+    startCalls = 0;
+    const readRegSpy2 = vi.spyOn(manager.store, 'readRegistry').mockImplementationOnce(async () => {
+      throw Object.assign(new Error('resource busy or locked'), { code: 'EBUSY' });
+    });
+    await expect(
+      deployMiniAppFromArchive(
+        {
+          store: manager.store,
+          portAllocator: manager.portAllocator,
+          supervisor: mockSupervisor as never,
+          bookmarkSync: null,
+        },
+        { archiveBuffer: v2, expectedAppId: 'ebusy-app', preserveData: false, startImmediately: true },
+      ),
+    ).rejects.toMatchObject({ code: 'deploy_failed' });
+    readRegSpy2.mockRestore();
+    expect(stopCalls).toBe(1);
+    expect(startCalls).toBe(0);
+  }, 25_000);
+
   it('prevents concurrent cross-app deploys from reserving duplicate preferred ports', async () => {
     const freeProbeMgr = new MiniAppsRuntimeManager({
       minPort: 18610,
