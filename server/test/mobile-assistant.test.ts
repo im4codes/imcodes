@@ -15,7 +15,7 @@ vi.mock('node:http2', () => ({
 }));
 
 import { CLIENT_TIMEZONE_PREF_KEY } from '../../shared/client-timezone.js';
-import { DEVICE_TIMEZONE_HEADER } from '../../shared/http-header-names.js';
+import { CLIENT_TIMEZONE_HEADER, DEVICE_TIMEZONE_HEADER } from '../../shared/http-header-names.js';
 import {
   MOBILE_ASSISTANT_API_PATH,
   MOBILE_ASSISTANT_API_PREFIX,
@@ -1055,7 +1055,7 @@ describe('mobile-assistant migration and routes', () => {
   }, 15_000);
 
   it('classifies iOS < 26 alarm unavailability as alarmkit_unavailable while preserving capability_disabled and mixed-device routing', async () => {
-    const { db, commands, userPrefs } = createFakeDb();
+    const { db, commands, devices, userPrefs } = createFakeDb();
     const { bus } = createFakePubSub();
     await startMobileAssistantCluster(bus);
     const app = makeApp(db);
@@ -1302,6 +1302,127 @@ describe('mobile-assistant migration and routes', () => {
       deviceId: 'phone-cn',
       timeZone: 'Asia/Shanghai',
       errorCode: MOBILE_ASSISTANT_ERROR.UNSUPPORTED_PLATFORM,
+    });
+
+    // 6. Real mobile registration shape (no body.timeZone, only x-client-timezone header sent by api.ts)
+    //    and command result header persistence awaited BEFORE waiter wakeup.
+    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
+      method: 'POST',
+      headers: {
+        ...userBearer('u-real-shape'),
+        [CLIENT_TIMEZONE_HEADER]: 'Asia/Shanghai',
+      },
+      body: JSON.stringify({
+        deviceId: 'iphone-real-18',
+        platform: 'ios',
+        deviceName: 'Real iPhone 18.5',
+        osVersion: '18.5',
+        capabilities: { location: true, alarm: false, reminders: true, calendar: true },
+      }),
+    });
+    const realShapeRes = await app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
+      method: 'POST',
+      headers: userBearer('u-real-shape'),
+      body: JSON.stringify({
+        deviceId: 'iphone-real-18',
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+        payload: { hour: 7, minute: 0 },
+      }),
+    });
+    expect(realShapeRes.status).toBe(422);
+    expect(await realShapeRes.json()).toMatchObject({
+      ok: false,
+      deviceId: 'iphone-real-18',
+      timeZone: 'Asia/Shanghai',
+      errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
+    });
+
+    // Command result reporting x-client-timezone updates device TZ BEFORE resolving the waiter.
+    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
+      method: 'POST',
+      headers: userBearer('u-result-tz'),
+      body: JSON.stringify({
+        deviceId: 'phone-result-tz',
+        platform: 'ios',
+        deviceName: 'Result TZ Phone',
+        osVersion: '26.1',
+        capabilities: { alarm: true, reminders: true },
+      }),
+    });
+    const resultTzPromise = app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
+      method: 'POST',
+      headers: userBearer('u-result-tz'),
+      body: JSON.stringify({
+        deviceId: 'phone-result-tz',
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+        payload: { hour: 7, minute: 0 },
+        timeoutMs: 2_000,
+      }),
+    });
+    await vi.waitFor(() => expect(commands.size).toBe(4));
+    const resultTzCmdId = [...commands.keys()][3]!;
+    await app.request(MOBILE_ASSISTANT_API_PATH.commandResult(resultTzCmdId), {
+      method: 'POST',
+      headers: {
+        ...userBearer('u-result-tz'),
+        [CLIENT_TIMEZONE_HEADER]: 'Asia/Tokyo',
+      },
+      body: JSON.stringify({ ok: false, errorCode: MOBILE_ASSISTANT_ERROR.PERMISSION_DENIED, errorMessage: 'denied' }),
+    });
+    expect(await (await resultTzPromise).json()).toMatchObject({
+      ok: false,
+      deviceId: 'phone-result-tz',
+      timeZone: 'Asia/Tokyo',
+      errorCode: MOBILE_ASSISTANT_ERROR.PERMISSION_DENIED,
+    });
+
+    // 7. Two old iOS devices both lacking alarm capability (deviceId omitted): selects reminder-first fallback target with its own TZ.
+    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
+      method: 'POST',
+      headers: {
+        ...userBearer('u-two-old-ios'),
+        [CLIENT_TIMEZONE_HEADER]: 'Asia/Shanghai',
+      },
+      body: JSON.stringify({
+        deviceId: 'ios18-reminders',
+        platform: 'ios',
+        deviceName: 'iOS 18 Reminders',
+        osVersion: '18.5',
+        capabilities: { alarm: false, reminders: true, calendar: false },
+      }),
+    });
+    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
+      method: 'POST',
+      headers: {
+        ...userBearer('u-two-old-ios'),
+        [CLIENT_TIMEZONE_HEADER]: 'America/New_York',
+      },
+      body: JSON.stringify({
+        deviceId: 'ios18-calendar-only',
+        platform: 'ios',
+        deviceName: 'iOS 18 Calendar Only',
+        osVersion: '17.6',
+        capabilities: { alarm: false, reminders: false, calendar: true },
+      }),
+    });
+    // Make calendar-only device newer so test proves reminder-first priority (not just most recent).
+    const calOnlyRow = devices.get('u-two-old-ios\0ios18-calendar-only');
+    if (calOnlyRow) calOnlyRow.last_seen_at = Date.now() + 10_000;
+    const twoOldRes = await app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
+      method: 'POST',
+      headers: userBearer('u-two-old-ios'),
+      body: JSON.stringify({
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+        payload: { hour: 7, minute: 0 },
+      }),
+    });
+    expect(twoOldRes.status).toBe(422);
+    expect(await twoOldRes.json()).toMatchObject({
+      ok: false,
+      deviceId: 'ios18-reminders',
+      deviceName: 'iOS 18 Reminders',
+      timeZone: 'Asia/Shanghai',
+      errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
     });
   }, 15_000);
 });

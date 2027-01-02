@@ -24,7 +24,7 @@ import {
   type MobileAssistantPendingCommand,
   type MobileAssistantPlatform,
 } from '../../../shared/mobile-assistant.js';
-import { DEVICE_TIMEZONE_HEADER } from '../../../shared/http-header-names.js';
+import { CLIENT_TIMEZONE_HEADER, DEVICE_TIMEZONE_HEADER } from '../../../shared/http-header-names.js';
 import { APNS_BUNDLE_ID_RE } from '../../../shared/push-notifications.js';
 import type { Env } from '../env.js';
 import { requireAuth } from '../security/authorization.js';
@@ -212,6 +212,11 @@ const REGISTER_CACHED_LOCATION_JSON_EXPR = `CASE
          ELSE mobile_assistant_devices.cached_location_json
        END`;
 
+function readRequestDeviceTimeZone(c: Context, body: Record<string, unknown>): unknown {
+  if (typeof body.timeZone === 'string' && body.timeZone.trim()) return body.timeZone;
+  return c.req.header(DEVICE_TIMEZONE_HEADER) ?? c.req.header(CLIENT_TIMEZONE_HEADER);
+}
+
 const UPDATE_CACHED_LOCATION_JSON_EXPR = buildMergedCachedLocationExpr(
   'cached_location_json',
   'cached_location_at',
@@ -339,7 +344,7 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.DEVICES_REGISTER, requireAut
     [auth.actorUserId, deviceId],
   );
 
-  const rawDeviceTimeZone = body.timeZone ?? c.req.header(DEVICE_TIMEZONE_HEADER);
+  const rawDeviceTimeZone = readRequestDeviceTimeZone(c, body);
   if (rawDeviceTimeZone !== undefined) {
     await rememberMobileAssistantDeviceTimezone(c.env.DB, auth.actorUserId, deviceId, rawDeviceTimeZone)
       .catch(() => undefined);
@@ -409,7 +414,7 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.DEVICES_LOCATION, requireAut
     return c.json({ ok: false, errorCode: MOBILE_ASSISTANT_ERROR.NOT_FOUND, error: 'device not registered' }, 404);
   }
 
-  const rawLocationTimeZone = body.timeZone ?? c.req.header(DEVICE_TIMEZONE_HEADER);
+  const rawLocationTimeZone = readRequestDeviceTimeZone(c, body);
   if (rawLocationTimeZone !== undefined) {
     void rememberMobileAssistantDeviceTimezone(c.env.DB, auth.actorUserId, deviceId, rawLocationTimeZone)
       .catch(() => undefined);
@@ -681,10 +686,10 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.COMMAND_RESULT, requireAuth(
     });
   }
 
-  // Refresh device liveness and opportunistically update cached location monotonically.
-  const rawResultTimeZone = body.timeZone ?? c.req.header(DEVICE_TIMEZONE_HEADER);
+  // Await device timezone persistence before publishing result so waiters read the accepted timezone.
+  const rawResultTimeZone = readRequestDeviceTimeZone(c, body);
   if (rawResultTimeZone !== undefined) {
-    void rememberMobileAssistantDeviceTimezone(c.env.DB, auth.actorUserId, updated.device_id, rawResultTimeZone)
+    await rememberMobileAssistantDeviceTimezone(c.env.DB, auth.actorUserId, updated.device_id, rawResultTimeZone)
       .catch(() => undefined);
   }
   let geofenceLocation: MobileAssistantCachedLocation | null = null;

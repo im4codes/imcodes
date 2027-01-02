@@ -189,11 +189,24 @@ export async function invokeMobileAssistantDeviceCommand(
     (row) => parseCapabilitiesJson(row.capabilities_json)[requiredCapability] === true,
   );
   if (!targetDevice) {
-    const singleDevice = devices.length === 1 ? devices[0]! : null;
-    const singleDeviceMeta = singleDevice
-      ? { deviceId: singleDevice.device_id, deviceName: singleDevice.device_name }
+    // When no device supports system alarms and deviceId was omitted, pick the
+    // best fallback device (reminders first, then calendar) ordered by last_seen_at DESC
+    // so relative alarm fallbacks stay pinned to that target device and its timezone.
+    const fallbackTarget = devices.length === 1
+      ? devices[0]!
+      : (
+          requiredCapability === MOBILE_ASSISTANT_CAPABILITY.ALARM
+            ? (
+                devices.find((row) => parseCapabilitiesJson(row.capabilities_json)[MOBILE_ASSISTANT_CAPABILITY.REMINDERS] === true)
+                ?? devices.find((row) => parseCapabilitiesJson(row.capabilities_json)[MOBILE_ASSISTANT_CAPABILITY.CALENDAR] === true)
+                ?? null
+              )
+            : null
+        );
+    const targetDeviceMeta = fallbackTarget
+      ? { deviceId: fallbackTarget.device_id, deviceName: fallbackTarget.device_name }
       : {};
-    const timeZoneMeta = await loadAlarmFallbackTimeZoneMeta(singleDevice?.device_id ?? null);
+    const timeZoneMeta = await loadAlarmFallbackTimeZoneMeta(fallbackTarget?.device_id ?? null);
     if (
       requiredCapability === MOBILE_ASSISTANT_CAPABILITY.ALARM
       && devices.every((row) => isIosVersionBelowAlarmKit(row.platform, row.os_version))
@@ -205,7 +218,7 @@ export async function invokeMobileAssistantDeviceCommand(
         httpStatus: 422,
         body: {
           ok: false,
-          ...singleDeviceMeta,
+          ...targetDeviceMeta,
           ...timeZoneMeta,
           errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
           error: `System alarm requires iOS ${MOBILE_ASSISTANT_IOS_ALARMKIT_MIN_MAJOR_VERSION}+ (AlarmKit); target iOS device version (${versionSummary}) is below iOS ${MOBILE_ASSISTANT_IOS_ALARMKIT_MIN_MAJOR_VERSION}`,
@@ -216,7 +229,7 @@ export async function invokeMobileAssistantDeviceCommand(
       httpStatus: 403,
       body: {
         ok: false,
-        ...singleDeviceMeta,
+        ...targetDeviceMeta,
         ...timeZoneMeta,
         errorCode: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED,
         error: `Capability "${requiredCapability}" is disabled on the target mobile device`,
