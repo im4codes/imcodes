@@ -25267,6 +25267,7 @@ export class WsBridge {
       preloadedPersonal?: EffectiveUserIdentityPayload | null;
       excludeServerId?: string;
       expectedCommittedSeq?: number;
+      deletedMeta?: { revision?: number; updatedAt?: number };
       resolveExcludeServerId?: (effective: EffectiveUserIdentityPayload | null) => string | undefined;
     },
   ): Promise<void> {
@@ -25287,7 +25288,7 @@ export class WsBridge {
     const excludeServerId = opts?.resolveExcludeServerId
       ? opts.resolveExcludeServerId(effective)
       : opts?.excludeServerId;
-    await WsBridge.broadcastEffectiveUserIdentity(userId, effective, myAttemptSeq, excludeServerId);
+    await WsBridge.broadcastEffectiveUserIdentity(userId, effective, myAttemptSeq, excludeServerId, opts?.deletedMeta);
   }
 
   static async pushSessionIdentityUserToOnlineDaemonsForUser(
@@ -25301,11 +25302,15 @@ export class WsBridge {
     await WsBridge.broadcastEffectiveUserIdentity(userId, profile, myAttemptSeq, excludeServerId);
   }
 
-  static async pushSessionIdentityUserDeleteToOnlineDaemonsForUser(userId: string, excludeServerId?: string): Promise<void> {
+  static async pushSessionIdentityUserDeleteToOnlineDaemonsForUser(
+    userId: string,
+    excludeServerId?: string,
+    deletedMeta?: { revision?: number; updatedAt?: number },
+  ): Promise<void> {
     const state = WsBridge.getUserIdentityState(userId);
     const myAttemptSeq = ++state.publishAttemptSeq;
     state.latestSucceededPublishAttemptSeq = myAttemptSeq;
-    await WsBridge.broadcastEffectiveUserIdentity(userId, null, myAttemptSeq, excludeServerId);
+    await WsBridge.broadcastEffectiveUserIdentity(userId, null, myAttemptSeq, excludeServerId, deletedMeta);
   }
 
   private static async broadcastEffectiveUserIdentity(
@@ -25313,6 +25318,7 @@ export class WsBridge {
     effective: EffectiveUserIdentityPayload | null,
     publishAttemptSeq: number,
     excludeServerId?: string,
+    deletedMeta?: { revision?: number; updatedAt?: number },
   ): Promise<void> {
     const send = (bridge: WsBridge) => {
       if (effective && effective.content) {
@@ -25322,6 +25328,8 @@ export class WsBridge {
           type: SESSION_IDENTITY_WS.PUSH,
           scope: 'user',
           deleted: true,
+          ...(deletedMeta?.revision !== undefined ? { revision: deletedMeta.revision } : {}),
+          ...(deletedMeta?.updatedAt !== undefined ? { updatedAt: deletedMeta.updatedAt } : {}),
         }));
       }
     };
@@ -26473,6 +26481,7 @@ export class WsBridge {
           await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(this.db, userId, {
             preloadedPersonal: null,
             expectedCommittedSeq: committedSeq,
+            deletedMeta: { revision: delResult.revision, updatedAt: delResult.updatedAt },
             ...(hasCompose
               ? { resolveExcludeServerId: (effective: EffectiveUserIdentityPayload | null) => (effective && effective.content ? undefined : this.serverId) }
               : { excludeServerId }),
@@ -26504,6 +26513,7 @@ export class WsBridge {
             await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(this.db, userId, {
               preloadedPersonal: null,
               expectedCommittedSeq: seqAfterLock,
+              deletedMeta: { revision: delResult.revision, updatedAt: delResult.updatedAt },
               resolveExcludeServerId: (effective) => (effective && effective.content ? undefined : this.serverId),
             });
           } else if (seqAfterLock === WsBridge.getUserIdentityCommittedSeq(userId)) {
@@ -26511,6 +26521,8 @@ export class WsBridge {
               type: SESSION_IDENTITY_WS.PUSH,
               scope: 'user',
               deleted: true,
+              ...(delResult.revision > 0 ? { revision: delResult.revision } : {}),
+              ...(delResult.updatedAt > 0 ? { updatedAt: delResult.updatedAt } : {}),
             })), this.serverId);
           }
         }

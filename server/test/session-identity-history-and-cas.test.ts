@@ -628,4 +628,30 @@ describe('server session identity CAS, soft-delete tombstones, and 15-version hi
     });
     expect(recreated.ack).toMatchObject({ ok: true, status: 'saved', deleted: false, revision: 3 });
   });
+
+  it('includes committed tombstone revision and updatedAt on user delete PUSH broadcasts', async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const instances = (WsBridge as unknown as { instances: Map<string, unknown> }).instances;
+    instances.set('srv-peer', {
+      serverId: 'srv-peer',
+      authenticated: true,
+      daemonWs: {},
+      db: {},
+      daemonNodeRole: 'full',
+      daemonOwnerUserId: 'u-push-del',
+      lastUserIdentityPublishAttemptPushed: 0,
+      sendToDaemon: (raw: string) => sent.push(JSON.parse(raw)),
+    });
+    try {
+      await WsBridge.pushSessionIdentityUserDeleteToOnlineDaemonsForUser('u-push-del', undefined, {
+        revision: 7,
+        updatedAt: 77_000,
+      });
+      expect(sent).toEqual([
+        expect.objectContaining({ type: 'session_identity.push', scope: 'user', deleted: true, revision: 7, updatedAt: 77_000 }),
+      ]);
+    } finally {
+      instances.delete('srv-peer');
+    }
+  });
 });

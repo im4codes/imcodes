@@ -708,16 +708,23 @@ export async function handleSessionIdentityDelete<
       return { result: outcome, committedSeq: null as number | null };
     });
     if (result === 'deleted' && committedSeq !== null) {
+      const tombstone = await getSessionIdentityProfileState(c.env.DB, ownerUserId, SESSION_IDENTITY_SCOPES.USER, '').catch(() => null);
+      const deletedRevision = tombstone?.isDeleted ? tombstone.profile.revision : undefined;
+      const deletedAt = tombstone?.isDeleted ? tombstone.profile.updatedAt : Date.now();
       void WsBridge.pushEffectiveUserIdentityToOnlineDaemons(c.env.DB, ownerUserId, {
         preloadedPersonal: null,
         expectedCommittedSeq: committedSeq,
+        deletedMeta: {
+          ...(deletedRevision !== undefined ? { revision: deletedRevision } : {}),
+          updatedAt: deletedAt,
+        },
       }).catch(() => {});
-      const deletedAt = Date.now();
       WsBridge.broadcastSessionIdentityChanged?.({
         ownerUserId,
         scope: SESSION_IDENTITY_SCOPES.USER,
         scopeKey: '',
         deleted: true,
+        ...(deletedRevision !== undefined ? { revision: deletedRevision } : {}),
         updatedAt: deletedAt,
         source: 'web',
       });
@@ -725,7 +732,7 @@ export async function handleSessionIdentityDelete<
         userId: ownerUserId,
         scope: SESSION_IDENTITY_SCOPES.USER,
         scopeKey: '',
-        revision: 0,
+        revision: deletedRevision ?? 0,
         deleted: true,
         source: 'web',
         updatedAt: deletedAt,
@@ -997,6 +1004,7 @@ export async function handleSessionIdentityRestore<
   if (scope === SESSION_IDENTITY_SCOPES.USER) {
     void WsBridge.pushEffectiveUserIdentityToOnlineDaemons(c.env.DB, ownerUserId, {
       preloadedPersonal: outcome.profile,
+      ...(outcome.deleted ? { deletedMeta: { revision: outcome.revision, updatedAt: outcome.updatedAt } } : {}),
     }).catch(() => {});
   } else {
     WsBridge.pushProjectIdentityToLocalDaemons({

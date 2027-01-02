@@ -152,6 +152,7 @@ export async function setSessionIdentityProfile(
     keptSummary?: string;
     removedSummary?: string;
     requireReflection?: boolean;
+    requireBaseHashIfNonEmpty?: boolean;
     internalManagedBlock?: SessionIdentityInternalManagedBlock;
     reportTimeoutMs?: number;
   },
@@ -173,6 +174,7 @@ export async function setSessionIdentityProfile(
       ...(input.keptSummary ? { keptSummary: input.keptSummary } : {}),
       ...(input.removedSummary ? { removedSummary: input.removedSummary } : {}),
       ...(input.requireReflection !== undefined ? { requireReflection: input.requireReflection } : {}),
+      ...(input.requireBaseHashIfNonEmpty !== undefined ? { requireBaseHashIfNonEmpty: input.requireBaseHashIfNonEmpty } : {}),
       ...(input.internalManagedBlock ? { internalManagedBlock: input.internalManagedBlock } : {}),
       ...(input.reportTimeoutMs !== undefined ? { reportTimeoutMs: input.reportTimeoutMs } : {}),
     });

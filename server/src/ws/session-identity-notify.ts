@@ -89,6 +89,7 @@ export async function handleSessionIdentityNotifyPayload(
     if (hasOnlineDaemons) {
       await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(db, payload.userId, {
         ...(payload.excludeServerId ? { excludeServerId: payload.excludeServerId } : {}),
+        ...(payload.deleted ? { deletedMeta: { revision: payload.revision, updatedAt: payload.updatedAt } } : {}),
       });
     }
     if (hasOpenBrowsers) {

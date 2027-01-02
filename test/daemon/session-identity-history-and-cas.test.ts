@@ -559,4 +559,118 @@ describe('daemon session identity history, CAS healing, and MCP clear guards', (
     expect(bulkRes.writeFailed).toContain('deck_bulk_w1');
     expect((await getLocalSessionIdentityProfile('session', seedRes.profile.scopeKey))?.content).toBe('Keep this sub-session rule intact.');
   });
+
+  it('closes round 2 P0s: late clear ACK vs same-content recreate, user ACK history summary, localOverride reflection, and empty-precheck race', async () => {
+    const { applyUserCloudSync } = await import('../../src/daemon/session-identity-local-store.js');
+    const { handleSessionIdentityPush } = await import('../../src/daemon/session-identity-server-sync.js');
+
+    // P0-1: rev 10 clear initiated; peer recreates SAME content at rev 12 before clear ACK rev 11 arrives.
+    const sameContent = 'Shared rule recreated with identical text.';
+    await applyUserCloudSync({ deleted: false, revision: 10, updatedAt: 10_000, content: sameContent, contentHash: sha256(sameContent) });
+    setSessionIdentityReportSender(async (report) => {
+      // Simulate peer recreating identical content at rev 12 before rev 11 clear ACK returns.
+      await applyUserCloudSync({ deleted: false, revision: 12, updatedAt: 12_000, content: sameContent, contentHash: sha256(sameContent) });
+      return {
+        type: SESSION_IDENTITY_WS.REPORT_ACK,
+        requestId: String(report.requestId ?? ''),
+        ok: true,
+        status: 'saved',
+        profile: null,
+        deleted: true,
+        revision: 11,
+        updatedAt: 11_000,
+      };
+    });
+    const clearedLate = await removeLocalSessionIdentityProfile('user', '', {
+      source: 'mcp',
+      expectedContentHash: sha256(sameContent),
+      clearReason: 'Clearing stale global rule before peer recreated same text',
+      previousContentReview: 'Contained shared rule recreated with identical text',
+    });
+    expect(clearedLate).toBe(false);
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({ content: sameContent, revision: 12 });
+
+    // P0-4: Confirmed user update persists formatted reflection summary into local SQLite history for replaced rev 12.
+    const updatedContent = `${sameContent}\nNew safety constraint for production rollouts.`;
+    setSessionIdentityReportSender(async (report) => ({
+      type: SESSION_IDENTITY_WS.REPORT_ACK,
+      requestId: String(report.requestId ?? ''),
+      ok: true,
+      status: 'saved',
+      revision: 13,
+      updatedAt: 13_000,
+      deleted: false,
+      profile: {
+        scope: 'user',
+        scopeKey: '',
+        content: updatedContent,
+        contentHash: sha256(updatedContent),
+        revision: 13,
+        updatedAt: 13_000,
+        source: 'mcp',
+      },
+    }));
+    await putLocalSessionIdentityProfile({
+      scope: 'user',
+      scopeKey: '',
+      content: updatedContent,
+      expectedContentHash: sha256(sameContent),
+      mode: 'compress',
+      source: 'mcp',
+      requireReflection: true,
+      changeReason: 'Adding production rollout safety check to existing user policy',
+      keptSummary: 'Kept shared rule recreated with identical text verbatim',
+      removedSummary: 'none',
+    });
+    const userHist = await listLocalSessionIdentityHistory('user', '');
+    expect(userHist[0]?.revision).toBe(12);
+    expect(userHist[0]?.changeSummary).toContain('Reason: Adding production rollout safety check');
+
+    // P0-2: Legacy no-revision user delete clears watermark so same-connection rev 1 recreate succeeds.
+    await handleSessionIdentityPush({ type: SESSION_IDENTITY_WS.PUSH, scope: 'user', deleted: true });
+    expect(await getLocalSessionIdentityProfile('user', '')).toBeNull();
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'Legacy recreated rev 1',
+      contentHash: sha256('Legacy recreated rev 1'),
+      revision: 1,
+      updatedAt: 20_000,
+    });
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({ content: 'Legacy recreated rev 1', revision: 1 });
+
+    // P0-3a: Empty-precheck race: slot populated by another writer rejects unhashed full overwrite inside BEGIN IMMEDIATE.
+    const raceKey = 'srv-1:deck_race_brain';
+    await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: raceKey, content: 'Created by peer process.', source: 'web' });
+    await expect(putLocalSessionIdentityProfile({
+      scope: 'session',
+      scopeKey: raceKey,
+      content: 'Created by peer process.\nUnchecked addition.',
+      source: 'mcp',
+      requireBaseHashIfNonEmpty: true,
+      requireReflection: true,
+    })).rejects.toMatchObject({ code: SESSION_IDENTITY_GUARD_ERROR.BASE_HASH_REQUIRED });
+
+    // P0-3b: Non-empty project localOverride non-lossless overwrite requires reflection (only clear stays exempt).
+    const brain = { name: 'deck_lo_brain', projectName: 'proj', projectDir: home, role: 'brain', state: 'running', agentType: 'claude-code-sdk', contextNamespace: { scope: 'user_private', userId: 'user-1', projectId: canonicalProject } };
+    const handlers = createMemoryMcpToolHandlers(
+      { sessionName: 'deck_lo_brain', namespace: brain.contextNamespace },
+      {
+        sendDeps: { listSessions: () => [brain] as never },
+        identityOptions: { endpoint: { serverId: 'srv-1', workerUrl: 'http://localhost', token: 'tok' } },
+        applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
+      },
+    );
+    const seedLo = await handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'project', localOverride: true, content: 'Local host rule for staging port.',
+    }) as { status: string; profile: { contentHash: string } };
+    expect(seedLo.status).toBe('ok');
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'project', localOverride: true, expectedContentHash: seedLo.profile.contentHash,
+      content: 'Local host rule for staging port when debug mode is enabled.',
+    })).resolves.toMatchObject({ status: 'error', code: SESSION_IDENTITY_GUARD_ERROR.REFLECTION_REQUIRED });
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]({
+      identityScope: 'project', localOverride: true,
+    })).resolves.toMatchObject({ status: 'ok', deleted: true, localOverride: true });
+  });
 });

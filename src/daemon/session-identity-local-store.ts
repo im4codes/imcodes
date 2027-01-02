@@ -598,7 +598,10 @@ export async function applyUserCloudSync(input: {
   contentHash?: string;
   source?: 'web' | 'mcp';
   sourceFile?: string;
-}): Promise<{ applied: boolean; profile?: SessionIdentityProfile | null }> {
+  changeSummary?: string | null;
+  historyAction?: string;
+  expectedReplacedHash?: string | null;
+}): Promise<{ applied: boolean; deletedRow: boolean; profile?: SessionIdentityProfile | null }> {
   return enqueueMutation(async () => {
     const db = getDb();
     const out = applyAuthoritativeCloudSyncWithDb(db, {
@@ -613,7 +616,7 @@ export async function applyUserCloudSync(input: {
       }
       checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
     }
-    return { applied: out.applied, profile: out.profile };
+    return { applied: out.applied, deletedRow: out.deletedRow, profile: out.profile };
   });
 }
 
@@ -627,10 +630,13 @@ export async function applyCanonicalProjectCloudSync(input: {
   source?: 'web' | 'mcp';
   sourceFile?: string;
   onlyIfAbsent?: boolean;
-}): Promise<{ applied: boolean; profile?: SessionIdentityProfile | null }> {
+  changeSummary?: string | null;
+  historyAction?: string;
+  expectedReplacedHash?: string | null;
+}): Promise<{ applied: boolean; deletedRow: boolean; profile?: SessionIdentityProfile | null }> {
   const scopeKey = input.scopeKey.trim();
   if (!scopeKey || isLocalProjectIdentityOverrideKey(scopeKey) || !isCanonicalProjectIdentityKey(scopeKey)) {
-    return { applied: false };
+    return { applied: false, deletedRow: false };
   }
   return enqueueMutation(async () => {
     const db = getDb();
@@ -643,7 +649,7 @@ export async function applyCanonicalProjectCloudSync(input: {
       if (out.deletedRow) maybeBoundedIncrementalVacuum(db);
       checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
     }
-    return { applied: out.applied, profile: out.profile };
+    return { applied: out.applied, deletedRow: out.deletedRow, profile: out.profile };
   });
 }
 
@@ -678,6 +684,8 @@ export interface LocalIdentityWrite {
   keptSummary?: string;
   removedSummary?: string;
   requireReflection?: boolean;
+  /** Enforce non-empty BASE_HASH_REQUIRED inside the SQLite write transaction. */
+  requireBaseHashIfNonEmpty?: boolean;
   /** Trusted daemon-internal managed-block writer marker (never exposed in MCP schema). */
   internalManagedBlock?: SessionIdentityInternalManagedBlock;
   /** Override bounded ACK wait timeout (e.g. 1s for `pair_create` collab topology). */
@@ -887,7 +895,10 @@ export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite):
         prevProfile, addRules: input.addRules, mode: input.mode,
         changeSummary: input.changeSummary, changeReason: input.changeReason,
         keptSummary: input.keptSummary, removedSummary: input.removedSummary,
-        requireReflection: input.requireReflection, internalManagedBlock: input.internalManagedBlock,
+        requireReflection: input.requireReflection,
+        requireBaseHashIfNonEmpty: input.requireBaseHashIfNonEmpty,
+        expectedContentHash: input.expectedContentHash,
+        internalManagedBlock: input.internalManagedBlock,
       });
       const baseHash = prevProfile?.contentHash ?? null;
       if (isUserCloudWrite) {
@@ -968,7 +979,13 @@ export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite):
       isUser,
       scope: input.scope as 'user' | 'project',
       baseHash: precheck.baseHash,
-      applyAuthoritative: async (serverProfile) => {
+      applyAuthoritative: async (serverProfile, isConfirmedSave) => {
+        const confirmedSummary = isConfirmedSave
+          ? (precheck.formattedChangeSummary ?? input.changeSummary ?? null)
+          : null;
+        const historyAction = isConfirmedSave
+          ? (input.internalManagedBlock ? `before_${input.internalManagedBlock}` : 'before_update')
+          : undefined;
         const synced = isUser
           ? await applyUserCloudSync({
               deleted: false,
@@ -978,6 +995,11 @@ export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite):
               contentHash: serverProfile.contentHash,
               source: serverProfile.source,
               ...(serverProfile.sourceFile ? { sourceFile: serverProfile.sourceFile } : {}),
+              ...(isConfirmedSave ? {
+                changeSummary: confirmedSummary,
+                historyAction,
+                expectedReplacedHash: precheck.baseHash,
+              } : {}),
             })
           : await applyCanonicalProjectCloudSync({
               scopeKey: input.scopeKey,
@@ -988,6 +1010,11 @@ export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite):
               contentHash: serverProfile.contentHash,
               source: serverProfile.source,
               ...(serverProfile.sourceFile ? { sourceFile: serverProfile.sourceFile } : {}),
+              ...(isConfirmedSave ? {
+                changeSummary: confirmedSummary,
+                historyAction,
+                expectedReplacedHash: precheck.baseHash,
+              } : {}),
             });
         return synced.profile ?? serverProfile;
       },
@@ -1220,13 +1247,21 @@ export async function removeLocalSessionIdentityProfileWithSyncMeta(
         await applyUserCloudSync({ deleted: true, revision, updatedAt });
       },
     });
+    if (reportOut.ack?.revision !== undefined) {
+      // Apply the confirmed clear through the SAME versioned watermark tx as PUSH
+      // so a late clear ACK can never delete a newer peer version (even with identical content).
+      const synced = await applyUserCloudSync({
+        deleted: true,
+        revision: reportOut.ack.revision,
+        updatedAt: reportOut.ack.updatedAt,
+        changeSummary: clearChangeSummary,
+        historyAction: 'before_delete',
+      });
+      return { deleted: synced.deletedRow, cloudSynced: true };
+    }
     const existed = await removeLocalSessionIdentityProfileQuiet(scope, scopeKey, {
       expectedRevision: opts?.expectedRevision, expectedContentHash: opts?.expectedContentHash,
     }, clearChangeSummary);
-    if (reportOut.ack?.revision !== undefined) {
-      writeCloudWatermarkWithDb(getDb(), SESSION_IDENTITY_SCOPES.USER, '', reportOut.ack.revision, true);
-      checkpointWal(getDb(), activeDbPath ?? localSessionIdentityDbPath(), 'write');
-    }
     return { deleted: existed, cloudSynced: true };
   }
 

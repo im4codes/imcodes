@@ -304,11 +304,18 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
         lastAcceptedPlainUserPush = null;
         setLiveProtectedUserIdentityOverlay(null);
         const pushRev = typeof cmd.revision === 'number' && Number.isFinite(cmd.revision) ? Math.trunc(cmd.revision) : undefined;
-        await applyUserCloudSync({
-          deleted: true,
-          revision: pushRev,
-          updatedAt: typeof cmd.updatedAt === 'number' && Number.isFinite(cmd.updatedAt) ? cmd.updatedAt : undefined,
-        });
+        if (pushRev !== undefined) {
+          await applyUserCloudSync({
+            deleted: true,
+            revision: pushRev,
+            updatedAt: typeof cmd.updatedAt === 'number' && Number.isFinite(cmd.updatedAt) ? cmd.updatedAt : undefined,
+          });
+        } else {
+          // Legacy servers without tombstone revisions perform hard deletes that restart at rev 1;
+          // clear the local watermark so same-connection recreation remains compatible.
+          await removeLocalSessionIdentityProfileQuiet(SESSION_IDENTITY_SCOPES.USER, '');
+          await clearUserCloudWatermark();
+        }
       } else if (typeof cmd.content === 'string' && typeof cmd.contentHash === 'string'
         && typeof cmd.revision === 'number' && Number.isFinite(cmd.revision)
         && typeof cmd.updatedAt === 'number' && Number.isFinite(cmd.updatedAt)) {

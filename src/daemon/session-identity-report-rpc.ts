@@ -181,7 +181,7 @@ export async function settleSessionIdentityReportAck(params: {
   isUser: boolean;
   scope: 'user' | 'project';
   baseHash: string | null;
-  applyAuthoritative: (profile: SessionIdentityProfile) => Promise<SessionIdentityProfile>;
+  applyAuthoritative: (profile: SessionIdentityProfile, isConfirmedSave?: boolean) => Promise<SessionIdentityProfile>;
   removeAuthoritative: (revision?: number, updatedAt?: number) => Promise<void>;
   localFallback?: SessionIdentityProfile | null;
   localPreviousHistoryId?: number;
@@ -211,7 +211,7 @@ export async function settleSessionIdentityReportAck(params: {
 
   if (ack.ok && (ack.status === 'saved' || ack.status === 'unchanged')) {
     if (ack.profile) {
-      const applied = await params.applyAuthoritative(ack.profile);
+      const applied = await params.applyAuthoritative(ack.profile, ack.status === 'saved');
       const historyId = ack.previousHistoryId ?? params.localPreviousHistoryId;
       return {
         ...applied,
@@ -227,7 +227,7 @@ export async function settleSessionIdentityReportAck(params: {
   }
 
   if (ack.profile) {
-    await params.applyAuthoritative(ack.profile);
+    await params.applyAuthoritative(ack.profile, false);
   } else if (ack.status === 'conflict' && (ack.profile === null || ack.deleted === true)) {
     await params.removeAuthoritative(ack.revision, ack.updatedAt);
   }
@@ -262,6 +262,8 @@ export function resolveGuardedLocalIdentityContent(params: {
   keptSummary?: string;
   removedSummary?: string;
   requireReflection?: boolean;
+  requireBaseHashIfNonEmpty?: boolean;
+  expectedContentHash?: string | null;
   internalManagedBlock?: SessionIdentityInternalManagedBlock;
 }): { content: string; formattedChangeSummary?: string } {
   if (Array.isArray(params.addRules) && params.addRules.length > 0) {
@@ -283,6 +285,13 @@ export function resolveGuardedLocalIdentityContent(params: {
     && params.prevProfile
     && params.prevProfile.content
   ) {
+    if (params.requireBaseHashIfNonEmpty && !params.expectedContentHash) {
+      throw new SessionIdentityGuardError(
+        SESSION_IDENTITY_GUARD_ERROR.BASE_HASH_REQUIRED,
+        `Full overwrite of non-empty ${params.scope} identity requires expectedContentHash matching ${params.prevProfile.contentHash}. Use addRules to add rules losslessly, or call session_identity_get first and pass expectedContentHash.`,
+        { profile: params.prevProfile, currentContentHash: params.prevProfile.contentHash },
+      );
+    }
     const guard = checkSessionIdentityGuard(params.prevProfile.content, content, params.scope, {
       source: 'mcp',
       mode: params.mode ?? SESSION_IDENTITY_SET_MODES.MERGE,

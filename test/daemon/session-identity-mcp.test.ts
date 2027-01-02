@@ -162,6 +162,8 @@ describe('session identity MCP tools', () => {
       scopeKey: 'srv-1:deck_proj_cc1',
       content: 'You are the release engineer.',
       expectedRevision: 0,
+      requireBaseHashIfNonEmpty: true,
+      requireReflection: true,
     }, {});
     expect(applyEffectiveIdentity).toHaveBeenCalledTimes(1);
   });
@@ -309,11 +311,15 @@ describe('session identity MCP tools', () => {
       scope: 'session',
       scopeKey: 'srv-1:deck_proj_brain',
       content: 'Brain-specific note.',
+      requireBaseHashIfNonEmpty: true,
+      requireReflection: true,
     }, {});
     expect(setIdentityProfile).toHaveBeenCalledWith({
       scope: 'session',
       scopeKey: 'srv-1:deck_proj_cc1',
       content: 'Brain-specific note.',
+      requireBaseHashIfNonEmpty: true,
+      requireReflection: true,
     }, {});
     // The unrelated sibling (no parentSession match) never receives the write.
     expect(setIdentityProfile).not.toHaveBeenCalledWith(

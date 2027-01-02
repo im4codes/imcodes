@@ -126,6 +126,8 @@ export function applyAuthoritativeCloudSyncWithDb(
     sourceFile?: string;
     onlyIfAbsent?: boolean;
     historyAction?: string;
+    changeSummary?: string | null;
+    expectedReplacedHash?: string | null;
   },
 ): { applied: boolean; deletedRow: boolean; profile?: SessionIdentityProfile | null } {
   const scopeKey = input.scope === SESSION_IDENTITY_SCOPES.USER ? '' : input.scopeKey.trim();
@@ -168,6 +170,7 @@ export function applyAuthoritativeCloudSyncWithDb(
           revision: existingRow.revision,
           source: existingRow.source,
           action: input.historyAction ?? 'before_cloud_delete',
+          changeSummary: input.changeSummary ?? null,
           isDeleted: false,
           createdAt: input.updatedAt ?? Date.now(),
         });
@@ -249,6 +252,8 @@ export function applyAuthoritativeCloudSyncWithDb(
     const updatedAt = typeof input.updatedAt === 'number' && Number.isFinite(input.updatedAt) ? input.updatedAt : Date.now();
     const source: 'web' | 'mcp' = input.source ?? (input.onlyIfAbsent ? 'mcp' : 'web');
     if (existingRow && existingRow.content_hash !== sanitized.contentHash) {
+      const matchedExpectedBase = input.expectedReplacedHash === undefined
+        || existingRow.content_hash === input.expectedReplacedHash;
       recordLocalIdentityHistoryInTx(db, {
         scope: input.scope,
         scopeKey,
@@ -257,6 +262,7 @@ export function applyAuthoritativeCloudSyncWithDb(
         revision: existingRow.revision,
         source: existingRow.source,
         action: input.historyAction ?? 'before_cloud_sync',
+        changeSummary: matchedExpectedBase ? (input.changeSummary ?? null) : null,
         isDeleted: false,
         createdAt: updatedAt,
       });

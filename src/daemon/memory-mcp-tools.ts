@@ -5731,7 +5731,6 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
 
       let content = '';
       let casHashToForward: string | null | undefined = expectedContentHashArg;
-      let hasExistingGuardedContent = false;
       if (addRules !== undefined) {
         if (addRules.length === 0 || !addRules.every((item) => typeof item === 'string')) {
           return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'addRules must be a non-empty array of strings');
@@ -5760,7 +5759,6 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           const existingRes = await identityGet(scopeValue, targetScopeKey, identityOptions).catch(() => null);
           const existingProfile = existingRes?.status === 'ok' ? existingRes.profile : null;
           if (existingProfile && existingProfile.content) {
-            hasExistingGuardedContent = true;
             if (!expectedContentHashArg) {
               return {
                 status: 'error',
@@ -5784,9 +5782,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         }
       }
 
-      const requireReflection = hasExistingGuardedContent
-        && addRules === undefined
-        && !(scopeValue === SESSION_IDENTITY_SCOPES.PROJECT && effectiveLocalOverride);
+      // Enforce CAS + self-check reflection atomically inside the SQLite write tx
+      // for every guarded full overwrite (including project localOverride; only clear
+      // on localOverride stays exempt).
+      const isGuardedFullWrite = addRules === undefined && isGuardedIdentityScope(scopeValue);
       const rawExpectedRevision = args.expectedRevision;
       const expectedRevisionArg = rawExpectedRevision === null
         ? null
@@ -5804,7 +5803,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         ...(changeReason ? { changeReason } : {}),
         ...(keptSummary ? { keptSummary } : {}),
         ...(removedSummary ? { removedSummary } : {}),
-        ...(requireReflection ? { requireReflection: true } : {}),
+        ...(isGuardedFullWrite ? { requireReflection: true, requireBaseHashIfNonEmpty: true } : {}),
       }, identityOptions);
       if (saved.status !== 'ok') return saved;
       // Session scope is keyed per exact session name, so `all` must also
@@ -5830,7 +5829,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               scopeKey: subKey,
               content: addRules !== undefined ? '' : content,
               ...(filePath ? { sourceFile: filePath } : {}),
-              ...(addRules !== undefined ? { addRules: addRules as string[] } : {}),
+              ...(addRules !== undefined ? { addRules: addRules as string[] } : { requireReflection: true, requireBaseHashIfNonEmpty: true }),
             }, identityOptions),
           };
         }));
