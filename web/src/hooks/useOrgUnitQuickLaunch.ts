@@ -38,6 +38,10 @@ import { applyOrgUnitsSnapshot } from '../stores/org-units-store.js';
 import { notifyOpcSkillsChanged } from '../stores/opc-hub-store.js';
 import { listAgentSkills, runAgentSkills } from '../api/agent-skills.js';
 import { applyAdvisoryCouncilConfig } from '../api/advisory-council.js';
+import {
+  DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID,
+  type AdvisoryCouncilConfig,
+} from '@shared/advisory-council.js';
 import { setAdvisoryCouncilConfig } from '../stores/advisory-council-store.js';
 import { doesWsMatchTarget, type WsTargetCheckable } from '../ws-target-guard.js';
 import {
@@ -59,7 +63,7 @@ import {
 } from '../components/org-unit-session-spawner.js';
 import type { WsClient } from '../ws-client.js';
 
-export const DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID = 'ops_infra_2';
+export { DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID };
 
 export interface OrgQuickLaunchDraftNode {
   refId: string;
@@ -278,6 +282,7 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
   const [progressByRef, setProgressByRef] = useState<Record<string, OrgQuickLaunchProgressState>>({});
   const [skillInstallState, setSkillInstallState] = useState<SkillInstallState>(EMPTY_SKILL_INSTALL_STATE);
   const [councilConfigured, setCouncilConfigured] = useState(false);
+  const [councilConfig, setCouncilConfig] = useState<AdvisoryCouncilConfig | null>(null);
 
   const activeBlueprint = useMemo(
     () => ORG_INIT_BLUEPRINTS.find((b) => b.id === blueprintId) ?? ORG_INIT_BLUEPRINTS[0]!,
@@ -344,6 +349,7 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
     setProgressByRef({});
     setSkillInstallState(EMPTY_SKILL_INSTALL_STATE);
     setCouncilConfigured(false);
+    setCouncilConfig(null);
     councilConfiguredForSessionRef.current.clear();
   }, [instantiateBlueprint]);
 
@@ -407,6 +413,7 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
       if (res.ok !== false) {
         councilConfiguredForSessionRef.current.add(key);
         if (res.config) {
+          setCouncilConfig(res.config);
           setAdvisoryCouncilConfig(rootSpawned.sessionName, res.config, {
             serverId: rootSpawned.serverId,
             relayOrigin,
@@ -969,6 +976,7 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
     progressByRef,
     skillInstallState,
     councilConfigured,
+    councilConfig,
     hasInvalidNodeName,
     targetServerOption,
     isTargetServerOnline,

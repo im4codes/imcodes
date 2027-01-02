@@ -42,8 +42,11 @@ vi.mock('../src/api/org-dispatches.js', () => ({
   fetchOrgDispatches: vi.fn(async () => []),
 }));
 
+const mockFetchCouncilConfig = vi.fn();
+
 vi.mock('../src/api/advisory-council.js', () => ({
   acknowledgeAdvisoryCouncilDriftAlert: (...args: unknown[]) => mockAckDriftAlert(...args),
+  fetchAdvisoryCouncilConfig: (...args: unknown[]) => mockFetchCouncilConfig(...args),
 }));
 
 vi.mock('../src/hooks/useAgentAvailability.js', () => ({
@@ -80,6 +83,7 @@ import {
   setAdvisoryCouncilConfig,
   setAdvisoryCouncilDriftAlertUpdate,
 } from '../src/stores/advisory-council-store.js';
+import { __resetOpcCouncilHydrationCacheForTests } from '../src/components/opc/OpcDepartmentCouncilSummary.js';
 
 function makeUnit(id: string, parentId: string | null, name: string, sessionKey: string | null): OrgUnitRecord {
   return {
@@ -107,9 +111,12 @@ describe('OpcCompanyDashboard inside OpcHubModal', () => {
     __resetOrgDispatchesStoreForTests();
     __resetOpcHubStoreForTests();
     __resetAdvisoryCouncilStoreForTests();
+    __resetOpcCouncilHydrationCacheForTests();
     mockUpdateUnit.mockReset();
     mockUpsertBinding.mockReset();
     mockAckDriftAlert.mockReset();
+    mockFetchCouncilConfig.mockReset();
+    mockFetchCouncilConfig.mockResolvedValue({ ok: true, config: null });
     mockFetchServerSessions.mockReset();
     mockFetchServerSessions.mockResolvedValue([]);
     mockListSkills.mockReset();
@@ -228,14 +235,32 @@ describe('OpcCompanyDashboard inside OpcHubModal', () => {
     setAdvisoryCouncilConfig(
       'deck_hq_brain',
       {
+        defaultVisibility: 'blind',
+        timeoutSec: 120,
+        updatedAt: 1000,
         slots: [
-          { slotId: 'slot_1', label: 'Advisor 1', agentType: 'claude-code-sdk', model: 'm1', rolePrompt: 'p1', enabled: true },
-          { slotId: 'slot_2', label: 'Advisor 2', agentType: 'codex-sdk', model: 'm2', rolePrompt: 'p2', enabled: true },
+          { slotId: 'slot_1', roleKey: 'architect', roleLabel: 'Advisor 1', agentType: 'claude-code-sdk', model: 'm1', sessionName: 'deck_sub_a1' },
+          { slotId: 'slot_2', roleKey: 'critic', roleLabel: 'Advisor 2', agentType: 'codex-sdk', model: 'm2', sessionName: 'deck_sub_a2' },
         ],
-        driftWatchdogMode: 'auto',
       } as never,
       { serverId: 'srv-1', accountUserId: 'u1' },
     );
+    mockFetchCouncilConfig.mockImplementation(async (_srv: string, sessionName: string) => (
+      sessionName === 'deck_hq_brain'
+        ? {
+            ok: true,
+            config: {
+              defaultVisibility: 'blind',
+              timeoutSec: 120,
+              updatedAt: 1000,
+              slots: [
+                { slotId: 'slot_1', roleKey: 'architect', roleLabel: 'Advisor 1', agentType: 'claude-code-sdk', model: 'm1', sessionName: 'deck_sub_a1' },
+                { slotId: 'slot_2', roleKey: 'critic', roleLabel: 'Advisor 2', agentType: 'codex-sdk', model: 'm2', sessionName: 'deck_sub_a2' },
+              ],
+            },
+          }
+        : { ok: true, config: null }
+    ));
 
     setAdvisoryCouncilDriftAlertUpdate(
       {
@@ -284,11 +309,14 @@ describe('OpcCompanyDashboard inside OpcHubModal', () => {
       />,
     );
 
-    // Live statuses & advisor count badge.
+    // Live statuses & active council summary with seats, mode, and models.
     expect(getByTestId('opc-dept-status-u_hq').textContent).toContain('opcHub.status.ready');
     expect(getByTestId('opc-dept-status-u_standby').textContent).toContain('opcHub.status.standby');
     expect(getByTestId('opc-dept-status-u_stopped').textContent).toContain('opcHub.status.stopped');
-    expect(getByTestId('opc-dept-advisor-badge-u_hq').textContent).toContain('"count":2');
+    expect(getByTestId('opc-dept-council-u_hq-count').textContent).toContain('"count":2');
+    expect(getByTestId('opc-dept-council-u_hq-mode').textContent).toContain('opcHub.councilSummary.blindMode');
+    expect(getByTestId('opc-dept-council-u_hq-seats').textContent).toContain('Advisor 1');
+    expect(getByTestId('opc-dept-council-u_hq-seats').textContent).toContain('m1');
 
     // Standby "立即上岗" actually spawns & binds instead of opening advanced manager!
     fireEvent.click(getByTestId('opc-dept-primary-btn-u_standby'));

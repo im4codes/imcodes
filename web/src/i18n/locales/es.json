@@ -9132,7 +9132,7 @@
         "nodes": {
           "hq": {
             "name": "Oficina de Presidencia",
-            "identity": "Supervisa comercio exterior, márgenes y entregas. Delega y escala solo decisiones clave."
+            "identity": "Supervisa comercio exterior, márgenes y entregas. Avanza de forma autónoma, convoca votación ciega de tu Consejo Asesor ante disyuntivas de plan, riesgo o plazos, delega la ejecución y escala a Presidencia solo estrategia mayor, presupuestos altos, compromisos externos o cambios irreversibles."
           },
           "outboundSales": {
             "name": "Ventas y Prospección B2B",
@@ -9159,7 +9159,7 @@
         "nodes": {
           "hq": {
             "name": "Oficina de Presidencia",
-            "identity": "Coordina selección, anuncios, soporte y beneficio neto. Escala cambios de presupuesto y exige control visual antes de lanzar piezas; avisa si falta."
+            "identity": "Coordina selección, anuncios, soporte y beneficio neto. Avanza autónomamente y usa votación ciega del Consejo Asesor para decisiones rutinarias. Exige control visual antes de lanzar piezas (avisa si falta) y escala solo lanzamientos mayores, cambios grandes de presupuesto o acciones irreversibles."
           },
           "merchandisingVisuals": {
             "name": "Catálogo y Visuales",
@@ -9186,7 +9186,7 @@
         "nodes": {
           "hq": {
             "name": "Oficina de Presidencia",
-            "identity": "Coordina calendario editorial, calidad y monetización. Protege la marca, exige revisión visual antes de publicar y avisa si faltan controles o herramientas visuales."
+            "identity": "Coordina calendario editorial, calidad y monetización. Avanza autónomamente y convoca votación ciega del Consejo Asesor ante riesgos o ajustes de plan. Protege la marca, exige revisión visual antes de publicar, avisa si faltan controles o herramientas y escala solo decisiones mayores."
           },
           "trendEditorial": {
             "name": "Tendencias y Guiones",
@@ -9213,7 +9213,7 @@
         "nodes": {
           "hq": {
             "name": "Oficina de Presidencia",
-            "identity": "Supervisa clientes, calidad de entrega y margen. Mantiene alcance bajo control."
+            "identity": "Supervisa clientes, calidad de entrega y margen. Mantén el alcance bajo control, avanza autónomamente, usa votación ciega del Consejo Asesor para disyuntivas de entrega o riesgo y escala solo contratos mayores, presupuesto o cambios irreversibles."
           },
           "bizdevProposal": {
             "name": "Crecimiento y Propuestas",
@@ -9240,7 +9240,7 @@
         "nodes": {
           "hq": {
             "name": "Oficina de Presidencia",
-            "identity": "Coordina iteración de producto, crecimiento y estabilidad. Exige auditoría independiente."
+            "identity": "Coordina iteración de producto, crecimiento y estabilidad con auditoría independiente. Avanza autónomamente, convoca votación ciega del Consejo Asesor en arquitectura, riesgo o calendario y escala solo estrategia mayor, presupuesto, lanzamientos externos o cambios irreversibles."
           },
           "productRdQa": {
             "name": "Producto, I+D y Auditoría",
@@ -9267,7 +9267,7 @@
         "nodes": {
           "hq": {
             "name": "Oficina de Presidencia",
-            "identity": "Coordina negocio, administración y herramientas. Delega, exige evidencia visual en flujos visuales o de publicación y avisa si faltan controles."
+            "identity": "Coordina negocio, administración y herramientas. Avanza de forma autónoma y convoca votación ciega del Consejo Asesor ante disyuntivas rutinarias sin molestar a Presidencia con detalles menores. Delega, exige evidencia visual en flujos visuales o de publicación, avisa si faltan controles y escala solo decisiones mayores, presupuestarias, externas o irreversibles."
           },
           "businessClients": {
             "name": "Negocio y Clientes",
@@ -9977,6 +9977,15 @@
       "statusLabel": "Estado",
       "dispatchIdLabel": "ID de asignación",
       "taskIdLabel": "ID de tarea"
+    },
+    "councilSummary": {
+      "title": "Consejo Asesor",
+      "seatCount": "{{count}} asesores",
+      "blindMode": "Voto ciego",
+      "publicMode": "Voto público",
+      "active": "Activo",
+      "empty": "Sin asesores configurados",
+      "loading": "Cargando consejo…"
     }
   },
   "mobile_assistant_sms": {

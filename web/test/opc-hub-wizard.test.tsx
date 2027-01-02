@@ -273,7 +273,20 @@ describe('OpcHubModal & OpcSetupWizard', () => {
     });
     mockUpsertBinding.mockResolvedValue({ binding: null, snapshot: snapAfterInit });
     mockUpdateUnit.mockResolvedValue({ unit: createdUnits[0], snapshot: snapAfterInit });
-    mockApplyCouncil.mockResolvedValue({ ok: true });
+    mockApplyCouncil.mockResolvedValue({
+      ok: true,
+      config: {
+        templateId: 'general_3',
+        defaultVisibility: 'blind',
+        timeoutSec: 120,
+        updatedAt: 1000,
+        slots: [
+          { slotId: 's1', roleKey: 'architect', roleLabel: 'Architecture Advisor', agentType: 'claude-code-sdk', model: 'sonnet', sessionName: 'deck_sub_arch' },
+          { slotId: 's2', roleKey: 'risk_auditor', roleLabel: 'Risk Advisor', agentType: 'codex-sdk', model: 'gpt-6.2-sol', sessionName: 'deck_sub_risk' },
+          { slotId: 's3', roleKey: 'pragmatist', roleLabel: 'Execution Advisor', agentType: 'agy-sdk', model: 'gemini-4-hydrogen-high', sessionName: 'deck_sub_exec' },
+        ],
+      },
+    });
     mockListSkills.mockResolvedValue([]);
     mockRunSkills.mockResolvedValue({ ok: false, error: 'network_error' });
 
@@ -318,13 +331,13 @@ describe('OpcHubModal & OpcSetupWizard', () => {
     expect(mockApplyCouncil).not.toHaveBeenCalled();
     expect(spawnedAgentTypes.every((t) => t === 'claude-code-sdk')).toBe(true);
 
-    // Retry failed root node — must complete council (2-seat ops_infra_2), workbench pin (CEO Office first!), blueprint pref, starters!
+    // Retry failed root node — must complete council (3-seat general_3), workbench pin (CEO Office first!), blueprint pref, starters!
     fireEvent.click(getByTestId('opc-wizard-retry-hq'));
 
     await waitFor(() => {
       expect(mockApplyCouncil).toHaveBeenCalledWith(
         'srv-1',
-        expect.objectContaining({ templateId: 'ops_infra_2', driftWatchdogMode: 'auto' }),
+        expect.objectContaining({ templateId: 'general_3', driftWatchdogMode: 'auto' }),
         undefined,
       );
       const latestPinCall = pinSpy.mock.calls[pinSpy.mock.calls.length - 1];
@@ -339,6 +352,11 @@ describe('OpcHubModal & OpcSetupWizard', () => {
 
     await waitFor(() => {
       expect(getByTestId('opc-wizard-retry-skills')).toBeTruthy();
+      const councilBox = getByTestId('opc-wizard-council-summary');
+      expect(councilBox.getAttribute('data-visibility')).toBe('blind');
+      expect(councilBox.getAttribute('data-seat-count')).toBe('3');
+      expect(getByTestId('opc-wizard-council-summary-seats').textContent).toContain('Architecture Advisor');
+      expect(getByTestId('opc-wizard-council-summary-seats').textContent).toContain('gpt-6.2-sol');
     });
 
     expect(getByTestId('opc-wizard-starter-0')).toBeTruthy();

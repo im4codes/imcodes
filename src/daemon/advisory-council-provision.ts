@@ -77,6 +77,7 @@ import {
   isAdvisorManagedSharedBlock,
   matchExistingAdvisorsToSlots,
   normalizeRefreshResult,
+  refreshHostBrainWithWarning,
   rollbackIdentityWritesWithCas,
   updateAdvisoryCouncilIdentitiesUnlocked,
   writeIdentityWithCasRetry,
@@ -590,10 +591,10 @@ async function applyAdvisoryCouncilConfigUnlocked(
 
   const appliedSlotBySession = new Map<string, AdvisoryCouncilSlotConfig>();
 
-  const persistConvergedCouncilState = (
+  const persistConvergedCouncilState = async (
     message: string,
     templateHint: string | null,
-  ): AdvisoryCouncilManageResult => {
+  ): Promise<AdvisoryCouncilManageResult> => {
     const survivingAdvisors = findExistingLiveAdvisorsForBrain(brain.name, listAll());
     const survivingSlots: AdvisoryCouncilSlotConfig[] = survivingAdvisors.map((adv, idx) => {
       const meta = getAdvisorMetadataFromSession(adv);
@@ -643,11 +644,20 @@ async function applyAdvisoryCouncilConfigUnlocked(
     if (!deps.suppressConfigSync) {
       emitCouncilConfigSync(link, fresh.name, convergedConfig);
     }
+    const hostWarning = await refreshHostBrainWithWarning(refreshFn, fresh.name);
+    const refreshWarnings = hostWarning ? [hostWarning] : [];
+    if (hostWarning) {
+      logger.warn(
+        { brain: brain.name, refreshWarnings },
+        'advisory-council: converged config saved with host runtime identity refresh warning',
+      );
+    }
     return {
       ok: false,
       error: ADVISORY_COUNCIL_ERRORS.INTERNAL_ERROR,
       message,
       config: convergedConfig,
+      ...(refreshWarnings.length > 0 ? { refreshWarnings } : {}),
     };
   };
 
@@ -1074,6 +1084,9 @@ async function applyAdvisoryCouncilConfigUnlocked(
   if (!deps.suppressConfigSync) {
     emitCouncilConfigSync(link, freshBrain.name, nextConfig);
   }
+  // Always refresh the host Brain so its `<advisory_council>` identity block
+  // reflects the newly persisted seats, roles, models, and review settings.
+  refreshTargets.add(freshBrain.name);
 
   const refreshFailures: string[] = [];
   for (const sessionName of refreshTargets) {
@@ -1396,19 +1409,20 @@ export async function handleAdvisoryCouncilWsApplyRequest(
     );
   }
 
-  if (link && requestId) {
-    const reply = {
-      type: ADVISORY_COUNCIL_WIRE_MSG.APPLY_RESULT,
-      requestId,
-      sessionName,
-      result,
-    };
-    try {
-      if (link.trySend) link.trySend(reply);
-      else link.send(reply);
-    } catch (err) {
-      logger.warn({ err, requestId, sessionName }, 'advisory-council: failed to send apply result');
-    }
+  sendCouncilWireReply(link, { type: ADVISORY_COUNCIL_WIRE_MSG.APPLY_RESULT, requestId, sessionName, result }, 'apply');
+}
+
+function sendCouncilWireReply(
+  link: ActiveServerLink | null,
+  reply: Record<string, unknown>,
+  label: string,
+): void {
+  if (!link || !reply.requestId) return;
+  try {
+    if (link.trySend) link.trySend(reply);
+    else link.send(reply);
+  } catch (err) {
+    logger.warn({ err, requestId: reply.requestId, sessionName: reply.sessionName }, `advisory-council: failed to send ${label} result`);
   }
 }
 
@@ -1423,30 +1437,8 @@ export async function handleAdvisoryCouncilDriftAckRequest(
   const link = (deps.getServerLink ?? (() => getActiveServerLink()))();
   const watchdog = deps.driftWatchdog ?? defaultAdvisoryCouncilDriftWatchdog;
   const ackRes = watchdog.acknowledgeAlert(sessionName, alertId, deps.now?.());
-
-  if (link && requestId) {
-    const reply = ackRes.ok
-      ? {
-          type: ADVISORY_COUNCIL_WIRE_MSG.DRIFT_ACK_RESULT,
-          requestId,
-          sessionName,
-          result: { ok: true, alert: ackRes.alert },
-        }
-      : {
-          type: ADVISORY_COUNCIL_WIRE_MSG.DRIFT_ACK_RESULT,
-          requestId,
-          sessionName,
-          result: {
-            ok: false,
-            error: ADVISORY_COUNCIL_ERRORS.NOT_FOUND,
-            message: ackRes.message,
-          },
-        };
-    try {
-      if (link.trySend) link.trySend(reply);
-      else link.send(reply);
-    } catch (err) {
-      logger.warn({ err, requestId, sessionName, alertId }, 'advisory-council: failed to send drift ack result');
-    }
-  }
+  const result = ackRes.ok
+    ? { ok: true, alert: ackRes.alert }
+    : { ok: false, error: ADVISORY_COUNCIL_ERRORS.NOT_FOUND, message: ackRes.message };
+  sendCouncilWireReply(link, { type: ADVISORY_COUNCIL_WIRE_MSG.DRIFT_ACK_RESULT, requestId, sessionName, result }, 'drift ack');
 }

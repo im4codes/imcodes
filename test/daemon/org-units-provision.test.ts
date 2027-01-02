@@ -782,4 +782,74 @@ describe('daemon/org-units-provision', () => {
       expect(new Set([rc.sessionName, rd.sessionName])).toEqual(new Set(['deck_growth_brain', 'deck_growth_2_brain']));
     }
   });
+
+  it('resolves councilTemplateId="auto" by org role, keeps omitted as no-council, and preserves explicit IDs verbatim', async () => {
+    const applied: Array<{ sessionName: string; templateId: string }> = [];
+    const h = makeHarness();
+    const customDeps = {
+      ...h.deps,
+      applyCouncilTemplate: async (sessionName: string, templateId: string) => {
+        applied.push({ sessionName, templateId });
+        return { ok: true };
+      },
+    };
+
+    // Omitted councilTemplateId -> no council applied.
+    const noCouncil = await provisionDepartmentOnDaemon('deck_hq_brain', {
+      kind: ORG_UNIT_KINDS.DEPARTMENT,
+      name: 'Finance',
+      idempotencyKey: 'fin-key',
+    }, customDeps);
+    expect(noCouncil.ok).toBe(true);
+    expect(noCouncil.ok && noCouncil.councilApplied).toBeFalsy();
+    expect(applied).toHaveLength(0);
+
+    // Explicit templateId -> passed verbatim.
+    const explicit = await provisionDepartmentOnDaemon('deck_hq_brain', {
+      kind: ORG_UNIT_KINDS.DEPARTMENT,
+      name: 'Ops Team',
+      idempotencyKey: 'ops-explicit-key',
+      councilTemplateId: 'lightweight_1',
+    }, customDeps);
+    expect(explicit.ok).toBe(true);
+    expect(explicit.ok && explicit.councilApplied).toBe(true);
+    expect(applied.at(-1)?.templateId).toBe('lightweight_1');
+
+    // Auto templateId -> role-aware resolution via shared helper.
+    const autoOps = await provisionDepartmentOnDaemon('deck_hq_brain', {
+      kind: ORG_UNIT_KINDS.DEPARTMENT,
+      name: '运维安全部',
+      idempotencyKey: 'auto-ops-key',
+      councilTemplateId: 'auto',
+    }, customDeps);
+    expect(autoOps.ok).toBe(true);
+    expect(applied.at(-1)?.templateId).toBe('ops_infra_2');
+
+    const autoEng = await provisionDepartmentOnDaemon('deck_hq_brain', {
+      kind: ORG_UNIT_KINDS.DEPARTMENT,
+      name: 'Engineering R&D',
+      idempotencyKey: 'auto-eng-key',
+      councilTemplateId: 'AUTO',
+    }, customDeps);
+    expect(autoEng.ok).toBe(true);
+    expect(applied.at(-1)?.templateId).toBe('engineering_3');
+
+    const autoGrowth = await provisionDepartmentOnDaemon('deck_hq_brain', {
+      kind: ORG_UNIT_KINDS.DEPARTMENT,
+      name: '外贸拓客部',
+      idempotencyKey: 'auto-growth-key',
+      councilTemplateId: 'auto',
+    }, customDeps);
+    expect(autoGrowth.ok).toBe(true);
+    expect(applied.at(-1)?.templateId).toBe('product_growth_3');
+
+    const autoGroup = await provisionDepartmentOnDaemon('deck_hq_brain', {
+      kind: ORG_UNIT_KINDS.GROUP,
+      name: '综合总办',
+      idempotencyKey: 'auto-group-key',
+      councilTemplateId: 'auto',
+    }, customDeps);
+    expect(autoGroup.ok).toBe(true);
+    expect(applied.at(-1)?.templateId).toBe('general_3');
+  });
 });

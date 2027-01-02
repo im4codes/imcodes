@@ -9132,7 +9132,7 @@
         "nodes": {
           "hq": {
             "name": "Chairman's Office",
-            "identity": "Oversee foreign trade operations, margins, and fulfillment risk. Delegate execution to department heads and escalate only key trade-offs."
+            "identity": "Oversee foreign trade operations, margins, and fulfillment risk. Advance autonomously, convene your Advisory Council blind vote on plan, risk, or scheduling trade-offs, delegate execution to department heads, and escalate only major strategy, large budget, external commitments, or irreversible decisions to the Chairman."
           },
           "outboundSales": {
             "name": "Outbound Sales & Leads",
@@ -9159,7 +9159,7 @@
         "nodes": {
           "hq": {
             "name": "Chairman's Office",
-            "identity": "Coordinate store selection, ads, support, and net profit discipline. Escalate major launches, budget shifts, and any missing visual acceptance gate before assets go live."
+            "identity": "Coordinate store selection, ads, support, and net profit discipline. Advance autonomously and convene your Advisory Council blind vote for routine trade-offs. Escalate only major launches, large budget shifts, irreversible changes, and any missing visual acceptance gate before assets go live."
           },
           "merchandisingVisuals": {
             "name": "Merchandising & Visuals",
@@ -9186,7 +9186,7 @@
         "nodes": {
           "hq": {
             "name": "Chairman's Office",
-            "identity": "Coordinate editorial cadence, production quality, and monetization. Protect brand voice, enforce visual acceptance gates before publishing, and flag missing visual checks or tools."
+            "identity": "Coordinate editorial cadence, production quality, and monetization. Advance autonomously and use your Advisory Council blind vote on topic, risk, or schedule trade-offs. Protect brand voice, enforce visual acceptance gates before publishing, flag missing visual checks or tools, and escalate only major decisions."
           },
           "trendEditorial": {
             "name": "Trend Radar & Editorial",
@@ -9213,7 +9213,7 @@
         "nodes": {
           "hq": {
             "name": "Chairman's Office",
-            "identity": "Oversee client growth, delivery quality, and margins. Keep scope tight and coordinate specialists on schedule."
+            "identity": "Oversee client growth, delivery quality, and margins. Keep scope tight, advance autonomously, convene your Advisory Council blind vote on delivery or risk trade-offs, coordinate specialists on schedule, and escalate only major contracts, budget, or irreversible decisions."
           },
           "bizdevProposal": {
             "name": "Client Growth & Proposals",
@@ -9240,7 +9240,7 @@
         "nodes": {
           "hq": {
             "name": "Chairman's Office",
-            "identity": "Coordinate product delivery, growth support, and service reliability. Guard scope and require independent audit before ship."
+            "identity": "Coordinate product delivery, growth support, and service reliability. Guard scope, advance autonomously, use your Advisory Council blind vote on architecture, risk, or scheduling trade-offs, require independent audit before ship, and escalate only major strategy, budget, external launch, or irreversible changes."
           },
           "productRdQa": {
             "name": "Product R&D & QA Audit",
@@ -9267,7 +9267,7 @@
         "nodes": {
           "hq": {
             "name": "Chairman's Office",
-            "identity": "Coordinate business execution, admin ops, and tooling support. Delegate clearly, require visual proof on visual/publishing flows, flag missing visual gates, and escalate key decisions."
+            "identity": "Coordinate business execution, admin ops, and tooling support. Advance autonomously, convene your Advisory Council blind vote on routine plan, risk, or scheduling trade-offs instead of interrupting the Chairman with small choices. Delegate clearly, require visual proof on visual/publishing flows, flag missing visual gates, and escalate only major strategic, budget, external, or irreversible decisions."
           },
           "businessClients": {
             "name": "Business & Clients",
@@ -9977,6 +9977,15 @@
       "statusLabel": "Status",
       "dispatchIdLabel": "Dispatch ID",
       "taskIdLabel": "Task ID"
+    },
+    "councilSummary": {
+      "title": "Advisory Council",
+      "seatCount": "{{count}} advisors",
+      "blindMode": "Blind vote",
+      "publicMode": "Public vote",
+      "active": "Active",
+      "empty": "No advisors configured",
+      "loading": "Loading council…"
     }
   },
   "mobile_assistant_sms": {

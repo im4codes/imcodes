@@ -39,6 +39,7 @@ import {
   buildCasExpected,
   isAdvisorManagedSharedBlock,
   normalizeRefreshResult,
+  refreshHostBrainWithWarning,
   readSlotIdentitySnapshots,
   type RefreshSessionIdentityResult,
 } from './advisory-council-identities.js';
@@ -686,6 +687,10 @@ export async function adoptSubSessionUnlocked(
   if (!deps.suppressConfigSync) {
     helpers.emitCouncilConfigSync(link, freshBrain.name, nextConfig);
   }
+  const hostWarning = await refreshHostBrainWithWarning(refreshFn, freshBrain.name);
+  if (hostWarning) {
+    refreshError = refreshError ? `${refreshError}; ${hostWarning}` : hostWarning;
+  }
   const slotIdentities = await readSlotIdentitySnapshots(
     nextSlots,
     serverId,
@@ -1029,6 +1034,11 @@ export async function detachSlotUnlocked(
   if (!deps.suppressConfigSync) {
     helpers.emitCouncilConfigSync(link, freshBrain.name, nextConfig);
   }
+  const hostWarning = await refreshHostBrainWithWarning(
+    deps.refreshSessionIdentity ?? helpers.refreshSessionIdentity,
+    freshBrain.name,
+  );
+  const refreshWarnings = hostWarning ? [hostWarning] : [];
 
   return {
     ok: true,
@@ -1036,5 +1046,6 @@ export async function detachSlotUnlocked(
     removedSlots: removedSlotId ? [removedSlotId] : [],
     ...(targetName ? { detachedSessionName: targetName } : {}),
     rosterSynced: true,
+    ...(refreshWarnings.length > 0 ? { refreshWarnings } : {}),
   };
 }

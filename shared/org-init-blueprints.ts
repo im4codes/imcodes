@@ -1,3 +1,4 @@
+import { DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID } from './advisory-council.js';
 import {
   ORG_UNIT_KINDS,
   ORG_UNIT_MAX_DEPTH,
@@ -53,7 +54,7 @@ export const ORG_INIT_BLUEPRINTS: readonly OrgInitBlueprint[] = Object.freeze([
     descriptionKey: 'orgUnits.blueprints.foreignTradeSoho.description',
     audience: 'opc_business',
     icon: 'globe',
-    defaultRootCouncilTemplateId: 'lightweight_1',
+    defaultRootCouncilTemplateId: DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID,
     workbenchRefIds: Object.freeze(['hq', 'outbound_sales', 'sourcing_quote']),
     starterPromptKeys: Object.freeze([
       'orgUnits.blueprints.foreignTradeSoho.starterPrompts.leadOutreach',
@@ -105,7 +106,7 @@ export const ORG_INIT_BLUEPRINTS: readonly OrgInitBlueprint[] = Object.freeze([
     descriptionKey: 'orgUnits.blueprints.ecommerceStore.description',
     audience: 'opc_business',
     icon: 'store',
-    defaultRootCouncilTemplateId: 'lightweight_1',
+    defaultRootCouncilTemplateId: DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID,
     workbenchRefIds: Object.freeze(['hq', 'merchandising_visuals', 'growth_support']),
     starterPromptKeys: Object.freeze([
       'orgUnits.blueprints.ecommerceStore.starterPrompts.productPick',
@@ -157,7 +158,7 @@ export const ORG_INIT_BLUEPRINTS: readonly OrgInitBlueprint[] = Object.freeze([
     descriptionKey: 'orgUnits.blueprints.contentMedia.description',
     audience: 'opc_business',
     icon: 'video',
-    defaultRootCouncilTemplateId: 'lightweight_1',
+    defaultRootCouncilTemplateId: DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID,
     workbenchRefIds: Object.freeze(['hq', 'trend_editorial', 'production_distribution']),
     starterPromptKeys: Object.freeze([
       'orgUnits.blueprints.contentMedia.starterPrompts.weeklyTopics',
@@ -209,7 +210,7 @@ export const ORG_INIT_BLUEPRINTS: readonly OrgInitBlueprint[] = Object.freeze([
     descriptionKey: 'orgUnits.blueprints.consultingAgency.description',
     audience: 'opc_business',
     icon: 'briefcase',
-    defaultRootCouncilTemplateId: 'lightweight_1',
+    defaultRootCouncilTemplateId: DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID,
     workbenchRefIds: Object.freeze(['hq', 'bizdev_proposal', 'delivery_knowledge']),
     starterPromptKeys: Object.freeze([
       'orgUnits.blueprints.consultingAgency.starterPrompts.clientProposal',
@@ -261,7 +262,7 @@ export const ORG_INIT_BLUEPRINTS: readonly OrgInitBlueprint[] = Object.freeze([
     descriptionKey: 'orgUnits.blueprints.indieSaas.description',
     audience: 'opc_business',
     icon: 'rocket',
-    defaultRootCouncilTemplateId: 'lightweight_1',
+    defaultRootCouncilTemplateId: DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID,
     workbenchRefIds: Object.freeze(['hq', 'product_rd_qa', 'growth_support']),
     starterPromptKeys: Object.freeze([
       'orgUnits.blueprints.indieSaas.starterPrompts.shipFeature',
@@ -313,7 +314,7 @@ export const ORG_INIT_BLUEPRINTS: readonly OrgInitBlueprint[] = Object.freeze([
     descriptionKey: 'orgUnits.blueprints.generalOwner.description',
     audience: 'opc_business',
     icon: 'building',
-    defaultRootCouncilTemplateId: 'lightweight_1',
+    defaultRootCouncilTemplateId: DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID,
     workbenchRefIds: Object.freeze(['hq', 'business_clients', 'admin_ops_finance']),
     starterPromptKeys: Object.freeze([
       'orgUnits.blueprints.generalOwner.starterPrompts.dailyPriorities',

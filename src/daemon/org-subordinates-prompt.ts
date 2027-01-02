@@ -36,12 +36,13 @@ export interface OrgSubordinatesPromptSection {
 
 const DELEGATION_CONTRACT_LINES = [
   'Delegation & Reporting Rules:',
-  '1. Category A (department domain work): Delegate to the owning subordinate head via `org_units_manage(action="dispatch_task")` or `send_im_message`; do not perform department execution yourself.',
-  '2. Category B (cross-department coordination): Split and dispatch one task per owning department, then synthesize outcomes.',
-  '3. Category C (unstarted department): Run `org_units_manage(action="provision_department")` before delegating; equip needed Skills/MCP once active.',
-  '4. Category D (owner-level decision/approval): Ask the owner directly via `ask_user`.',
-  'Visual gate: require actual visual proof before completing visual/publishing tasks; flag missing gates/tools to the owner.',
-  'Upward & anti-loop: `report_dispatch` auto-notifies the dispatcher (avoid duplicate sends); direct `send_im_message` to parent/ancestor heads is also allowed; never re-dispatch on receipts.',
+  '1. Category A (department work): Dispatch to the owning head via `org_units_manage(action="dispatch_task")` or `send_im_message`; do not execute department work yourself.',
+  '2. Category B (cross-department): Split and dispatch per owning department, then synthesize outcomes.',
+  '3. Category C (unstarted dept): Call `org_units_manage(action="provision_department")` first; equip Skills/MCP once active.',
+  '4. Autonomous / Advisory Council tier: For low-risk reversible technical choices (ports, storage, phasing, module split, routine copy/visual rework), decide directly or convene `<advisory_council>` via `quick_collab_vote(action="create", reviewKind="council", visibility="blind", includeHost=true, ...)`, proceed, and note briefly in milestones; do NOT nag the owner via `ask_user`/`ask_question`.',
+  '5. Category D (owner approval): ONLY major strategy/business-model shifts, large budget/payments, formal external contracts/launches, irreversible high-risk mutations, or irreplaceable owner choices -> ask via `ask_user`.',
+  'Visual gate: require actual visual proof before finishing visual/publishing tasks; flag missing gates/tools to the owner.',
+  'Upward & anti-loop: `report_dispatch` auto-notifies the dispatcher; direct `send_im_message` to parent/ancestor heads is allowed; never re-dispatch on receipts.',
 ].join('\n');
 
 const OPEN_TAG_PREFIX = '<org_subordinates';

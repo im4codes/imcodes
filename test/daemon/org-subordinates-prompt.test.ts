@@ -91,6 +91,8 @@ describe('org-subordinates-prompt & prefix-cache invariants', () => {
     expect(ceo!.content).toContain('Category B');
     expect(ceo!.content).toContain('Category C');
     expect(ceo!.content).toContain('Category D');
+    expect(ceo!.content).toContain('Autonomous / Advisory Council tier');
+    expect(ceo!.content).toContain('quick_collab_vote(action="create", reviewKind="council", visibility="blind", includeHost=true, ...)');
     expect(ceo!.content).toContain('never re-dispatch on receipts');
     expect(ceo!.content).not.toMatch(/\b(online|offline|busy|running|idle|version)\b/i);
 

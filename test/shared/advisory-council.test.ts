@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   ADVISORY_COUNCIL_ACTION,
   ADVISORY_COUNCIL_API_PATH,
+  ADVISORY_COUNCIL_AUTO_TEMPLATE,
   ADVISORY_COUNCIL_DEFAULT_TIMEOUT_SEC,
   ADVISORY_COUNCIL_DEFAULT_VISIBILITY,
   ADVISORY_COUNCIL_MAX_ADVISORS,
@@ -11,6 +12,7 @@ import {
   ADVISORY_COUNCIL_REVIEW_KIND,
   ADVISORY_COUNCIL_TEMPLATES,
   ADVISORY_COUNCIL_VOTE_VISIBILITY,
+  DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID,
   buildAdvisorRoleIdentity,
   computeCouncilVoteOutcome,
   getAdvisorMetadataFromSession,
@@ -24,6 +26,7 @@ import {
   patchTransportConfigAdvisoryCouncil,
   resolveAdvisoryCouncilDefaultVisibility,
   resolveAdvisoryCouncilTimeoutSec,
+  resolveDefaultOrgUnitCouncilTemplateId,
   selectHeterogeneousAdvisorModels,
   validateAdvisoryCouncilSlotsInput,
 } from '../../shared/advisory-council.js';
@@ -467,5 +470,21 @@ describe('shared/advisory-council', () => {
     expect(summary).toContain('Timed Out');
     expect(summary).toContain('CouncilOutcome: approved');
     expect(summary).toContain('abstentions: 1');
+  });
+
+  it('resolves role-appropriate default org-unit council templates cleanly', () => {
+    expect(ADVISORY_COUNCIL_AUTO_TEMPLATE).toBe('auto');
+    expect(DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID).toBe('general_3');
+    expect(resolveDefaultOrgUnitCouncilTemplateId({ kind: 'group', name: '运维总集团', identityContent: 'security ops' })).toBe('general_3');
+    expect(resolveDefaultOrgUnitCouncilTemplateId({ kind: 'department', name: "Chairman's Office" })).toBe('general_3');
+    expect(resolveDefaultOrgUnitCouncilTemplateId({ kind: 'department', name: '董事长办公室' })).toBe('general_3');
+    expect(resolveDefaultOrgUnitCouncilTemplateId({ kind: 'department', name: 'Ops & Security', identityContent: 'supports engineering' })).toBe('ops_infra_2');
+    expect(resolveDefaultOrgUnitCouncilTemplateId({ kind: 'department', name: '运维安全部', identityContent: '保障研发' })).toBe('ops_infra_2');
+    expect(resolveDefaultOrgUnitCouncilTemplateId({ kind: 'department', name: 'Engineering & QA' })).toBe('engineering_3');
+    expect(resolveDefaultOrgUnitCouncilTemplateId({ kind: 'department', name: '研发测试部' })).toBe('engineering_3');
+    expect(resolveDefaultOrgUnitCouncilTemplateId({ kind: 'department', name: '外贸拓客部' })).toBe('product_growth_3');
+    expect(resolveDefaultOrgUnitCouncilTemplateId({ kind: 'department', name: 'Product Growth & Media' })).toBe('product_growth_3');
+    expect(resolveDefaultOrgUnitCouncilTemplateId({ kind: 'department', name: '综合事务部', identityContent: '负责日常行政协调' })).toBe('general_3');
+    expect(resolveDefaultOrgUnitCouncilTemplateId({ kind: 'department', name: 'Special Unit', identityContent: 'Handles SRE and infrastructure monitoring' })).toBe('ops_infra_2');
   });
 });

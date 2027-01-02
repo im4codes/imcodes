@@ -283,7 +283,7 @@ describe('shared/org-units contracts & helpers', () => {
       const bp = getOrgInitBlueprintById(id);
       expect(bp, `blueprint ${id}`).toBeDefined();
       expect(bp!.audience).toBe('opc_business');
-      expect(bp!.defaultRootCouncilTemplateId).toBe('lightweight_1');
+      expect(bp!.defaultRootCouncilTemplateId).toBe('general_3');
       const launchNodes = bp!.nodes.filter((n) => n.recommendedSpawnMain);
       expect(launchNodes.length).toBeGreaterThanOrEqual(1);
       expect(launchNodes.length).toBeLessThanOrEqual(3);

@@ -17,6 +17,10 @@
 import { createHash } from 'node:crypto';
 import { isSubSessionRecord } from '../../shared/agent-types.js';
 import {
+  ADVISORY_COUNCIL_AUTO_TEMPLATE,
+  resolveDefaultOrgUnitCouncilTemplateId,
+} from '../../shared/advisory-council.js';
+import {
   ORG_UNIT_BINDING_TARGET_TYPES,
   ORG_UNIT_ERRORS,
   allocateOrgUnitProjectSlug,
@@ -39,6 +43,22 @@ export type ProvisionDepartmentStage =
   | 'head_bound'
   | 'council_applied'
   | 'ready';
+
+function resolveRequestedCouncilTemplateId(
+  rawTemplateId: string | undefined,
+  unit: Pick<OrgUnitRecord, 'kind' | 'name' | 'identityContent'>,
+): string | null {
+  const trimmed = typeof rawTemplateId === 'string' ? rawTemplateId.trim() : '';
+  if (!trimmed) return null;
+  if (trimmed.toLowerCase() === ADVISORY_COUNCIL_AUTO_TEMPLATE) {
+    return resolveDefaultOrgUnitCouncilTemplateId({
+      kind: unit.kind,
+      name: unit.name,
+      identityContent: unit.identityContent,
+    });
+  }
+  return trimmed;
+}
 
 export interface ProvisionDepartmentInput {
   unitId?: string;
@@ -507,10 +527,11 @@ export async function provisionDepartmentOnDaemon(
           }
           currentBound = true;
           let councilApplied = false;
-          if (input.councilTemplateId?.trim()) {
+          const resolvedCouncilTemplateId = resolveRequestedCouncilTemplateId(input.councilTemplateId, targetUnit);
+          if (resolvedCouncilTemplateId) {
             currentStage = 'council_applied';
             const councilFn = deps.applyCouncilTemplate ?? defaultApplyCouncilTemplate;
-            const councilRes = await councilFn(existingLiveHead.name, input.councilTemplateId.trim());
+            const councilRes = await councilFn(existingLiveHead.name, resolvedCouncilTemplateId);
             if (!councilRes.ok) {
               return {
                 ok: false,
@@ -741,10 +762,11 @@ export async function provisionDepartmentOnDaemon(
 
         // Stage 4 (optional): apply Advisory Council template on the department head.
         let councilApplied = false;
-        if (input.councilTemplateId?.trim()) {
+        const resolvedCouncilTemplateId = resolveRequestedCouncilTemplateId(input.councilTemplateId, targetUnit);
+        if (resolvedCouncilTemplateId) {
           currentStage = 'council_applied';
           const councilFn = deps.applyCouncilTemplate ?? defaultApplyCouncilTemplate;
-          const councilRes = await councilFn(sessionName, input.councilTemplateId.trim());
+          const councilRes = await councilFn(sessionName, resolvedCouncilTemplateId);
           if (!councilRes.ok) {
             return {
               ok: false,

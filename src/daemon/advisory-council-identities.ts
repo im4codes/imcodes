@@ -111,6 +111,25 @@ export function normalizeRefreshResult(
   return { ok: true };
 }
 
+/**
+ * Refresh the host Brain's runtime identity and return a formatted warning
+ * string on failure (never throwing), so callers can report refresh warnings
+ * without rolling back already-persisted council configuration.
+ */
+export async function refreshHostBrainWithWarning(
+  refreshFn: ((sessionName: string) => Promise<void | RefreshSessionIdentityResult>) | undefined,
+  brainSessionName: string,
+): Promise<string | null> {
+  if (!refreshFn) return null;
+  const raw = await refreshFn(brainSessionName).catch((err) => ({
+    ok: false,
+    message: err instanceof Error ? err.message : String(err),
+  }));
+  const res = normalizeRefreshResult(raw);
+  if (res.ok) return null;
+  return `${brainSessionName}: ${res.message ?? 'runtime refresh failed'}`;
+}
+
 export function isIdentityConflictError(err: unknown): boolean {
   return err instanceof SessionIdentityRevisionConflictError
     || (err instanceof Error && err.name === 'SessionIdentityRevisionConflictError');

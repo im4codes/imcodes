@@ -67,6 +67,9 @@ export const ADVISORY_COUNCIL_MCP_TOOL = 'advisory_council_manage' as const;
 export const ADVISORY_COUNCIL_HOOK_PATH = '/advisory-council/manage' as const;
 
 export const ADVISORY_COUNCIL_MAX_ADVISORS = 5 as const;
+export const ADVISORY_COUNCIL_PROMPT_MAX_BYTES = 2_048 as const;
+export const ADVISORY_COUNCIL_AUTO_TEMPLATE = 'auto' as const;
+export const DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID = 'general_3' as const;
 export const ADVISORY_COUNCIL_DEFAULT_TIMEOUT_SEC = 75 as const;
 export const ADVISORY_COUNCIL_MIN_TIMEOUT_SEC = 20 as const;
 export const ADVISORY_COUNCIL_MAX_TIMEOUT_SEC = 300 as const;
@@ -999,4 +1002,39 @@ export function normalizeAskQuestionAdvisoryCouncilSummary(
     ...(abstentionCount !== undefined ? { abstentionCount } : {}),
     ...(stances ? { stances } : {}),
   };
+}
+
+const ORG_COUNCIL_ROOT_OFFICE_RE = /\b(chairman'?s?\s+office|ceo\s+office|executive\s+office|headquarters|hq)\b|董事长办公室|董事会|总经理办公室|总部/iu;
+const ORG_COUNCIL_OPS_INFRA_RE = /\b(ops|infra|infrastructure|sre|devops|secops|security|reliability|monitoring)\b|运维|基础设施|安全|网安|监控/iu;
+const ORG_COUNCIL_ENGINEERING_RE = /\b(eng|engineering|r&d|rnd|dev|development|qa|test|testing|backend|frontend|fullstack|platform|tech|software)\b|研发|工程|开发|测试|质量|技术|架构/iu;
+const ORG_COUNCIL_PRODUCT_GROWTH_RE = /\b(product|growth|sales|marketing|media|content|commerce|ecommerce|e-commerce|store|shop|merch|support|customer|brand|social|pr|outbound)\b|产品|增长|销售|外贸|拓客|市场|营销|内容|媒体|电商|运营|客服|品牌|商务/iu;
+
+function matchDepartmentCouncilTemplateByText(text: string): string | null {
+  if (!text) return null;
+  if (ORG_COUNCIL_ROOT_OFFICE_RE.test(text)) return DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID;
+  if (ORG_COUNCIL_OPS_INFRA_RE.test(text)) return 'ops_infra_2';
+  if (ORG_COUNCIL_ENGINEERING_RE.test(text)) return 'engineering_3';
+  if (ORG_COUNCIL_PRODUCT_GROWTH_RE.test(text)) return 'product_growth_3';
+  return null;
+}
+
+/**
+ * Resolve the role-appropriate default Advisory Council template ID for an org unit.
+ * Root groups / Chairman's Office always map to `general_3`; departments match by
+ * name first and fall back to identity content, then `general_3`.
+ */
+export function resolveDefaultOrgUnitCouncilTemplateId(input: {
+  kind?: string | null;
+  name?: string | null;
+  identityContent?: string | null;
+}): string {
+  const kind = typeof input.kind === 'string' ? input.kind.trim().toLowerCase() : '';
+  if (kind === 'group') return DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID;
+  const name = typeof input.name === 'string' ? input.name.trim() : '';
+  const byName = matchDepartmentCouncilTemplateByText(name);
+  if (byName) return byName;
+  const identity = typeof input.identityContent === 'string' ? input.identityContent.trim() : '';
+  const byIdentity = matchDepartmentCouncilTemplateByText(identity);
+  if (byIdentity) return byIdentity;
+  return DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID;
 }

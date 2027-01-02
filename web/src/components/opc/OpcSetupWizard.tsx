@@ -21,6 +21,7 @@ import {
   requestOpenMcpWithQuery,
   saveOpcBlueprintPref,
 } from '../../stores/opc-hub-store.js';
+import { OpcCouncilSeatChips } from './OpcDepartmentCouncilSummary.js';
 
 const SIDEBAR_GROUP_BY_ORG_KEY = 'imcodes_sidebar_group_by_org';
 
@@ -458,6 +459,14 @@ export function OpcSetupWizard({
               </span>
             )}
           </div>
+
+          {launch.councilConfigured && launch.councilConfig && (
+            <OpcCouncilSeatChips
+              config={launch.councilConfig}
+              testIdPrefix="opc-wizard-council-summary"
+              compact
+            />
+          )}
 
           {launch.batchError && (
             <div class="org-error-banner" role="alert">

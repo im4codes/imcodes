@@ -190,3 +190,35 @@ html[data-theme="light"] .opc-dispatch-icon-btn:hover {
   background: rgba(15, 23, 42, 0.08);
   color: #0f172a;
 }
+
+/* Advisory Council summary chips (Dashboard cards + Setup Wizard Step 2) */
+html[data-theme="light"] .opc-council-summary {
+  border-color: rgba(2, 132, 199, 0.28);
+  background: #f0f9ff;
+}
+
+html[data-theme="light"] .opc-council-mode-badge.is-blind {
+  background: #eef2ff;
+  border-color: #a5b4fc;
+  color: #3730a3;
+}
+
+html[data-theme="light"] .opc-council-mode-badge.is-public {
+  background: #e0f2fe;
+  border-color: #7dd3fc;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .opc-council-seat-chip {
+  border-color: rgba(15, 23, 42, 0.16);
+  background: #ffffff;
+  color: #1e293b;
+}
+
+html[data-theme="light"] .opc-council-seat-role {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .opc-council-seat-model {
+  color: #475569;
+}

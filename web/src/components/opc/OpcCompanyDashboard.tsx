@@ -26,7 +26,6 @@ import { acknowledgeAdvisoryCouncilDriftAlert } from '../../api/advisory-council
 import { applyOrgUnitsSnapshot, useOrgUnitsSnapshot } from '../../stores/org-units-store.js';
 import { useOrgDispatches } from '../../stores/org-dispatches-store.js';
 import {
-  getAdvisoryCouncilConfig,
   setAdvisoryCouncilDriftAlertUpdate,
   useAdvisoryCouncilDriftAlerts,
 } from '../../stores/advisory-council-store.js';
@@ -46,6 +45,7 @@ import {
   type OrgQuickLaunchWsLike,
 } from '../../hooks/useOrgUnitQuickLaunch.js';
 import { OpcCapabilityPackPanel } from './OpcCapabilityPackPanel.js';
+import { OpcDepartmentCouncilSummary } from './OpcDepartmentCouncilSummary.js';
 import {
   AddDepartmentModal,
   DepartmentCouncilModal,
@@ -569,10 +569,6 @@ export function OpcCompanyDashboard({
             const sessionStopped = Boolean(hasSessionBinding && srvEntry?.loaded && (!liveSession || liveSession.state === 'stopped'));
             const isOnline = Boolean(hasSessionBinding && srvEntry?.loaded && liveSession && liveSession.state !== 'stopped');
             const activeCount = activeTaskCountByUnit.get(unit.id) ?? 0;
-            const councilCfg = boundSessionKey
-              ? getAdvisoryCouncilConfig(boundSessionKey, { serverId: boundServerId || null, accountUserId })
-              : null;
-            const advisorCount = councilCfg?.slots?.length ?? 0;
             const recBundle = recommendOpcCapabilitiesForDepartment({
               blueprintId: activeBlueprintId,
               departmentName: unit.name,
@@ -614,11 +610,6 @@ export function OpcCompanyDashboard({
                 </div>
                 <div class="opc-dept-meta">
                   <span>{t('opcHub.dept.activeTasks', { count: activeCount })}</span>
-                  {advisorCount > 0 && (
-                    <span class="opc-mini-badge" data-testid={`opc-dept-advisor-badge-${unit.id}`}>
-                      {t('opcHub.dept.advisorCount', { count: advisorCount, defaultValue: `${advisorCount} advisors` })}
-                    </span>
-                  )}
                   {totalSkillCount > 0 && (
                     <span
                       class={`opc-mini-badge${installedCount === totalSkillCount ? ' is-ready' : ' is-warn'}`}
@@ -628,6 +619,15 @@ export function OpcCompanyDashboard({
                     </span>
                   )}
                 </div>
+                {hasSessionBinding && (
+                  <OpcDepartmentCouncilSummary
+                    unitId={unit.id}
+                    serverId={boundServerId}
+                    sessionName={boundSessionKey}
+                    accountUserId={accountUserId}
+                    isOnline={isOnline}
+                  />
+                )}
                 {actErr && <div class="opc-error-text" role="alert">{actErr}</div>}
                 <div class="opc-dept-actions">
                   <button

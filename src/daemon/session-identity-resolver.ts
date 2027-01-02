@@ -25,6 +25,14 @@ import {
   buildOrgSubordinatesSection,
   type OrgSubordinatesPromptSection,
 } from './org-subordinates-prompt.js';
+import {
+  getAdvisoryCouncilConfigFromSession,
+  type AdvisoryCouncilConfig,
+} from '../../shared/advisory-council.js';
+import {
+  buildAdvisoryCouncilSection,
+  type AdvisoryCouncilPromptSection,
+} from './advisory-council-prompt.js';
 import type { CloudDocIdentityAuthorizationTarget } from '../../shared/cloud-docs.js';
 import { identityPromptHash } from '../util/identity-prompt-hash.js';
 import { incrementCounter } from '../util/metrics.js';
@@ -848,6 +856,7 @@ export interface IdentitySessionRef {
   state?: string;
   runtime?: CanonicalRuntimeAuthorityAdapter | null;
   launchToken?: string;
+  transportConfig?: unknown;
 }
 
 export interface IdentityDriftSessionRef extends IdentitySessionRef {
@@ -885,6 +894,8 @@ export interface IdentityResolverDeps {
   getProfilesByKeys?: (keys: readonly SessionIdentityProfileKey[]) => Promise<readonly SessionIdentityProfile[]>;
   /** Optional org-unit tree snapshot seam for unit-identity inheritance tests. */
   getOrgUnitsSnapshot?: () => OrgUnitTreeSnapshot | null;
+  /** Optional session lookup seam for resolving advisory council seats deterministically. */
+  getSession?: (sessionName: string) => { state?: string | null; transportConfig?: unknown } | null | undefined;
   /** This daemon's bound serverId (the SESSION-scope key is `<serverId>:<sessionName>`). */
   boundServerId?: () => Promise<string | undefined>;
   pairTaskIdForSession?: (sessionName: string) => string | undefined;
@@ -1188,6 +1199,48 @@ function resolveOrgSubordinatesForSession(
   return buildOrgSubordinatesSection(snapshot, { serverId: cleanServerId, sessionName: session.name });
 }
 
+function resolveAdvisoryCouncilForSession(
+  session: IdentitySessionRef,
+  deps: Pick<IdentityResolverDeps, 'getSession'>,
+): AdvisoryCouncilPromptSection | null {
+  const lookup = deps.getSession ?? ((name: string) => {
+    try {
+      return getSession(name);
+    } catch {
+      return undefined;
+    }
+  });
+  let councilConfig: AdvisoryCouncilConfig | null = null;
+  if (session.transportConfig !== undefined) {
+    councilConfig = getAdvisoryCouncilConfigFromSession({
+      transportConfig: session.transportConfig as Record<string, unknown> | undefined,
+    });
+  } else {
+    try {
+      const stored = lookup(session.name);
+      if (stored && stored.transportConfig !== undefined) {
+        councilConfig = getAdvisoryCouncilConfigFromSession({
+          transportConfig: stored.transportConfig as Record<string, unknown> | undefined,
+        });
+      }
+    } catch {
+      councilConfig = null;
+    }
+  }
+  if (!councilConfig) return null;
+  return buildAdvisoryCouncilSection(councilConfig, { getSession: lookup });
+}
+
+function buildExtraOrgBlocks(
+  orgSubordinates: OrgSubordinatesPromptSection | null | undefined,
+  advisoryCouncil: AdvisoryCouncilPromptSection | null | undefined,
+): string[] | undefined {
+  const blocks: string[] = [];
+  if (orgSubordinates) blocks.push(orgSubordinates.content);
+  if (advisoryCouncil) blocks.push(advisoryCouncil.content);
+  return blocks.length > 0 ? blocks : undefined;
+}
+
 /**
  * True when `fromSessionName` is the exact head session of an org unit on this daemon
  * and `toSessionName` is the exact head session of one of its direct subordinate units.
@@ -1297,6 +1350,7 @@ function shareKeyForProfiles(
   overlayContent = '',
   orgUnitSections?: readonly OrgUnitIdentitySection[],
   orgSubordinates?: OrgSubordinatesPromptSection | null,
+  advisoryCouncil?: AdvisoryCouncilPromptSection | null,
 ): string {
   const ordered = [...applicable].sort((a, b) => (
     (SESSION_IDENTITY_SCOPE_LIST.indexOf(a.scope) - SESSION_IDENTITY_SCOPE_LIST.indexOf(b.scope))
@@ -1311,6 +1365,9 @@ function shareKeyForProfiles(
   }
   if (orgSubordinates) {
     key = `${key}\n__org_subordinates__\0${orgSubordinates.hash}`;
+  }
+  if (advisoryCouncil) {
+    key = `${key}\n__advisory_council__\0${advisoryCouncil.hash}`;
   }
   if (!overlayContent) return key;
   return `${key}\n__overlay__\0${identityPromptHash(overlayContent) ?? ''}`;
@@ -1844,6 +1901,7 @@ function assembleConsistentGroups(
   cacheAllowed = true,
   groupOrgUnits?: ReadonlyMap<string, OrgUnitIdentitySection[]>,
   groupOrgSubordinates?: ReadonlyMap<string, OrgSubordinatesPromptSection | null>,
+  groupAdvisoryCouncil?: ReadonlyMap<string, AdvisoryCouncilPromptSection | null>,
 ): { rendered: Map<string, ResolvedIdentity>; plainRendered: Map<string, ResolvedIdentity>; inconsistentShareKeys: Set<string> } {
   const byKey = new Map<string, SessionIdentityProfile>();
   for (const profile of fetched) {
@@ -1871,7 +1929,8 @@ function assembleConsistentGroups(
     const plainProfiles = sanitizeProfilesAtReadBoundary(resolvedProfiles);
     const orgUnitSections = groupOrgUnits?.get(shareKey);
     const subSection = groupOrgSubordinates?.get(shareKey);
-    const extraOrgBlocks = subSection ? [subSection.content] : undefined;
+    const councilSection = groupAdvisoryCouncil?.get(shareKey);
+    const extraOrgBlocks = buildExtraOrgBlocks(subSection, councilSection);
     const plainPrompt = renderSessionIdentityProfiles(plainProfiles, orgUnitSections, extraOrgBlocks);
     const plainResolved: ResolvedIdentity = { prompt: plainPrompt, hash: identityPromptHash(plainPrompt) };
     plainRendered.set(shareKey, plainResolved);
@@ -1930,12 +1989,14 @@ function evaluateDriftPlan(
   proofsBySession: ReadonlyMap<string, IdentityAuthorizationSnapshot>,
   entriesBySession: ReadonlyMap<string, ProtectedCloudDocEntry[]>,
   orgUnitsSnapshot: OrgUnitTreeSnapshot | null,
+  deps: Pick<IdentityResolverDeps, 'getSession'> = {},
 ): {
   candidates: Array<{ session: IdentityDriftSessionRef; shareKey: string }>;
   groupsToLoad: Map<string, SessionIdentityProfileMeta[]>;
   groupOverlays: Map<string, string>;
   groupOrgUnits: Map<string, OrgUnitIdentitySection[]>;
   groupOrgSubordinates: Map<string, OrgSubordinatesPromptSection | null>;
+  groupAdvisoryCouncil: Map<string, AdvisoryCouncilPromptSection | null>;
   emptyDrifted: Array<{ name: string; resolved: ResolvedIdentity; plainResolved: ResolvedIdentity }>;
 } {
   const candidates: Array<{ session: IdentityDriftSessionRef; shareKey: string }> = [];
@@ -1943,17 +2004,19 @@ function evaluateDriftPlan(
   const groupOverlays = new Map<string, string>();
   const groupOrgUnits = new Map<string, OrgUnitIdentitySection[]>();
   const groupOrgSubordinates = new Map<string, OrgSubordinatesPromptSection | null>();
+  const groupAdvisoryCouncil = new Map<string, AdvisoryCouncilPromptSection | null>();
   const emptyDrifted: Array<{ name: string; resolved: ResolvedIdentity; plainResolved: ResolvedIdentity }> = [];
 
   for (const { session, pairTaskId } of entries) {
     const applicable = profilesForSession(metadata, session, serverId, pairTaskId);
     const orgUnitSections = resolveOrgUnitSectionsForSession(orgUnitsSnapshot, session, serverId);
     const orgSubordinates = resolveOrgSubordinatesForSession(orgUnitsSnapshot, session, serverId);
+    const advisoryCouncil = resolveAdvisoryCouncilForSession(session, deps);
     const overlayContent = overlayBySession.get(session.name) ?? '';
-    const shareKey = shareKeyForProfiles(applicable, overlayContent, orgUnitSections, orgSubordinates);
+    const shareKey = shareKeyForProfiles(applicable, overlayContent, orgUnitSections, orgSubordinates, advisoryCouncil);
     const cached = getCachedShareHash(shareKey);
     const hasProtected = (entriesBySession.get(session.name)?.length ?? 0) > 0;
-    const isEmpty = applicable.length === 0 && !overlayContent && orgUnitSections.length === 0 && !orgSubordinates;
+    const isEmpty = applicable.length === 0 && !overlayContent && orgUnitSections.length === 0 && !orgSubordinates && !advisoryCouncil;
     const proofChanged = hasSessionIdentityProofChanged(
       session.name,
       proofsBySession.get(session.name),
@@ -1977,9 +2040,10 @@ function evaluateDriftPlan(
       groupOverlays.set(shareKey, overlayContent);
       groupOrgUnits.set(shareKey, orgUnitSections);
       groupOrgSubordinates.set(shareKey, orgSubordinates);
+      groupAdvisoryCouncil.set(shareKey, advisoryCouncil);
     }
   }
-  return { candidates, groupsToLoad, groupOverlays, groupOrgUnits, groupOrgSubordinates, emptyDrifted };
+  return { candidates, groupsToLoad, groupOverlays, groupOrgUnits, groupOrgSubordinates, groupAdvisoryCouncil, emptyDrifted };
 }
 
 function finalizeDriftedMap(
@@ -2079,9 +2143,10 @@ export async function resolveEffectiveIdentitiesWithSnapshot(
       const applicable = profilesForSession(profiles, session, serverId, pairTaskId);
       const orgUnitSections = resolveOrgUnitSectionsForSession(orgUnitsSnapshot, session, serverId);
       const orgSubordinates = resolveOrgSubordinatesForSession(orgUnitsSnapshot, session, serverId);
-      const extraOrgBlocks = orgSubordinates ? [orgSubordinates.content] : undefined;
+      const advisoryCouncil = resolveAdvisoryCouncilForSession(session, deps);
+      const extraOrgBlocks = buildExtraOrgBlocks(orgSubordinates, advisoryCouncil);
       const plainProfiles = sanitizeProfilesAtReadBoundary(applicable);
-      const baseKey = shareKeyForProfiles(applicable, '', orgUnitSections, orgSubordinates);
+      const baseKey = shareKeyForProfiles(applicable, '', orgUnitSections, orgSubordinates, advisoryCouncil);
       let plainResolved = plainRendered.get(baseKey);
       if (!plainResolved) {
         const plainPrompt = renderSessionIdentityProfiles(plainProfiles, orgUnitSections, extraOrgBlocks);
@@ -2090,7 +2155,7 @@ export async function resolveEffectiveIdentitiesWithSnapshot(
       }
 
       const overlayContent = currentOverlays.overlays.get(session.name) ?? '';
-      const shareKey = shareKeyForProfiles(applicable, overlayContent, orgUnitSections, orgSubordinates);
+      const shareKey = shareKeyForProfiles(applicable, overlayContent, orgUnitSections, orgSubordinates, advisoryCouncil);
       let resolved = rendered.get(shareKey);
       if (!resolved) {
         const prompt = overlayContent
@@ -2128,22 +2193,25 @@ export async function resolveEffectiveIdentitiesWithSnapshot(
     const groupOverlays = new Map<string, string>();
     const groupOrgUnits = new Map<string, OrgUnitIdentitySection[]>();
     const groupOrgSubordinates = new Map<string, OrgSubordinatesPromptSection | null>();
+    const groupAdvisoryCouncil = new Map<string, AdvisoryCouncilPromptSection | null>();
     const sessionShareKeys: Array<{ session: IdentitySessionRef; shareKey: string }> = [];
     for (const { session, pairTaskId } of entries) {
       const applicable = profilesForSession(metadata, session, serverId, pairTaskId);
       const orgUnitSections = resolveOrgUnitSectionsForSession(orgUnitsSnapshot, session, serverId);
       const orgSubordinates = resolveOrgSubordinatesForSession(orgUnitsSnapshot, session, serverId);
+      const advisoryCouncil = resolveAdvisoryCouncilForSession(session, deps);
       const overlayContent = overlays.get(session.name) ?? '';
-      const shareKey = shareKeyForProfiles(applicable, overlayContent, orgUnitSections, orgSubordinates);
+      const shareKey = shareKeyForProfiles(applicable, overlayContent, orgUnitSections, orgSubordinates, advisoryCouncil);
       sessionShareKeys.push({ session, shareKey });
       if (!groups.has(shareKey)) {
         groups.set(shareKey, applicable);
         groupOverlays.set(shareKey, overlayContent);
         groupOrgUnits.set(shareKey, orgUnitSections);
         groupOrgSubordinates.set(shareKey, orgSubordinates);
+        groupAdvisoryCouncil.set(shareKey, advisoryCouncil);
       }
     }
-    return { groups, groupOverlays, groupOrgUnits, groupOrgSubordinates, sessionShareKeys };
+    return { groups, groupOverlays, groupOrgUnits, groupOrgSubordinates, groupAdvisoryCouncil, sessionShareKeys };
   };
 
   const materializeStoreResult = (
@@ -2173,6 +2241,7 @@ export async function resolveEffectiveIdentitiesWithSnapshot(
         !postOverlays.hadStaleProof,
         activeGroups.groupOrgUnits,
         activeGroups.groupOrgSubordinates,
+        activeGroups.groupAdvisoryCouncil,
       );
       if (inconsistentShareKeys.size > 0) {
         return null;
@@ -2280,9 +2349,10 @@ export async function resolveDriftedSessionIdentitiesWithSnapshot(
       const applicable = profilesForSession(profiles, session, serverId, pairTaskId);
       const orgUnitSections = resolveOrgUnitSectionsForSession(orgUnitsSnapshot, session, serverId);
       const orgSubordinates = resolveOrgSubordinatesForSession(orgUnitsSnapshot, session, serverId);
-      const extraOrgBlocks = orgSubordinates ? [orgSubordinates.content] : undefined;
+      const advisoryCouncil = resolveAdvisoryCouncilForSession(session, deps);
+      const extraOrgBlocks = buildExtraOrgBlocks(orgSubordinates, advisoryCouncil);
       const plainProfiles = sanitizeProfilesAtReadBoundary(applicable);
-      const baseKey = shareKeyForProfiles(applicable, '', orgUnitSections, orgSubordinates);
+      const baseKey = shareKeyForProfiles(applicable, '', orgUnitSections, orgSubordinates, advisoryCouncil);
       let plainResolved = plainRendered.get(baseKey);
       if (!plainResolved) {
         const plainPrompt = renderSessionIdentityProfiles(plainProfiles, orgUnitSections, extraOrgBlocks);
@@ -2291,7 +2361,7 @@ export async function resolveDriftedSessionIdentitiesWithSnapshot(
       }
 
       const overlayContent = currentOverlays.overlays.get(session.name) ?? '';
-      const shareKey = shareKeyForProfiles(applicable, overlayContent, orgUnitSections, orgSubordinates);
+      const shareKey = shareKeyForProfiles(applicable, overlayContent, orgUnitSections, orgSubordinates, advisoryCouncil);
       let resolved = rendered.get(shareKey);
       if (!resolved) {
         const prompt = overlayContent
@@ -2340,6 +2410,7 @@ export async function resolveDriftedSessionIdentitiesWithSnapshot(
       initialOverlays.proofsBySession,
       initialOverlays.entriesBySession,
       orgUnitsSnapshot,
+      deps,
     );
     const keys = collectGroupKeys(plan.groupsToLoad);
     const runWithFetched = (fetched: readonly SessionIdentityProfile[]) => {
@@ -2360,6 +2431,7 @@ export async function resolveDriftedSessionIdentitiesWithSnapshot(
           postOverlays.proofsBySession,
           postOverlays.entriesBySession,
           orgUnitsSnapshot,
+          deps,
         );
       }
       const { rendered, plainRendered, inconsistentShareKeys } = assembleConsistentGroups(
@@ -2369,6 +2441,7 @@ export async function resolveDriftedSessionIdentitiesWithSnapshot(
         !postOverlays.hadStaleProof,
         activePlan.groupOrgUnits,
         activePlan.groupOrgSubordinates,
+        activePlan.groupAdvisoryCouncil,
       );
       if (inconsistentShareKeys.size > 0) {
         return {

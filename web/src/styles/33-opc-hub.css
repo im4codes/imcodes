@@ -419,6 +419,80 @@
   gap: 10px;
 }
 
+/* Advisory Council summary chips (Dashboard cards + Setup Wizard Step 2) */
+.opc-council-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  background: rgba(14, 116, 144, 0.14);
+}
+
+.opc-council-summary.is-compact {
+  padding: 6px 8px;
+  gap: 5px;
+}
+
+.opc-council-summary-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.opc-council-mode-badge.is-blind {
+  background: rgba(99, 102, 241, 0.22);
+  border-color: rgba(129, 140, 248, 0.45);
+  color: #c7d2fe;
+}
+
+.opc-council-mode-badge.is-public {
+  background: rgba(14, 165, 233, 0.2);
+  border-color: rgba(56, 189, 248, 0.42);
+  color: #bae6fd;
+}
+
+.opc-council-seat-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.opc-council-seat-chip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(15, 23, 42, 0.55);
+  color: #e2e8f0;
+  font-size: 11px;
+  line-height: 1.35;
+  overflow-wrap: break-word;
+}
+
+.opc-council-seat-role {
+  font-weight: 600;
+  color: #f1f5f9;
+  min-width: 0;
+}
+
+.opc-council-seat-model {
+  color: #94a3b8;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
 .opc-dept-card {
   display: flex;
   flex-direction: column;
