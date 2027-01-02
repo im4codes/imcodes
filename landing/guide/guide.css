@@ -708,6 +708,10 @@ h2:hover .heading-anchor, h3:hover .heading-anchor { opacity: 1; text-decoration
   .nav-pill-hide-sm { display: none; }
   .chapter-pager { grid-template-columns: 1fr; }
   .pager-card.next { text-align: left; }
+  .code-block pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
   .back-top {
     position: static;
     display: flex;
