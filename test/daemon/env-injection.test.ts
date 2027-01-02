@@ -211,7 +211,7 @@ describe('IMCODES_SESSION env injection', () => {
   });
 
   it('a launch with no explicit identity derives it from the identity store (the text is not in the session record)', async () => {
-    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Derived user identity contract.', source: 'mcp' });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Derived user identity contract.', source: 'web', skipReport: true });
     try {
       await launchSession({
         name: 'deck_proj_brain',

@@ -25,6 +25,23 @@ interface Row {
   revision: number;
   updated_at: number;
   source: 'web' | 'mcp';
+  source_file: string | null;
+  deleted_at: number | null;
+}
+
+interface HistoryRow {
+  id: number;
+  user_id: string;
+  scope: 'user' | 'project' | 'session';
+  scope_key: string;
+  content: string;
+  content_hash: string;
+  revision: number;
+  source: 'web' | 'mcp';
+  action: string;
+  change_summary: string | null;
+  is_deleted: boolean;
+  created_at: number;
 }
 
 function makeMemDb(
@@ -32,71 +49,195 @@ function makeMemDb(
   controlledServers: Set<string> = new Set(),
 ): Database {
   const rows = new Map<string, Row>();
+  const history: HistoryRow[] = [];
+  const metadata = new Map<string, { content_hash: unknown }>();
+  let nextHistoryId = 1;
+  let lockQueue = Promise.resolve();
   const key = (userId: string, scope: string, scopeKey: string) => `${userId}\0${scope}\0${scopeKey}`;
-  return {
-    query: async <T = unknown>(sql: string, params: unknown[] = []) => {
-      if (!sql.toLowerCase().includes('from session_identity_profiles')) return [] as T[];
-      return [...rows.values()].filter((row) => row.user_id === params[0]) as T[];
-    },
+
+  const runQuery = async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+    const q = sql.replace(/\s+/g, ' ').trim();
+    const qLower = q.toLowerCase();
+    const activeUser = activeUserAnswer(sql);
+    if (activeUser) return [activeUser as unknown as T];
+    if (qLower.includes('from servers where id')) {
+      const serverId = String(params[0] ?? '');
+      const isControlled = controlledServers.has(serverId);
+      return [{
+        token_hash: DAEMON_TOKEN_HASH,
+        owner_status: 'active',
+        actor_status: 'active',
+        user_id: serverOwners[serverId] ?? 'user-1',
+        node_role: isControlled ? 'controlled' : null,
+        abi_profile: isControlled ? CONTROLLED_NODE_ABI_MODERN : null,
+        node_id: isControlled ? '1000000001' : null,
+        revoked_at: null,
+        os: isControlled ? 'linux' : null,
+      } as T];
+    }
+    if (q === 'SELECT pg_advisory_xact_lock(hashtext($1))' || q === 'SELECT pg_notify($1, $2)') {
+      return [];
+    }
+    if (qLower.startsWith('insert into session_identity_profiles')) {
+      const [userId, scope, scopeKey, content, contentHash, source, updatedAt, sourceFile] = params as [
+        string, Row['scope'], string, string | null, string, Row['source'], number, string | null | undefined,
+      ];
+      const rowKey = key(String(userId), String(scope), String(scopeKey));
+      const existing = rows.get(rowKey);
+      const next: Row = {
+        user_id: String(userId),
+        scope,
+        scope_key: String(scopeKey),
+        content: content === null ? null : String(content),
+        content_hash: String(contentHash),
+        source: source === 'web' ? 'web' : 'mcp',
+        source_file: sourceFile === null || sourceFile === undefined ? null : String(sourceFile),
+        revision: existing ? existing.revision + 1 : 1,
+        updated_at: Number(updatedAt),
+        deleted_at: q.includes('VALUES ($1, $2, $3, NULL') ? Number(updatedAt) : null,
+      };
+      rows.set(rowKey, next);
+      return [next as T];
+    }
+    if (qLower.startsWith('update session_identity_profiles set content = null')) {
+      const [userId, scope, scopeKey, deletedAt, source] = params as [string, Row['scope'], string, number, Row['source']];
+      const rowKey = key(String(userId), String(scope), String(scopeKey));
+      const existing = rows.get(rowKey);
+      if (!existing || existing.deleted_at !== null) return [];
+      const next: Row = {
+        ...existing,
+        content: null,
+        content_hash: '',
+        deleted_at: Number(deletedAt),
+        revision: existing.revision + 1,
+        updated_at: Number(deletedAt),
+        source: source === 'web' ? 'web' : 'mcp',
+        source_file: null,
+      };
+      rows.set(rowKey, next);
+      return [next as T];
+    }
+    if (qLower.includes('from session_identity_profiles')) {
+      if (params.length >= 3) {
+        const row = rows.get(key(String(params[0]), String(params[1]), String(params[2])));
+        if (!row) return [];
+        if (qLower.includes('deleted_at is null') && row.deleted_at !== null) return [];
+        return [row as T];
+      }
+      return [...rows.values()].filter((row) => (
+        row.user_id === params[0] && (!qLower.includes('deleted_at is null') || row.deleted_at === null)
+      )) as T[];
+    }
+    if (qLower.startsWith('delete from session_identity_history where user_id = $1 and scope = $2 and scope_key = $3 and content_hash = $4 and is_deleted = $5')) {
+      const [u, s, k, h, d] = params;
+      for (let i = history.length - 1; i >= 0; i -= 1) {
+        const entry = history[i]!;
+        if (entry.user_id === u && entry.scope === s && entry.scope_key === k && entry.content_hash === h && entry.is_deleted === Boolean(d)) {
+          history.splice(i, 1);
+        }
+      }
+      return [];
+    }
+    if (qLower.startsWith('insert into session_identity_history')) {
+      const [user_id, scope, scope_key, content, content_hash, revision, source, action, change_summary, is_deleted, created_at] = params;
+      const entry: HistoryRow = {
+        id: nextHistoryId++,
+        user_id: String(user_id),
+        scope: scope as HistoryRow['scope'],
+        scope_key: String(scope_key),
+        content: String(content),
+        content_hash: String(content_hash),
+        revision: Number(revision),
+        source: source === 'web' ? 'web' : 'mcp',
+        action: String(action),
+        change_summary: change_summary === null ? null : String(change_summary),
+        is_deleted: Boolean(is_deleted),
+        created_at: Number(created_at),
+      };
+      history.push(entry);
+      return [{ id: entry.id } as T];
+    }
+    if (qLower.startsWith('delete from session_identity_history where user_id = $1 and scope = $2 and scope_key = $3 and id <> $4')) {
+      const [u, s, k, pinnedId, limit] = params;
+      const scoped = history.filter((e) => e.user_id === u && e.scope === s && e.scope_key === k).sort((a, b) => b.id - a.id);
+      const keep = new Set<number>([Number(pinnedId), ...scoped.slice(0, Number(limit)).map((e) => e.id)]);
+      for (let i = history.length - 1; i >= 0; i -= 1) {
+        const entry = history[i]!;
+        if (entry.user_id === u && entry.scope === s && entry.scope_key === k && !keep.has(entry.id)) {
+          history.splice(i, 1);
+        }
+      }
+      return [];
+    }
+    if (qLower.startsWith('delete from session_identity_history where user_id = $1 and scope = $2 and scope_key = $3 and id not in')) {
+      const [u, s, k, limit] = params;
+      const scoped = history.filter((e) => e.user_id === u && e.scope === s && e.scope_key === k).sort((a, b) => b.id - a.id);
+      const keep = new Set(scoped.slice(0, Number(limit)).map((e) => e.id));
+      for (let i = history.length - 1; i >= 0; i -= 1) {
+        const entry = history[i]!;
+        if (entry.user_id === u && entry.scope === s && entry.scope_key === k && !keep.has(entry.id)) {
+          history.splice(i, 1);
+        }
+      }
+      return [];
+    }
+    if (qLower.includes('from session_identity_history')) {
+      if (qLower.includes('where id = $1')) {
+        const hit = history.find((e) => e.id === Number(params[0]) && e.user_id === params[1] && e.scope === params[2] && e.scope_key === params[3]);
+        return hit ? [hit as T] : [];
+      }
+      const list = history
+        .filter((e) => e.user_id === params[0] && e.scope === params[1] && e.scope_key === params[2])
+        .sort((a, b) => b.id - a.id)
+        .slice(0, Number(params[3] ?? 15));
+      return list as T[];
+    }
+    if (qLower.startsWith('insert into session_identity_metadata')) {
+      metadata.set(key(String(params[0]), String(params[1]), String(params[2])), { content_hash: params[3] });
+      return [];
+    }
+    if (qLower.startsWith('delete from session_identity_metadata')) {
+      metadata.delete(key(String(params[0]), String(params[1]), String(params[2])));
+      return [];
+    }
+    return [];
+  };
+
+  const self: Database = {
+    query: async <T = unknown>(sql: string, params: unknown[] = []) => runQuery<T>(sql, params),
     queryOne: async <T = unknown>(sql: string, params: unknown[] = []) => {
-      const activeUser = activeUserAnswer(sql);
-      if (activeUser) return activeUser as never;
-      const normalized = sql.toLowerCase().replace(/\s+/g, ' ');
-      if (normalized.includes('from servers where id')) {
-        const serverId = String(params[0] ?? '');
-        const isControlled = controlledServers.has(serverId);
-        return {
-          token_hash: DAEMON_TOKEN_HASH,
-          owner_status: 'active',
-          actor_status: 'active',
-          user_id: serverOwners[serverId] ?? 'user-1',
-          node_role: isControlled ? 'controlled' : null,
-          abi_profile: isControlled ? CONTROLLED_NODE_ABI_MODERN : null,
-          node_id: isControlled ? '1000000001' : null,
-          revoked_at: null,
-          os: isControlled ? 'linux' : null,
-        } as T;
-      }
-      if (normalized.includes('insert into session_identity_profiles')) {
-        const [userId, scope, scopeKey, content, contentHash, source, updatedAt, expected] = params as [
-          string, Row['scope'], string, string, string, Row['source'], number, number | null,
-        ];
-        const rowKey = key(userId, scope, scopeKey);
-        const existing = rows.get(rowKey);
-        if ((!existing && expected !== null && expected !== 0)
-          || (existing && expected !== null && existing.revision !== expected)) return null;
-        const next: Row = {
-          user_id: userId,
-          scope,
-          scope_key: scopeKey,
-          content,
-          content_hash: contentHash,
-          source,
-          revision: existing ? existing.revision + 1 : 1,
-          updated_at: updatedAt,
-        };
-        rows.set(rowKey, next);
-        return next as T;
-      }
-      if (normalized.includes('from session_identity_profiles')) {
-        return (rows.get(key(params[0] as string, params[1] as string, params[2] as string)) ?? null) as T | null;
-      }
-      return null;
+      const list = await runQuery<T>(sql, params);
+      return list[0] ?? null;
     },
     execute: async (sql: string, params: unknown[] = []) => {
       const normalized = sql.toLowerCase();
-      if (!normalized.includes('delete from session_identity_profiles')) return { changes: 0 };
-      const rowKey = key(params[0] as string, params[1] as string, params[2] as string);
-      const existing = rows.get(rowKey);
-      const expected = params[3] as number | null;
-      if (!existing || (expected !== null && expected !== existing.revision)) return { changes: 0 };
-      rows.delete(rowKey);
-      return { changes: 1 };
+      if (normalized.includes('delete from session_identity_profiles')) {
+        const rowKey = key(params[0] as string, params[1] as string, params[2] as string);
+        const existing = rows.get(rowKey);
+        const expected = params[3] as number | null;
+        if (!existing || (expected !== null && expected !== existing.revision)) return { changes: 0 };
+        rows.delete(rowKey);
+        return { changes: 1 };
+      }
+      await runQuery(sql, params);
+      return { changes: 0 };
     },
     exec: async () => undefined,
     close: async () => undefined,
-    transaction: async <T>(fn: (tx: Database) => Promise<T>) => fn(makeMemDb(serverOwners, controlledServers)),
+    transaction: async <T>(fn: (tx: Database) => Promise<T>) => {
+      const prev = lockQueue;
+      let release!: () => void;
+      lockQueue = new Promise<void>((resolve) => { release = resolve; });
+      await prev;
+      try {
+        return await fn(self);
+      } finally {
+        release();
+      }
+    },
   } as unknown as Database;
+
+  return self;
 }
 
 function makeEnv(db: Database): Env {
@@ -238,7 +379,7 @@ describe('enterprise user identity plugin socket', () => {
     const srv2CountBeforeReport = srv2.userPushes().length;
     srv1.emit('message', Buffer.from(JSON.stringify({
       type: SESSION_IDENTITY_WS.USER_REPORT,
-      content: 'Updated via MCP',
+      content: 'Personal OSS role\nUpdated via MCP',
     })));
     await flushAsync();
 
@@ -246,7 +387,7 @@ describe('enterprise user identity plugin socket', () => {
     expect(srv2.userPushes()).toHaveLength(srv2CountBeforeReport + 1);
     expect(srv2.userPushes().at(-1)).toMatchObject({
       scope: 'user',
-      content: 'Updated via MCP',
+      content: 'Personal OSS role\nUpdated via MCP',
     });
 
     const delRes = await app.request('/api/session-identities?scope=user', {
@@ -260,7 +401,15 @@ describe('enterprise user identity plugin socket', () => {
     expect(srv2.userPushes().at(-1)).toMatchObject({ scope: 'user', deleted: true });
 
     const srv3 = await connectDaemon('srv-3', db);
-    expect(srv3.userPushes()).toEqual([]);
+    expect(srv3.userPushes()).toEqual([
+      expect.objectContaining({
+        type: SESSION_IDENTITY_WS.PUSH,
+        scope: 'user',
+        deleted: true,
+        revision: 3,
+        updatedAt: expect.any(Number),
+      }),
+    ]);
   });
 
   it('pushes composed identity on connect even with empty personal profile, sends deleted on null, and fails soft if hook throws', async () => {
@@ -450,7 +599,7 @@ describe('enterprise user identity plugin socket', () => {
       content: `${orgBlock}\n\nMy pure MCP note`,
     });
 
-    // 2. Daemon MCP reports personal text stripped to empty -> deletes personal row, re-pushes org-only to ALL including sender
+    // 2. Daemon MCP reports personal text stripped to empty -> rejected (fail-closed), personal row preserved
     const senderBeforeStripEmpty = sender.userPushes().length;
     sender.emit('message', Buffer.from(JSON.stringify({
       type: SESSION_IDENTITY_WS.USER_REPORT,
@@ -461,20 +610,21 @@ describe('enterprise user identity plugin socket', () => {
     const getAfterStripEmpty = await app.request('/api/session-identities?scope=user', {
       headers: { Authorization: bearer() },
     });
-    expect(await getAfterStripEmpty.json()).toMatchObject({ profile: null });
-    expect(sender.userPushes().length).toBe(senderBeforeStripEmpty + 1);
-    expect(sender.userPushes().at(-1)).toMatchObject({
-      type: SESSION_IDENTITY_WS.PUSH,
-      scope: 'user',
-      content: orgBlock,
+    expect(await getAfterStripEmpty.json()).toMatchObject({
+      profile: {
+        scope: 'user',
+        content: 'My pure MCP note',
+      },
     });
+    expect(sender.userPushes().length).toBe(senderBeforeStripEmpty);
 
     // 3. Re-seed personal row, then test MCP deleted: true -> deletes personal row and re-pushes orgBlock to ALL including sender!
-    await app.request('/api/session-identities', {
+    const tempPutRes = await app.request('/api/session-identities', {
       method: 'PUT',
       headers: { Authorization: bearer(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ scope: 'user', content: 'Temp personal' }),
     });
+    const tempPutJson = await tempPutRes.json() as { profile: { contentHash: string } };
     await flushAsync();
 
     const senderBeforeDelete = sender.userPushes().length;
@@ -482,6 +632,9 @@ describe('enterprise user identity plugin socket', () => {
     sender.emit('message', Buffer.from(JSON.stringify({
       type: SESSION_IDENTITY_WS.USER_REPORT,
       deleted: true,
+      baseContentHash: tempPutJson.profile.contentHash,
+      clearReason: 'Clear temporary personal note after review',
+      previousContentReview: 'Temp personal',
     })));
     await flushAsync();
 
@@ -872,6 +1025,8 @@ describe('enterprise user identity plugin socket', () => {
         }
         return baseDb.queryOne<T>(sql, params);
       },
+      transaction: async <T>(fn: (tx: Database) => Promise<T>) =>
+        baseDb.transaction(async () => fn(failableDb as unknown as Database)),
     } as unknown as Database;
     const failableApp = buildApp(makeEnv(failableDb));
 
@@ -1041,6 +1196,8 @@ describe('enterprise user identity plugin socket', () => {
         }
         return baseDb.queryOne<T>(sql, params);
       },
+      transaction: async <T>(fn: (tx: Database) => Promise<T>) =>
+        baseDb.transaction(async () => fn(slowDaoDb as unknown as Database)),
     } as unknown as Database;
     const slowDaoApp = buildApp(makeEnv(slowDaoDb));
 
@@ -1064,7 +1221,7 @@ describe('enterprise user identity plugin socket', () => {
     delayNextUpsert = true;
     srvB.emit('message', Buffer.from(JSON.stringify({
       type: SESSION_IDENTITY_WS.USER_REPORT,
-      content: 'First Valid Slow DAO',
+      content: 'Valid After Reject Norm\nFirst Valid Slow DAO',
     })));
     await daoStarted.promise;
 
@@ -1080,9 +1237,9 @@ describe('enterprise user identity plugin socket', () => {
     const getB = await slowDaoApp.request('/api/session-identities?scope=user', {
       headers: { Authorization: bearer() },
     });
-    expect(await getB.json()).toMatchObject({ profile: { content: 'First Valid Slow DAO' } });
+    expect(await getB.json()).toMatchObject({ profile: { content: 'Valid After Reject Norm\nFirst Valid Slow DAO' } });
     expect(srvB.userPushes().slice(beforeB)).toEqual([
-      expect.objectContaining({ scope: 'user', content: 'ORG\nFirst Valid Slow DAO' }),
+      expect.objectContaining({ scope: 'user', content: 'ORG\nValid After Reject Norm\nFirst Valid Slow DAO' }),
     ]);
 
     // Case C: Slow DAO delete (msg.deleted: true) interleaved with rejected normalize still delivers org-only push.
@@ -1091,15 +1248,22 @@ describe('enterprise user identity plugin socket', () => {
     let delayNextDelete = false;
     const slowDeleteDb = {
       ...slowDaoDb,
-      execute: async (sql: string, params: unknown[] = []) => {
-        if (delayNextDelete && sql.toLowerCase().includes('delete from session_identity_profiles')) {
+      queryOne: async <T = unknown>(sql: string, params: unknown[] = []) => {
+        if (delayNextDelete && sql.replace(/\s+/g, ' ').toLowerCase().includes('update session_identity_profiles set content = null')) {
           delayNextDelete = false;
           deleteDaoStarted.resolve();
           await deferredDeleteDao.promise;
         }
-        return slowDaoDb.execute(sql, params);
+        return slowDaoDb.queryOne<T>(sql, params);
       },
+      transaction: async <T>(fn: (tx: Database) => Promise<T>) =>
+        slowDaoDb.transaction(async () => fn(slowDeleteDb as unknown as Database)),
     } as unknown as Database;
+
+    const getBeforeC = await slowDaoApp.request('/api/session-identities?scope=user', {
+      headers: { Authorization: bearer() },
+    });
+    const beforeCJson = await getBeforeC.json() as { profile: { content: string; contentHash: string } };
 
     const srvC = await connectDaemon('srv-c', slowDeleteDb);
     const beforeC = srvC.userPushes().length;
@@ -1108,6 +1272,9 @@ describe('enterprise user identity plugin socket', () => {
     srvC.emit('message', Buffer.from(JSON.stringify({
       type: SESSION_IDENTITY_WS.USER_REPORT,
       deleted: true,
+      baseContentHash: beforeCJson.profile.contentHash,
+      clearReason: 'Clear slow DAO test profile',
+      previousContentReview: beforeCJson.profile.content,
     })));
     await deleteDaoStarted.promise;
 
@@ -1146,6 +1313,7 @@ describe('enterprise user identity plugin socket', () => {
         type: SESSION_IDENTITY_WS.PUSH,
         scope: 'user',
         deleted: true,
+        updatedAt: expect.any(Number),
       },
     ]);
   });
@@ -1171,6 +1339,8 @@ describe('enterprise user identity plugin socket', () => {
           }
           return baseDb.queryOne<T>(sql, params);
         },
+        transaction: async <T>(fn: (tx: Database) => Promise<T>) =>
+          baseDb.transaction(async () => fn(slowFirstDb as unknown as Database)),
       } as unknown as Database;
       const testApp = buildApp(makeEnv(slowFirstDb));
 
@@ -1199,22 +1369,22 @@ describe('enterprise user identity plugin socket', () => {
 
       sender.emit('message', Buffer.from(JSON.stringify({
         type: SESSION_IDENTITY_WS.USER_REPORT,
-        content: 'second',
+        content: 'first\nsecond',
       })));
       await flushAsync();
 
       deferredFirstDao.resolve();
       await flushAsync();
 
-      expect(inserts).toEqual(['first', 'second']);
+      expect(inserts).toEqual(['first', 'first\nsecond']);
       const getRes = await testApp.request('/api/session-identities?scope=user', {
         headers: { Authorization: bearer() },
       });
-      expect(await getRes.json()).toMatchObject({ profile: { content: 'second' } });
+      expect(await getRes.json()).toMatchObject({ profile: { content: 'first\nsecond' } });
       expect(sibling.userPushes().length).toBeGreaterThan(siblingBefore);
       expect(sibling.userPushes().at(-1)).toMatchObject({
         scope: 'user',
-        content: withPlugin ? 'ORG\nsecond' : 'second',
+        content: withPlugin ? 'ORG\nfirst\nsecond' : 'first\nsecond',
       });
     }
   });

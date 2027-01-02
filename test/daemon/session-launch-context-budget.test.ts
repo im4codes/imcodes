@@ -386,7 +386,7 @@ describe('a session identity is derived at launch, not stored', () => {
     setSessionPersistCallback(async () => {});
     sharedDbDir = await createIsolatedSharedContextDb('session-launch-identity');
     projectDir = await mkdtemp(path.join(os.tmpdir(), 'imc-launch-identity-'));
-    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: USER_TEXT_V1, source: 'mcp' });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: USER_TEXT_V1, source: 'web', skipReport: true });
   });
 
   afterEach(async () => {
@@ -417,7 +417,7 @@ describe('a session identity is derived at launch, not stored', () => {
     expect(identityOf('deck_ident_restart_brain')).toContain('v1');
     await stopTransportRuntimeSession('deck_ident_restart_brain');
 
-    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: USER_TEXT_V2, source: 'mcp' });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: USER_TEXT_V2, source: 'web', skipReport: true });
     await launchCodexMain('deck_ident_restart_brain', projectDir, { fresh: false });
     const after = identityOf('deck_ident_restart_brain')!;
     expect(after).toContain('v2');
