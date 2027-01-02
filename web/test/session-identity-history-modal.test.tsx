@@ -4,6 +4,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, fireEvent, waitFor, cleanup } from '@testing-library/preact';
 import { SESSION_IDENTITY_API_PATH, SESSION_IDENTITY_SCOPES } from '@shared/session-identity.js';
+import { SESSION_IDENTITY_WS } from '@shared/session-identity-ws.js';
 import { SessionIdentityTabs } from '../src/components/SessionIdentityTabs.js';
 import { SessionIdentityHistoryModal } from '../src/components/SessionIdentityHistoryModal.js';
 import { computeIdentityLineDiff } from '../src/util/identity-line-diff.js';
@@ -493,6 +494,125 @@ describe('SessionIdentityHistoryModal', () => {
     }
     expect(view.getByText('session.identityHistoryAction_unknown')).toBeTruthy();
     expect(view.queryByText('future_custom_action')).toBeNull();
+  });
+
+  it('keeps expectedContentHash pinned to the displayed snapshot when parent receives a second WS update on a clean editor', async () => {
+    let wsHandler: ((msg: Record<string, unknown>) => void) | null = null;
+    const mockWs = {
+      onMessage: (fn: (msg: Record<string, unknown>) => void) => {
+        wsHandler = fn;
+        return () => { wsHandler = null; };
+      },
+      send: vi.fn(),
+    };
+
+    let serverState = {
+      content: 'Remote v1',
+      contentHash: 'hash-v1',
+      revision: 1,
+    };
+    const sentHashes: Array<string | null | undefined> = [];
+
+    fetchProfileMock.mockImplementation(async (scope) => {
+      if (scope === SESSION_IDENTITY_SCOPES.USER) {
+        return {
+          scope: 'user',
+          scopeKey: '',
+          content: serverState.content,
+          contentHash: serverState.contentHash,
+          revision: serverState.revision,
+          updatedAt: serverState.revision * 1_000,
+          source: 'web',
+        };
+      }
+      return null;
+    });
+
+    apiFetchMock.mockImplementation(async (path: string, opts?: RequestInit) => {
+      const url = String(path);
+      if (url.includes('/restore')) {
+        const body = JSON.parse(String(opts?.body)) as { expectedContentHash?: string | null };
+        sentHashes.push(body.expectedContentHash);
+        if (body.expectedContentHash !== serverState.contentHash) {
+          throw new ApiError(409, JSON.stringify({ error: 'revision_conflict', currentContentHash: serverState.contentHash }));
+        }
+        return {
+          restored: true,
+          deleted: false,
+          profile: {
+            scope: 'user',
+            scopeKey: '',
+            content: 'History v1',
+            contentHash: 'hash-history-v1',
+            revision: serverState.revision + 1,
+            updatedAt: 9_000,
+            source: 'web',
+          },
+          previousHistoryId: 99,
+          revision: serverState.revision + 1,
+          updatedAt: 9_000,
+        };
+      }
+      if (url.includes('historyId=1')) {
+        return { entry: makeEntry({ id: 1, action: 'before_update', content: 'History v1' }) };
+      }
+      return {
+        scope: 'user',
+        scopeKey: '',
+        entries: [makeEntry({ id: 1, action: 'before_update', preview: 'History v1', changeSummary: 'Initial snapshot' })],
+      };
+    });
+
+    const view = render(
+      <SessionIdentityTabs
+        serverId="srv-1"
+        ws={mockWs as never}
+        scopes={[SESSION_IDENTITY_SCOPES.USER]}
+      />,
+    );
+
+    const textarea = await waitFor(() => view.getByLabelText('session-identity-content') as HTMLTextAreaElement);
+    await waitFor(() => expect(textarea.value).toBe('Remote v1'));
+
+    // Open history modal while clean editor holds v1 (hash-v1)
+    fireEvent.click(view.getByTestId('identity-history-btn'));
+    await waitFor(() => expect(view.getAllByRole('option')).toHaveLength(1));
+
+    // Peer saves v2 before first restore -> restore conflicts and modal displays v2
+    serverState = { content: 'Remote v2', contentHash: 'hash-v2', revision: 2 };
+    fireEvent.click(view.getByRole('button', { name: 'session.identityHistoryRestoreAction' }));
+    await waitFor(() => {
+      expect(view.getByTestId('identity-history-remote-latest').textContent).toContain('Remote v2');
+      expect(view.getByRole('button', { name: 'session.identityHistoryRestoreAction' })).toBeTruthy();
+    });
+    expect(sentHashes).toEqual(['hash-v1']);
+
+    // Peer saves v3 and WS refreshes the clean parent editor while the modal stays open displaying v2
+    serverState = { content: 'Remote v3', contentHash: 'hash-v3', revision: 3 };
+    wsHandler?.({
+      type: SESSION_IDENTITY_WS.CHANGED,
+      scope: SESSION_IDENTITY_SCOPES.USER,
+      scopeKey: '',
+      revision: 3,
+      updatedAt: 3_000,
+    });
+    await waitFor(() => expect(textarea.value).toBe('Remote v3'));
+
+    // Modal STILL displays v2, so retry MUST send hash-v2 (NOT hash-v3), triggering a new conflict to display v3
+    expect(view.getByTestId('identity-history-remote-latest').textContent).toContain('Remote v2');
+    fireEvent.click(view.getByRole('button', { name: 'session.identityHistoryRestoreAction' }));
+    await waitFor(() => {
+      expect(view.getByTestId('identity-history-remote-latest').textContent).toContain('Remote v3');
+      expect(view.getByRole('button', { name: 'session.identityHistoryRestoreAction' })).toBeTruthy();
+    });
+    expect(sentHashes).toEqual(['hash-v1', 'hash-v2']);
+
+    // Now that v3 is actually shown in the modal, retry sends hash-v3 and succeeds
+    fireEvent.click(view.getByRole('button', { name: 'session.identityHistoryRestoreAction' }));
+    await waitFor(() => {
+      expect(view.getByText(/session\.identityHistoryRestoreSuccess/)).toBeTruthy();
+    });
+    expect(sentHashes).toEqual(['hash-v1', 'hash-v2', 'hash-v3']);
   });
 
   it('shows clear offline daemon error when session history fails with daemon_offline', async () => {

@@ -89,11 +89,19 @@ export function SessionIdentityHistoryModal({
   const [successMsg, setSuccessMsg] = useState('');
   const [conflictNeedsRefresh, setConflictNeedsRefresh] = useState(false);
   const [remoteLatest, setRemoteLatest] = useState<SessionIdentityConflictSnapshot | null>(null);
-  const [activeContentHash, setActiveContentHash] = useState<string | null | undefined>(() => (
-    savedContentHash
+  // Capture a single indivisible CAS baseline snapshot on mount so background WS updates
+  // in the parent editor can never silently advance expectedContentHash ahead of what the user sees.
+  const [baselineSnapshot, setBaselineSnapshot] = useState<{
+    content: string;
+    contentHash: string | null | undefined;
+    deleted: boolean;
+  }>(() => ({
+    content: savedContent,
+    contentHash: savedContentHash
       ? savedContentHash
-      : (savedContent ? undefined : null)
-  ));
+      : (savedContent ? undefined : null),
+    deleted: !savedContent && !savedContentHash,
+  }));
   const mountedRef = useRef(true);
   const listSeqRef = useRef(0);
   const entrySeqRef = useRef(0);
@@ -102,14 +110,6 @@ export function SessionIdentityHistoryModal({
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
-
-  useEffect(() => {
-    setActiveContentHash(
-      savedContentHash
-        ? savedContentHash
-        : (savedContent ? undefined : null),
-    );
-  }, [savedContent, savedContentHash]);
 
   const formatErrorText = useCallback((err: unknown, mode: 'load' | 'restore'): string => {
     const info = parseIdentityHistoryError(err);
@@ -225,7 +225,9 @@ export function SessionIdentityHistoryModal({
         : entryContents[selectedEntry.id]))
     : undefined;
 
-  const diffBaselineContent = remoteLatest ? remoteLatest.content : currentContent;
+  const diffBaselineContent = remoteLatest
+    ? remoteLatest.content
+    : (hasUnsavedChanges ? currentContent : baselineSnapshot.content);
   const diffResult = useMemo(() => {
     if (viewMode !== 'diff' || !selectedEntry || selectedContent === undefined) return null;
     return computeIdentityLineDiff(diffBaselineContent, selectedContent);
@@ -249,7 +251,11 @@ export function SessionIdentityHistoryModal({
         return false;
       }
       setRemoteLatest(snapshot);
-      setActiveContentHash(snapshot.deleted ? null : (snapshot.contentHash ?? null));
+      setBaselineSnapshot({
+        content: snapshot.deleted ? '' : snapshot.content,
+        contentHash: snapshot.deleted ? null : (snapshot.contentHash ?? null),
+        deleted: snapshot.deleted,
+      });
       setConflictNeedsRefresh(false);
       setConflictMsg(t('session.identityHistoryConflict'));
       setViewMode('diff');
@@ -281,19 +287,28 @@ export function SessionIdentityHistoryModal({
     setConflictMsg('');
     setSuccessMsg('');
     try {
+      const casHash = remoteLatest
+        ? (remoteLatest.deleted ? null : (remoteLatest.contentHash ?? null))
+        : baselineSnapshot.contentHash;
       const result = await restoreSessionIdentityFromHistory({
         scope,
         scopeKey,
         historyId: selectedEntry.id,
         serverId,
         localOnly,
-        ...(activeContentHash !== undefined ? { expectedContentHash: activeContentHash } : {}),
+        ...(casHash !== undefined ? { expectedContentHash: casHash } : {}),
         accountUserId,
       });
       if (!mountedRef.current) return;
+      const restoredContent = result.deleted ? '' : (result.profile?.content ?? '');
+      const restoredHash = result.deleted ? null : (result.profile?.contentHash ?? null);
       setRemoteLatest(null);
       setConflictNeedsRefresh(false);
-      setActiveContentHash(result.deleted ? null : (result.profile?.contentHash ?? null));
+      setBaselineSnapshot({
+        content: restoredContent,
+        contentHash: restoredHash,
+        deleted: result.deleted,
+      });
       await onRestored(result);
       if (!mountedRef.current) return;
       setSuccessMsg(
