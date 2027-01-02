@@ -474,6 +474,133 @@ describe('OpcDepartmentCouncilSummary & OpcCouncilSeatChips', () => {
     });
   });
 
+  it('aborts secondary calibration GET on last unmount (zero late writeback) and cleanly re-hydrates on reopen', async () => {
+    const requests: Array<{ resolve: (v: unknown) => void; signal?: AbortSignal }> = [];
+    mockFetchCouncil.mockImplementation((_srv: string, _sess: string, _relay: string | null, opts?: { signal?: AbortSignal }) => (
+      new Promise((resolve) => {
+        requests.push({ resolve, signal: opts?.signal });
+      })
+    ));
+
+    let resolveAcquire!: (val: { ws: { connected: boolean; onMessage: () => () => void }; release: () => void }) => void;
+    const acquireServerWs = vi.fn(() => new Promise<{ ws: { connected: boolean; onMessage: () => () => void }; release: () => void }>((resolve) => {
+      resolveAcquire = resolve;
+    }));
+
+    function CalibrationUnmountHarness() {
+      useAdvisoryCouncilServerSync({
+        serverIds: ['srv-B'],
+        selectedServerId: 'srv-A',
+        resolveServerWs: () => null,
+        acquireServerWs,
+        accountUserId: 'u1',
+      });
+      return <OpcDepartmentCouncilSummary unitId="u_b" serverId="srv-B" sessionName="deck_b_brain" accountUserId="u1" isOnline />;
+    }
+
+    const view = render(<CalibrationUnmountHarness />);
+    expect(requests).toHaveLength(1);
+
+    // First GET resolves with updatedAt=1.
+    await act(async () => {
+      requests[0]!.resolve({ serverId: 'srv-B', sessionName: 'deck_b_brain', maxAdvisors: 5, config: { slots: [], updatedAt: 1 } });
+      await Promise.resolve();
+    });
+
+    // Lazy WS connects -> triggers secondary calibration GET (#2).
+    await act(async () => {
+      resolveAcquire({ ws: { connected: true, onMessage: () => () => {} }, release: () => {} });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(requests).toHaveLength(2);
+    });
+    expect(requests[1]?.signal?.aborted).toBe(false);
+
+    // Unmount entire dashboard while calibration GET #2 is in flight -> MUST abort #2.
+    view.unmount();
+    expect(requests[1]?.signal?.aborted).toBe(true);
+
+    // Late updatedAt=2 response MUST NOT overwrite the earlier updatedAt=1 snapshot or poison hydratedKeys.
+    await act(async () => {
+      requests[1]!.resolve({ serverId: 'srv-B', sessionName: 'deck_b_brain', maxAdvisors: 5, config: { ...makeConfig('public'), updatedAt: 2 } });
+      await Promise.resolve();
+    });
+    const afterLate = getAdvisoryCouncilConfig('deck_b_brain', { serverId: 'srv-B', accountUserId: 'u1' });
+    expect(afterLate?.updatedAt).toBe(1);
+    expect(afterLate?.slots).toEqual([]);
+
+    // Reopen panel -> MUST issue fresh GET #3 and display updated state.
+    const viewReopen = render(<CalibrationUnmountHarness />);
+    await waitFor(() => {
+      expect(requests).toHaveLength(3);
+    });
+    await act(async () => {
+      requests[2]!.resolve({ serverId: 'srv-B', sessionName: 'deck_b_brain', maxAdvisors: 5, config: { ...makeConfig('public'), updatedAt: 3 } });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(viewReopen.getByTestId('opc-dept-council-u_b').getAttribute('data-visibility')).toBe('public');
+    });
+  });
+
+  it('queues one bounded calibration GET when lazy WS or delayed direct WS attaches while initial GET is still in flight', async () => {
+    const requests: Array<{ resolve: (v: unknown) => void; signal?: AbortSignal }> = [];
+    mockFetchCouncil.mockImplementation((_srv: string, _sess: string, _relay: string | null, opts?: { signal?: AbortSignal }) => (
+      new Promise((resolve) => {
+        requests.push({ resolve, signal: opts?.signal });
+      })
+    ));
+
+    let resolveAcquire!: (val: { ws: { connected: boolean; onMessage: () => () => void }; release: () => void }) => void;
+    const acquireServerWs = vi.fn(() => new Promise<{ ws: { connected: boolean; onMessage: () => () => void }; release: () => void }>((resolve) => {
+      resolveAcquire = resolve;
+    }));
+
+    function GapHarness() {
+      useAdvisoryCouncilServerSync({
+        serverIds: ['srv-B'],
+        selectedServerId: 'srv-A',
+        resolveServerWs: () => null,
+        acquireServerWs,
+        accountUserId: 'u1',
+      });
+      return <OpcDepartmentCouncilSummary unitId="u_b" serverId="srv-B" sessionName="deck_b_brain" accountUserId="u1" isOnline />;
+    }
+
+    const view = render(<GapHarness />);
+    expect(requests).toHaveLength(1);
+
+    // Server updates v1 -> v2 BEFORE WS finishes attaching, while initial GET (v1) is still pending.
+    await act(async () => {
+      resolveAcquire({ ws: { connected: true, onMessage: () => () => {} }, release: () => {} });
+      await Promise.resolve();
+    });
+    // Still only 1 GET in flight (did not cancel or double-issue).
+    expect(requests).toHaveLength(1);
+
+    // Stale initial GET resolves with empty v1 -> MUST trigger exactly 1 bounded follow-up calibration GET (#2).
+    await act(async () => {
+      requests[0]!.resolve({ serverId: 'srv-B', sessionName: 'deck_b_brain', maxAdvisors: 5, config: { slots: [], updatedAt: 1 } });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(requests).toHaveLength(2);
+    });
+
+    // Calibration GET #2 returns v2 with 3 seats (no extra WS broadcast!) -> card MUST display v2.
+    await act(async () => {
+      requests[1]!.resolve({ serverId: 'srv-B', sessionName: 'deck_b_brain', maxAdvisors: 5, config: { ...makeConfig('blind'), updatedAt: 2 } });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(view.getByTestId('opc-dept-council-u_b').getAttribute('data-seat-count')).toBe('3');
+      expect(view.getByTestId('opc-dept-council-u_b').getAttribute('data-visibility')).toBe('blind');
+    });
+    // Bounded: no extra GET #3.
+    expect(requests).toHaveLength(2);
+  });
+
   it('localizes built-in English role labels in Japanese while keeping custom labels verbatim and skips offline hydration', () => {
     currentTestLocale = 'ja';
     const rendered = render(
