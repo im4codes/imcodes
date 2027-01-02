@@ -10,6 +10,7 @@
  *   missing roster entries are healed automatically on retry.
  */
 
+import { resolveEffectiveSessionModel } from '../../shared/session-model.js';
 import {
   ADVISORY_COUNCIL_DEFAULT_TIMEOUT_SEC,
   ADVISORY_COUNCIL_DEFAULT_VISIBILITY,
@@ -686,4 +687,100 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
     slotIdentities,
     rosterSynced: true,
   };
+}
+
+export function isAdvisorCompatibleWithSlot(
+  advisor: SessionRecord,
+  slot: AdvisoryCouncilSlotConfig,
+  prevSlot?: AdvisoryCouncilSlotConfig,
+): boolean {
+  if (slot.agentType && advisor.agentType !== slot.agentType) return false;
+  if (slot.model) {
+    const effectiveModel = resolveEffectiveSessionModel(advisor);
+    const modelMatchesLive = advisor.requestedModel === slot.model || effectiveModel === slot.model;
+    const unchangedPrevBinding = Boolean(
+      prevSlot
+      && prevSlot.slotId === slot.slotId
+      && prevSlot.sessionName === advisor.name
+      && (prevSlot.agentType ?? undefined) === (slot.agentType ?? undefined)
+      && (prevSlot.model ?? undefined) === (slot.model ?? undefined),
+    );
+    if (!modelMatchesLive && !unchangedPrevBinding) return false;
+  }
+  return true;
+}
+
+export function advisorMetadataNeedsUpdate(
+  advisor: SessionRecord,
+  slot: AdvisoryCouncilSlotConfig,
+  templateId: string | null,
+  parentBrainSession: string,
+): boolean {
+  const prev = getAdvisorMetadataFromSession(advisor);
+  if (!prev) return true;
+  return prev.slotId !== slot.slotId
+    || prev.roleKey !== slot.roleKey
+    || prev.roleLabel !== slot.roleLabel
+    || (prev.templateId ?? null) !== templateId
+    || (prev.stance ?? undefined) !== (slot.stance ?? undefined)
+    || prev.parentBrainSession !== parentBrainSession
+    || advisor.label !== slot.roleLabel;
+}
+
+/**
+ * Exact 1:1 matching between desired council slots and existing live advisors.
+ * Preserves unchanged previously saved bindings (including adopted slots whose
+ * saved model matches an effective model while `requestedModel` is an alias)
+ * and never claims the same advisor session twice.
+ */
+export function matchExistingAdvisorsToSlots(
+  existingAdvisors: readonly SessionRecord[],
+  desiredSlots: readonly AdvisoryCouncilSlotConfig[],
+  prevSlots: readonly AdvisoryCouncilSlotConfig[] = [],
+): {
+  prevSlotBySession: Map<string, AdvisoryCouncilSlotConfig>;
+  prevSlotById: Map<string, AdvisoryCouncilSlotConfig>;
+  matchedBySlot: Map<string, SessionRecord>;
+  claimedNames: Set<string>;
+} {
+  const existingBySlotId = new Map<string, SessionRecord>();
+  const existingByName = new Map<string, SessionRecord>();
+  for (const adv of existingAdvisors) {
+    existingByName.set(adv.name, adv);
+    const meta = getAdvisorMetadataFromSession(adv);
+    if (meta?.slotId && !existingBySlotId.has(meta.slotId)) {
+      existingBySlotId.set(meta.slotId, adv);
+    }
+  }
+
+  const prevSlotBySession = new Map<string, AdvisoryCouncilSlotConfig>();
+  const prevSlotById = new Map<string, AdvisoryCouncilSlotConfig>();
+  for (const prevSlot of prevSlots) {
+    if (prevSlot.sessionName) prevSlotBySession.set(prevSlot.sessionName, prevSlot);
+    prevSlotById.set(prevSlot.slotId, prevSlot);
+  }
+
+  const matchedBySlot = new Map<string, SessionRecord>();
+  const claimedNames = new Set<string>();
+  for (const slot of desiredSlots) {
+    const candidateByName = slot.sessionName ? existingByName.get(slot.sessionName) : undefined;
+    if (candidateByName && !claimedNames.has(candidateByName.name)) {
+      const prevSlot = prevSlotBySession.get(candidateByName.name) ?? prevSlotById.get(slot.slotId);
+      if (isAdvisorCompatibleWithSlot(candidateByName, slot, prevSlot)) {
+        matchedBySlot.set(slot.slotId, candidateByName);
+        claimedNames.add(candidateByName.name);
+        continue;
+      }
+    }
+    const candidateBySlot = existingBySlotId.get(slot.slotId);
+    if (candidateBySlot && !claimedNames.has(candidateBySlot.name)) {
+      const prevSlot = prevSlotBySession.get(candidateBySlot.name) ?? prevSlotById.get(slot.slotId);
+      if (isAdvisorCompatibleWithSlot(candidateBySlot, slot, prevSlot)) {
+        matchedBySlot.set(slot.slotId, candidateBySlot);
+        claimedNames.add(candidateBySlot.name);
+      }
+    }
+  }
+
+  return { prevSlotBySession, prevSlotById, matchedBySlot, claimedNames };
 }

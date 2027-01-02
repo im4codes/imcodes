@@ -28,12 +28,13 @@ html[data-theme="light"] .advisory-council-preset-chip {
   color: #1e293b;
 }
 
-html[data-theme="light"] .advisory-council-preset-chip:hover:not(:disabled) {
+html[data-theme="light"] .advisory-council-preset-chip:hover:not(:disabled):not(.is-active) {
   border-color: rgba(79, 70, 229, 0.56);
   background: rgba(79, 70, 229, 0.08);
 }
 
-html[data-theme="light"] .advisory-council-preset-chip.is-active {
+html[data-theme="light"] .advisory-council-preset-chip.is-active,
+html[data-theme="light"] .advisory-council-preset-chip.is-active:hover:not(:disabled) {
   border-color: #4f46e5;
   background: #4f46e5;
   color: #ffffff;

@@ -562,4 +562,119 @@ describe('daemon/advisory-council-adopt', () => {
     expect(getAdvisoryCouncilConfigFromSession(h.localStore.get('deck_app_brain'))).toBeNull();
     expect(h.remoteSynced).toHaveLength(0);
   });
+
+  it('counterexample (R1 P0-1): switching auto slot A preserves adopted slot B with aliased requestedModel and clears adopted on replacement', async () => {
+    const adoptedSub = makeSub('deck_sub_adopted', {
+      agentType: 'claude-code-sdk',
+      requestedModel: 'sonnet',
+      activeModel: 'claude-sonnet-4-6',
+    });
+    const h = makeHarness([adoptedSub]);
+    let seq = 0;
+    const createSubSession = vi.fn(async (input: {
+      agentType: string;
+      model?: string;
+      label?: string;
+      advisorMetadata?: Record<string, unknown>;
+    }) => {
+      seq += 1;
+      const name = `deck_sub_repl_${seq}`;
+      const rec = makeSub(name, {
+        agentType: input.agentType,
+        requestedModel: input.model,
+        label: input.label ?? name,
+        transportConfig: {
+          advisor: input.advisorMetadata,
+          pinned: true,
+        },
+      });
+      h.localStore.set(name, rec);
+      return {
+        ok: true as const,
+        sessionName: name,
+        agentType: input.agentType,
+        model: input.model,
+        label: input.label ?? name,
+      };
+    });
+    const deps: AdvisoryCouncilProvisionDeps = {
+      ...h.deps,
+      createSubSession: createSubSession as never,
+      listAvailableModels: async () => [
+        { agentType: 'claude-code-sdk', providerFamily: 'anthropic', model: 'claude-sonnet-4-6' },
+        { agentType: 'claude-code-sdk', providerFamily: 'anthropic', model: 'claude-opus-4-6' },
+      ],
+    };
+
+    // Provision auto slot A first.
+    const initialRes = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      {
+        slots: [{
+          slotId: 'slot_a',
+          roleKey: 'arch',
+          roleLabel: 'Architect',
+          agentType: 'claude-code-sdk',
+          model: 'claude-sonnet-4-6',
+        }],
+      },
+      deps,
+    );
+    expect(initialRes.ok).toBe(true);
+
+    // Adopt existing sub-session B (requestedModel='sonnet', activeModel='claude-sonnet-4-6').
+    const adoptRes = await adoptSubSessionIntoCouncil(
+      'deck_app_brain',
+      { subSessionName: adoptedSub.name, roleLabel: 'Security', roleKey: 'security' },
+      deps,
+    );
+    expect(adoptRes.ok).toBe(true);
+    const afterAdopt = getAdvisoryCouncilConfigFromSession(h.localStore.get('deck_app_brain'))!;
+    expect(afterAdopt.slots).toHaveLength(2);
+    const slotB = afterAdopt.slots.find((s) => s.sessionName === adoptedSub.name)!;
+    expect(slotB.adopted).toBe(true);
+    expect(slotB.model).toBe('claude-sonnet-4-6');
+
+    // Case 1: switch ONLY slot A to opus -> adopted slot B MUST remain untouched (same session, identity, adopted=true).
+    const switchARes = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      {
+        templateId: afterAdopt.templateId,
+        slots: afterAdopt.slots.map((s) => (
+          s.slotId === 'slot_a' ? { ...s, model: 'claude-opus-4-6' } : s
+        )),
+      },
+      deps,
+    );
+    expect(switchARes.ok).toBe(true);
+    const afterSwitchA = getAdvisoryCouncilConfigFromSession(h.localStore.get('deck_app_brain'))!;
+    const slotBAfterA = afterSwitchA.slots.find((s) => s.slotId === slotB.slotId)!;
+    expect(slotBAfterA.sessionName).toBe(adoptedSub.name);
+    expect(slotBAfterA.adopted).toBe(true);
+    expect(slotBAfterA.model).toBe('claude-sonnet-4-6');
+    expect(getAdvisorMetadataFromSession(h.localStore.get(adoptedSub.name)!)?.adopted).toBe(true);
+
+    // Case 2: switch adopted slot B directly to opus -> original session is detached (unpinned, no advisor metadata),
+    // and replacement session + config MUST NOT inherit adopted=true even if caller left adopted=true in payload.
+    const switchBRes = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      {
+        templateId: afterSwitchA.templateId,
+        slots: afterSwitchA.slots.map((s) => (
+          s.slotId === slotB.slotId ? { ...s, model: 'claude-opus-4-6', adopted: true } : s
+        )),
+      },
+      deps,
+    );
+    expect(switchBRes.ok).toBe(true);
+    const afterSwitchB = getAdvisoryCouncilConfigFromSession(h.localStore.get('deck_app_brain'))!;
+    const slotBAfterB = afterSwitchB.slots.find((s) => s.slotId === slotB.slotId)!;
+    expect(slotBAfterB.sessionName).not.toBe(adoptedSub.name);
+    expect(slotBAfterB.adopted).toBeUndefined();
+    expect(getAdvisorMetadataFromSession(h.localStore.get(slotBAfterB.sessionName!)!)?.adopted).toBeUndefined();
+    // Original adopted session is preserved & detached cleanly.
+    expect(h.localStore.has(adoptedSub.name)).toBe(true);
+    expect(isSubSessionPinned(h.localStore.get(adoptedSub.name)!)).toBe(false);
+    expect(getAdvisorMetadataFromSession(h.localStore.get(adoptedSub.name)!)).toBeNull();
+  });
 });

@@ -16,6 +16,7 @@
  */
 
 import { isSubSessionRecord } from '../../shared/agent-types.js';
+import { resolveEffectiveSessionModel } from '../../shared/session-model.js';
 import {
   ADVISORY_COUNCIL_ACTION,
   ADVISORY_COUNCIL_DEFAULT_TIMEOUT_SEC,
@@ -69,10 +70,12 @@ import {
   type AdvisoryCouncilDriftWatchdog,
 } from './advisory-council-drift-watchdog.js';
 import {
+  advisorMetadataNeedsUpdate,
   defaultRefreshSessionIdentity,
   getAdvisoryCouncilIdentitiesUnlocked,
   isAdvisorManagedIndividualBlock,
   isAdvisorManagedSharedBlock,
+  matchExistingAdvisorsToSlots,
   normalizeRefreshResult,
   rollbackIdentityWritesWithCas,
   updateAdvisoryCouncilIdentitiesUnlocked,
@@ -374,32 +377,6 @@ function saveSessionLocalAndSync(
   persistFn(record, record.name);
 }
 
-function isAdvisorCompatibleWithSlot(
-  advisor: SessionRecord,
-  slot: AdvisoryCouncilSlotConfig,
-): boolean {
-  if (slot.agentType && advisor.agentType !== slot.agentType) return false;
-  if (slot.model && advisor.requestedModel !== slot.model) return false;
-  return true;
-}
-
-function advisorMetadataNeedsUpdate(
-  advisor: SessionRecord,
-  slot: AdvisoryCouncilSlotConfig,
-  templateId: string | null,
-  parentBrainSession: string,
-): boolean {
-  const prev = getAdvisorMetadataFromSession(advisor);
-  if (!prev) return true;
-  return prev.slotId !== slot.slotId
-    || prev.roleKey !== slot.roleKey
-    || prev.roleLabel !== slot.roleLabel
-    || (prev.templateId ?? null) !== templateId
-    || (prev.stance ?? undefined) !== (slot.stance ?? undefined)
-    || prev.parentBrainSession !== parentBrainSession
-    || advisor.label !== slot.roleLabel;
-}
-
 export function getAdvisoryCouncilConfig(
   callerName: string,
   deps: AdvisoryCouncilProvisionDeps = {},
@@ -602,44 +579,15 @@ async function applyAdvisoryCouncilConfigUnlocked(
 
   const allSessions = listAll();
   const existingAdvisors = findExistingLiveAdvisorsForBrain(brain.name, allSessions);
-  const existingBySlotId = new Map<string, SessionRecord>();
-  const existingByName = new Map<string, SessionRecord>();
-  for (const adv of existingAdvisors) {
-    existingByName.set(adv.name, adv);
-    const meta = getAdvisorMetadataFromSession(adv);
-    if (meta?.slotId && !existingBySlotId.has(meta.slotId)) {
-      existingBySlotId.set(meta.slotId, adv);
-    }
-  }
-
-  // Exact 1:1 matching: reuse only compatible advisors and never claim the same advisor twice.
-  const matchedBySlot = new Map<string, SessionRecord>();
-  const claimedNames = new Set<string>();
-  for (const slot of desiredSlots) {
-    const candidateByName = slot.sessionName ? existingByName.get(slot.sessionName) : undefined;
-    if (candidateByName && !claimedNames.has(candidateByName.name) && isAdvisorCompatibleWithSlot(candidateByName, slot)) {
-      matchedBySlot.set(slot.slotId, candidateByName);
-      claimedNames.add(candidateByName.name);
-      continue;
-    }
-    const candidateBySlot = existingBySlotId.get(slot.slotId);
-    if (candidateBySlot && !claimedNames.has(candidateBySlot.name) && isAdvisorCompatibleWithSlot(candidateBySlot, slot)) {
-      matchedBySlot.set(slot.slotId, candidateBySlot);
-      claimedNames.add(candidateBySlot.name);
-    }
-  }
+  const { prevSlotBySession, prevSlotById, matchedBySlot, claimedNames } = matchExistingAdvisorsToSlots(
+    existingAdvisors,
+    desiredSlots,
+    prevConfig?.slots ?? [],
+  );
 
   const link = getLink();
   const serverId = await resolveServerId().catch(() => '');
 
-  // Track previous stored slot configs and any slots already applied in this run
-  // so partial-failure convergence preserves custom `roleGuidance`, `effort`, etc.
-  const prevSlotBySession = new Map<string, AdvisoryCouncilSlotConfig>();
-  const prevSlotById = new Map<string, AdvisoryCouncilSlotConfig>();
-  for (const prevSlot of prevConfig?.slots ?? []) {
-    if (prevSlot.sessionName) prevSlotBySession.set(prevSlot.sessionName, prevSlot);
-    prevSlotById.set(prevSlot.slotId, prevSlot);
-  }
   const appliedSlotBySession = new Map<string, AdvisoryCouncilSlotConfig>();
 
   const persistConvergedCouncilState = (
@@ -652,8 +600,12 @@ async function applyAdvisoryCouncilConfigUnlocked(
       const prior = appliedSlotBySession.get(adv.name)
         ?? prevSlotBySession.get(adv.name)
         ?? (meta?.slotId ? prevSlotById.get(meta.slotId) : undefined);
+      const effectiveAdvModel = resolveEffectiveSessionModel(adv) ?? adv.requestedModel ?? undefined;
+      const priorMatchesSession = Boolean(prior && prior.sessionName === adv.name);
+      const isAdopted = meta?.adopted === true || (priorMatchesSession && prior?.adopted === true);
+      const { adopted: _droppedPriorAdopted, ...priorBase } = prior ?? {};
       return {
-        ...(prior ?? {}),
+        ...priorBase,
         slotId: meta?.slotId ?? prior?.slotId ?? `slot_${idx + 1}`,
         roleKey: meta?.roleKey ?? prior?.roleKey ?? `advisor_${idx + 1}`,
         roleLabel: meta?.roleLabel ?? prior?.roleLabel ?? adv.label ?? adv.name,
@@ -661,9 +613,9 @@ async function applyAdvisoryCouncilConfigUnlocked(
         ...(prior?.roleGuidance ? { roleGuidance: prior.roleGuidance } : {}),
         ...(adv.effort ? { effort: adv.effort } : (prior?.effort ? { effort: prior.effort } : {})),
         agentType: adv.agentType,
-        ...(adv.requestedModel ? { model: adv.requestedModel } : (prior?.model ? { model: prior.model } : {})),
+        ...(effectiveAdvModel ? { model: effectiveAdvModel } : (prior?.model ? { model: prior.model } : {})),
         sessionName: adv.name,
-        ...(meta?.adopted || prior?.adopted ? { adopted: true } : {}),
+        ...(isAdopted ? { adopted: true } : {}),
       };
     });
     const convergedConfig: AdvisoryCouncilConfig = {
@@ -867,7 +819,7 @@ async function applyAdvisoryCouncilConfigUnlocked(
       // `subsession-mcp-create.ts` and `session-identity-resolver.ts`.
       const prevMeta = getAdvisorMetadataFromSession(reused);
       const prevSlot = prevSlotBySession.get(reused.name) ?? prevSlotById.get(slot.slotId);
-      const isAdopted = prevMeta?.adopted === true || slot.adopted === true;
+      const isAdopted = prevMeta?.adopted === true;
       const roleChanged = prevMeta?.roleKey !== slot.roleKey
         || prevMeta?.roleLabel !== slot.roleLabel
         || (prevMeta?.stance ?? undefined) !== (slot.stance ?? undefined)
@@ -979,10 +931,11 @@ async function applyAdvisoryCouncilConfigUnlocked(
       }
 
       reusedSlots.push(slot.slotId);
+      const { adopted: _droppedAdopted, ...slotBase } = slot;
       const nextSlot: AdvisoryCouncilSlotConfig = {
-        ...slot,
+        ...slotBase,
         agentType: slot.agentType ?? reused.agentType,
-        model: slot.model ?? reused.requestedModel ?? undefined,
+        model: slot.model ?? resolveEffectiveSessionModel(reused) ?? reused.requestedModel ?? undefined,
         sessionName: reused.name,
         ...(isAdopted ? { adopted: true } : {}),
       };
@@ -1084,8 +1037,10 @@ async function applyAdvisoryCouncilConfigUnlocked(
 
     newlyCreatedNames.push(createRes.sessionName);
     createdSlots.push(slot.slotId);
+    // Replacement sessions created by provisioning are never manually adopted.
+    const { adopted: _droppedAdopted, ...slotBase } = slot;
     const createdSlot: AdvisoryCouncilSlotConfig = {
-      ...slot,
+      ...slotBase,
       agentType: createRes.agentType,
       model: createRes.model ?? undefined,
       effort: createRes.effort ?? undefined,

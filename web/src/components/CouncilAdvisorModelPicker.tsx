@@ -32,6 +32,7 @@ export interface CouncilAdvisorModelPickerProps {
   availableModels: readonly AdvisoryCouncilModelOption[];
   availabilityStatus: DepartmentCouncilAvailabilityStatus;
   busy?: boolean;
+  globalDisabled?: boolean;
   onApply: (next: { agentType: string; model: string; label: string }) => void;
   onCancel: () => void;
 }
@@ -41,6 +42,7 @@ export function CouncilAdvisorModelPicker({
   availableModels,
   availabilityStatus,
   busy = false,
+  globalDisabled = false,
   onApply,
   onCancel,
 }: CouncilAdvisorModelPickerProps) {
@@ -50,7 +52,7 @@ export function CouncilAdvisorModelPicker({
 
   useEffect(() => {
     setSelectedKey(currentKey);
-  }, [currentKey, slot.slotId]);
+  }, [currentKey, slot.slotId, slot.sessionName]);
 
   const options = useMemo(() => {
     const out: Array<{ key: string; agentType: string; model: string; label: string; isCurrent: boolean }> = [];
@@ -81,9 +83,26 @@ export function CouncilAdvisorModelPicker({
     return out;
   }, [availableModels, currentKey, slot.agentType, slot.model]);
 
-  const parsedSelected = decodeCouncilModelKey(selectedKey);
-  const canApply = Boolean(parsedSelected && selectedKey !== currentKey && !busy);
-  const selectedLabel = options.find((o) => o.key === selectedKey)?.label
+  const isSelectedKeyPresent = options.some((o) => o.key === selectedKey);
+  const effectiveKey = isSelectedKeyPresent ? selectedKey : currentKey;
+
+  useEffect(() => {
+    if (!isSelectedKeyPresent && selectedKey !== currentKey) {
+      setSelectedKey(currentKey);
+    }
+  }, [currentKey, isSelectedKeyPresent, selectedKey]);
+
+  const isControlsDisabled = busy || globalDisabled;
+  const parsedSelected = decodeCouncilModelKey(effectiveKey);
+  const selectedOption = options.find((o) => o.key === effectiveKey);
+  const canApply = Boolean(
+    availabilityStatus === 'ready'
+    && selectedOption
+    && parsedSelected
+    && effectiveKey !== currentKey
+    && !isControlsDisabled,
+  );
+  const selectedLabel = selectedOption?.label
     ?? (parsedSelected ? `${parsedSelected.agentType} · ${parsedSelected.model}` : '');
 
   return (
@@ -96,8 +115,8 @@ export function CouncilAdvisorModelPicker({
           class="council-advisor-model-select"
           aria-label={t('advisoryCouncil.modal.modelPickerLabel')}
           data-testid={`council-modal-model-select-${slot.slotId}`}
-          value={selectedKey}
-          disabled={busy || options.length === 0}
+          value={effectiveKey}
+          disabled={isControlsDisabled || availabilityStatus !== 'ready' || options.length === 0}
           onChange={(e) => setSelectedKey((e.target as HTMLSelectElement).value)}
         >
           {options.map((opt) => (
@@ -115,7 +134,7 @@ export function CouncilAdvisorModelPicker({
             disabled={!canApply}
             data-testid={`council-modal-model-save-${slot.slotId}`}
             onClick={() => {
-              if (!parsedSelected) return;
+              if (!canApply || !parsedSelected) return;
               onApply({ ...parsedSelected, label: selectedLabel });
             }}
           >
@@ -124,7 +143,7 @@ export function CouncilAdvisorModelPicker({
           <button
             type="button"
             class="quick-collab-btn"
-            disabled={busy}
+            disabled={isControlsDisabled}
             data-testid={`council-modal-model-cancel-${slot.slotId}`}
             onClick={onCancel}
           >

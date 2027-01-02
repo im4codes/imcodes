@@ -4,7 +4,7 @@
 import { h } from 'preact';
 import { render, fireEvent, waitFor, cleanup } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AdvisoryCouncilConfig } from '@shared/advisory-council.js';
+import type { AdvisoryCouncilConfig, AdvisoryCouncilSlotConfig } from '@shared/advisory-council.js';
 
 const mocks = vi.hoisted(() => ({
   fetchAdvisoryCouncilConfig: vi.fn(),
@@ -188,6 +188,7 @@ describe('QuickCollabCouncilTab advisor card Open Chat and Switch Model actions'
 
     fireEvent.click(getByTestId('council-modal-model-save-slot_1'));
     await waitFor(() => {
+      const { adopted: _stripped, ...slot0Base } = baseConfig.slots[0]!;
       expect(mocks.applyAdvisoryCouncilConfig).toHaveBeenCalledWith(
         'srv_1',
         {
@@ -195,7 +196,7 @@ describe('QuickCollabCouncilTab advisor card Open Chat and Switch Model actions'
           templateId: 'ops_infra_2',
           slots: [
             {
-              ...baseConfig.slots[0]!,
+              ...slot0Base,
               agentType: 'claude-code-sdk',
               model: 'claude-opus-4-6',
             },
@@ -263,5 +264,220 @@ describe('QuickCollabCouncilTab advisor card Open Chat and Switch Model actions'
     const select = getByTestId('council-modal-model-select-slot_1') as HTMLSelectElement;
     expect(select.options.length).toBe(1);
     expect(select.options[0]!.textContent).toContain('claude-sonnet-4-6');
+    expect((getByTestId('council-modal-model-save-slot_1') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('resets draft when catalog drops selected option or becomes unavailable and disables picker during other busy mutations', async () => {
+    const onApplyMock = vi.fn();
+    const { CouncilAdvisorModelPicker } = await import('../src/components/CouncilAdvisorModelPicker.js');
+
+    const slot = baseConfig.slots[0]!;
+    const { getByTestId, rerender } = render(h(CouncilAdvisorModelPicker, {
+      slot,
+      availableModels: [
+        { agentType: 'agy-sdk', providerFamily: 'google', model: 'candidate-1', label: 'AGY Candidate' },
+      ],
+      availabilityStatus: 'ready',
+      busy: false,
+      globalDisabled: false,
+      onApply: onApplyMock,
+      onCancel: vi.fn(),
+    }));
+
+    const select = getByTestId('council-modal-model-select-slot_1') as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: 'agy-sdk\0candidate-1' } });
+    expect((getByTestId('council-modal-model-save-slot_1') as HTMLButtonElement).disabled).toBe(false);
+
+    // Replace catalog with a different model; stale draft must fall back to current and disable Apply.
+    rerender(h(CouncilAdvisorModelPicker, {
+      slot,
+      availableModels: [
+        { agentType: 'codex-sdk', providerFamily: 'openai', model: 'newcatalog-1', label: 'New Catalog' },
+      ],
+      availabilityStatus: 'ready',
+      busy: false,
+      globalDisabled: false,
+      onApply: onApplyMock,
+      onCancel: vi.fn(),
+    }));
+    await waitFor(() => {
+      expect((getByTestId('council-modal-model-select-slot_1') as HTMLSelectElement).selectedIndex).toBe(0);
+    });
+    expect((getByTestId('council-modal-model-save-slot_1') as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(getByTestId('council-modal-model-save-slot_1'));
+    expect(onApplyMock).not.toHaveBeenCalled();
+
+    // Unavailable empty catalog also locks select & Apply.
+    rerender(h(CouncilAdvisorModelPicker, {
+      slot,
+      availableModels: [],
+      availabilityStatus: 'unavailable',
+      busy: false,
+      globalDisabled: false,
+      onApply: onApplyMock,
+      onCancel: vi.fn(),
+    }));
+    expect((getByTestId('council-modal-model-select-slot_1') as HTMLSelectElement).disabled).toBe(true);
+    expect((getByTestId('council-modal-model-save-slot_1') as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(getByTestId('council-modal-model-save-slot_1'));
+    expect(onApplyMock).not.toHaveBeenCalled();
+
+    // Rebinding the same slotId to another session resets draft to current.
+    rerender(h(CouncilAdvisorModelPicker, {
+      slot,
+      availableModels: [
+        { agentType: 'agy-sdk', providerFamily: 'google', model: 'candidate-1', label: 'AGY Candidate' },
+      ],
+      availabilityStatus: 'ready',
+      busy: false,
+      globalDisabled: false,
+      onApply: onApplyMock,
+      onCancel: vi.fn(),
+    }));
+    fireEvent.change(getByTestId('council-modal-model-select-slot_1'), {
+      target: { value: 'agy-sdk\0candidate-1' },
+    });
+    rerender(h(CouncilAdvisorModelPicker, {
+      slot: { ...slot, sessionName: 'deck_sub_rebound_1' },
+      availableModels: [
+        { agentType: 'agy-sdk', providerFamily: 'google', model: 'candidate-1', label: 'AGY Candidate' },
+      ],
+      availabilityStatus: 'ready',
+      busy: false,
+      globalDisabled: false,
+      onApply: onApplyMock,
+      onCancel: vi.fn(),
+    }));
+    await waitFor(() => {
+      expect((getByTestId('council-modal-model-select-slot_1') as HTMLSelectElement).selectedIndex).toBe(0);
+    });
+
+    // Global busy lock disables select, Apply, and Cancel even when this slot is not the active submitter.
+    rerender(h(CouncilAdvisorModelPicker, {
+      slot,
+      availableModels: [
+        { agentType: 'agy-sdk', providerFamily: 'google', model: 'candidate-1', label: 'AGY Candidate' },
+      ],
+      availabilityStatus: 'ready',
+      busy: false,
+      globalDisabled: true,
+      onApply: onApplyMock,
+      onCancel: vi.fn(),
+    }));
+    expect((getByTestId('council-modal-model-select-slot_1') as HTMLSelectElement).disabled).toBe(true);
+    expect((getByTestId('council-modal-model-save-slot_1') as HTMLButtonElement).disabled).toBe(true);
+    expect((getByTestId('council-modal-model-cancel-slot_1') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('clears adopted flag when switching an adopted slot model and stops loading after silent refresh wins', async () => {
+    let resolveInitialAdoptable!: (val: unknown) => void;
+    const initialAdoptablePromise = new Promise((resolve) => {
+      resolveInitialAdoptable = resolve;
+    });
+    mocks.fetchAdoptableSubSessions
+      .mockReturnValueOnce(initialAdoptablePromise)
+      .mockResolvedValueOnce({
+        serverId: 'srv_1',
+        sessionName: 'deck_app_brain',
+        adoptableSubSessions: [],
+        daemonOffline: false,
+      });
+
+    const adoptedConfig: AdvisoryCouncilConfig = {
+      ...baseConfig,
+      slots: [
+        { ...baseConfig.slots[0]!, adopted: true },
+        baseConfig.slots[1]!,
+      ],
+    };
+    const nextConfig: AdvisoryCouncilConfig = {
+      ...adoptedConfig,
+      slots: [
+        { ...baseConfig.slots[0]!, model: 'claude-opus-4-6' },
+        baseConfig.slots[1]!,
+      ],
+      updatedAt: 3000,
+    };
+    mocks.applyAdvisoryCouncilConfig.mockResolvedValue({ ok: true, config: nextConfig });
+
+    const { getByTestId, queryByTestId } = render(h(QuickCollabCouncilTab, {
+      hostServerId: 'srv_1',
+      hostSessionKey: 'deck_app_brain',
+      ws: {} as never,
+      config: adoptedConfig,
+      councilMembers: [],
+      onConfigUpdated: vi.fn(),
+      onCloseModal: vi.fn(),
+    }));
+
+    // Switch adopted slot's model while initial adoptable load is still pending.
+    fireEvent.click(getByTestId('council-modal-switch-model-slot_1'));
+    fireEvent.change(getByTestId('council-modal-model-select-slot_1'), {
+      target: { value: 'claude-code-sdk\0claude-opus-4-6' },
+    });
+    fireEvent.click(getByTestId('council-modal-model-save-slot_1'));
+
+    await waitFor(() => {
+      expect(mocks.applyAdvisoryCouncilConfig).toHaveBeenCalled();
+    });
+    const sentBody = mocks.applyAdvisoryCouncilConfig.mock.calls[0]![1] as { slots: AdvisoryCouncilSlotConfig[] };
+    expect(sentBody.slots[0]!.adopted).toBeUndefined();
+
+    // Fast silent empty refresh MUST clear loading spinner and show empty state.
+    await waitFor(() => {
+      expect(getByTestId('council-modal-adopt-empty')).toBeTruthy();
+    });
+
+    // Delayed initial load resolving afterwards must NOT re-populate stale data.
+    resolveInitialAdoptable({
+      serverId: 'srv_1',
+      sessionName: 'deck_app_brain',
+      adoptableSubSessions: [{ sessionName: 'deck_sub_stale', label: 'Stale', agentType: 'codex-sdk', state: 'idle', inOpenPair: false }],
+      daemonOffline: false,
+    });
+    await Promise.resolve();
+    expect(queryByTestId('council-modal-adoptable-deck_sub_stale')).toBeNull();
+    expect(getByTestId('council-modal-adopt-empty')).toBeTruthy();
+  });
+
+  it('clears loading spinner and shows offline state when silent refresh after model switch fails', async () => {
+    let resolveInitial!: (val: unknown) => void;
+    mocks.fetchAdoptableSubSessions
+      .mockReturnValueOnce(new Promise((resolve) => { resolveInitial = resolve; }))
+      .mockRejectedValueOnce(new Error('offline'));
+    mocks.applyAdvisoryCouncilConfig.mockResolvedValue({
+      ok: true,
+      config: {
+        ...baseConfig,
+        slots: [{ ...baseConfig.slots[0]!, model: 'claude-opus-4-6' }, baseConfig.slots[1]!],
+        updatedAt: 4000,
+      },
+    });
+
+    const { getByTestId } = render(h(QuickCollabCouncilTab, {
+      hostServerId: 'srv_1',
+      hostSessionKey: 'deck_app_brain',
+      ws: {} as never,
+      config: baseConfig,
+      councilMembers: [],
+      onConfigUpdated: vi.fn(),
+      onCloseModal: vi.fn(),
+    }));
+
+    fireEvent.click(getByTestId('council-modal-switch-model-slot_1'));
+    fireEvent.change(getByTestId('council-modal-model-select-slot_1'), {
+      target: { value: 'claude-code-sdk\0claude-opus-4-6' },
+    });
+    fireEvent.click(getByTestId('council-modal-model-save-slot_1'));
+
+    await waitFor(() => {
+      expect(getByTestId('council-modal-offline')).toBeTruthy();
+    });
+    resolveInitial({
+      serverId: 'srv_1',
+      sessionName: 'deck_app_brain',
+      adoptableSubSessions: [],
+      daemonOffline: false,
+    });
   });
 });

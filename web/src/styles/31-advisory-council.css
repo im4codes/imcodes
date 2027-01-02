@@ -62,12 +62,13 @@
   white-space: nowrap;
 }
 
-.advisory-council-preset-chip:hover:not(:disabled) {
+.advisory-council-preset-chip:hover:not(:disabled):not(.is-active) {
   border-color: rgba(129, 140, 248, 0.72);
   background: rgba(79, 70, 229, 0.22);
 }
 
-.advisory-council-preset-chip.is-active {
+.advisory-council-preset-chip.is-active,
+.advisory-council-preset-chip.is-active:hover:not(:disabled) {
   border-color: rgba(129, 140, 248, 0.88);
   background: rgba(79, 70, 229, 0.34);
   color: #ffffff;

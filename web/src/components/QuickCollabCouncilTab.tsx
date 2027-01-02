@@ -198,7 +198,7 @@ export function QuickCollabCouncilTab({
       setAdoptable([]);
       setDaemonOffline(true);
     } finally {
-      if (!opts?.silent && reqSeqRef.current === seq) {
+      if (reqSeqRef.current === seq) {
         setAdoptableLoading(false);
       }
     }
@@ -404,11 +404,16 @@ export function QuickCollabCouncilTab({
   ) => {
     if (busyKey !== null) return;
     const reqSeq = ++configSeqRef.current;
-    const updatedSlots: AdvisoryCouncilSlotConfig[] = slots.map((s) => (
-      s.slotId === slot.slotId
-        ? { ...s, agentType: next.agentType, model: next.model }
-        : s
-    ));
+    const updatedSlots: AdvisoryCouncilSlotConfig[] = slots.map((s) => {
+      if (s.slotId !== slot.slotId) return s;
+      const modelChanged = (s.agentType ?? '') !== next.agentType || (s.model ?? '') !== next.model;
+      const { adopted: _prevAdopted, ...slotBase } = s;
+      return {
+        ...(modelChanged ? slotBase : s),
+        agentType: next.agentType,
+        model: next.model,
+      };
+    });
     setBusyKey(`model:${slot.slotId}`);
     setErrorMsg(null);
     setNoticeMsg(null);
@@ -672,6 +677,7 @@ export function QuickCollabCouncilTab({
                       availableModels={modelCatalog.availableModels}
                       availabilityStatus={modelCatalog.availabilityStatus}
                       busy={isModelBusy}
+                      globalDisabled={busyKey !== null}
                       onApply={(next) => void handleSwitchAdvisorModel(slot, next)}
                       onCancel={() => setExpandedModelSlotId(null)}
                     />
