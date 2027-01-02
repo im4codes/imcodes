@@ -131,7 +131,7 @@ export function ImportantMemoryTab({
   const [searchQuery, setSearchQuery] = useState('');
   const [items, setItems] = useState<ImportantMemoryRecord[]>([]);
   const [conflictGroups, setConflictGroups] = useState<ConflictGroupSummary[]>([]);
-  const [unfilteredAlwaysTokens, setUnfilteredAlwaysTokens] = useState<number>(0);
+  const [unfilteredPoolItems, setUnfilteredPoolItems] = useState<ImportantMemoryRecord[]>([]);
   const [fetchedIdentityTokens, setFetchedIdentityTokens] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -236,6 +236,7 @@ export function ImportantMemoryTab({
       prevAccountRef.current = accountUserId;
       setItems([]);
       setConflictGroups([]);
+      setUnfilteredPoolItems([]);
       setEditor(null);
       setSimilarHints([]);
       setError(null);
@@ -284,13 +285,19 @@ export function ImportantMemoryTab({
     sharedSession,
   }), [serverId, accountUserId, sharedSession]);
 
-  const conflictScopeToken = `${accountUserId ?? ''}\0${sharedSession ? '1' : '0'}\0${scopeType}\0${activeScopeId}\0${viewTrash ? '1' : '0'}`;
+  const conflictScopeToken = `${serverId ?? ''}\0${accountUserId ?? ''}\0${sharedSession ? '1' : '0'}\0${scopeType}\0${activeScopeId}\0${viewTrash ? '1' : '0'}`;
   const conflictScopeTokenRef = useRef(conflictScopeToken);
   conflictScopeTokenRef.current = conflictScopeToken;
   const prevConflictScopeTokenRef = useRef(conflictScopeToken);
   const conflictReqGenRef = useRef(0);
 
-  // Immediately clear stale conflict groups whenever account, shared state, scope, or trash tab changes.
+  const budgetScopeToken = `${serverId ?? ''}\0${accountUserId ?? ''}\0${sharedSession ? '1' : '0'}\0${scopeType}\0${activeScopeId}\0${selectedProjectKey}\0${effectiveOrgUnitAncestorIds.join('\x1f')}`;
+  const budgetScopeTokenRef = useRef(budgetScopeToken);
+  budgetScopeTokenRef.current = budgetScopeToken;
+  const prevBudgetScopeTokenRef = useRef(budgetScopeToken);
+  const budgetReqGenRef = useRef(0);
+
+  // Immediately clear stale conflict groups whenever server, account, shared state, scope, or trash tab changes.
   useEffect(() => {
     if (prevConflictScopeTokenRef.current !== conflictScopeToken) {
       prevConflictScopeTokenRef.current = conflictScopeToken;
@@ -298,6 +305,15 @@ export function ImportantMemoryTab({
       setConflictGroups([]);
     }
   }, [conflictScopeToken]);
+
+  // Immediately clear stale unfiltered budget pool whenever server, account, shared state, or scope changes.
+  useEffect(() => {
+    if (prevBudgetScopeTokenRef.current !== budgetScopeToken) {
+      prevBudgetScopeTokenRef.current = budgetScopeToken;
+      budgetReqGenRef.current += 1;
+      setUnfilteredPoolItems([]);
+    }
+  }, [budgetScopeToken]);
 
   const compaction = useCompactionController({
     scopeType,
@@ -309,6 +325,8 @@ export function ImportantMemoryTab({
   const loadItems = useCallback(async () => {
     const reqScopeToken = conflictScopeTokenRef.current;
     const reqConflictGen = ++conflictReqGenRef.current;
+    const reqBudgetScopeToken = budgetScopeTokenRef.current;
+    const reqBudgetGen = ++budgetReqGenRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -325,7 +343,7 @@ export function ImportantMemoryTab({
         serverId,
         accountUserId,
       });
-      if (reqScopeToken !== conflictScopeTokenRef.current) return;
+      if (reqConflictGen !== conflictReqGenRef.current || reqScopeToken !== conflictScopeTokenRef.current) return;
       const loaded = Array.isArray(data.memories) ? data.memories : [];
       setItems(loaded);
       // Fetch complete conflict groups independently of list filters/pagination,
@@ -343,8 +361,9 @@ export function ImportantMemoryTab({
       } else {
         setConflictGroups([]);
       }
-      // Always compute the combined budget from ALL pages of the unfiltered
-      // active inherited pool (independent of showInherited, filters, or trash).
+      // Fetch ALL pages of the unfiltered active inherited pool and guard writeback
+      // with generation + scope token; derive usage reactively from the latest identity
+      // snapshot so late responses can never roll back budget, total, or warning state.
       void fetchAllActiveImportantMemories({
         scopeType,
         scopeId: activeScopeId,
@@ -355,22 +374,18 @@ export function ImportantMemoryTab({
         serverId,
         accountUserId,
       }).then((poolItems) => {
-        const selected = selectEffectiveAlwaysMemories(poolItems, {
-          identityTokens: effectiveIdentityTokens,
-          orgUnitAncestorIds: effectiveOrgUnitAncestorIds,
-          projectKey: selectedProjectKey || null,
-          sharedSession,
-        });
-        setUnfilteredAlwaysTokens(
-          selected.effectiveAlways.reduce((sum, m) => sum + estimateImportantMemoryItemTokens(m), 0),
-        );
+        if (reqBudgetGen !== budgetReqGenRef.current || reqBudgetScopeToken !== budgetScopeTokenRef.current) return;
+        setUnfilteredPoolItems(poolItems);
       }).catch(() => {});
     } catch (err) {
+      if (reqConflictGen !== conflictReqGenRef.current || reqScopeToken !== conflictScopeTokenRef.current) return;
       setError(err instanceof Error ? err.message : tRef.current('memoryCenter.loadFailed'));
     } finally {
-      setLoading(false);
+      if (reqConflictGen === conflictReqGenRef.current && reqScopeToken === conflictScopeTokenRef.current) {
+        setLoading(false);
+      }
     }
-  }, [scopeType, activeScopeId, showInherited, viewTrash, effectiveOrgUnitAncestorIds, selectedProjectKey, tierFilter, searchQuery, sharedSession, serverId, accountUserId, effectiveIdentityTokens]);
+  }, [scopeType, activeScopeId, showInherited, viewTrash, effectiveOrgUnitAncestorIds, selectedProjectKey, tierFilter, searchQuery, sharedSession, serverId, accountUserId, mutationOpts]);
 
   useEffect(() => {
     void loadItems();
@@ -402,7 +417,15 @@ export function ImportantMemoryTab({
   }, [focusMemoryId, items, onConsumeFocusMemoryId]);
 
   const safeIdentityTokens = Math.max(0, effectiveIdentityTokens);
-  const alwaysTokens = unfilteredAlwaysTokens;
+  const alwaysTokens = useMemo(() => {
+    const selected = selectEffectiveAlwaysMemories(unfilteredPoolItems, {
+      identityTokens: safeIdentityTokens,
+      orgUnitAncestorIds: effectiveOrgUnitAncestorIds,
+      projectKey: selectedProjectKey || null,
+      sharedSession,
+    });
+    return selected.effectiveAlways.reduce((sum, m) => sum + estimateImportantMemoryItemTokens(m), 0);
+  }, [unfilteredPoolItems, safeIdentityTokens, effectiveOrgUnitAncestorIds, selectedProjectKey, sharedSession]);
   const effectiveAlwaysBudget = computeEffectiveAlwaysBudget(safeIdentityTokens);
   const combinedUsedTokens = safeIdentityTokens + alwaysTokens;
   const alwaysBudgetPct = effectiveAlwaysBudget > 0

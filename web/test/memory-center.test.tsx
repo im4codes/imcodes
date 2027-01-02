@@ -570,4 +570,175 @@ describe('MemoryCenterPanel & MemoryReceiptCapsule', () => {
       configureExpectedUserId(null);
     }
   });
+
+  it('prevents late stale paginated pool responses from rolling back budget usage, total, or warning after identity updates or scope changes', async () => {
+    const { configureExpectedUserId } = await import('../src/api.js');
+    const { estimateImportantMemoryItemTokens } = await import('@shared/important-memory.js');
+    configureExpectedUserId('u1');
+
+    // Two unlocked Always Memories (~2,606+ tokens each -> combined > 4,000 floor, single fits <= 4,000).
+    const memA: ImportantMemoryRecord = {
+      ...sampleMemory,
+      id: 'race-a',
+      scopeId: 'repo/race',
+      title: 'Rule A',
+      content: '规'.repeat(2_600),
+      topicKey: null,
+      overriddenByLowerScope: false,
+      tier: 'always',
+      locked: false,
+      updatedAt: 2_000,
+    };
+    const memB: ImportantMemoryRecord = {
+      ...sampleMemory,
+      id: 'race-b',
+      scopeId: 'repo/race',
+      title: 'Rule B',
+      content: '则'.repeat(2_600),
+      topicKey: null,
+      overriddenByLowerScope: false,
+      tier: 'always',
+      locked: false,
+      updatedAt: 1_000,
+    };
+    const singleTok = estimateImportantMemoryItemTokens(memA);
+    expect(singleTok).toBeGreaterThan(2_600);
+    expect(singleTok).toBeLessThan(2_700);
+    const identityLen = 26_967;
+
+    let resolveIdentity!: (res: Response) => void;
+    let resolveFirstPool!: (res: Response) => void;
+    let poolCalls = 0;
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes('/identity?')) {
+        const parsed = new URL(u, 'http://localhost');
+        if (parsed.searchParams.get('scope') === 'project') {
+          return new Promise<Response>((resolve) => {
+            resolveIdentity = resolve;
+          });
+        }
+        return new Response(JSON.stringify({ profile: null }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (u.includes('/conflicts?')) {
+        return new Response(JSON.stringify({ groups: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (u.includes('limit=200&offset=0')) {
+        poolCalls += 1;
+        if (poolCalls === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveFirstPool = resolve;
+          });
+        }
+      }
+      return new Response(JSON.stringify({ memories: [memA, memB], hasMore: false, nextOffset: null }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }));
+
+    try {
+      openMemoryCenterPanel({
+        tab: 'important',
+        scopeType: 'project',
+        projectKey: 'repo/race',
+        canonicalProjectKey: 'repo/race',
+        sessionName: 'deck_race',
+        serverId: 'srv-1',
+        accountUserId: 'u1',
+        sharedSession: false,
+      });
+      const view = render(<MemoryCenterPanel />);
+      await waitFor(() => {
+        expect(poolCalls).toBe(1);
+        expect(resolveIdentity).toBeTypeOf('function');
+        expect(resolveFirstPool).toBeTypeOf('function');
+      });
+
+      // Async identity arrives at 26,967 tokens -> floor is 4,000, so only 1 memory fits.
+      resolveIdentity(new Response(JSON.stringify({
+        profile: {
+          scope: 'project',
+          scopeKey: 'repo/race',
+          content: '身'.repeat(identityLen),
+          contentHash: 'h_race',
+          revision: 1,
+          updatedAt: 2,
+          source: 'web',
+        },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+
+      await waitFor(() => {
+        expect(view.getByTestId('mc-budget-always-value').textContent).toContain('"max":"4,000"');
+        expect(view.getByTestId('mc-budget-breakdown').textContent).toContain(`"identity":"${identityLen.toLocaleString()}"`);
+      });
+
+      // Late first pool response arrives AFTER identity resolved (with both memories).
+      // Derived budget MUST select only 1 memory (<= 4,000), NOT 2x (> 4,000)!
+      resolveFirstPool(new Response(JSON.stringify({ memories: [memA, memB], hasMore: false, nextOffset: null }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }));
+
+      await waitFor(() => {
+        expect(view.getByTestId('mc-budget-always-value').textContent).toContain(`"used":"${singleTok.toLocaleString()}"`);
+        expect(view.getByTestId('mc-budget-always-value').textContent).toContain('"max":"4,000"');
+        expect(view.getByTestId('mc-budget-breakdown').textContent).toContain(`"total":"${(identityLen + singleTok).toLocaleString()}"`);
+        expect(view.getByTestId('mc-budget-bar').querySelector('.mc-budget-fill.is-warn')).toBeNull();
+        expect(view.getByTestId('mc-budget-floor-badge')).toBeTruthy();
+      });
+      view.unmount();
+
+      // Out-of-order pool response across scope switch: stale old-scope response must NOT bleed into new scope.
+      let resolveOldScopePool!: (res: Response) => void;
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+        const u = String(url);
+        if (u.includes('limit=200&offset=0') && u.includes('scopeId=repo%2Frace')) {
+          return new Promise<Response>((resolve) => {
+            resolveOldScopePool = resolve;
+          });
+        }
+        return new Response(JSON.stringify({ memories: [], hasMore: false, nextOffset: null, groups: [], profile: null }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }));
+
+      openMemoryCenterPanel({
+        tab: 'important',
+        scopeType: 'project',
+        projectKey: 'repo/race',
+        serverId: 'srv-1',
+        accountUserId: 'u1',
+        sharedSession: false,
+      });
+      const switched = render(<MemoryCenterPanel />);
+      await waitFor(() => {
+        expect(resolveOldScopePool).toBeTypeOf('function');
+      });
+
+      openMemoryCenterPanel({
+        tab: 'important',
+        scopeType: 'project',
+        projectKey: 'repo/other',
+        serverId: 'srv-1',
+        accountUserId: 'u1',
+        sharedSession: false,
+      });
+      switched.rerender(<MemoryCenterPanel />);
+      await waitFor(() => {
+        expect(switched.getByTestId('mc-budget-always-value').textContent).toContain('"used":"0"');
+      });
+      resolveOldScopePool(new Response(JSON.stringify({ memories: [memA, memB], hasMore: false, nextOffset: null }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(switched.getByTestId('mc-budget-always-value').textContent).toContain('"used":"0"');
+      switched.unmount();
+    } finally {
+      configureExpectedUserId(null);
+    }
+  });
 });
