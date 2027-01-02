@@ -123,7 +123,7 @@ export type NativeSpeechRecognition = Omit<
   startWithoutPrompt?: NativeSpeechRecognition['start'];
   transcribePcm?: (options: { pcmBase64: string; language?: string; hotwords?: string[] }) => Promise<{ text?: string }>;
   transcribeSystemPcm?: (options: { pcmBase64: string; language?: string }) => Promise<{ text?: string }>;
-  prewarm?: () => Promise<void>;
+  prewarm?: (options?: { audioOnly?: boolean }) => Promise<void>;
   releaseAudioSession?: (options?: { onlyIfIdle?: boolean }) => Promise<void>;
   performHaptic?: (options?: { style?: HapticFeedbackStyle }) => Promise<void>;
   startRawPcmCapture?: () => Promise<void>;

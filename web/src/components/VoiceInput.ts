@@ -2671,6 +2671,7 @@ export async function prewarm(options?: { requestPermission?: boolean; forceRefr
     clearPrewarmCaches();
     invalidateRemoteMicPermissionCache();
   }
+  const hasRemotePrimary = getRemoteVoiceState().primaryDeviceId !== null;
   const remoteProbePromise = (hasOnlinePrimaryRemoteProvider() || !isNative() || getNativeRawPcmCapture() !== null || isStreamingSpeechAvailable())
     ? withTimeout(
         probeRemoteMicPermission({ forceRefresh }),
@@ -2679,6 +2680,14 @@ export async function prewarm(options?: { requestPermission?: boolean; forceRefr
       ).catch(() => {})
     : Promise.resolve();
   if (!isNative()) {
+    await remoteProbePromise;
+    notifyPrimeReadinessChanged();
+    return;
+  }
+  // Skip local MLX/ONNX recognizer prewarm entirely whenever a remote voice provider is primary
+  // on Capacitor native (including older shells that ignore { audioOnly: true }), while still
+  // completing the remote mic permission probe for zero-delay hold-to-talk priming.
+  if (hasRemotePrimary && isCapacitorNative()) {
     await remoteProbePromise;
     notifyPrimeReadinessChanged();
     return;
@@ -2731,7 +2740,10 @@ export async function prewarm(options?: { requestPermission?: boolean; forceRefr
       }
       // Warm native audio graph / MLX Metal shaders / ONNX decoder in parallel with
       // permission & availability checks; ignore absence or rejection on fallback plugins.
-      void Promise.resolve(recognition.prewarm?.()).catch(() => {});
+      // Defense in depth: never warm local weights if remote voice became primary mid-flight.
+      if (!isCapacitorNative() || getRemoteVoiceState().primaryDeviceId === null) {
+        void Promise.resolve(recognition.prewarm?.()).catch(() => {});
+      }
 
       const checkPerms = (
         recognition as NativeSpeechRecognition & {
@@ -4376,7 +4388,7 @@ export function needsPointerDownGesturePrime(): boolean {
       const primary = getNativeSpeechRecognition();
       const expired = isAuthorizedPrewarmCacheExpired(primary);
       const ready = getPrimeReadyPrewarmCache(primary) !== null;
-      if (!ready && expired && isVisible) {
+      if (!ready && expired && isVisible && getRemoteVoiceState().primaryDeviceId === null) {
         void prewarm({ requestPermission: false, forceRefresh: true });
       }
       if (!ready) return false;

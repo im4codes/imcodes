@@ -22,6 +22,7 @@ import {
   type StreamingSpeechRawPcmEvent,
 } from '@shared/voice-recognition.js';
 import * as apiModule from './api.js';
+import { Int16RingBuffer } from './int16-ring-buffer.js';
 import {
   createRemoteVoiceOpusEncoder,
   encodeBytesToBase64,
@@ -91,16 +92,8 @@ const REMOTE_VOICE_CACHE_FRESH_MS = 15_000;
 const PCM_TARGET_CHUNK_SAMPLES = 1_600; // 100ms @ 16kHz = 3200 bytes
 const MAX_PRE_READY_PCM_SAMPLES = REMOTE_VOICE_SAMPLE_RATE * 15; // 15s cap (~480KB)
 const MAX_FALLBACK_PCM_SAMPLES = REMOTE_VOICE_SAMPLE_RATE * 30; // 30s cap = 480k samples (~960KB)
-
-function appendBoundedSamples(target: number[], samples: Int16Array, maxSamples: number): void {
-  if (samples.length === 0) return;
-  for (let i = 0; i < samples.length; i += 1) {
-    target.push(samples[i]!);
-  }
-  if (target.length > maxSamples) {
-    target.splice(0, target.length - maxSamples);
-  }
-}
+const INITIAL_PCM_QUEUE_SAMPLES = 16_384; // 32KB initial ring backing, grows on demand
+const EMPTY_INT16_ARRAY = new Int16Array(0);
 
 export interface RemoteVoiceClientState {
   primaryDeviceId: string | null;
@@ -1526,7 +1519,7 @@ interface PrimedRemoteVoiceCapture {
   micDeviceEpoch: number | null;
   graph: RemoteAudioGraph | null;
   native: NativeCaptureState | null;
-  pcmQueue: number[];
+  pcmQueue: Int16RingBuffer;
   hasLevel: boolean;
   lastLevel: number;
   firstValidFrameReported: boolean;
@@ -2802,13 +2795,7 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
   }
 
   const enqueuePrimeSamples = (samples: Int16Array) => {
-    if (samples.length === 0) return;
-    for (let i = 0; i < samples.length; i += 1) {
-      prime.pcmQueue.push(samples[i]!);
-    }
-    if (prime.pcmQueue.length > MAX_PRE_READY_PCM_SAMPLES) {
-      prime.pcmQueue.splice(0, prime.pcmQueue.length - MAX_PRE_READY_PCM_SAMPLES);
-    }
+    prime.pcmQueue.push(samples, MAX_PRE_READY_PCM_SAMPLES);
   };
 
   let primeFirstValidFrameReported = false;
@@ -2856,7 +2843,7 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
     native: nativeCapture
       ? createNativeCaptureState(nativeCapture)
       : null,
-    pcmQueue: [],
+    pcmQueue: new Int16RingBuffer(INITIAL_PCM_QUEUE_SAMPLES, MAX_PRE_READY_PCM_SAMPLES),
     hasLevel: false,
     lastLevel: 0,
     firstValidFrameReported: false,
@@ -3441,7 +3428,7 @@ export async function finishRemoteVoiceCapturePrime(expectedOwnerToken?: symbol)
       const audioGraph = prime.graph;
       prime.graph = null;
       teardownRemoteAudioGraph(audioGraph, true, (samples) => {
-        appendBoundedSamples(prime.pcmQueue, samples, MAX_PRE_READY_PCM_SAMPLES);
+        prime.pcmQueue.push(samples, MAX_PRE_READY_PCM_SAMPLES);
       });
     }
     if (prime.native) {
@@ -3480,7 +3467,7 @@ export function cancelRemoteVoiceCapturePrime(expectedOwnerToken?: symbol): void
   prime.onPermissionPromptSettled = null;
   prime.onError = null;
   prime.sink.active = false;
-  prime.pcmQueue.length = 0;
+  prime.pcmQueue.clear();
   if (prime.graph) {
     teardownRemoteAudioGraph(prime.graph, false);
     prime.graph = null;
@@ -3510,12 +3497,11 @@ export async function drainRemoteVoiceCapturePrimePcm(expectedOwnerToken?: symbo
   prime.onError = null;
   prime.sink.active = false;
   if (prime.cancelled || prime.pcmQueue.length === 0) {
-    prime.pcmQueue.length = 0;
+    prime.pcmQueue.clear();
     prime.cancelled = true;
     return new Int16Array(0);
   }
-  const drained = Int16Array.from(prime.pcmQueue);
-  prime.pcmQueue.length = 0;
+  const drained = prime.pcmQueue.drainToInt16Array();
   prime.cancelled = true;
   return drained;
 }
@@ -3583,8 +3569,9 @@ export async function startRemoteVoiceSession(
   let bufferedSinceAt: number | null = null;
   let lastBufferedBytes = 0;
   const ticketAbortCtrl = new AbortController();
-  const pcmQueue: number[] = [];
-  const fallbackPcmQueue: number[] = [];
+  const pcmQueue = new Int16RingBuffer(INITIAL_PCM_QUEUE_SAMPLES);
+  const fallbackPcmQueue = new Int16RingBuffer(INITIAL_PCM_QUEUE_SAMPLES, MAX_FALLBACK_PCM_SAMPLES);
+  let opusFrameScratch: Int16Array | null = null;
   const wantsOpus = !opts.preferredCodecs || opts.preferredCodecs.includes(REMOTE_VOICE_AUDIO_CODEC_OPUS);
   let negotiatedCodec: RemoteVoiceAudioCodec = REMOTE_VOICE_AUDIO_CODEC_PCM16;
   let opusEncoder: RemoteVoiceOpusEncoder | null = null;
@@ -3620,20 +3607,18 @@ export async function startRemoteVoiceSession(
 
   const enqueueSamples = (samples: Int16Array) => {
     if (samples.length === 0) return;
-    appendBoundedSamples(pcmQueue, samples, readyReceived ? Number.MAX_SAFE_INTEGER : MAX_PRE_READY_PCM_SAMPLES);
+    pcmQueue.push(samples, readyReceived ? undefined : MAX_PRE_READY_PCM_SAMPLES);
     if (!cancelled) {
-      appendBoundedSamples(fallbackPcmQueue, samples, MAX_FALLBACK_PCM_SAMPLES);
+      fallbackPcmQueue.push(samples, MAX_FALLBACK_PCM_SAMPLES);
     }
   };
 
   const consumeFallbackPcm = (): Int16Array | undefined => {
     if (cancelled || fallbackPcmQueue.length === 0) {
-      fallbackPcmQueue.length = 0;
+      fallbackPcmQueue.clear();
       return undefined;
     }
-    const copy = Int16Array.from(fallbackPcmQueue);
-    fallbackPcmQueue.length = 0;
-    return copy;
+    return fallbackPcmQueue.drainToInt16Array();
   };
 
   let audioDrainPromise: Promise<void> | null = null;
@@ -3658,7 +3643,7 @@ export async function startRemoteVoiceSession(
         adoptedPrime.onFallbackGraphReady = null;
         adoptedPrime.onFallbackGraphError = null;
         adoptedPrime.sink.active = false;
-        adoptedPrime.pcmQueue.length = 0;
+        adoptedPrime.pcmQueue.clear();
         adoptedPrime.onAdoptedReady = null;
         adoptedPrime.onAdoptedError = null;
         if (adoptedPrime.graph) {
@@ -3707,9 +3692,9 @@ export async function startRemoteVoiceSession(
     let unstartedPrimeNative: NativeCaptureState | null = null;
     const cancelUnstartedPrime = (prime: PrimedRemoteVoiceCapture) => {
       if (!cancelled && prime.pcmQueue.length > 0) {
-        const primeSamples = Int16Array.from(prime.pcmQueue);
-        appendBoundedSamples(pcmQueue, primeSamples, readyReceived ? Number.MAX_SAFE_INTEGER : MAX_PRE_READY_PCM_SAMPLES);
-        appendBoundedSamples(fallbackPcmQueue, primeSamples, MAX_FALLBACK_PCM_SAMPLES);
+        const primeSamples = prime.pcmQueue.drainToInt16Array();
+        pcmQueue.push(primeSamples, readyReceived ? undefined : MAX_PRE_READY_PCM_SAMPLES);
+        fallbackPcmQueue.push(primeSamples, MAX_FALLBACK_PCM_SAMPLES);
       }
       prime.cancelled = true;
       prime.stopOnReady = true;
@@ -3719,7 +3704,7 @@ export async function startRemoteVoiceSession(
       prime.onFallbackGraphReady = null;
       prime.onFallbackGraphError = null;
       prime.sink.active = false;
-      prime.pcmQueue.length = 0;
+      prime.pcmQueue.clear();
       prime.onAdoptedReady = null;
       prime.onAdoptedError = null;
       if (prime.graph) {
@@ -3797,9 +3782,9 @@ export async function startRemoteVoiceSession(
           await teardownNativeCapture(pn, true);
         }
         if (!cancelled && activePrimeRef.pcmQueue.length > 0) {
-          const primeSamples = Int16Array.from(activePrimeRef.pcmQueue);
-          appendBoundedSamples(pcmQueue, primeSamples, readyReceived ? Number.MAX_SAFE_INTEGER : MAX_PRE_READY_PCM_SAMPLES);
-          appendBoundedSamples(fallbackPcmQueue, primeSamples, MAX_FALLBACK_PCM_SAMPLES);
+          const primeSamples = activePrimeRef.pcmQueue.drainToInt16Array();
+          pcmQueue.push(primeSamples, readyReceived ? undefined : MAX_PRE_READY_PCM_SAMPLES);
+          fallbackPcmQueue.push(primeSamples, MAX_FALLBACK_PCM_SAMPLES);
         }
         activePrimeRef.cancelled = true;
         activePrimeRef.fallbackGraphPending = false;
@@ -3808,7 +3793,7 @@ export async function startRemoteVoiceSession(
         activePrimeRef.onFallbackGraphReady = null;
         activePrimeRef.onFallbackGraphError = null;
         activePrimeRef.sink.active = false;
-        activePrimeRef.pcmQueue.length = 0;
+        activePrimeRef.pcmQueue.clear();
         activePrimeRef.onAdoptedReady = null;
         activePrimeRef.onAdoptedError = null;
         if (adoptedPrime === activePrimeRef) {
@@ -3933,10 +3918,12 @@ export async function startRemoteVoiceSession(
       const frameSamples = opusEncoder.frameSamples || REMOTE_VOICE_OPUS_FRAME_SAMPLES;
       const frameDurationMs = opusEncoder.frameDurationMs || REMOTE_VOICE_OPUS_FRAME_MS;
       try {
+        if (!opusFrameScratch || opusFrameScratch.length !== frameSamples) {
+          opusFrameScratch = new Int16Array(frameSamples);
+        }
         while (pcmQueue.length >= frameSamples) {
-          const rawSlice = pcmQueue.splice(0, frameSamples);
-          const frame = Int16Array.from(rawSlice);
-          const packet = opusEncoder.encodeFrame(frame);
+          pcmQueue.shiftInto(opusFrameScratch, frameSamples);
+          const packet = opusEncoder.encodeFrame(opusFrameScratch);
           if (packet.byteLength > 0) {
             opusPendingPackets.push(encodeBytesToBase64(packet));
           }
@@ -3953,7 +3940,7 @@ export async function startRemoteVoiceSession(
           }
         }
         if (forceRemainder && !opusLookaheadFlushed) {
-          const tail = pcmQueue.length > 0 ? Int16Array.from(pcmQueue.splice(0, pcmQueue.length)) : new Int16Array(0);
+          const tail = pcmQueue.length > 0 ? pcmQueue.drainToInt16Array() : EMPTY_INT16_ARRAY;
           const flushedPackets = typeof opusEncoder.flushWithLookahead === 'function'
             ? opusEncoder.flushWithLookahead(tail)
             : (tail.length > 0 ? [opusEncoder.encodePaddedTail(tail)] : []);
@@ -3984,8 +3971,7 @@ export async function startRemoteVoiceSession(
     const maxSamples = Math.floor(REMOTE_VOICE_MAX_PCM_CHUNK_BYTES / 2);
     while (pcmQueue.length >= PCM_TARGET_CHUNK_SAMPLES || (forceRemainder && pcmQueue.length > 0)) {
       const take = Math.min(maxSamples, forceRemainder ? pcmQueue.length : PCM_TARGET_CHUNK_SAMPLES);
-      const chunk = pcmQueue.splice(0, take);
-      const int16 = new Int16Array(chunk);
+      const int16 = pcmQueue.shift(take);
       const pcmBase64 = encodeInt16PcmToBase64(int16);
       try {
         ws.send(JSON.stringify({ type: 'voice.session.audio', sessionId, pcmBase64 }));
@@ -4108,8 +4094,8 @@ export async function startRemoteVoiceSession(
       ticketAbortCtrl.abort();
     }
     const nativeAbortDrain = drainOrAbortAudio(true);
-    pcmQueue.length = 0;
-    fallbackPcmQueue.length = 0;
+    pcmQueue.clear();
+    fallbackPcmQueue.clear();
     if (ws && ws.readyState === WebSocket.OPEN) {
       try {
         ws.send(JSON.stringify({ type: 'voice.session.abort', sessionId }));
@@ -4481,7 +4467,7 @@ export async function startRemoteVoiceSession(
       if (cancelled) {
         prime.cancelled = true;
         prime.sink.active = false;
-        prime.pcmQueue.length = 0;
+        prime.pcmQueue.clear();
         if (prime.graph) {
           teardownRemoteAudioGraph(prime.graph, false);
           prime.graph = null;
@@ -4500,13 +4486,13 @@ export async function startRemoteVoiceSession(
           return;
         }
         if (prime.pcmQueue.length > 0) {
-          const primeSamples = Int16Array.from(prime.pcmQueue);
-          appendBoundedSamples(pcmQueue, primeSamples, readyReceived ? Number.MAX_SAFE_INTEGER : MAX_PRE_READY_PCM_SAMPLES);
-          appendBoundedSamples(fallbackPcmQueue, primeSamples, MAX_FALLBACK_PCM_SAMPLES);
+          const primeSamples = prime.pcmQueue.drainToInt16Array();
+          pcmQueue.push(primeSamples, readyReceived ? undefined : MAX_PRE_READY_PCM_SAMPLES);
+          fallbackPcmQueue.push(primeSamples, MAX_FALLBACK_PCM_SAMPLES);
         }
         prime.cancelled = true;
         prime.sink.active = false;
-        prime.pcmQueue.length = 0;
+        prime.pcmQueue.clear();
         if (prime.graph) {
           teardownRemoteAudioGraph(prime.graph, true, enqueueSamples);
           prime.graph = null;
@@ -4556,12 +4542,11 @@ export async function startRemoteVoiceSession(
         };
       }
       if (prime.pcmQueue.length > 0) {
-        const primeSamples = Int16Array.from(prime.pcmQueue);
-        appendBoundedSamples(pcmQueue, primeSamples, readyReceived ? Number.MAX_SAFE_INTEGER : MAX_PRE_READY_PCM_SAMPLES);
+        const primeSamples = prime.pcmQueue.drainToInt16Array();
+        pcmQueue.push(primeSamples, readyReceived ? undefined : MAX_PRE_READY_PCM_SAMPLES);
         if (!cancelled) {
-          appendBoundedSamples(fallbackPcmQueue, primeSamples, MAX_FALLBACK_PCM_SAMPLES);
+          fallbackPcmQueue.push(primeSamples, MAX_FALLBACK_PCM_SAMPLES);
         }
-        prime.pcmQueue.length = 0;
       }
       if (!prime.captureEnded) {
         prime.sink.onFrame = onSessionFrame;
@@ -4832,7 +4817,7 @@ export async function startRemoteVoiceSession(
     if (cancelled) {
       drainOrAbortAudio(true);
       cleanupWs();
-      fallbackPcmQueue.length = 0;
+      fallbackPcmQueue.clear();
       return { ok: false, cancelled: true, reason: 'cancelled' };
     }
     if (terminated) {
@@ -4856,7 +4841,7 @@ export async function startRemoteVoiceSession(
       if (drainP) await drainP;
       cleanupWs();
       markMicReleased();
-      fallbackPcmQueue.length = 0;
+      fallbackPcmQueue.clear();
       return { ok: false, cancelled: true, reason: 'auth_scope_changed' };
     }
 
@@ -5034,7 +5019,7 @@ export async function startRemoteVoiceSession(
           return;
         }
         if (!beginTermination('session_end')) return;
-        fallbackPcmQueue.length = 0;
+        fallbackPcmQueue.clear();
         runAfterDrain(cancelled, () => {
           cleanupWs();
           resolveEnd?.();
