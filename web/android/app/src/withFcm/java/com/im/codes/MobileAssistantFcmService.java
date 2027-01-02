@@ -21,6 +21,11 @@ public class MobileAssistantFcmService extends MessagingService {
             MobileAssistantBackgroundRunner.handleSilentWake(this, data);
             return;
         }
+        Map<String, String> actionData = MobileAssistantActionHelper.extractActionPushMap(data);
+        if (actionData != null) {
+            MobileAssistantActionHelper.handleActionPush(this, actionData);
+            return;
+        }
         super.onMessageReceived(remoteMessage);
     }
 }

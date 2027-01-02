@@ -44,6 +44,8 @@ public final class MobileAssistantStore {
     public static final String CAP_CALENDAR = "calendar";
     public static final String CAP_REMINDERS = "reminders";
     public static final String CAP_SMS = "sms";
+    public static final String CAP_APP_NOTIFICATIONS = "appNotifications";
+    public static final String CAP_ACTIONS = "actions";
 
     public static final String[] ALL_CAPABILITIES = {
             CAP_LOCATION,
@@ -52,6 +54,8 @@ public final class MobileAssistantStore {
             CAP_CALENDAR,
             CAP_REMINDERS,
             CAP_SMS,
+            CAP_APP_NOTIFICATIONS,
+            CAP_ACTIONS,
     };
 
     public static final String CMD_LOCATION_GET_CURRENT = "location.get_current";
@@ -111,8 +115,15 @@ public final class MobileAssistantStore {
     private static final String KEY_REMINDERS_JSON = "reminders_json";
     private static final String KEY_DEDUP_JSON = "dedup_json";
     private static final String KEY_SMS_FILTER_PREFIX = "sms_filter";
+    private static final String KEY_SMS_FILTER_READY_PREFIX = "sms_filter_ready";
     private static final String KEY_SMS_LAST_SYNCED_ID_PREFIX = "sms_last_synced_id";
     private static final String KEY_SMS_PUSH_DEDUP_PREFIX = "sms_push_dedup";
+    private static final String KEY_AUTH_SESSION_ID = "auth_session_id";
+    private static final String KEY_DEVICE_REGISTERED_PREFIX = "device_registered";
+    private static final String KEY_ALLOWED_BROADCAST_ACTIONS_PREFIX = "allowed_broadcast_actions";
+    public static final int MAX_BROADCAST_ACTIONS = 100;
+    public static final int MAX_BROADCAST_ACTION_CHARS = 128;
+    private static final Pattern SAFE_BROADCAST_ACTION_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,128}$");
     static final int MAX_SMS_PUSH_DEDUP_ENTRIES = 64;
     static final long SMS_PUSH_DEDUP_TTL_MS = 24L * 3600L * 1000L;
 
@@ -120,6 +131,7 @@ public final class MobileAssistantStore {
     private static final Pattern RAW_AUTHORITY_USERINFO_PATTERN = Pattern.compile("^(?:imcodes|https)://[^/?#]*@", Pattern.CASE_INSENSITIVE);
     private static final AtomicLong ACCOUNT_GENERATION = new AtomicLong(1L);
     private static final AtomicLong SMS_FILTER_VERSION = new AtomicLong(1L);
+    private static final AtomicLong ACTION_SETTINGS_VERSION = new AtomicLong(1L);
     private static final Object STORE_LOCK = new Object();
     private static final Set<String> IN_FLIGHT_COMMANDS = new HashSet<>();
 
@@ -245,6 +257,7 @@ public final class MobileAssistantStore {
         if (raw == null) return null;
         String trimmed = raw.trim();
         if ("background_location".equals(trimmed)) return CAP_BACKGROUND_LOCATION;
+        if ("app_notifications".equals(trimmed)) return CAP_APP_NOTIFICATIONS;
         return isValidCapability(trimmed) ? trimmed : null;
     }
 
@@ -467,6 +480,8 @@ public final class MobileAssistantStore {
             String calKey = scopedKey(KEY_CAP_PREFIX + CAP_CALENDAR, scope);
             String remKey = scopedKey(KEY_CAP_PREFIX + CAP_REMINDERS, scope);
             String smsKey = scopedKey(KEY_CAP_PREFIX + CAP_SMS, scope);
+            String appNotifKey = scopedKey(KEY_CAP_PREFIX + CAP_APP_NOTIFICATIONS, scope);
+            String actionsKey = scopedKey(KEY_CAP_PREFIX + CAP_ACTIONS, scope);
             boolean loc = locKey != null && backing.getBoolean(locKey, false);
             try {
                 out.put(CAP_LOCATION, loc);
@@ -475,6 +490,8 @@ public final class MobileAssistantStore {
                 out.put(CAP_CALENDAR, calKey != null && backing.getBoolean(calKey, false));
                 out.put(CAP_REMINDERS, remKey != null && backing.getBoolean(remKey, false));
                 out.put(CAP_SMS, smsKey != null && backing.getBoolean(smsKey, false));
+                out.put(CAP_APP_NOTIFICATIONS, appNotifKey != null && backing.getBoolean(appNotifKey, false));
+                out.put(CAP_ACTIONS, actionsKey != null && backing.getBoolean(actionsKey, false));
             } catch (JSONException ignored) {
             }
         }
@@ -493,19 +510,28 @@ public final class MobileAssistantStore {
     private void resetAccountScopedRuntimeLocked(@Nullable String prevScope, @Nullable String nextScope) {
         ACCOUNT_GENERATION.incrementAndGet();
         SMS_FILTER_VERSION.incrementAndGet();
+        ACTION_SETTINGS_VERSION.incrementAndGet();
         backing.remove(KEY_CACHED_LOCATION);
         backing.remove(KEY_DEDUP_JSON);
         removeSmsWatermarkForScopeLocked(prevScope);
         removeSmsWatermarkForScopeLocked(nextScope);
         removeSmsFilterForScopeLocked(prevScope);
         removeSmsFilterForScopeLocked(nextScope);
+        removeSmsFilterReadyForScopeLocked(prevScope);
+        removeSmsFilterReadyForScopeLocked(nextScope);
         removeSmsPushDedupForScopeLocked(prevScope);
         removeSmsPushDedupForScopeLocked(nextScope);
+        removeAllowedBroadcastActionsForScopeLocked(prevScope);
+        removeAllowedBroadcastActionsForScopeLocked(nextScope);
+        removeDeviceRegisteredForScopeLocked(prevScope);
+        removeDeviceRegisteredForScopeLocked(nextScope);
         IN_FLIGHT_COMMANDS.clear();
         if (nextScope != null) {
             backing.putString(KEY_ACTIVE_SCOPE, nextScope);
+            backing.putString(KEY_AUTH_SESSION_ID, UUID.randomUUID().toString());
         } else {
             backing.remove(KEY_ACTIVE_SCOPE);
+            backing.remove(KEY_AUTH_SESSION_ID);
         }
         STORE_LOCK.notifyAll();
     }
@@ -831,6 +857,147 @@ public final class MobileAssistantStore {
         }
     }
 
+    private void removeSmsFilterReadyForScopeLocked(@Nullable String scopeKey) {
+        String key = scopedKey(KEY_SMS_FILTER_READY_PREFIX, scopeKey);
+        if (key != null) {
+            backing.remove(key);
+        }
+    }
+
+    private void markSmsFilterReadyLocked(@Nullable String scopeKey) {
+        String key = scopedKey(KEY_SMS_FILTER_READY_PREFIX, scopeKey);
+        if (key != null) {
+            backing.putBoolean(key, true);
+        }
+    }
+
+    private void removeDeviceRegisteredForScopeLocked(@Nullable String scopeKey) {
+        String key = scopedKey(KEY_DEVICE_REGISTERED_PREFIX, scopeKey);
+        if (key != null) {
+            backing.remove(key);
+        }
+    }
+
+    /**
+     * Returns the persisted cross-process login-session token for the active account.
+     * Regenerated on every account switch and cleared on logout so stale notifications
+     * from a previous A login cannot execute after logout and re-login to A.
+     */
+    @Nullable
+    public String getAuthSessionId() {
+        synchronized (STORE_LOCK) {
+            String existing = backing.getString(KEY_AUTH_SESSION_ID, null);
+            if (existing != null && !existing.trim().isEmpty()) {
+                return existing.trim();
+            }
+            if (resolveActiveScopeLocked() != null) {
+                String generated = UUID.randomUUID().toString();
+                backing.putString(KEY_AUTH_SESSION_ID, generated);
+                return generated;
+            }
+            return null;
+        }
+    }
+
+    public boolean matchesAuthSession(
+            @Nullable String expectedScope,
+            long expectedGen,
+            @Nullable String expectedAuthSessionId) {
+        if (expectedAuthSessionId == null || expectedAuthSessionId.trim().isEmpty()) {
+            return false;
+        }
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) return false;
+            String active = resolveActiveScopeLocked();
+            if (expectedScope == null || expectedScope.isEmpty() || !expectedScope.equals(active)) {
+                return false;
+            }
+            String liveSession = backing.getString(KEY_AUTH_SESSION_ID, null);
+            return liveSession != null && expectedAuthSessionId.trim().equals(liveSession.trim());
+        }
+    }
+
+    public boolean isCurrentAuthSessionId(@Nullable String expectedAuthSessionId) {
+        if (expectedAuthSessionId == null || expectedAuthSessionId.trim().isEmpty()) {
+            return false;
+        }
+        synchronized (STORE_LOCK) {
+            String active = resolveActiveScopeLocked();
+            if (active == null) return false;
+            String liveSession = backing.getString(KEY_AUTH_SESSION_ID, null);
+            return liveSession != null && expectedAuthSessionId.trim().equals(liveSession.trim());
+        }
+    }
+
+    public boolean isSmsFilterReady(@Nullable String expectedScope, long expectedGen) {
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) return false;
+            String active = resolveActiveScopeLocked();
+            if (expectedScope == null || expectedScope.isEmpty() || !expectedScope.equals(active)) {
+                return false;
+            }
+            String key = scopedKey(KEY_SMS_FILTER_READY_PREFIX, expectedScope);
+            return key != null && backing.getBoolean(key, false);
+        }
+    }
+
+    public boolean isDeviceRegisteredForActiveAccount(@Nullable String expectedServerOrigin) {
+        synchronized (STORE_LOCK) {
+            String active = resolveActiveScopeLocked();
+            if (active == null) return false;
+            if (expectedServerOrigin != null) {
+                String normalized = normalizeOrigin(expectedServerOrigin);
+                String authUrl = backing.getString(KEY_AUTH_SERVER_URL, null);
+                if (normalized == null || authUrl == null || !normalized.equals(authUrl)) {
+                    return false;
+                }
+            }
+            String key = scopedKey(KEY_DEVICE_REGISTERED_PREFIX, active);
+            return key != null && backing.getBoolean(key, false);
+        }
+    }
+
+    @Nullable
+    public String getRegisteredDeviceIdForServer(@Nullable String expectedServerOrigin) {
+        if (!isDeviceRegisteredForActiveAccount(expectedServerOrigin)) {
+            return null;
+        }
+        String devId = getDeviceId();
+        return (devId == null || devId.trim().isEmpty()) ? null : devId.trim();
+    }
+
+    public boolean setDeviceRegisteredScoped(boolean registered, @Nullable String expectedScope, long expectedGen) {
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) return false;
+            String active = resolveActiveScopeLocked();
+            if (expectedScope == null || expectedScope.isEmpty() || !expectedScope.equals(active)) {
+                return false;
+            }
+            String key = scopedKey(KEY_DEVICE_REGISTERED_PREFIX, expectedScope);
+            if (key == null) return false;
+            backing.putBoolean(key, registered);
+            return true;
+        }
+    }
+
+    public boolean clearDeviceRegisteredIfServerMatches(@Nullable String expectedServerOrigin) {
+        synchronized (STORE_LOCK) {
+            String active = resolveActiveScopeLocked();
+            if (active == null) return false;
+            if (expectedServerOrigin != null) {
+                String normalized = normalizeOrigin(expectedServerOrigin);
+                String authUrl = backing.getString(KEY_AUTH_SERVER_URL, null);
+                if (normalized == null || authUrl == null || !normalized.equals(authUrl)) {
+                    return false;
+                }
+            }
+            String key = scopedKey(KEY_DEVICE_REGISTERED_PREFIX, active);
+            if (key == null) return false;
+            backing.putBoolean(key, false);
+            return true;
+        }
+    }
+
     private void removeSmsPushDedupForScopeLocked(@Nullable String scopeKey) {
         String key = scopedKey(KEY_SMS_PUSH_DEDUP_PREFIX, scopeKey);
         if (key != null) {
@@ -1071,9 +1238,11 @@ public final class MobileAssistantStore {
                 ? config
                 : MobileAssistantSmsHelper.SmsFilterConfig.defaultConfig();
         synchronized (STORE_LOCK) {
-            String key = scopedKey(KEY_SMS_FILTER_PREFIX, resolveActiveScopeLocked());
+            String scope = resolveActiveScopeLocked();
+            String key = scopedKey(KEY_SMS_FILTER_PREFIX, scope);
             if (key != null) {
                 backing.putString(key, safe.toJson().toString());
+                markSmsFilterReadyLocked(scope);
                 SMS_FILTER_VERSION.incrementAndGet();
             }
         }
@@ -1096,6 +1265,7 @@ public final class MobileAssistantStore {
             String key = scopedKey(KEY_SMS_FILTER_PREFIX, expectedScope);
             if (key == null) return false;
             backing.putString(key, safe.toJson().toString());
+            markSmsFilterReadyLocked(expectedScope);
             SMS_FILTER_VERSION.incrementAndGet();
             return true;
         }
@@ -1123,9 +1293,16 @@ public final class MobileAssistantStore {
             String key = scopedKey(KEY_SMS_FILTER_PREFIX, expectedScope);
             if (key == null) return false;
             backing.putString(key, safe.toJson().toString());
+            markSmsFilterReadyLocked(expectedScope);
             SMS_FILTER_VERSION.incrementAndGet();
             return true;
         }
+    }
+
+    static boolean patchIncludesAppRules(@Nullable JSONObject patch) {
+        if (patch == null) return false;
+        return patch.has("allowApps") && !patch.isNull("allowApps") && patch.optJSONArray("allowApps") != null
+                && patch.has("denyApps") && !patch.isNull("denyApps") && patch.optJSONArray("denyApps") != null;
     }
 
     /** Atomically reads, merges a JSON patch, persists, and bumps SMS_FILTER_VERSION. */
@@ -1152,6 +1329,10 @@ public final class MobileAssistantStore {
             }
             MobileAssistantSmsHelper.SmsFilterConfig next = cur.mergeFromJson(patch);
             backing.putString(key, next.toJson().toString());
+            // Partial SMS-only patches lack allowApps/denyApps and must not mark app rules ready.
+            if (patchIncludesAppRules(patch)) {
+                markSmsFilterReadyLocked(expectedScope);
+            }
             SMS_FILTER_VERSION.incrementAndGet();
             return next;
         }
@@ -1160,6 +1341,140 @@ public final class MobileAssistantStore {
     /** Returns whether on-device OTP filtering is enabled for the active account (default {@code true}). */
     public boolean isSmsBlockOtp() {
         return getSmsFilterConfig().blockOtp;
+    }
+
+    // ── Account-Scoped Reverse Action Broadcast Allowlist (Case-Sensitive) ──
+
+    public static boolean isValidBroadcastActionName(@Nullable String raw) {
+        if (raw == null) return false;
+        String trimmed = raw.trim();
+        return !trimmed.isEmpty()
+                && trimmed.length() <= MAX_BROADCAST_ACTION_CHARS
+                && SAFE_BROADCAST_ACTION_PATTERN.matcher(trimmed).matches();
+    }
+
+    public static List<String> sanitizeBroadcastActionList(@Nullable List<String> raw) {
+        List<String> out = new ArrayList<>();
+        if (raw == null || raw.isEmpty()) return out;
+        Set<String> seen = new HashSet<>();
+        for (String item : raw) {
+            if (out.size() >= MAX_BROADCAST_ACTIONS) break;
+            if (item == null) continue;
+            String trimmed = item.trim();
+            if (!isValidBroadcastActionName(trimmed)) continue;
+            // Android IntentFilter matches action strings case-sensitively.
+            if (seen.add(trimmed)) {
+                out.add(trimmed);
+            }
+        }
+        return out;
+    }
+
+    public long currentActionSettingsVersion() {
+        return ACTION_SETTINGS_VERSION.get();
+    }
+
+    private void removeAllowedBroadcastActionsForScopeLocked(@Nullable String scopeKey) {
+        String key = scopedKey(KEY_ALLOWED_BROADCAST_ACTIONS_PREFIX, scopeKey);
+        if (key != null) {
+            backing.remove(key);
+        }
+    }
+
+    public List<String> getAllowedBroadcastActions() {
+        synchronized (STORE_LOCK) {
+            return readAllowedBroadcastActionsLocked(resolveActiveScopeLocked());
+        }
+    }
+
+    public List<String> getAllowedBroadcastActions(@Nullable String expectedScope, long expectedGen) {
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) return new ArrayList<>();
+            String active = resolveActiveScopeLocked();
+            if (expectedScope == null || expectedScope.isEmpty() || !expectedScope.equals(active)) {
+                return new ArrayList<>();
+            }
+            return readAllowedBroadcastActionsLocked(expectedScope);
+        }
+    }
+
+    public boolean isBroadcastActionAllowed(@Nullable String actionName, @Nullable String expectedScope, long expectedGen) {
+        if (!isValidBroadcastActionName(actionName)) return false;
+        String clean = actionName.trim();
+        List<String> allowlist = getAllowedBroadcastActions(expectedScope, expectedGen);
+        for (String entry : allowlist) {
+            if (clean.equals(entry)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public boolean setAllowedBroadcastActionsScoped(
+            @Nullable List<String> actions,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        List<String> safe = sanitizeBroadcastActionList(actions);
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) return false;
+            String active = resolveActiveScopeLocked();
+            if (expectedScope == null || expectedScope.isEmpty() || !expectedScope.equals(active)) {
+                return false;
+            }
+            writeAllowedBroadcastActionsLocked(expectedScope, safe);
+            ACTION_SETTINGS_VERSION.incrementAndGet();
+            return true;
+        }
+    }
+
+    public boolean setAllowedBroadcastActionsIfUnchanged(
+            @Nullable List<String> actions,
+            @Nullable String expectedScope,
+            long expectedGen,
+            long expectedVersion) {
+        List<String> safe = sanitizeBroadcastActionList(actions);
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) return false;
+            if (expectedVersion != ACTION_SETTINGS_VERSION.get()) return false;
+            String active = resolveActiveScopeLocked();
+            if (expectedScope == null || expectedScope.isEmpty() || !expectedScope.equals(active)) {
+                return false;
+            }
+            writeAllowedBroadcastActionsLocked(expectedScope, safe);
+            ACTION_SETTINGS_VERSION.incrementAndGet();
+            return true;
+        }
+    }
+
+    private List<String> readAllowedBroadcastActionsLocked(@Nullable String scopeKey) {
+        List<String> out = new ArrayList<>();
+        String key = scopedKey(KEY_ALLOWED_BROADCAST_ACTIONS_PREFIX, scopeKey);
+        if (key == null) return out;
+        String raw = backing.getString(key, null);
+        if (raw == null || raw.trim().isEmpty()) return out;
+        try {
+            JSONArray arr = new JSONArray(raw);
+            List<String> parsed = new ArrayList<>();
+            for (int i = 0; i < arr.length() && parsed.size() < MAX_BROADCAST_ACTIONS * 2; i++) {
+                Object item = arr.opt(i);
+                if (item instanceof String) {
+                    parsed.add((String) item);
+                }
+            }
+            return sanitizeBroadcastActionList(parsed);
+        } catch (JSONException ignored) {
+            return out;
+        }
+    }
+
+    private void writeAllowedBroadcastActionsLocked(@Nullable String scopeKey, List<String> actions) {
+        String key = scopedKey(KEY_ALLOWED_BROADCAST_ACTIONS_PREFIX, scopeKey);
+        if (key == null) return;
+        JSONArray arr = new JSONArray();
+        for (String item : actions) {
+            arr.put(item);
+        }
+        backing.putString(key, arr.toString());
     }
 
     /** Account-checked OTP shield reader; fails closed to {@code true} on scope/generation mismatch. */

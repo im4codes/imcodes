@@ -32,12 +32,17 @@ public final class MobileAssistantSmsHelper {
     
     public static final String SOURCE_ANDROID_PUSH = "android_push";
     public static final String SOURCE_ANDROID_PULL = "android_pull";
+    public static final String SOURCE_ANDROID_NOTIFICATION = "android_notification";
+    public static final String CATEGORY_APP_NOTIFICATION = "app_notification";
     public static final String FILTER_MODE_BLACKLIST = "blacklist";
     public static final String FILTER_MODE_WHITELIST = "whitelist";
     public static final int MAX_FILTER_LIST_ITEMS = 50;
     public static final int MAX_FILTER_ITEM_CHARS = 64;
     public static final int MAX_BODY_CHARS = 2_000;
     public static final int MAX_SENDER_CHARS = 128;
+    public static final int MAX_TITLE_CHARS = 200;
+    public static final int MAX_APP_NAME_CHARS = 128;
+    public static final int MAX_PACKAGE_NAME_CHARS = 128;
     public static final int MAX_BATCH_LIMIT = 50;
     public static final int MAX_SYNC_BATCHES_PER_WAKE = 10;
     public static final int MAX_SYNC_CONTINUATIONS = 20;
@@ -56,6 +61,7 @@ public final class MobileAssistantSmsHelper {
         DROP_OTP,
         DROP_DENY_SENDER,
         DROP_DENY_KEYWORD,
+        DROP_DENY_APP,
         DROP_NOT_ALLOWED
     }
 
@@ -77,6 +83,8 @@ public final class MobileAssistantSmsHelper {
         public final List<String> allowKeywords;
         public final List<String> denySenders;
         public final List<String> denyKeywords;
+        public final List<String> allowApps;
+        public final List<String> denyApps;
 
         public SmsFilterConfig(
                 @Nullable String filterMode,
@@ -85,18 +93,34 @@ public final class MobileAssistantSmsHelper {
                 @Nullable List<String> allowKeywords,
                 @Nullable List<String> denySenders,
                 @Nullable List<String> denyKeywords) {
+            this(filterMode, blockOtp, allowSenders, allowKeywords, denySenders, denyKeywords, null, null);
+        }
+
+        public SmsFilterConfig(
+                @Nullable String filterMode,
+                boolean blockOtp,
+                @Nullable List<String> allowSenders,
+                @Nullable List<String> allowKeywords,
+                @Nullable List<String> denySenders,
+                @Nullable List<String> denyKeywords,
+                @Nullable List<String> allowApps,
+                @Nullable List<String> denyApps) {
             this.filterMode = normalizeFilterMode(filterMode);
             this.blockOtp = blockOtp;
             this.allowSenders = sanitizeStringList(allowSenders);
             this.allowKeywords = sanitizeStringList(allowKeywords);
             this.denySenders = sanitizeStringList(denySenders);
             this.denyKeywords = sanitizeStringList(denyKeywords);
+            this.allowApps = sanitizeStringList(allowApps);
+            this.denyApps = sanitizeStringList(denyApps);
         }
 
         public static SmsFilterConfig defaultConfig() {
             return new SmsFilterConfig(
                     FILTER_MODE_BLACKLIST,
                     true,
+                    Collections.emptyList(),
+                    Collections.emptyList(),
                     Collections.emptyList(),
                     Collections.emptyList(),
                     Collections.emptyList(),
@@ -112,7 +136,7 @@ public final class MobileAssistantSmsHelper {
 
         public SmsFilterConfig withBlockOtp(boolean nextBlockOtp) {
             return new SmsFilterConfig(
-                    filterMode, nextBlockOtp, allowSenders, allowKeywords, denySenders, denyKeywords
+                    filterMode, nextBlockOtp, allowSenders, allowKeywords, denySenders, denyKeywords, allowApps, denyApps
             );
         }
 
@@ -139,8 +163,15 @@ public final class MobileAssistantSmsHelper {
             List<String> nextDenyKeywords = patch.has("denyKeywords") && !patch.isNull("denyKeywords")
                     ? readStringArray(patch.optJSONArray("denyKeywords"))
                     : denyKeywords;
+            List<String> nextAllowApps = patch.has("allowApps") && !patch.isNull("allowApps")
+                    ? readStringArray(patch.optJSONArray("allowApps"))
+                    : allowApps;
+            List<String> nextDenyApps = patch.has("denyApps") && !patch.isNull("denyApps")
+                    ? readStringArray(patch.optJSONArray("denyApps"))
+                    : denyApps;
             return new SmsFilterConfig(
-                    nextMode, nextBlockOtp, nextAllowSenders, nextAllowKeywords, nextDenySenders, nextDenyKeywords
+                    nextMode, nextBlockOtp, nextAllowSenders, nextAllowKeywords,
+                    nextDenySenders, nextDenyKeywords, nextAllowApps, nextDenyApps
             );
         }
 
@@ -157,6 +188,8 @@ public final class MobileAssistantSmsHelper {
                 obj.put("allowKeywords", toJsonArray(allowKeywords));
                 obj.put("denySenders", toJsonArray(denySenders));
                 obj.put("denyKeywords", toJsonArray(denyKeywords));
+                obj.put("allowApps", toJsonArray(allowApps));
+                obj.put("denyApps", toJsonArray(denyApps));
             } catch (JSONException ignored) {
             }
             return obj;

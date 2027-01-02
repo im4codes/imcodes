@@ -42,10 +42,19 @@ final class MobileAssistantSmsSync {
     private MobileAssistantSmsSync() {}
     // ── Best-Effort CAS Filter Pull From Server ──────────────────────────────
 
+    @Nullable
+    static JSONObject extractFilterConfigObject(@Nullable JSONObject root) {
+        if (root == null) return null;
+        JSONObject effective = root.optJSONObject("effectiveConfig");
+        if (effective != null) return effective;
+        return root.optJSONObject("filter");
+    }
+
     /**
-     * Pulls the latest SMS filter policy from {@code GET /api/mobile-assistant/sms/filter?deviceId=...}
-     * using compare-and-swap on {@link MobileAssistantStore#currentSmsFilterVersion()} so stale
-     * in-flight responses never overwrite newer local edits or account resets.
+     * Pulls the latest SMS/notification filter policy from
+     * {@code GET /api/mobile-assistant/sms/filter?deviceId=...} (supports server
+     * {@code effectiveConfig} envelope and legacy {@code filter} fallback) using
+     * compare-and-swap on {@link MobileAssistantStore#currentSmsFilterVersion()}.
      */
     public static boolean refreshFilterFromServerIfPossible(
             MobileAssistantStore store,
@@ -70,7 +79,7 @@ final class MobileAssistantSmsSync {
             }
             JSONObject root = new JSONObject(resp.body);
             if (!root.optBoolean("ok", false)) return false;
-            JSONObject filterObj = root.optJSONObject("filter");
+            JSONObject filterObj = extractFilterConfigObject(root);
             if (filterObj == null) return false;
             MobileAssistantSmsHelper.SmsFilterConfig pulled = MobileAssistantSmsHelper.SmsFilterConfig.fromJson(filterObj);
             return store.setSmsFilterIfUnchanged(pulled, expectedScope, expectedGen, startVersion);

@@ -96,27 +96,77 @@ final class MobileAssistantSmsFilter {
         return false;
     }
 
+    private static boolean matchesAnyApp(
+            @Nullable String appName,
+            @Nullable String packageName,
+            List<String> patterns) {
+        if (patterns == null || patterns.isEmpty()) return false;
+        String appLower = appName != null ? appName.trim().toLowerCase(Locale.US) : "";
+        String pkgLower = packageName != null ? packageName.trim().toLowerCase(Locale.US) : "";
+        if (appLower.isEmpty() && pkgLower.isEmpty()) return false;
+        for (String raw : patterns) {
+            if (raw == null) continue;
+            String needle = raw.trim().toLowerCase(Locale.US);
+            if (needle.isEmpty()) continue;
+            if ((!appLower.isEmpty() && (appLower.equals(needle) || appLower.contains(needle)))
+                    || (!pkgLower.isEmpty() && (pkgLower.equals(needle) || pkgLower.contains(needle)))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static MobileAssistantSmsHelper.FilterDecision evaluateSmsFilter(
             @Nullable String sender,
             @Nullable String body,
             @Nullable MobileAssistantSmsHelper.SmsFilterConfig config) {
+        return evaluateSmsFilter(sender, body, config, null, null, null);
+    }
+
+    /**
+     * Evaluates the unified SMS/notification filter policy matching shared backend semantics:
+     *   1. {@code blockOtp} (inspects sender + title + body)
+     *   2. {@code denySenders} / {@code denyKeywords} / {@code denyApps}
+     *   3. {@code whitelist} mode requires matching {@code allowSenders}, {@code allowKeywords}, or {@code allowApps}
+     *   4. Otherwise allow.
+     */
+    static MobileAssistantSmsHelper.FilterDecision evaluateSmsFilter(
+            @Nullable String sender,
+            @Nullable String body,
+            @Nullable MobileAssistantSmsHelper.SmsFilterConfig config,
+            @Nullable String appName,
+            @Nullable String packageName,
+            @Nullable String title) {
         MobileAssistantSmsHelper.SmsFilterConfig safe = config != null
                 ? config
                 : MobileAssistantSmsHelper.SmsFilterConfig.defaultConfig();
-        if (safe.blockOtp && isLikelyOtpSms(sender, body)) {
+        String safeTitle = title != null ? title : "";
+        String safeBody = body != null ? body : "";
+        String otpBody = safeTitle.isEmpty() ? safeBody : (safeTitle + "\n" + safeBody);
+        if (safe.blockOtp && isLikelyOtpSms(sender, otpBody)) {
             return MobileAssistantSmsHelper.FilterDecision.DROP_OTP;
         }
         String normalizedSender = normalizeSender(sender);
-        String combinedLower = ((sender != null ? sender : "") + " " + (body != null ? body : "")).toLowerCase(Locale.US);
+        String combinedLower = ((sender != null ? sender : "") + " " + otpBody).toLowerCase(Locale.US);
         if (matchesAnySender(normalizedSender, safe.denySenders)) {
             return MobileAssistantSmsHelper.FilterDecision.DROP_DENY_SENDER;
         }
         if (matchesAnyKeyword(combinedLower, safe.denyKeywords)) {
             return MobileAssistantSmsHelper.FilterDecision.DROP_DENY_KEYWORD;
         }
+        if (matchesAnyApp(appName, packageName, safe.denyApps)) {
+            return MobileAssistantSmsHelper.FilterDecision.DROP_DENY_APP;
+        }
         if (MobileAssistantSmsHelper.FILTER_MODE_WHITELIST.equals(safe.filterMode)) {
+            boolean hasAnyAllow = !safe.allowSenders.isEmpty()
+                    || !safe.allowKeywords.isEmpty()
+                    || !safe.allowApps.isEmpty();
+            if (!hasAnyAllow) {
+                return MobileAssistantSmsHelper.FilterDecision.DROP_NOT_ALLOWED;
+            }
             if (matchesAnySender(normalizedSender, safe.allowSenders)
-                    || matchesAnyKeyword(combinedLower, safe.allowKeywords)) {
+                    || matchesAnyKeyword(combinedLower, safe.allowKeywords)
+                    || matchesAnyApp(appName, packageName, safe.allowApps)) {
                 return MobileAssistantSmsHelper.FilterDecision.ALLOW;
             }
             return MobileAssistantSmsHelper.FilterDecision.DROP_NOT_ALLOWED;

@@ -20,10 +20,13 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -120,13 +123,28 @@ public class MobileAssistantPlugin extends Plugin {
         String userId = call.getString("userId");
         String apiKey = call.getString("apiKey");
         if (serverOrigin != null && userId != null && apiKey != null) {
-            store.configureAuth(serverOrigin, userId, apiKey);
+            MobileAssistantStore.AuthChange change = store.configureAuthWithResult(serverOrigin, userId, apiKey);
+            if (change.changed) {
+                MobileAssistantAlarmHelper.handleAccountChanged(ctx, change);
+                MobileAssistantActionHelper.cancelActionNotifications(ctx);
+            }
+        }
+        MobileAssistantStore.AuthCredentials activeAuth = store.loadAuth();
+        if (activeAuth != null) {
+            store.setDeviceRegisteredScoped(true, activeAuth.scopeKey(), store.currentAccountGeneration());
         }
         MobileAssistantLocationHelper.syncBackgroundMonitoring(ctx, store);
         if (store.isCapabilityEnabled(MobileAssistantStore.CAP_SMS)
                 && MobileAssistantSmsHelper.hasSmsPermission(ctx)) {
             MobileAssistantSmsHelper.syncIncrementalToServerAsync(ctx, MobileAssistantSmsHelper.SOURCE_ANDROID_PULL);
         }
+        if (store.isCapabilityEnabled(MobileAssistantStore.CAP_APP_NOTIFICATIONS)) {
+            MobileAssistantNotificationListenerService.refreshFilterFromServerAsync(ctx);
+        }
+        if (store.isCapabilityEnabled(MobileAssistantStore.CAP_ACTIONS)) {
+            MobileAssistantActionHelper.refreshAllowedBroadcastActionsAsync(ctx);
+        }
+        BackgroundPushService.notifyBindingChanged(ctx);
         call.resolve(buildStatusObject(ctx));
     }
 
@@ -141,7 +159,12 @@ public class MobileAssistantPlugin extends Plugin {
         );
         if (change.changed) {
             MobileAssistantAlarmHelper.handleAccountChanged(ctx, change);
+            MobileAssistantActionHelper.cancelActionNotifications(ctx);
         }
+        if (store.isCapabilityEnabled(MobileAssistantStore.CAP_APP_NOTIFICATIONS)) {
+            MobileAssistantNotificationListenerService.refreshFilterFromServerAsync(ctx);
+        }
+        BackgroundPushService.notifyBindingChanged(ctx);
         MobileAssistantLocationHelper.syncBackgroundMonitoring(ctx, store);
         JSObject ret = new JSObject();
         ret.put("ok", change.nextScope != null);
@@ -154,6 +177,8 @@ public class MobileAssistantPlugin extends Plugin {
         MobileAssistantStore store = new MobileAssistantStore(ctx);
         MobileAssistantStore.AuthChange change = store.clearAuthWithResult();
         MobileAssistantAlarmHelper.handleAccountChanged(ctx, change);
+        MobileAssistantActionHelper.cancelActionNotifications(ctx);
+        BackgroundPushService.notifyBindingChanged(ctx);
         MobileAssistantLocationHelper.syncBackgroundMonitoring(ctx, store);
         JSObject ret = new JSObject();
         ret.put("ok", true);
@@ -208,11 +233,19 @@ public class MobileAssistantPlugin extends Plugin {
                 return;
             }
         } else if (MobileAssistantStore.CAP_ALARM.equals(capability)
-                || MobileAssistantStore.CAP_REMINDERS.equals(capability)) {
+                || MobileAssistantStore.CAP_REMINDERS.equals(capability)
+                || MobileAssistantStore.CAP_ACTIONS.equals(capability)) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                     && ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
                 requestScopedPermission(call, "notifications", "onPermissionResult", capturedScope, capturedGen);
+                return;
+            }
+        } else if (MobileAssistantStore.CAP_APP_NOTIFICATIONS.equals(capability)) {
+            if (!hasNotificationListenerPermission(ctx)) {
+                JSObject denied = buildToggleResponse(ctx, false, false);
+                denied.put("needsNotificationListenerSettings", true);
+                call.resolve(denied);
                 return;
             }
         } else if (MobileAssistantStore.CAP_SMS.equals(capability)) {
@@ -226,6 +259,12 @@ public class MobileAssistantPlugin extends Plugin {
         }
 
         boolean ok = store.setCapabilityEnabledScoped(capability, true, capturedScope, capturedGen);
+        if (ok && MobileAssistantStore.CAP_APP_NOTIFICATIONS.equals(capability)) {
+            MobileAssistantNotificationListenerService.refreshFilterFromServerAsync(ctx);
+        }
+        if (ok && MobileAssistantStore.CAP_ACTIONS.equals(capability)) {
+            MobileAssistantActionHelper.refreshAllowedBroadcastActionsAsync(ctx);
+        }
         MobileAssistantLocationHelper.syncBackgroundMonitoring(ctx, store);
         call.resolve(buildToggleResponse(ctx, ok, ok));
     }
@@ -470,6 +509,8 @@ public class MobileAssistantPlugin extends Plugin {
             if ("alarm".equals(section) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 intent = new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM);
                 intent.setData(Uri.parse("package:" + ctx.getPackageName()));
+            } else if ("notification_listener".equals(section)) {
+                intent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
             } else {
                 intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
                 intent.setData(Uri.parse("package:" + ctx.getPackageName()));
@@ -532,6 +573,57 @@ public class MobileAssistantPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void openNotificationListenerSettings(PluginCall call) {
+        Context ctx = getContext();
+        try {
+            Intent intent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(intent);
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            call.resolve(ret);
+        } catch (Throwable t) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("errorMessage", t.getMessage());
+            call.resolve(ret);
+        }
+    }
+
+    @PluginMethod
+    public void setPersonalAssistantActionOptions(PluginCall call) {
+        Context ctx = getContext();
+        MobileAssistantStore store = new MobileAssistantStore(ctx);
+        MobileAssistantStore.AuthCredentials auth = store.loadAuth();
+        long capturedGen = store.currentAccountGeneration();
+        String capturedScope = auth != null ? auth.scopeKey() : store.getActiveScope();
+        JSONObject data = call.getData() != null ? toJSONObject(call.getData()) : new JSONObject();
+        List<String> actions = new ArrayList<>();
+        if (data.has("allowedBroadcastActions") && !data.isNull("allowedBroadcastActions")) {
+            JSONArray arr = data.optJSONArray("allowedBroadcastActions");
+            if (arr != null) {
+                for (int i = 0; i < arr.length() && actions.size() < MobileAssistantStore.MAX_BROADCAST_ACTIONS * 2; i++) {
+                    Object item = arr.opt(i);
+                    if (item instanceof String) {
+                        actions.add((String) item);
+                    }
+                }
+            }
+        }
+        boolean ok = store.setAllowedBroadcastActionsScoped(actions, capturedScope, capturedGen);
+        if (!ok) {
+            JSObject err = buildStatusObject(ctx);
+            err.put("ok", false);
+            err.put("errorCode", MobileAssistantStore.ERROR_ACCOUNT_MISMATCH);
+            call.resolve(err);
+            return;
+        }
+        JSObject ret = buildStatusObject(ctx);
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void runPermissionSelfCheck(PluginCall call) {
         Context ctx = getContext();
         JSObject out = buildStatusObject(ctx);
@@ -543,6 +635,53 @@ public class MobileAssistantPlugin extends Plugin {
         return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
                 || ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS)
                 == PackageManager.PERMISSION_GRANTED;
+    }
+
+    static boolean hasNotificationListenerPermission(Context ctx) {
+        try {
+            String flat = Settings.Secure.getString(
+                    ctx.getContentResolver(),
+                    "enabled_notification_listeners"
+            );
+            return isNotificationListenerEnabledForPackage(
+                    flat,
+                    ctx.getPackageName(),
+                    MobileAssistantNotificationListenerService.class.getName()
+            );
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean isNotificationListenerEnabledForPackage(
+            @Nullable String flatListeners,
+            @Nullable String packageName,
+            @Nullable String serviceClassName) {
+        if (flatListeners == null || flatListeners.trim().isEmpty()
+                || packageName == null || packageName.trim().isEmpty()
+                || serviceClassName == null || serviceClassName.trim().isEmpty()) {
+            return false;
+        }
+        String targetPkg = packageName.trim();
+        String targetClass = serviceClassName.trim();
+        String shortClass = targetClass.startsWith(targetPkg + ".")
+                ? targetClass.substring(targetPkg.length())
+                : null;
+        String[] entries = flatListeners.split(":");
+        for (String rawEntry : entries) {
+            if (rawEntry == null) continue;
+            String entry = rawEntry.trim();
+            if (entry.isEmpty()) continue;
+            int slash = entry.indexOf('/');
+            if (slash <= 0 || slash >= entry.length() - 1) continue;
+            String entryPkg = entry.substring(0, slash).trim();
+            String entryClass = entry.substring(slash + 1).trim();
+            if (!targetPkg.equals(entryPkg)) continue;
+            if (targetClass.equals(entryClass) || (shortClass != null && shortClass.equals(entryClass))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean isCapabilityPermissionGranted(Context ctx, String capability) {
@@ -557,9 +696,12 @@ public class MobileAssistantPlugin extends Plugin {
             case MobileAssistantStore.CAP_ALARM:
                 return hasNotificationPermission(ctx) && MobileAssistantAlarmHelper.canScheduleExactAlarms(ctx);
             case MobileAssistantStore.CAP_REMINDERS:
+            case MobileAssistantStore.CAP_ACTIONS:
                 return hasNotificationPermission(ctx);
             case MobileAssistantStore.CAP_SMS:
                 return MobileAssistantSmsHelper.hasSmsPermission(ctx);
+            case MobileAssistantStore.CAP_APP_NOTIFICATIONS:
+                return hasNotificationListenerPermission(ctx);
             default:
                 return false;
         }
@@ -586,6 +728,7 @@ public class MobileAssistantPlugin extends Plugin {
         boolean notifGranted = hasNotificationPermission(ctx);
         boolean smsRead = MobileAssistantSmsHelper.hasSmsReadPermission(ctx);
         boolean smsGranted = MobileAssistantSmsHelper.hasSmsPermission(ctx);
+        boolean notifListenerGranted = hasNotificationListenerPermission(ctx);
 
         JSObject effectiveCaps = new JSObject();
         boolean locEnabled = storedCaps.optBoolean(MobileAssistantStore.CAP_LOCATION, false);
@@ -594,6 +737,8 @@ public class MobileAssistantPlugin extends Plugin {
         boolean calEnabled = storedCaps.optBoolean(MobileAssistantStore.CAP_CALENDAR, false);
         boolean remEnabled = storedCaps.optBoolean(MobileAssistantStore.CAP_REMINDERS, false);
         boolean smsEnabled = storedCaps.optBoolean(MobileAssistantStore.CAP_SMS, false);
+        boolean appNotifEnabled = storedCaps.optBoolean(MobileAssistantStore.CAP_APP_NOTIFICATIONS, false);
+        boolean actionsEnabled = storedCaps.optBoolean(MobileAssistantStore.CAP_ACTIONS, false);
 
         effectiveCaps.put(MobileAssistantStore.CAP_LOCATION, locEnabled && fgLocGranted);
         effectiveCaps.put(MobileAssistantStore.CAP_BACKGROUND_LOCATION, locEnabled && bgLocEnabled && bgLocGranted);
@@ -601,6 +746,8 @@ public class MobileAssistantPlugin extends Plugin {
         effectiveCaps.put(MobileAssistantStore.CAP_CALENDAR, calEnabled && calRead && calWrite);
         effectiveCaps.put(MobileAssistantStore.CAP_REMINDERS, remEnabled && notifGranted);
         effectiveCaps.put(MobileAssistantStore.CAP_SMS, smsEnabled && smsGranted);
+        effectiveCaps.put(MobileAssistantStore.CAP_APP_NOTIFICATIONS, appNotifEnabled && notifListenerGranted);
+        effectiveCaps.put(MobileAssistantStore.CAP_ACTIONS, actionsEnabled && notifGranted);
 
         String alarmPermState = !notifGranted ? "denied" : (exactAlarmAllowed ? "granted" : "inexact");
         JSObject alarmPermEntry = permissionEntry(alarmEnabled, alarmPermState);
@@ -614,6 +761,8 @@ public class MobileAssistantPlugin extends Plugin {
         permissions.put(MobileAssistantStore.CAP_CALENDAR, permissionEntry(calEnabled, (calRead && calWrite) ? "granted" : (calRead ? "read_only" : "denied")));
         permissions.put(MobileAssistantStore.CAP_REMINDERS, permissionEntry(remEnabled, notifGranted ? "granted" : "denied"));
         permissions.put(MobileAssistantStore.CAP_SMS, permissionEntry(smsEnabled, smsGranted ? "granted" : (smsRead ? "read_only" : "denied")));
+        permissions.put(MobileAssistantStore.CAP_APP_NOTIFICATIONS, permissionEntry(appNotifEnabled, notifListenerGranted ? "granted" : "denied"));
+        permissions.put(MobileAssistantStore.CAP_ACTIONS, permissionEntry(actionsEnabled, notifGranted ? "granted" : "denied"));
 
         String defaultName = resolveDefaultDeviceName(Build.MANUFACTURER, Build.MODEL);
         String customName = store.getCustomDeviceName();
@@ -631,6 +780,12 @@ public class MobileAssistantPlugin extends Plugin {
         status.put("permissions", permissions);
         status.put("exactAlarmAllowed", exactAlarmAllowed);
         status.put("notificationsAllowed", notifGranted);
+        status.put("notificationListenerGranted", notifListenerGranted);
+        JSONArray allowedBroadcastArr = new JSONArray();
+        for (String act : store.getAllowedBroadcastActions()) {
+            allowedBroadcastArr.put(act);
+        }
+        status.put("allowedBroadcastActions", allowedBroadcastArr);
         MobileAssistantSmsHelper.SmsFilterConfig smsFilter = store.getSmsFilterConfig();
         status.put("smsBlockOtp", smsFilter.blockOtp);
         status.put("smsFilter", toJSObject(smsFilter.toJson()));

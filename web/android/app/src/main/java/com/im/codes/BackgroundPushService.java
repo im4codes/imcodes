@@ -33,12 +33,18 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.UnsupportedEncodingException;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -78,6 +84,12 @@ public class BackgroundPushService extends Service {
     private static final int READ_TIMEOUT_MS = 75_000;
     static final long STABLE_CONNECTION_MS = 10_000L;
     private static final long[] BACKOFF_MS = { 2_000L, 4_000L, 8_000L, 15_000L, 30_000L, 60_000L };
+    static final long[] SSE_REBIND_RETRY_DELAYS_MS = { 3_000L, 6_000L, 12_000L, 25_000L, 45_000L };
+    private static final ScheduledExecutorService REBIND_SCHEDULER = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "imcodes-bg-rebind");
+        t.setDaemon(true);
+        return t;
+    });
 
     private static final AtomicInteger ALERT_ID_SEQ = new AtomicInteger(0);
     private static final AtomicInteger ACTIVE_SERVICE_GENERATION = new AtomicInteger(0);
@@ -96,6 +108,9 @@ public class BackgroundPushService extends Service {
     @Nullable
     private ConnectivityManager.NetworkCallback networkCallback;
     private int workerGeneration = 0;
+    private int workerInitialRebindAttempt = 0;
+    @Nullable
+    private ScheduledFuture<?> pendingRebindFuture;
 
     public static boolean isEnabled(Context context) {
         if (BuildConfig.HAS_FCM || context == null) {
@@ -337,6 +352,7 @@ public class BackgroundPushService extends Service {
         }
         Thread t;
         synchronized (stateLock) {
+            cancelPendingRebindLocked();
             workerGeneration++;
             t = workerThread;
             workerThread = null;
@@ -347,8 +363,109 @@ public class BackgroundPushService extends Service {
         }
     }
 
+    public static void notifyBindingChanged(Context context) {
+        if (BuildConfig.HAS_FCM || context == null) {
+            return;
+        }
+        BackgroundPushService instance = activeInstance;
+        if (instance == null || !isConfiguredAndEnabled(context)) {
+            return;
+        }
+        int serviceGen = ACTIVE_SERVICE_GENERATION.get();
+        synchronized (instance.stateLock) {
+            if (instance.stopped || !serviceRunning) {
+                return;
+            }
+            instance.cancelPendingRebindLocked();
+            instance.workerInitialRebindAttempt = 0;
+            int nextWorkerGen = instance.workerGeneration + 1;
+            instance.restartWorker(serviceGen, nextWorkerGen);
+        }
+    }
+
+    static String buildStreamUrl(String serverUrl, @Nullable String boundDeviceId) {
+        String base = serverUrl + "/api/push/stream";
+        if (boundDeviceId == null || boundDeviceId.trim().isEmpty()) {
+            return base;
+        }
+        try {
+            return base + "?deviceId=" + URLEncoder.encode(boundDeviceId.trim(), StandardCharsets.UTF_8.name());
+        } catch (UnsupportedEncodingException e) {
+            return base;
+        }
+    }
+
+    static boolean shouldFallbackUnboundSse(int status, @Nullable String boundDeviceId) {
+        return status == 404 && boundDeviceId != null && !boundDeviceId.trim().isEmpty();
+    }
+
+    static boolean shouldApplyBoundSse404(
+            boolean activeGeneration,
+            boolean accountMatches,
+            int status,
+            @Nullable String boundDeviceId) {
+        return activeGeneration && accountMatches && shouldFallbackUnboundSse(status, boundDeviceId);
+    }
+
+    static long computeRebindRetryDelayMs(int attempt) {
+        if (attempt < 0 || attempt >= SSE_REBIND_RETRY_DELAYS_MS.length) {
+            return -1L;
+        }
+        return SSE_REBIND_RETRY_DELAYS_MS[attempt];
+    }
+
+    private void cancelPendingRebindLocked() {
+        ScheduledFuture<?> future = pendingRebindFuture;
+        pendingRebindFuture = null;
+        if (future != null) {
+            future.cancel(false);
+        }
+    }
+
+    private void scheduleBoundedRebindRetry(
+            int myServiceGen,
+            int myWorkerGen,
+            String serverUrl,
+            @Nullable String expectedScope,
+            long expectedGen,
+            int nextAttempt) {
+        long delayMs = computeRebindRetryDelayMs(nextAttempt);
+        if (delayMs < 0L) {
+            return;
+        }
+        synchronized (stateLock) {
+            if (!isActiveGeneration(myServiceGen, myWorkerGen) || stopped) {
+                return;
+            }
+            cancelPendingRebindLocked();
+            pendingRebindFuture = REBIND_SCHEDULER.schedule(() -> {
+                MobileAssistantStore store = new MobileAssistantStore(BackgroundPushService.this);
+                if (!store.isAccountMatching(expectedScope, expectedGen)) {
+                    return;
+                }
+                String retryDeviceId = store.getRegisteredDeviceIdForServer(serverUrl);
+                if (retryDeviceId == null || retryDeviceId.isEmpty()) {
+                    return;
+                }
+                synchronized (stateLock) {
+                    if (!isActiveGeneration(myServiceGen, myWorkerGen) || stopped || !serviceRunning) {
+                        return;
+                    }
+                    workerInitialRebindAttempt = nextAttempt + 1;
+                    restartWorker(myServiceGen, workerGeneration + 1);
+                }
+            }, delayMs, TimeUnit.MILLISECONDS);
+        }
+    }
+
     private void runStreamLoop(int myServiceGen, int myWorkerGen) {
         int backoffIdx = 0;
+        boolean skipDeviceBindingOnce = false;
+        int rebindAttempt;
+        synchronized (stateLock) {
+            rebindAttempt = workerInitialRebindAttempt;
+            workerInitialRebindAttempt = 0;
+        }
         while (isActiveGeneration(myServiceGen, myWorkerGen) && isConfiguredAndEnabled(this)) {
             if (!isNetworkCurrentlyAvailable()) {
                 updateConnectionState(myServiceGen, myWorkerGen, STATE_WAITING_NETWORK);
@@ -363,11 +480,19 @@ public class BackgroundPushService extends Service {
                 break;
             }
 
+            MobileAssistantStore paStore = new MobileAssistantStore(this);
+            MobileAssistantStore.AuthCredentials paAuth = paStore.loadAuth();
+            long capturedPaGen = paStore.currentAccountGeneration();
+            String capturedPaScope = paAuth != null ? paAuth.scopeKey() : null;
+            String boundDeviceId = skipDeviceBindingOnce ? null : paStore.getRegisteredDeviceIdForServer(serverUrl);
+            skipDeviceBindingOnce = false;
+            boolean retryUnboundImmediately = false;
+
             final StreamSessionTracker tracker = new StreamSessionTracker(SystemClock::elapsedRealtime);
             HttpURLConnection conn = null;
             try {
                 updateConnectionState(myServiceGen, myWorkerGen, STATE_CONNECTING);
-                URL url = new URL(serverUrl + "/api/push/stream");
+                URL url = new URL(buildStreamUrl(serverUrl, boundDeviceId));
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("GET");
                 conn.setInstanceFollowRedirects(false);
@@ -379,6 +504,9 @@ public class BackgroundPushService extends Service {
                 conn.setRequestProperty("Accept", "text/event-stream");
                 conn.setRequestProperty("Cache-Control", "no-cache");
                 conn.setRequestProperty("Connection", "keep-alive");
+                if (boundDeviceId != null && !boundDeviceId.isEmpty()) {
+                    conn.setRequestProperty("x-imcodes-device-id", boundDeviceId);
+                }
 
                 activeConnection = conn;
                 if (!isActiveGeneration(myServiceGen, myWorkerGen)) {
@@ -392,6 +520,17 @@ public class BackgroundPushService extends Service {
                     }
                     break;
                 }
+                boolean activeGen = isActiveGeneration(myServiceGen, myWorkerGen);
+                boolean accountStillMatches = paStore.isAccountMatching(capturedPaScope, capturedPaGen);
+                if (shouldApplyBoundSse404(activeGen, accountStillMatches, status, boundDeviceId)) {
+                    // Keep ordinary chat push alive immediately via unbound SSE, and preserve
+                    // the device-registered flag while scheduling bounded rebind retries so a
+                    // registration race (SSE arriving before POST /devices/register) self-heals.
+                    scheduleBoundedRebindRetry(myServiceGen, myWorkerGen, serverUrl, capturedPaScope, capturedPaGen, rebindAttempt);
+                    skipDeviceBindingOnce = true;
+                    retryUnboundImmediately = true;
+                    continue;
+                }
                 if (status >= 300 && status < 400) {
                     throw new IOException("Redirect refused (" + status + ")");
                 }
@@ -402,6 +541,12 @@ public class BackgroundPushService extends Service {
                 String contentType = conn.getContentType();
                 if (!isSseContentType(contentType)) {
                     throw new IOException("Unexpected Content-Type: " + contentType);
+                }
+                if (boundDeviceId != null && !boundDeviceId.isEmpty()) {
+                    rebindAttempt = 0;
+                    synchronized (stateLock) {
+                        cancelPendingRebindLocked();
+                    }
                 }
 
                 readSseStream(conn, myServiceGen, myWorkerGen, tracker);
@@ -422,6 +567,9 @@ public class BackgroundPushService extends Service {
                 }
             }
 
+            if (retryUnboundImmediately) {
+                continue;
+            }
             if (!isActiveGeneration(myServiceGen, myWorkerGen) || !isConfiguredAndEnabled(this)) {
                 break;
             }
@@ -524,6 +672,11 @@ public class BackgroundPushService extends Service {
             if (MobileAssistantBackgroundRunner.isSilentWakeEvent(data)) {
                 // Silent wake for Android Personal Assistant: execute without showing a chat alert notification.
                 MobileAssistantBackgroundRunner.handleSilentWakeFromJson(this, data);
+                return;
+            }
+            java.util.Map<String, String> actionData = MobileAssistantActionHelper.extractActionPushMap(obj, data);
+            if (actionData != null) {
+                MobileAssistantActionHelper.handleActionPush(this, actionData);
                 return;
             }
             String toolUseId = data != null ? data.optString("toolUseId", "") : "";
