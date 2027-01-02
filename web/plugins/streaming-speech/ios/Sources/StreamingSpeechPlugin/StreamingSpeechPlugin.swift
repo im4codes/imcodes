@@ -1378,6 +1378,35 @@ enum AudioCaptureTeardownPolicy {
         }
     }
 
+    /// Dedicated force-teardown decision for WKWebView WebContent termination.
+    /// Cleans up ANY capture hardware (ASR or raw PCM, including an orphaned ASR tap
+    /// caught mid-handoff while a raw PCM start was pending) belonging to or preceding
+    /// `capturedMetricsEpoch`, without touching newer post-reload sessions or active TTS.
+    static func shouldStopCaptureAudioOnWebContentTermination(
+        sessionOwner: AudioSessionOwnerKind,
+        activeAsrTapOwner: UInt64?,
+        activeRawPcmTapOwner: UInt64?,
+        isRawPcmCaptureActive: Bool,
+        hasPendingRawPcmStart: Bool,
+        capturedMetricsEpoch: UInt64,
+        sessionHardwareEpoch: UInt64
+    ) -> Bool {
+        if sessionHardwareEpoch > capturedMetricsEpoch {
+            return false
+        }
+        if isRawPcmCaptureActive || hasPendingRawPcmStart {
+            return false
+        }
+        switch sessionOwner {
+        case .tts:
+            return false
+        case .asr, .rawPcm:
+            return true
+        case .none:
+            return activeAsrTapOwner != nil || activeRawPcmTapOwner != nil
+        }
+    }
+
     static func shouldFinalizeCaptureReleaseOnDeactivation(
         preserveCaptureAttemptMetrics: Bool,
         deactivationOutcome: AudioSessionDeactivationOutcome
@@ -2571,7 +2600,7 @@ final class SpeechCoordinator {
                 return
             }
             self.lock.lock()
-            let stillActive = self.eventOwner == owner
+            let stillActive = self.eventOwner == owner && self.generation == owner && self.abortedOwner != owner
             self.lock.unlock()
             guard stillActive else { return }
             self.activeDecoder = decoder
@@ -2733,6 +2762,8 @@ final class SpeechCoordinator {
 
     /// Immediately abort an orphaned capture (e.g. WKWebView WebContent termination)
     /// without running final tail inference or emitting stale events.
+    /// Decoder/window teardown stays strictly serialized on `worker` so abort never
+    /// races with in-flight `drain` or `beginStart` setup reads/writes.
     func abortCapture(
         stopAudio: () -> Void,
         onAbortCleanup: @escaping () -> Void = {}
@@ -2743,8 +2774,6 @@ final class SpeechCoordinator {
         generation &+= 1
         eventOwner = 0
         inboxOwner = 0
-        decoderOwner = 0
-        activeDecoder = nil
         _ = inbox.take()
         var cancelledCallbacks: [(String?) -> Void] = []
         if owner != 0 {
@@ -2780,9 +2809,16 @@ final class SpeechCoordinator {
             }
         }
 
-        // Discard buffered window samples and run caller cache cleanup on worker.
+        // Release decoder/window state strictly on the serial worker for the aborted owner only.
         worker.async { [weak self] in
-            self?.window = SpeechWindow()
+            guard let self = self else { return }
+            if owner != 0 && self.decoderOwner == owner {
+                self.activeDecoder = nil
+                self.decoderOwner = 0
+                self.window = SpeechWindow()
+            } else if owner == 0 && self.decoderOwner == 0 {
+                self.window = SpeechWindow()
+            }
             onAbortCleanup()
         }
     }
@@ -3416,27 +3452,27 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         let hasRaw = isRawPcmCaptureActive || rawPcmStartController.hasPendingStart
         let capturedAsrOwner = activeMainOwner
         let capturedMetricsEpoch = currentAudioOwnerEpochSnapshot()
-        logSpeechEvent("web_content_terminated_teardown asr=\(hasAsr) raw=\(hasRaw) owner=\(capturedAsrOwner)")
+        logSpeechEvent("web_content_terminated_teardown asr=\(hasAsr) raw=\(hasRaw) owner=\(capturedAsrOwner) epoch=\(capturedMetricsEpoch)")
         if hasAsr {
             settleStartingCall(errorMessage: "WebContent process terminated")
             activeMainOwner = 0
         }
-        if !hasRaw {
-            SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
+        // Cancel raw pending/active state first so the single termination hardware check below
+        // can also reclaim any orphaned ASR tap caught mid-handoff (activeMainOwner already 0).
+        if hasRaw {
+            stopRawPcmCaptureOnMain(nil, deactivateSession: true, flush: false, forceTeardown: true, allowWarmHold: false)
         }
+        SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
         coordinator.abortCapture(
             stopAudio: {
-                guard hasAsr else { return }
                 audioQueue.async { [weak self] in
                     guard let self = self else { return }
-                    guard AudioCaptureTeardownPolicy.shouldStopCaptureAudioForAsr(
-                        capturedAsrOwner: capturedAsrOwner,
+                    guard AudioCaptureTeardownPolicy.shouldStopCaptureAudioOnWebContentTermination(
                         sessionOwner: self.sessionHardwareOwnerOnAudioQueue,
                         activeAsrTapOwner: self.activeAsrTapOwner,
                         activeRawPcmTapOwner: self.activeRawPcmTapOwner,
                         isRawPcmCaptureActive: self.isRawPcmCaptureActive,
                         hasPendingRawPcmStart: self.rawPcmStartController.hasPendingStart,
-                        pendingTtsHandoffEpoch: self.pendingTtsHandoffEpochSnapshot(),
                         capturedMetricsEpoch: capturedMetricsEpoch,
                         sessionHardwareEpoch: self.sessionHardwareOwnerEpochOnAudioQueue
                     ) else {
@@ -3460,9 +3496,6 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 }
             }
         )
-        if hasRaw {
-            stopRawPcmCaptureOnMain(nil, deactivateSession: true, flush: false, forceTeardown: true, allowWarmHold: false)
-        }
     }
     deinit {
         NotificationCenter.default.removeObserver(self)

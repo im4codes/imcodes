@@ -345,7 +345,34 @@ final class Qwen3ASRMemoryCeilingAndSegmentTrimTests: XCTestCase {
         emitQueue.sync {}
         XCTAssertFalse(queuedSetupRan)
 
-        // 3. Reloaded page can immediately start a new capture cleanly.
+        // 3. In-flight makeDecode setup interleaved with abortCapture must NOT resurrect the aborted decoder.
+        let inFlightSetupEntered = DispatchSemaphore(value: 0)
+        let allowInFlightSetupReturn = DispatchSemaphore(value: 0)
+        var inFlightStaleDecoderCalls = 0
+        let ownerInFlight = coordinator.beginStart(
+            warmupSamples: 0,
+            makeDecode: {
+                inFlightSetupEntered.signal()
+                _ = allowInFlightSetupReturn.wait(timeout: .now() + 5.0)
+                return SpeechCoordinator.Decoder(decode: { _, _, _ in
+                    inFlightStaleDecoderCalls += 1
+                    return ("revived", [9])
+                })
+            },
+            onStartReady: {},
+            onSetupFailureTeardown: {}
+        )
+        XCTAssertEqual(inFlightSetupEntered.wait(timeout: .now() + 5.0), .success)
+        coordinator.abortCapture(stopAudio: {})
+        allowInFlightSetupReturn.signal()
+        // Offer/endCapture cannot resurrect the aborted owner.
+        XCTAssertFalse(coordinator.admitAndOffer(owner: ownerInFlight, onOverloadTeardown: {}, produce: { .samples(tailSamples) }))
+        worker.sync {}
+        emitQueue.sync {}
+        XCTAssertEqual(inFlightStaleDecoderCalls, 0)
+        XCTAssertFalse(coordinator.hasActiveCapture)
+
+        // 4. Reloaded page can immediately start a new capture cleanly.
         var nextSetupRan = false
         _ = coordinator.beginStart(
             warmupSamples: 0,
@@ -360,6 +387,66 @@ final class Qwen3ASRMemoryCeilingAndSegmentTrimTests: XCTestCase {
         XCTAssertTrue(nextSetupRan)
         XCTAssertTrue(coordinator.hasActiveCapture)
         coordinator.abortCapture(stopAudio: {})
+    }
+
+    func testWebContentTerminationTeardownReclaimsOrphanedAsrTapDuringRawPcmHandoff() {
+        // Exact handoff state: ASR tap 1 still installed (epoch 1), raw PCM start was pending (epoch 2),
+        // then raw pending is cancelled by WebContent termination.
+        XCTAssertFalse(AudioCaptureTeardownPolicy.shouldStopCaptureAudioForAsr(
+            capturedAsrOwner: 0,
+            sessionOwner: .asr(1),
+            activeAsrTapOwner: 1,
+            activeRawPcmTapOwner: nil,
+            isRawPcmCaptureActive: false,
+            hasPendingRawPcmStart: false
+        ))
+        XCTAssertFalse(AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+            capturedRawPcmOwner: 0,
+            sessionOwner: .asr(1),
+            activeAsrTapOwner: 1,
+            activeRawPcmTapOwner: nil,
+            hasPendingRawPcmStart: false
+        ))
+
+        // Dedicated WebContent termination policy reclaims the orphaned ASR tap exactly once.
+        XCTAssertTrue(AudioCaptureTeardownPolicy.shouldStopCaptureAudioOnWebContentTermination(
+            sessionOwner: .asr(1),
+            activeAsrTapOwner: 1,
+            activeRawPcmTapOwner: nil,
+            isRawPcmCaptureActive: false,
+            hasPendingRawPcmStart: false,
+            capturedMetricsEpoch: 2,
+            sessionHardwareEpoch: 1
+        ))
+        // After tap teardown sets sessionOwner = .none and clears activeAsrTapOwner, it does NOT double-stop.
+        XCTAssertFalse(AudioCaptureTeardownPolicy.shouldStopCaptureAudioOnWebContentTermination(
+            sessionOwner: .none,
+            activeAsrTapOwner: nil,
+            activeRawPcmTapOwner: nil,
+            isRawPcmCaptureActive: false,
+            hasPendingRawPcmStart: false,
+            capturedMetricsEpoch: 2,
+            sessionHardwareEpoch: 1
+        ))
+        // Must NOT kill a newer post-reload session or active TTS.
+        XCTAssertFalse(AudioCaptureTeardownPolicy.shouldStopCaptureAudioOnWebContentTermination(
+            sessionOwner: .asr(2),
+            activeAsrTapOwner: 2,
+            activeRawPcmTapOwner: nil,
+            isRawPcmCaptureActive: false,
+            hasPendingRawPcmStart: false,
+            capturedMetricsEpoch: 2,
+            sessionHardwareEpoch: 3
+        ))
+        XCTAssertFalse(AudioCaptureTeardownPolicy.shouldStopCaptureAudioOnWebContentTermination(
+            sessionOwner: .tts,
+            activeAsrTapOwner: nil,
+            activeRawPcmTapOwner: nil,
+            isRawPcmCaptureActive: false,
+            hasPendingRawPcmStart: false,
+            capturedMetricsEpoch: 2,
+            sessionHardwareEpoch: 1
+        ))
     }
 
     func testRemoteVoicePrewarmAudioOnlyAndIdleRecognizerReleaseGuards() throws {
