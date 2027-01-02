@@ -67,6 +67,13 @@ IM.codes 是一座**自托管、源码公开、个人使用完全免费**的 **A
 ### 7. 记不住服务器 IP、运维手册散落各处、团队协作不敢放权
 **解法：** 保存私有**主机别名**并在输入框通过 `;` / `;;(name)` 引用——跨设备同步并在带外解析，再也不用死记一堆 IP。内置 **云端文档 + ONLYOFFICE / Collabora Online（WOPI）双引擎 + DocBuilder**，在代码旁统一管理规范、运维手册与 AI Skills，输入 `&` 即可注入对话，也可让 Agent 通过 `cloud_docs` MCP 协作创建、转换与编辑 DOCX/XLSX/PPTX/Markdown（与写代码完全跑在同一套 AI 闭环上）。支持按个人或群组对团队开发机、受控节点、实时会话/子会话与云端文档进行细粒度 **`viewer` / `participant`** 实时协作（操作者标签清晰、支持一键撤销），私有分组将个人与家庭设备严格隔离。
 
+## 近期重大更新（v1.2 · 2027-01）
+
+- **微应用运行时与同步收藏夹（入口：右上角 `🌐` 本地网页预览 → 收藏夹）：** 所有跨端同步的本地预览书签（`local_preview_bookmarks_manage`）与微应用卡片均位于界面**右上角 `🌐`（本地网页预览）浏览器按钮 → 「收藏夹」**内（无独立顶层菜单）。支持守护进程托管 `127.0.0.1:18400–18999` 本地 Node.js 应用、实时健康绿/黄/红圆点、管理抽屉（概览 / 日志 / AI Schema / 启停重启 / 导出备份上限 4 MB / 卸载）、一键**部署到常驻服务器**（保留数据 + 失败自动回滚，受控节点除外）、`imcodes apps` CLI 与 `mini_apps_manage` MCP 工具。
+- **一人集团（OPC 2.0）与参谋团：** 顶层**董事长办公室**、30 秒一键建集团向导、6 套行业蓝图与能力包、部门目录与负责人直达派单（`org_units_manage`）、**参谋团**（`advisory_council_manage`，`general_3` / `lightweight_1` 模板与盲投决策）以及工作流级视觉验收门禁。
+- **记忆中心（4 页签）、三层重要记忆与知识挂载：** 统一 `memory_manage` 管理全局/组织/项目三层重要记忆（身份 + 重要记忆合并总预算 25,000 Tokens、常驻下限 4,000 Tokens）、异步四合一压缩治理、**四级身份防覆盖保护与 15 版历史差异对比/一键恢复**，以及**云文档三层知识挂载**（L0/L1 零 LLM 大纲 + L2 作用域混合 RAG）。
+- **个人手机超级助理与实时音视频控机（Live Control）：** 多源收件箱（Android 只读增量短信/通知 + OTP 护盾、iOS 快捷指令 AppIntents 转发与附件）、反向手机动作引擎（**iOS < 26** 无 AlarmKit 时闹钟自动回退为高优先级提醒/日历），以及对话内实时音视频 **Live Control**（打断 barge-in、摄像头/屏幕共享、WebRTC P2P 直连 DataChannel、PC 桌面端本地采集）。
+
 ## 传统多窗口 vs IM.codes
 
 | 对比维度 | 传统多窗口 AI 工具 | IM.codes |
@@ -260,7 +267,7 @@ AI Agent（Claude Code / Codex / Antigravity CLI / Qwen / Cursor / Copilot / Ope
 ```
 
 - **守护进程与边缘端：** 开发机运行轻量 Node.js 守护进程，通过**原生 SDK 与 ACP 协议**直连 Claude Code SDK、Codex SDK、Antigravity CLI `agy-sdk`、Qwen、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy 等 18+ 主流 AI 引擎，即开即用。内网受控节点运行 `imcodes-edge`，提供受限远程执行、文件传输、Computer Use 与 4K 远程桌面。一切数据都留在你的基础设施里。
-- **托管 MCP 工具面：** 向受支持的 SDK/ACP 供应商暴露运行时绑定作用域的 stdio MCP，Agent 无法伪造会话、项目、用户或服务器身份。涵盖 **记忆**（`search_memory`、`list_memory_summaries`、`get_memory_sources`、`save_observation`、`save_preference`）、**Task Pairs 与执行池**（`pair_create`、`pair_dispatch`、`pair_verdict`、`pair_close`、`pair_task_update`、`pair_resource_claim`、`execution_pool_get` / `execution_pool_set`）、**受控节点与 Computer Use**（`list_machines`、`exec_remote`、`send_file_to_machine`、`fetch_file_from_machine`、`computer_use_docs`、`computer_use_call`）、**云端文档**（`cloud_docs`）、**通信**（`send_list_targets`、`send_im_message` / `collab_send`）、**定时任务**（`cron_create`、`cron_list`、`cron_update`、`cron_delete`、`cron_*_self`）、**别名与置顶**（`resolve_alias`、`save_alias`、置顶、语音热词）、**能力管理**（`capability_*`）以及 **P2P 端口转发**（`p2p_*`、`port_forward_*`）。UI 实时显示各供应商就绪状态与脱敏后的近期工具调用。
+- **托管 MCP 工具面：** 向受支持的 SDK/ACP 供应商暴露运行时绑定作用域的 stdio MCP，Agent 无法伪造会话、项目、用户或服务器身份。涵盖 **记忆**（`search_memory`、`list_memory_summaries`、`get_memory_sources`、`save_observation`、`save_preference`）、**Task Pairs 与执行池**（`pair_create`、`pair_dispatch`、`pair_verdict`、`pair_close`、`pair_task_update`、`pair_resource_claim`、`execution_pool_get` / `execution_pool_set`）、**受控节点与 Computer Use**（`list_machines`、`exec_remote`、`send_file_to_machine`、`fetch_file_from_machine`、`computer_use_docs`、`computer_use_call`）、**云端文档**（`cloud_docs`）、**通信**（`send_list_targets`、`send_im_message` / `collab_send`）、**定时任务**（`cron_create`、`cron_list`、`cron_update`、`cron_delete`、`cron_*_self`）、**别名与置顶**（`resolve_alias`、`save_alias`、置顶、语音热词）、**能力管理**（`capability_*`）以及 **P2P 端口转发**（`p2p_*`、`port_forward_*`、`local_preview_bookmarks_manage`、`mini_apps_manage`、`org_units_manage`、`advisory_council_manage`、`memory_manage`、`mobile_action_trigger`、`mobile_calendar_manage`、`mobile_alarm_manage`）。UI 实时显示各供应商就绪状态与脱敏后的近期工具调用。
 - **Agent 间通信与脚本自动化（`imcodes send`）：** 在任意 Agent 或 `script` 会话中调用 `imcodes send`，向**本机**任意窗口派发消息（跨服务器请用 `collab_send`），把日志监控、Webhook、运维脚本、机器人和 CI 告警直接接进 Agent（内置深度、频率和广播熔断限制）。输入框快捷符号：`@` 选项目文件、`@@` 触发 Team 讨论（`@@all(config)` / `@@all+`）、`;` 插入私有别名、`^` 选受控节点、`&` 选云端文档。
 
 ```bash
@@ -311,7 +318,7 @@ while True:
 
 - **WebRTC P2P/TURN 与最高 60Hz 采集：** 声明 `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1`，视频与键鼠零 HTTP/WS 中转，支持 MJPEG 自动回退与恢复。采集卡原生最高支持 **60Hz**（`1080p`/`720p`）：P2P 直连不设人为帧率上限，TURN 中继按 `relayBitrateCapBps` 带宽自适应。
 - **USB OTG HID、虚拟介质（MSD）与 ATX：** USB OTG HID / CH9329 键鼠模拟，支持本地上传或远程 URL 拉取挂载 ISO 实现 BIOS 级重装系统；原生 `/dev/gpiochipN` ATX 开关机控制并自动兼容 One-KVM SQLite 配置；支持 **7 级硬件序列号自动命名**以区分多台 `AIKVMbox`。
-- **免驱 AI 桥接与跨系统键位映射：** `crates/imcodes-aikvm-bridge/` 走 Windows CDC-ACM 串口，暴露 UI 树读取与绕过输入法的 `OP_TYPE_TEXT`（自动回退 USB HID），支持目标系统自动识别与按机记忆 `macOS ↔ Windows/macOS/Linux` 键位映射。
+- **免驱 AI 桥接与跨系统键位映射：** `crates/imcodes-aikvm-bridge/` 走 Windows CDC-ACM 串口，暴露 UI 树读取与绕过输入法的 `OP_TYPE_TEXT`（自动回退 USB HID），支持目标系统自动识别与按机记忆 `macOS ↔ Windows/macOS/Linux` 键位映射。同时支持 **USB 串口剪贴板粘贴**（默认关闭 `allowClipboard`）与**纯 HID Unicode / 中文输入**及自动回退。
 - **运维与控制台体验：** 终端自动跳过首次开机改密向导直达 root shell，固定单行状态栏完整保留画面高度，兼容 One-KVM v2、PiKVM `kvmd`、NanoKVM、JetKVM 等多后端，提供 `scripts/aikvm-lan-provision.mjs` 局域网一键配网脚本。
 
 ### 核心规格一览（`AIKVMbox`）

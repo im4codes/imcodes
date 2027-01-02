@@ -67,6 +67,13 @@ IM.codes는 여러 머신에서 5–10개 프로젝트를 병렬로 운영하기
 ### 7. 서버 IP 암기, 흩어진 런북, 안전한 팀 공유의 어려움
 **해결책:** 소유자 전용 **프라이빗 호스트 별칭**을 `;` / `;;(name)`로 삽입(기기 간 동기화·대역 외 해석)해 IP를 외울 필요가 없습니다. 내장 **Cloud Docs + ONLYOFFICE / Collabora Online (WOPI) + DocBuilder**(`&` 피커, `cloud_docs` MCP)로 사양서·런북·AI Skills를 코드와 동일한 AI 루프 위에서 관리하고 DOCX/XLSX/PPTX/Markdown을 공동 편집·변환합니다. 팀 개발 PC, 제어 노드, 라이브 세션, Cloud Docs는 **`viewer` / `participant`** 역할과 원클릭 회수로 안전하게 공유하고, 프라이빗 그룹으로 개인/가족 기기를 격리합니다.
 
+## 최신 업데이트 (v1.2 · 2027-01)
+
+- **Mini-Apps 런타임 및 동기화 즐겨찾기 (진입: 우측 상단 `🌐` 로컬 웹 미리보기 → 즐겨찾기):** 동기화 북마크(`local_preview_bookmarks_manage`)와 Mini-App 카드는 화면 **우측 상단 `🌐`(로컬 웹 미리보기) 브라우저 버튼 → 「즐겨찾기」** 안에 있습니다. `127.0.0.1:18400–18999` Daemon 관리 Node.js 앱, 실시간 상태 점, 관리 드로어(개요/로그/AI Schema/시작·중지·재시작/백업 최대 4 MB/삭제), **상시 서버 원클릭 배포**(데이터 보존 + 자동 롤백, 제어 노드 제외), `imcodes apps` CLI, `mini_apps_manage` MCP 제공.
+- **OPC 2.0(1인 그룹) 및 자문단:** 최상위 **회장실**, 30초 마법사, 6개 업종 블루프린트, `org_units_manage`, **자문단**(`advisory_council_manage`, `general_3` / `lightweight_1`, 블라인드 투표), 시각 검수 게이트.
+- **메모리 센터(4탭) 및 3계층 지식 마운트:** `memory_manage` 3계층 중요 메모리(합산 예산 25,000 Tokens / 상시 하한 4,000 Tokens), 비동기 4-in-1 압축 거버넌스, **15개 버전 신원 기록** 및 원클릭 복원, **클라우드 문서 3계층 지식 마운트**(무 LLM L0/L1 + L2 하이브리드 RAG).
+- **개인 모바일 슈퍼 어시스턴트 및 Live Control:** Android 증분 SMS/알림 + OTP 보호, iOS 단축어 AppIntents, 역방향 동작(**iOS < 26** 알람 자동 폴백), 실시간 음성/영상 **Live Control**(barge-in, 카메라/화면 공유, WebRTC P2P DataChannel, PC 로컬 캡처).
+
 ## 기존 방식 vs IM.codes
 
 | 비교 항목 | 기존 멀티 윈도우 AI | IM.codes |
@@ -240,7 +247,7 @@ AI 에이전트 (Claude Code / Codex / Antigravity CLI / Qwen / Cursor / Copilot
 ```
 
 - **데몬 및 엣지:** 개발 머신의 경량 Node.js 데몬은 **네이티브 SDK 및 ACP 프로토콜**로 18개 이상의 주요 AI 엔진(Claude Code SDK, Codex SDK, Antigravity CLI `agy-sdk`, Qwen, Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy)에 바로 연결됩니다. NAT 뒤 머신은 `imcodes-edge`로 구동되며 모든 데이터는 내 인프라에 남습니다.
-- **관리형 MCP 도구 표면:** 런타임에 세션·프로젝트·사용자·서버 ID에 바인딩되는 stdio MCP를 제공합니다(에이전트 위조 불가). 도구군은 **Memory**(`search_memory`, `list_memory_summaries`, `get_memory_sources`, `save_observation`, `save_preference`), **Task Pairs & Pool**(`pair_create`, `pair_dispatch`, `pair_verdict`, `pair_close`, `pair_task_update`, `pair_resource_claim`, `execution_pool_get` / `execution_pool_set`), **제어 노드 & Computer Use**(`list_machines`, `exec_remote`, `send_file_to_machine`, `fetch_file_from_machine`, `computer_use_docs`, `computer_use_call`), **Cloud Docs**(`cloud_docs`), **메시징**(`send_list_targets`, `send_im_message` / `collab_send`), **Cron**(`cron_create`, `cron_list`, `cron_update`, `cron_delete`, `cron_*_self`), **별칭/고정**(`resolve_alias`, `save_alias`, 고정, 음성 핫워드), **Capabilities**(`capability_*`), **P2P / 포트 포워딩**(`p2p_*`, `port_forward_*`)입니다.
+- **관리형 MCP 도구 표면:** 런타임에 세션·프로젝트·사용자·서버 ID에 바인딩되는 stdio MCP를 제공합니다(에이전트 위조 불가). 도구군은 **Memory**(`search_memory`, `list_memory_summaries`, `get_memory_sources`, `save_observation`, `save_preference`), **Task Pairs & Pool**(`pair_create`, `pair_dispatch`, `pair_verdict`, `pair_close`, `pair_task_update`, `pair_resource_claim`, `execution_pool_get` / `execution_pool_set`), **제어 노드 & Computer Use**(`list_machines`, `exec_remote`, `send_file_to_machine`, `fetch_file_from_machine`, `computer_use_docs`, `computer_use_call`), **Cloud Docs**(`cloud_docs`), **메시징**(`send_list_targets`, `send_im_message` / `collab_send`), **Cron**(`cron_create`, `cron_list`, `cron_update`, `cron_delete`, `cron_*_self`), **별칭/고정**(`resolve_alias`, `save_alias`, 고정, 음성 핫워드), **Capabilities**(`capability_*`), **P2P / 포트 포워딩**(`p2p_*`, `port_forward_*`, `local_preview_bookmarks_manage`, `mini_apps_manage`, `org_units_manage`, `advisory_council_manage`, `memory_manage`, `mobile_action_trigger`, `mobile_calendar_manage`, `mobile_alarm_manage`)입니다.
 - **로컬 자동화(`imcodes send`):** `imcodes send`는 **로컬 머신**의 임의 창으로 직접 전송합니다(서버 간은 `collab_send`). 깊이·빈도·브로드캐스트 회로 차단기가 내장되어 로그·웹훅·운영 스크립트·챗봇·CI 알림을 에이전트에 연결합니다(`@` 파일, `@@` Team 토론, `@@all(config)` / `@@all+`, `;` 별칭, `^` 제어 노드, `&` Cloud Docs).
 
 ```bash
@@ -291,7 +298,7 @@ English, 简体中文, 繁體中文, Español, Русский, 日本語, 한국
 
 - **WebRTC P2P/TURN & 최대 60Hz 캡처:** `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1` 지원, 영상·입력 HTTP/WS 중계 제로 및 MJPEG 자동 폴백/복구. 캡처 카드는 최대 **60Hz**(`1080p`/`720p`): P2P 직결 FPS 제한 없음, TURN 릴레이는 `relayBitrateCapBps`로 적응 제어.
 - **USB OTG HID, Virtual Media (MSD) & ATX:** USB OTG HID / CH9329 키보드·마우스, ISO 업로드/URL 마운트, `/dev/gpiochipN` ATX 전원 제어(One-KVM SQLite 호환), **7단계 하드웨어 시리얼 자동 명명**.
-- **무드라이버 AI 브리지 & 크로스 OS 키맵:** `crates/imcodes-aikvm-bridge/`가 CDC-ACM 시리얼로 UI 트리 조회 및 IME 우회 `OP_TYPE_TEXT`(HID 폴백)를 제공하며 대상 OS 자동 감지·기기별 키맵 기억(`macOS ↔ Windows/macOS/Linux`) 지원.
+- **무드라이버 AI 브리지 & 크로스 OS 키맵:** `crates/imcodes-aikvm-bridge/`가 CDC-ACM 시리얼로 UI 트리 조회 및 IME 우회 `OP_TYPE_TEXT`(HID 폴백)를 제공하며 대상 OS 자동 감지·기기별 키맵 기억(`macOS ↔ Windows/macOS/Linux`) 지원. **USB 시리얼 클립보드 붙여넣기**(기본 `allowClipboard: false`) 및 **순수 HID 유니코드/중국어 입력**도 지원합니다.
 - **운영 편의:** 첫 부팅 비밀번호 마법사 스킵 후 root shell 직행, 1줄 고정 상태 바, One-KVM v2 / PiKVM `kvmd` / NanoKVM / JetKVM 호환, `scripts/aikvm-lan-provision.mjs` 지원.
 
 ### 한눈에 보기 (`AIKVMbox`)

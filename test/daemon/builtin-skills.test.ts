@@ -87,7 +87,7 @@ describe('ensureDefaultBuiltinSkills', () => {
     expect(state.version).toBe(1);
     expect(state.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(4);
     expect(state.skills[BUILTIN_SKILL_NAMES.EGO_BROWSER]?.version).toBe(2);
-    expect(state.skills[BUILTIN_SKILL_NAMES.IMCODES_GUIDE]?.version).toBe(2);
+    expect(state.skills[BUILTIN_SKILL_NAMES.IMCODES_GUIDE]?.version).toBe(3);
   });
 
   it('seeds remote-host-tools and imcodes-guide on linux (not ego-browser)', () => {
@@ -477,7 +477,7 @@ describe('ensureDefaultBuiltinSkills', () => {
       skills: Record<string, { version: number }>;
     };
     expect(backfilledState.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(4);
-    expect(backfilledState.skills[BUILTIN_SKILL_NAMES.IMCODES_GUIDE]?.version).toBe(2);
+    expect(backfilledState.skills[BUILTIN_SKILL_NAMES.IMCODES_GUIDE]?.version).toBe(3);
     expect(backfilledState.skills[BUILTIN_SKILL_NAMES.EGO_BROWSER]).toBeUndefined();
     expect(readFileSync(skillPath(backfillBox.homeDir, BUILTIN_SKILL_NAMES.EGO_BROWSER), 'utf8')).toBe(customEgo);
 
@@ -495,21 +495,23 @@ describe('ensureDefaultBuiltinSkills', () => {
     expect(existsSync(skillPath(backfillBox.homeDir, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS))).toBe(false);
   });
 
-  it('upgrades an older v1 IM.codes-marked imcodes-guide SKILL.md to v2 while preserving unmarked user customizations', () => {
+  it('upgrades an older v2 IM.codes-marked imcodes-guide SKILL.md to v3 while preserving unmarked user customizations', () => {
     const { homeDir, stateDir } = createTempSandbox();
     const guideDir = join(homeDir, ...AGENT_SKILLS_DIRECTORY_SEGMENTS, BUILTIN_SKILL_NAMES.IMCODES_GUIDE);
     mkdirSync(guideDir, { recursive: true });
     writeFileSync(
       join(guideDir, AGENT_SKILL_FILE_NAME),
-      `---\nname: ${BUILTIN_SKILL_NAMES.IMCODES_GUIDE}\ndescription: Old builtin\n${BUILTIN_SKILL_MARKER_KEY}: ${BUILTIN_SKILL_NAMES.IMCODES_GUIDE}\n${BUILTIN_SKILL_VERSION_KEY}: "1"\n---\nold 12-chapter guide\n`,
+      `---\nname: ${BUILTIN_SKILL_NAMES.IMCODES_GUIDE}\ndescription: Old builtin\n${BUILTIN_SKILL_MARKER_KEY}: ${BUILTIN_SKILL_NAMES.IMCODES_GUIDE}\n${BUILTIN_SKILL_VERSION_KEY}: "2"\n---\nold v2 guide\n`,
       'utf8',
     );
     const res = ensureDefaultBuiltinSkills({ homeDir, stateDir, platform: 'linux' });
     expect(res.errors).toEqual([]);
     expect(res.updated).toEqual([BUILTIN_SKILL_NAMES.IMCODES_GUIDE]);
     const upgraded = readFileSync(join(guideDir, AGENT_SKILL_FILE_NAME), 'utf8');
-    expect(upgraded).toContain(`${BUILTIN_SKILL_VERSION_KEY}: "2"`);
+    expect(upgraded).toContain(`${BUILTIN_SKILL_VERSION_KEY}: "3"`);
     expect(upgraded).toContain('imcodes guide <1..13>');
+    expect(upgraded).toContain('Mini-Apps Runtime');
+    expect(upgraded).toContain("Chairman's Office");
 
     const customBox = createTempSandbox();
     const customGuideDir = join(customBox.homeDir, ...AGENT_SKILLS_DIRECTORY_SEGMENTS, BUILTIN_SKILL_NAMES.IMCODES_GUIDE);

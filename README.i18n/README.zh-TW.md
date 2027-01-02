@@ -57,6 +57,13 @@ IM.codes 是一座**自託管、源碼公開、個人完全免費**、零廠商�
 ### 7. 記不住伺服器 IP、維運手冊散落各處、團隊協作不敢放權
 **解法：** 儲存私有**主機別名**並在輸入框透過 `;` / `;;(name)` 引用——跨裝置同步並在頻外解析，再也不用死記一堆 IP。內建 **雲端文件 + ONLYOFFICE / Collabora Online（WOPI）雙引擎 + DocBuilder**，讓 **Office 文件（DOCX / XLSX / PPTX）、維運手冊與 AI Skills 跑在與寫程式、維運完全同一套閉環上**，輸入 `&` 即可注入對話，也可讓 Agent 透過 `cloud_docs` MCP 協作建立、轉換與編輯文件。支援依個人或群組對團隊開發機、受控節點、即時會話/子會話與雲端文件進行細粒度 **`viewer` / `participant`** 即時協作（操作者標籤清晰、支援一鍵撤銷），私有群組將個人與家庭裝置嚴格隔離。
 
+## 近期重大更新（v1.2 · 2027-01）
+
+- **微應用執行期與同步收藏夾（入口：右上角 `🌐` 本機網頁預覽 → 收藏夾）：** 所有跨裝置同步的預覽書籤（`local_preview_bookmarks_manage`）與微應用卡片皆位於介面**右上角 `🌐`（本機網頁預覽）瀏覽器按鈕 → 「收藏夾」**內。支援 Daemon 託管 `127.0.0.1:18400–18999` Node.js 應用、即時健康圓點、管理抽屜（概覽／日誌／AI Schema／啟停重啟／匯出備份上限 4 MB／解除安裝）、一鍵**部署到常駐伺服器**（保留資料 + 自動回滾，受控節點除外）、`imcodes apps` CLI 與 `mini_apps_manage` MCP 工具。
+- **一人集團（OPC 2.0）與參謀團：** 頂層**董事長辦公室**、30 秒建集團精靈、6 套產業藍圖、部門目錄與負責人直達派單（`org_units_manage`）、**參謀團**（`advisory_council_manage`，`general_3` / `lightweight_1` 範本與盲投）以及工作流視覺驗收門檻。
+- **記憶中心（4 分頁）、三層重要記憶與知識掛載：** 統一 `memory_manage`（合併預算 25,000 Tokens／常駐下限 4,000 Tokens）、非同步四合一壓縮治理、**15 版身分歷史差異預覽與一鍵還原**，以及**雲端文件三層知識掛載**（L0/L1 零 LLM 大綱 + L2 作用域混合 RAG）。
+- **個人手機超級助理與即時音視訊控機（Live Control）：** 多源收件匣（Android 唯讀增量簡訊／通知 + OTP 護盾、iOS 捷徑 AppIntents 轉發與附件）、反向動作引擎（**iOS < 26** 自動回退提醒／行事曆）與即時音視訊 **Live Control**（barge-in、相機／螢幕分享、WebRTC P2P DataChannel、PC 本機擷取）。
+
 ## 傳統做法 vs IM.codes
 
 | 維度 | 傳統做法（聊天套殼 / SSH / 單一 Agent） | IM.codes |
@@ -249,7 +256,7 @@ AI Agent（Claude Code / Codex / Antigravity CLI / Qwen / Cursor / Copilot / Ope
 ```
 
 - **守護行程與邊緣端：** 開發機執行輕量 Node.js 守護行程，透過**原生 SDK 與 ACP 協定**直連 Claude Code SDK、Codex SDK、Antigravity CLI `agy-sdk`、Qwen、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy 等 18+ 主流 AI 引擎，即開即用。內網受控節點執行 `imcodes-edge`，提供受限遠端執行、檔案傳輸、Computer Use 與 4K 遠端桌面。一切資料都留在你的基礎設施中。
-- **託管 MCP 工具面：** 向受支援的 SDK/ACP 供應商暴露執行期綁定作用域的 stdio MCP，Agent 無法偽造會話、專案、使用者或伺服器身份。涵蓋 **記憶**（`search_memory`、`list_memory_summaries`、`get_memory_sources`、`save_observation`、`save_preference`）、**Task Pairs 與執行池**（`pair_create`、`pair_dispatch`、`pair_verdict`、`pair_close`、`pair_task_update`、`pair_resource_claim`、`execution_pool_get` / `execution_pool_set`）、**受控節點與 Computer Use**（`list_machines`、`exec_remote`、`send_file_to_machine`、`fetch_file_from_machine`、`computer_use_docs`、`computer_use_call`）、**雲端文件**（`cloud_docs`）、**通訊**（`send_list_targets`、`send_im_message` / `collab_send`）、**排程任務**（`cron_create`、`cron_list`、`cron_update`、`cron_delete`、`cron_*_self`）、**別名與釘選**（`resolve_alias`、`save_alias`、釘選、語音熱詞）、**能力管理**（`capability_*`）以及 **P2P 連接埠轉發**（`p2p_*`、`port_forward_*`）。UI 即時顯示各供應商就緒狀態與脫敏後的近期工具呼叫。
+- **託管 MCP 工具面：** 向受支援的 SDK/ACP 供應商暴露執行期綁定作用域的 stdio MCP，Agent 無法偽造會話、專案、使用者或伺服器身份。涵蓋 **記憶**（`search_memory`、`list_memory_summaries`、`get_memory_sources`、`save_observation`、`save_preference`）、**Task Pairs 與執行池**（`pair_create`、`pair_dispatch`、`pair_verdict`、`pair_close`、`pair_task_update`、`pair_resource_claim`、`execution_pool_get` / `execution_pool_set`）、**受控節點與 Computer Use**（`list_machines`、`exec_remote`、`send_file_to_machine`、`fetch_file_from_machine`、`computer_use_docs`、`computer_use_call`）、**雲端文件**（`cloud_docs`）、**通訊**（`send_list_targets`、`send_im_message` / `collab_send`）、**排程任務**（`cron_create`、`cron_list`、`cron_update`、`cron_delete`、`cron_*_self`）、**別名與釘選**（`resolve_alias`、`save_alias`、釘選、語音熱詞）、**能力管理**（`capability_*`）以及 **P2P 連接埠轉發**（`p2p_*`、`port_forward_*`、`local_preview_bookmarks_manage`、`mini_apps_manage`、`org_units_manage`、`advisory_council_manage`、`memory_manage`、`mobile_action_trigger`、`mobile_calendar_manage`、`mobile_alarm_manage`）。UI 即時顯示各供應商就緒狀態與脫敏後的近期工具呼叫。
 - **本機 Agent 間通訊與腳本自動化（`imcodes send`）：** 在**本機**任意 Agent 或 `script` 會話中呼叫 `imcodes send` 向本機任意視窗派發訊息，將日誌監控、Webhook 與 CI 告警直接接進 Agent（內建深度、頻率與廣播熔斷限制；**跨伺服器通訊統一使用 `collab_send`**）。輸入框快捷符號：`@` 選專案檔案、`@@` 觸發 Team 討論（`@@all(config)` / `@@all+`）、`;` 插入私有別名、`^` 選受控節點、`&` 選雲端文件。
 
 ```bash
@@ -300,7 +307,7 @@ while True:
 
 - **WebRTC P2P/TURN 與最高 60Hz 擷取：** 宣告 `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1`，視訊與鍵鼠零 HTTP/WS 中繼，支援 MJPEG 自動回退與恢復。擷取卡原生最高支援 **60Hz**（`1080p`/`720p`）：P2P 直連不設人為幀率上限，TURN 中繼依 `relayBitrateCapBps` 頻寬自適應。
 - **USB OTG HID、虛擬介質（MSD）與 ATX：** USB OTG HID / CH9329 鍵鼠模擬，支援本地上傳或遠端 URL 拉取掛載 ISO 實現 BIOS 級重灌系統；原生 `/dev/gpiochipN` ATX 開關機控制並自動相容 One-KVM SQLite 設定；支援 **7 級硬體序號自動命名**以區分多台 `AIKVMbox`。
-- **免驅 AI 橋接與跨系統鍵位對應：** `crates/imcodes-aikvm-bridge/` 走 Windows CDC-ACM 序列埠，暴露 UI 樹讀取與繞過輸入法的 `OP_TYPE_TEXT`（自動回退 USB HID），支援目標系統自動識別與依機記憶 `macOS ↔ Windows/macOS/Linux` 鍵位對應。
+- **免驅 AI 橋接與跨系統鍵位對應：** `crates/imcodes-aikvm-bridge/` 走 Windows CDC-ACM 序列埠，暴露 UI 樹讀取與繞過輸入法的 `OP_TYPE_TEXT`（自動回退 USB HID），支援目標系統自動識別與依機記憶 `macOS ↔ Windows/macOS/Linux` 鍵位對應。 亦支援 **USB 序列埠剪貼簿貼上**（預設關閉 `allowClipboard`）與**純 HID Unicode／中文輸入**。
 - **維運與控制台體驗：** 終端自動跳過首次開機改密精靈直達 root shell，固定單行狀態列完整保留畫面高度，相容 One-KVM v2、PiKVM `kvmd`、NanoKVM、JetKVM 等多後端，提供 `scripts/aikvm-lan-provision.mjs` 區域網路一鍵配網腳本。
 
 ### 核心規格一覽（`AIKVMbox`）

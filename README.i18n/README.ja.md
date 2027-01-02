@@ -57,6 +57,13 @@ IM.codes は、**セルフホスト・ソース公開・個人利用は完全無
 ### 7. サーバー IP の暗記、手順書の散在、安全なチーム共有の難しさ
 **解決策:** オーナー単位の**プライベートエイリアス**を `;` / `;;(name)` で挿入（デバイス間同期・帯域外解決）すれば、IP を暗記する必要はもうありません。内蔵 **Cloud Docs + ONLYOFFICE / Collabora Online (WOPI) + DocBuilder**（`&` ピッカー、`cloud_docs` MCP）で **Office 文書（DOCX/XLSX/PPTX）・Runbook・AI Skills をコーディングや運用とまったく同じループ上**で共同編集・変換できます。チーム開発機・管理ノード・ライブセッション・Cloud Docs は **`viewer` / `participant`** 権限とワンクリック取り消しで安全に共有でき、プライベートグループで個人/家庭用マシンを隔離します。
 
+## 最新アップデート（v1.2 · 2027-01）
+
+- **Mini-Apps ランタイム＆同期ブックマーク（入口：右上 `🌐` ローカルWebプレビュー → ブックマーク）：** 同期ブックマーク（`local_preview_bookmarks_manage`）と Mini-App カードは画面**右上の `🌐`（ローカルWebプレビュー）ブラウザボタン → 「ブックマーク」**内にあります。`127.0.0.1:18400–18999` の Daemon 管理 Node.js アプリ、ライブヘルスドット、管理ドロワー（概要・ログ・AI Schema・起動/停止/再起動・バックアップ出力上限 4 MB・削除）、**常時稼働サーバーへの一括配備**（データ保持＋自動ロールバック、制御ノード除外）、`imcodes apps` CLI、`mini_apps_manage` MCP を提供。
+- **OPC 2.0（一人グループ）＆参謀団：** 最上位**会長室**、30 秒セットアップ、6 業界ブループリント、`org_units_manage`、**参謀団**（`advisory_council_manage`、`general_3` / `lightweight_1`、ブラインド投票）、ビジュアル受入ゲート。
+- **メモリセンター（4 タブ）＆ 3 層ナレッジマウント：** `memory_manage` による 3 層重要メモリ（合計予算 25,000 Tokens／常駐下限 4,000 Tokens）、非同期 4-in-1 圧縮ガバナンス、**15 世代アイデンティティ履歴**とワンクリック復元、**クラウド文書 3 層ナレッジマウント**（LLM 不要 L0/L1＋L2 ハイブリッド RAG）。
+- **個人モバイルスーパーアシスタント＆ Live Control：** Android 増分 SMS/通知＋OTP シールド、iOS ショートカット AppIntents、逆方向操作（**iOS < 26** アラーム自動フォールバック）、リアルタイム音声/映像 **Live Control**（barge-in、カメラ/画面共有、WebRTC P2P DataChannel、PC ローカル画面キャプチャ）。
+
 ## 従来手法 vs IM.codes
 
 | 比較項目 | 従来手法（チャットラッパー / SSH / 単一 Agent） | IM.codes |
@@ -230,7 +237,7 @@ AI エージェント（Claude Code / Codex / Antigravity CLI / Qwen / Cursor / 
 ```
 
 - **デーモンとエッジ:** 開発機の軽量 Node.js デーモンは**ネイティブ SDK / ACP プロトコル**で 18 以上の主要 AI エンジン（Claude Code SDK、Codex SDK、Antigravity CLI `agy-sdk`、Qwen、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy）へそのまま接続します。NAT 配下ノードは `imcodes-edge` で動作し、すべてあなたのインフラ内に留まります。
-- **マネージド MCP ツール面:** ランタイムでセッション・プロジェクト・ユーザー・サーバー ID に束縛された stdio MCP を提供します（エージェントによる偽装不可）。ツール群は **Memory**（`search_memory`、`list_memory_summaries`、`get_memory_sources`、`save_observation`、`save_preference`）、**Task Pairs & Pool**（`pair_create`、`pair_dispatch`、`pair_verdict`、`pair_close`、`pair_task_update`、`pair_resource_claim`、`execution_pool_get` / `execution_pool_set`）、**管理ノード & Computer Use**（`list_machines`、`exec_remote`、`send_file_to_machine`、`fetch_file_from_machine`、`computer_use_docs`、`computer_use_call`）、**Cloud Docs**（`cloud_docs`）、**通信**（`send_list_targets`、`send_im_message` / `collab_send`）、**Cron**（`cron_create`、`cron_list`、`cron_update`、`cron_delete`、`cron_*_self`）、**エイリアス/ピン**（`resolve_alias`、`save_alias`、ピン、音声ホットワード）、**Capabilities**（`capability_*`）、**P2P / ポートフォワード**（`p2p_*`、`port_forward_*`）。
+- **マネージド MCP ツール面:** ランタイムでセッション・プロジェクト・ユーザー・サーバー ID に束縛された stdio MCP を提供します（エージェントによる偽装不可）。ツール群は **Memory**（`search_memory`、`list_memory_summaries`、`get_memory_sources`、`save_observation`、`save_preference`）、**Task Pairs & Pool**（`pair_create`、`pair_dispatch`、`pair_verdict`、`pair_close`、`pair_task_update`、`pair_resource_claim`、`execution_pool_get` / `execution_pool_set`）、**管理ノード & Computer Use**（`list_machines`、`exec_remote`、`send_file_to_machine`、`fetch_file_from_machine`、`computer_use_docs`、`computer_use_call`）、**Cloud Docs**（`cloud_docs`）、**通信**（`send_list_targets`、`send_im_message` / `collab_send`）、**Cron**（`cron_create`、`cron_list`、`cron_update`、`cron_delete`、`cron_*_self`）、**エイリアス/ピン**（`resolve_alias`、`save_alias`、ピン、音声ホットワード）、**Capabilities**（`capability_*`）、**P2P / ポートフォワード**（`p2p_*`、`port_forward_*`、`local_preview_bookmarks_manage`、`mini_apps_manage`、`org_units_manage`、`advisory_council_manage`、`memory_manage`、`mobile_action_trigger`、`mobile_calendar_manage`、`mobile_alarm_manage`）。
 - **ローカルマシン内のエージェント間通信とスクリプト自動化（`imcodes send`）:** **ローカルマシン上**の任意の窓口へメッセージを送り、ログ・Webhook・CI アラートを直接エージェントに連携できます（深さ・頻度・ブロードキャスト上限付き。**クロスサーバー通信は `collab_send` を使用**）。ショートカット：`@` ファイル、`@@` Team 議論、`@@all(config)` / `@@all+`、`;` エイリアス、`^` 管理ノード、`&` Cloud Docs。
 
 ```bash
@@ -281,7 +288,7 @@ English、简体中文、繁體中文、Español、Русский、日本語、
 
 - **WebRTC P2P/TURN & 最大 60Hz キャプチャ:** `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1` を採用し、映像・入力の HTTP/WS 中継ゼロ＆MJPEG 自動フォールバック。キャプチャカードは最大 **60Hz**（`1080p`/`720p`）：直結 P2P は FPS 上限なし、TURN 中継は `relayBitrateCapBps` で自動制御。
 - **USB OTG HID・Virtual Media (MSD)・ATX:** USB OTG HID / CH9329 キーボード＆マウス、ISO のアップロード/URL 取得マウントによる BIOS レベル導入、`/dev/gpiochipN` ATX 電源制御（One-KVM SQLite 互換）、**7 階層ハードウェアシリアル自動命名**。
-- **ドライバレス AI ブリッジ & クロス OS キーマップ:** `crates/imcodes-aikvm-bridge/` が CDC-ACM シリアルで UI ツリー取得と IME 回避 `OP_TYPE_TEXT`（HID フォールバック付き）を提供し、OS 自動判別・マシン別キーマップ記憶（`macOS ↔ Windows/macOS/Linux`）に対応。
+- **ドライバレス AI ブリッジ & クロス OS キーマップ:** `crates/imcodes-aikvm-bridge/` が CDC-ACM シリアルで UI ツリー取得と IME 回避 `OP_TYPE_TEXT`（HID フォールバック付き）を提供し、OS 自動判別・マシン別キーマップ記憶（`macOS ↔ Windows/macOS/Linux`）に対応。 **USB シリアルクリップボード貼付**（既定 `allowClipboard: false`）と**純 HID Unicode／中国語入力**にも対応。
 - **運用 polish:** 初回パスワード変更ウィザードをスキップして root shell へ直行、1 行固定ステータスバー、One-KVM v2 / PiKVM `kvmd` / NanoKVM / JetKVM マルチバックエンド対応、`scripts/aikvm-lan-provision.mjs` による高速 LAN セットアップ。
 
 ### 概要スペック（`AIKVMbox`）

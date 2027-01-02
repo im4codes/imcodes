@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <title>IM.codes 완전 사용 가이드 (한국어)</title>
-<meta name="description" content="IM.codes 13장 완전 가이드 (v1.1) — 실전 활용 사례(Slack/KakaoWork/LINE WORKS/Teams 공식 API 자동화, 제로 토큰 점검, 1인 워크벤치 및 Webhook): 셀프호스팅, QR 스캔 및 온보딩, 제어 노드와 Remote Computer Use, 빠른 협업 및 투표, 7종 통합 인라인 캡슐, 업무 보고 및 작업 계획, 제로 토큰 CLI/SDK, 웹훅, 스크린샷 OCR/번역, 인라인 음성 입력, 4K AI Desk, IPMI/AIKVM, 모바일 완전 지원.">
+<meta name="description" content="IM.codes 13장 전체 사용자 가이드 (v1.2): 우측 상단 🌐 로컬 웹 미리보기 즐겨찾기 및 Mini-Apps 런타임(교차 서버 배포), OPC 2.0 회장실과 자문단, 메모리 센터 4탭/3계층 중요 메모리/클라우드 문서 3계층 지식 마운트, 개인 모바일 슈퍼 어시스턴트 및 Live Control, AIKVMbox 시리얼 클립보드/순수 HID 유니코드 입력 수록.">
 <link rel="stylesheet" href="./guide.css">
 </head>
 <body>
@@ -74,12 +74,14 @@
 <a class="toc-h3" href="#s6-6" data-target="s6-6">6.6 입력창 단축 접두사 및 7종 통합 인라인 참조 캡슐</a>
 <a class="toc-h3" href="#s6-7" data-target="s6-7">6.7 결과물 바 (Deliverables Bar)</a>
 <a class="toc-h3" href="#s6-8" data-target="s6-8">6.8 빠른 협업 그룹 채팅 (Quick-Collab): 에이전트 추가, @ 방송, 투표 및 첨부</a>
-<a class="toc-h3" href="#s6-9" data-target="s6-9">6.9 업무 보고 센터 및 폐루프 작업 계획</a></div></div>
+<a class="toc-h3" href="#s6-9" data-target="s6-9">6.9 업무 보고 센터 및 폐루프 작업 계획</a>
+<a class="toc-h3" href="#s6-10" data-target="s6-10">6.10 1인 그룹(OPC 2.0) 회장실 및 자문단</a></div></div>
 <div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch7" data-target="ch7">7장 · 워크스페이스(집계형 탭), 사이드바 고정 및 파워 워크벤치</a></div><div class="toc-sub"><a class="toc-h3" href="#s7-1" data-target="s7-1">7.1 멀티 릴레이 통합 워크스페이스</a>
 <a class="toc-h3" href="#s7-2" data-target="s7-2">7.2 멀티 서버 사이드바 제어</a>
 <a class="toc-h3" href="#s7-3" data-target="s7-3">7.3 탭 및 하위 세션 고정 (중지 방지 및 풀 제외)</a>
 <a class="toc-h3" href="#s7-4" data-target="s7-4">7.4 분할 보기, Git Diff 및 고정 포트 로컬 미리보기</a>
-<a class="toc-h3" href="#s7-5" data-target="s7-5">7.5 스크린샷/OCR/번역, 전역 인라인 음성, 내장 미리보기 및 안정성</a></div></div>
+<a class="toc-h3" href="#s7-5" data-target="s7-5">7.5 스크린샷/OCR/번역, 전역 인라인 음성, 내장 미리보기 및 안정성</a>
+<a class="toc-h3" href="#s7-6" data-target="s7-6">7.6 Mini-Apps 런타임 및 상시 서버 원클릭 배포</a></div></div>
 <div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch8" data-target="ch8">8장 · 내장 4K 원격 데스크톱 (AIDesk) 및 데스크톱 월</a></div><div class="toc-sub"><a class="toc-h3" href="#s8-1" data-target="s8-1">8.1 포트 포워딩 없는 4K WebRTC 원격 데스크톱</a>
 <a class="toc-h3" href="#s8-2" data-target="s8-2">8.2 데스크톱 월 (최대 16대 호스트)</a>
 <a class="toc-h3" href="#s8-3" data-target="s8-3">8.3 선택 하드웨어: IPMI와 AIKVM (~$15 AIKVMbox)</a></div></div>
@@ -88,9 +90,11 @@
 <a class="toc-h3" href="#s9-3" data-target="s9-3">9.3 관리형 MCP 및 Agent Skills</a>
 <a class="toc-h3" href="#s9-4" data-target="s9-4">9.4 제로 토큰 제어 노드 CLI 5종 및 Python / TS SDK</a>
 <a class="toc-h3" href="#s9-5" data-target="s9-5">9.5 인바운드 자동화 웹훅 (GitHub 및 범용 트리거)</a></div></div>
-<div class="toc-group"><div class="toc-row"><span class="toc-toggle"></span><a class="toc-h2" href="#ch10" data-target="ch10">10장 · 클라우드 문서 및 팀 공유</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch10" data-target="ch10">제10장 · 클라우드 문서, 메모리 센터 및 지식 마운트</a></div><div class="toc-sub"><a class="toc-h3" href="#s10-1" data-target="s10-1">10.1 클라우드 문서 협업 및 팀 공유</a>
+<a class="toc-h3" href="#s10-2" data-target="s10-2">10.2 메모리 센터(4탭), 3계층 중요 메모리 및 3계층 지식 마운트</a></div></div>
 <div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch11" data-target="ch11">11장 · 모바일, iPad 및 Apple Watch 커맨드 센터</a></div><div class="toc-sub"><a class="toc-h3" href="#s11-1" data-target="s11-1">11.1 가장 많이 쓰는 모바일 일상 워크플로우 3가지</a>
-<a class="toc-h3" href="#s11-2" data-target="s11-2">Apple Watch 및 모바일 코드 리뷰</a></div></div>
+<a class="toc-h3" href="#s11-2" data-target="s11-2">Apple Watch 및 모바일 코드 리뷰</a>
+<a class="toc-h3" href="#s11-3" data-target="s11-3">11.3 개인 모바일 슈퍼 어시스턴트 및 실시간 Live Control</a></div></div>
 <div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch12" data-target="ch12">12장 · 문제 해결, 보안 및 라이선스</a></div><div class="toc-sub"><a class="toc-h3" href="#s12-1" data-target="s12-1">12.1 빠른 문제 해결 표</a>
 <a class="toc-h3" href="#s12-2" data-target="s12-2">12.2 보안 및 데이터 소유권</a>
 <a class="toc-h3" href="#s12-3" data-target="s12-3">12.3 오픈소스 및 라이선스</a></div></div>
@@ -106,7 +110,7 @@
       <header class="doc-hero">
         <h1>IM.codes 완전 사용 가이드 (한국어)</h1>
         <div class="hero-quote"><p><strong>수십 개의 프로젝트, 작업, 기기, AI를 관리하는 일은 숨 쉬는 것만큼 쉬워야 합니다.</strong></p><p>소스 공개 · 개인 완전 무료 · 셀프호스팅 AI 커맨드 및 멀티 머신 워크스페이스</p></div>
-        <div class="table-wrap"><table><thead><tr><th>항목</th><th>상세 내용</th></tr></thead><tbody><tr><td>제품</td><td>IM.codes (AI Desk 4K 원격 데스크톱 기본 내장)</td></tr><tr><td>공식 사이트</td><td><a href="https://im.codes" target="_blank" rel="noopener">https://im.codes</a> · <a href="https://aidesk.to" target="_blank" rel="noopener">https://aidesk.to</a> · <a href="https://aikvm.net" target="_blank" rel="noopener">https://aikvm.net</a></td></tr><tr><td>저장소</td><td><a href="https://github.com/im4codes/imcodes" target="_blank" rel="noopener">https://github.com/im4codes/imcodes</a></td></tr><tr><td>지원 플랫폼</td><td>macOS / Linux / Windows / iOS / iPadOS / Android / Apple Watch / Web</td></tr><tr><td>가이드 버전</td><td>v1.1 (2026-12)</td></tr></tbody></table></div>
+        <div class="table-wrap"><table><thead><tr><th>항목</th><th>상세 내용</th></tr></thead><tbody><tr><td>제품</td><td>IM.codes (AI Desk 4K 원격 데스크톱 기본 내장)</td></tr><tr><td>공식 사이트</td><td><a href="https://im.codes" target="_blank" rel="noopener">https://im.codes</a> · <a href="https://aidesk.to" target="_blank" rel="noopener">https://aidesk.to</a> · <a href="https://aikvm.net" target="_blank" rel="noopener">https://aikvm.net</a></td></tr><tr><td>저장소</td><td><a href="https://github.com/im4codes/imcodes" target="_blank" rel="noopener">https://github.com/im4codes/imcodes</a></td></tr><tr><td>지원 플랫폼</td><td>macOS / Linux / Windows / iOS / iPadOS / Android / Apple Watch / Web</td></tr><tr><td>가이드 버전</td><td>v1.2 (2027-01)</td></tr></tbody></table></div>
       </header>
       <section class="chapter" id="ch1-sec"><h2 id="ch1">1장 · 개요 및 핵심 개념<a class="heading-anchor" href="#ch1" aria-label="Link">#</a></h2>
 <p>IM.codes는 또 하나의 AI IDE나 가벼운 채팅 래퍼가 아닙니다. 이미 사용 중인 AI 코딩 에이전트 주변에 <strong>메시징, 공유 메모리, 교차 벤더 감사, 원격 제어 계층</strong>을 제공하여, 수십 개의 병렬 터미널을 하나의 실시간 워크스페이스로 묶고 책상, 스마트폰, 손목 위에서 지휘할 수 있게 해 줍니다.</p>
@@ -236,6 +240,7 @@ imcodes repair-watchdog</code></pre></div>
 <h4>아이덴티티 vs Memory vs Agent Skills (역할 비교)</h4>
 <div class="table-wrap"><table><thead><tr><th>구분</th><th>성격</th><th>적용 방식</th><th>담을 내용</th></tr></thead><tbody><tr><td><strong>4계층 아이덴티티</strong></td><td>상주 필수 규칙·역할 페르소나</td><td>매 턴 시스템 자동 주입 (간결 권장)</td><td>항상 지켜야 할 규칙, 역할, 고정 출력 형식</td></tr><tr><td><strong>Memory (메모리)</strong></td><td>필요 시 조회하는 이력 장부</td><td>관련 시 검색 호출 (매 턴 고정 부담 없음)</td><td>과거 디버깅 기록, 원인, 의사결정 배경</td></tr><tr><td><strong>Agent Skills</strong></td><td>작업별 전문 안내서</td><td>해당 작업 때만 로드</td><td>Word/PPT, 원격 제어, 특수 스크립트 등 절차 가이드</td></tr></tbody></table></div>
 <div class="callout tip"><p><strong>추천 원칙</strong>: “매번 반드시 지킬 규칙”은 아이덴티티에, “과거에 있었던 일”은 메모리에, “가끔 쓰는 전문 절차”는 스킬에 나누어 두면 토큰을 아끼면서도 일관성을 유지할 수 있습니다.</p></div>
+<div class="callout tip"><p><strong>덮어쓰기 방지 가드 및 15개 버전 기록</strong>: 4계층 신원은 교체 방지 가드, 낙관적 동시성 검사(CAS), 최대 <strong>15개 이전 버전</strong>의 diff 미리보기 및 원클릭 복원을 제공합니다.</p></div>
 <h3 id="s6-5">6.5 /handoff 고속 컨텍스트 리셋 및 크로스 머신 인계<a class="heading-anchor" href="#s6-5" aria-label="Link">#</a></h3>
 <ul><li><strong>감사 모드 기본 ON (전송과 분리):</strong> 교차 벤더 <strong>Executor + Auditor</strong> 감사가 기본으로 켜져 있으며 작업 전송과 분리되어 필요에 따라 언제든 전환할 수 있습니다.</li><li><strong><code>/handoff</code> (핵심 명령 — <code>/compact</code>보다 훨씬 빠름):</strong> 대화가 길어지거나 무거워지면 <strong><code>/handoff</code></strong>를 전송해 깨끗한 새 컨텍스트 창을 열고 <strong>최근 기록에서 핵심 진행 상황만 즉시 인계</strong>하세요. 무거운 압축을 기다릴 때보다 훨씬 빠르며 전체 타임라인과 4계층 아이덴티티는 그대로 유지되고 세부 내용은 <code>session_history</code>로 언제든 조회됩니다.</li><li><strong>교차 SDK 전환 및 인계:</strong> 상단 모델 선택기의 <strong>SDK 전환 및 인계</strong>로 다른 제공자로 옮겨도 현재 맥락과 작업 흐름이 자동으로 이어집니다.</li><li><strong>머신 쿼터 100% 도달 시 자동 인계:</strong> 주력 머신이 쿼터 한도에 닿으면 다른 머신이나 프로젝트가 정확한 이전 대화(<code>session_history</code> / <code>collab_send</code>)를 읽고 설명 반복 없이 바로 이어서 작업합니다.</li></ul>
 <h3 id="s6-6">6.6 입력창 단축 접두사 및 7종 통합 인라인 참조 캡슐<a class="heading-anchor" href="#s6-6" aria-label="Link">#</a></h3>
@@ -249,6 +254,9 @@ imcodes repair-watchdog</code></pre></div>
 <h3 id="s6-9">6.9 업무 보고 센터 및 폐루프 작업 계획<a class="heading-anchor" href="#s6-9" aria-label="Link">#</a></h3>
 <p><strong>업무 보고</strong>와 <strong>작업 계획</strong> 두 탭으로 <strong>계획 &rarr; 실행 &rarr; 결과 피드백</strong> 폐루프를 제공합니다 (내부 작업 쌍 진행과 감사는 전역 작업 모드에 유지되고, 실시간 결정은 대화형 <code>ask_question</code>으로 모바일 잠금 화면/워치에서 즉시 승인합니다. 업무 보고는 명시적인 <code>submit_work_report</code>(마일스톤, 정기 요약, 장애 알림, 오프라인 대기 결정) 및 작업 계획 피드백에 집중합니다):</p>
 <div class="table-wrap"><table><thead><tr><th>모듈</th><th>핵심 기능</th><th>MCP 도구</th></tr></thead><tbody><tr><td><strong>업무 보고 (Work Reports)</strong></td><td>타임라인 / 프로젝트별 / 컴팩트 보기, KPI 카드(결정 대기/미읽음/오늘 완료/이상), 6개 분류, 별표, 모두 읽음, <strong>일일/주간 요약 생성</strong>, Markdown·<strong>클라우드 문서 내보내기</strong>, 개인 메모, <strong>원본 세션 이동 및 후속 지시</strong></td><td><code>submit_work_report</code>, <code>list_work_reports</code>, <code>delete_work_report</code></td></tr><tr><td><strong>작업 계획 (Work Plans)</strong></td><td>목표, 주기(단발/반복), 상태 및 순서 변경 가능한 단계 관리. 원클릭 <strong>실행에 넣기</strong>·<strong>이 단계 실행</strong>(실패 시 <strong>다시 보내기</strong>) 및 연결된 보고서 자동 집계</td><td><code>submit_work_plan</code>, <code>update_work_plan</code>, <code>list_work_plans</code>, <code>delete_work_plan</code></td></tr></tbody></table></div>
+<h3 id="s6-10">6.10 1인 그룹(OPC 2.0) 회장실 및 자문단<a class="heading-anchor" href="#s6-10" aria-label="Link">#</a></h3>
+<p><strong>OPC 2.0(1인 그룹)</strong>은 흩어진 창을 명확한 부서와 독립 자문단을 갖춘 가상 조직 구조로 통합합니다:</p>
+<ul><li><strong>최상위 「회장실」</strong>: 사용자가 회장 역할을 맡고 최상위 AI 허브는 <strong>회장실</strong>로 지정되어 목표 분해·부서 위임·결과 종합을 총괄합니다;</li><li><strong>30초 마법사 및 6개 업종 블루프린트</strong>: 무역 SOHO, 이커머스, 콘텐츠 미디어, 컨설팅, 인디 SaaS, 범용 오너 블루프린트와 기능 팩 제공;</li><li><strong>부서 디렉터리 및 책임자 간 협업</strong>: <code>org_units_manage</code>로 부서 계층·하위 디렉터리·책임자 간 직접 위임/보고를 관리;</li><li><strong>자문단 및 블라인드 투표</strong>: <code>advisory_council_manage</code>로 <code>general_3</code>(회장실 기본), <code>lightweight_1</code>, <code>ops_infra_2</code>, <code>engineering_3</code>, <code>product_growth_3</code>, <code>executive_5</code> 템플릿과 블라인드 투표 지원;</li><li><strong>시각적 검수 게이트</strong>: UI·이미지·영상·문서·외부 게시 워크플로에 최종 산출물 샘플링, 독립 fail-closed 시각 검수, 게시 후 실시간 확인을 적용합니다.</li></ul>
 <hr>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch5"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">5장 · 모델 전환, BYOK 및 실행 풀</span></a><a class="pager-card next" href="#ch7"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">7장 · 워크스페이스(집계형 탭), 사이드바 고정 및 파워 워크벤치</span></a></nav></section>
 <section class="chapter" id="ch7-sec"><h2 id="ch7">7장 · 워크스페이스(집계형 탭), 사이드바 고정 및 파워 워크벤치<a class="heading-anchor" href="#ch7" aria-label="Link">#</a></h2>
@@ -265,8 +273,20 @@ imcodes repair-watchdog</code></pre></div>
 <h3 id="s7-4">7.4 분할 보기, Git Diff 및 고정 포트 로컬 미리보기<a class="heading-anchor" href="#s7-4" aria-label="Link">#</a></h3>
 <ul><li>작업 카드의 나란히 보기 버튼으로 실행자와 감사자를 동시에 확인합니다.</li><li>IM.codes를 벗어나지 않고 저장소 파일과 <strong>Git diff</strong>를 검토합니다.</li><li>채팅에 올라온 localhost 개발 서버 링크(예: <code>http://127.0.0.1:19299</code>)를 클릭하면 재연결 시에도 같은 터널을 재사용하는 <strong>고정 포트 프록시 미리보기</strong>가 열립니다.</li></ul>
 <figure class="guide-figure"><img src="./assets/en/08-git-diff-preview.webp" alt="Git diff 검토와 고정 포트 localhost 미리보기" loading="lazy" decoding="async"><figcaption>Git diff 검토와 고정 포트 localhost 미리보기</figcaption></figure>
+<div class="callout tip"><p><strong>즐겨찾기 및 Mini-App 카드 위치</strong>: 동기화되는 로컬 웹 미리보기 북마크(<code>local_preview_bookmarks_manage</code>)와 Mini-App 카드는 화면 <strong>우측 상단 <code>🌐</code>(로컬 웹 미리보기) 브라우저 버튼 → 「즐겨찾기」</strong> 안에 있습니다(별도의 최상위 즐겨찾기 메뉴는 없습니다).</p></div>
 <h3 id="s7-5">7.5 스크린샷/OCR/번역, 전역 인라인 음성, 내장 미리보기 및 안정성<a class="heading-anchor" href="#s7-5" aria-label="Link">#</a></h3>
 <ul><li><strong>PC 앱 스크린샷, 주석, 녹화, 로컬 OCR 및 온디바이스 번역:</strong> 기본 단축키는 <strong><code>CommandOrControl+Alt+A</code></strong>(영역 스크린샷/주석), <strong><code>CommandOrControl+Alt+R</code></strong>(영역 녹화)이며 설정에서 변경·초기화할 수 있습니다(<code>CmdOrCtrl+Shift+S</code>는 서버 전환). 로컬 OCR(<code>imcodes-vision-ocr</code>), 온디바이스 번역(Apple 번역/온디바이스 모델/<code>127.0.0.1</code> 전용 로컬 LLM), AI 세션 즉시 전송을 지원합니다.</li><li><strong>전역 인라인 음성 및 데스크톱 음성 핫키:</strong> 모든 적합 입력창에 통합 음성 입력(<code>GlobalInlineVoiceController</code>)을 제공하며, PC 앱 전역 음성 핫키로 포그라운드 앱에 바로 붙여넣습니다(권한 부족 또는 Windows 관리자 창에서는 자동으로 클립보드에 복사 후 알림).</li><li><strong>내장 데몬 자동 업그레이드 조율:</strong> PC 앱 자동 업데이트 시 기존 전역 데몬을 건드리지 않고 내장 데몬을 안전하게 업그레이드합니다.</li><li><strong>Markdown 기본 내장 미리보기:</strong> <code>.md</code> / <code>.markdown</code>(및 <code>.csv</code>)은 빠른 <strong>내장 미리보기</strong>가 기본이며 협업 편집이 필요할 때 <strong>클라우드 문서 미리보기</strong>로 전환합니다.</li><li><strong>메모리 압축 워치독 및 렌더러 보호:</strong> 장기 정체를 감지해 자동 중단 후 <code>continue</code>를 보내고 LRU·메모리 보호로 장시간 안정성을 유지합니다.</li></ul>
+<h3 id="s7-6">7.6 Mini-Apps 런타임 및 상시 서버 원클릭 배포<a class="heading-anchor" href="#s7-6" aria-label="Link">#</a></h3>
+<p>AI가 만든 개인 대시보드나 도구를 Daemon이 감독하는 상주 <strong>Mini-App</strong>으로 손쉽게 운영할 수 있습니다:</p>
+<ul><li><strong>진입 경로</strong>: 화면 <strong>우측 상단 <code>🌐</code>(로컬 웹 미리보기) 브라우저 버튼 → 「즐겨찾기」</strong>에서 고정 카드와 실시간 초록/노랑/빨강 상태 점을 확인합니다(연결 불가 시 오프라인/알 수 없음 표시);</li><li><strong>로컬 런타임</strong>: Worker Daemon이 <code>127.0.0.1:18400–18999</code>에서 Node.js 앱을 격리 실행하며 헬스 체크·로그 순환·재시작 백오프를 관리;</li><li><strong>관리 드로어</strong>: <strong>개요</strong>(저장소 유형, PID, 가동 시간, 재시작 수), <strong>로그</strong>(자동 추적), <strong>AI Schema</strong>(온디맨드) 및 <strong>시작/중지/재시작/백업 내보내기(최대 4 MB, 모바일 기본 저장)/삭제</strong> 지원;</li><li><strong>상시 서버 원클릭 배포</strong>: 데이터 보존(<code>--preserve-data</code>)과 자동 롤백을 포함해 소유자의 다른 온라인 Daemon으로 교차 배포합니다(제어 노드 <code>imcodes-edge</code> 제외).</li></ul>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">복사</button></div><pre><code class="lang-bash"># CLI로 Mini-Apps 관리 (MCP 도구: mini_apps_manage)
+imcodes apps list
+imcodes apps create notes --name &quot;Notes&quot; --port 18401
+imcodes apps status notes
+imcodes apps logs notes --lines 100
+imcodes apps backup notes --out ./notes-backup.tar.gz
+imcodes apps deploy notes --server &lt;targetServerId&gt; --preserve-data
+imcodes apps restart notes</code></pre></div>
 <hr>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch6"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">6장 · 작업 배분, 작업 사이드바, 전역 작업 모드 및 4계층 아이덴티티</span></a><a class="pager-card next" href="#ch8"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">8장 · 내장 4K 원격 데스크톱 (AIDesk) 및 데스크톱 월</span></a></nav></section>
 <section class="chapter" id="ch8-sec"><h2 id="ch8">8장 · 내장 4K 원격 데스크톱 (AIDesk) 및 데스크톱 월<a class="heading-anchor" href="#ch8" aria-label="Link">#</a></h2>
@@ -279,6 +299,7 @@ imcodes repair-watchdog</code></pre></div>
 <h3 id="s8-3">8.3 선택 하드웨어: IPMI와 AIKVM (<code>~$15</code> AIKVMbox)<a class="heading-anchor" href="#s8-3" aria-label="Link">#</a></h3>
 <p>OS 멈춤, BIOS 진입, 클린 재설치 같은 물리 상황에서는 장비 특성에 맞게 선택합니다:</p>
 <ul><li><strong>IPMI / BMC 탑재 서버:</strong> <strong>AI가 직접 통합 관리 가능</strong>(전원, 대역 외 콘솔, ISO 장착 재설치 및 장애 복구).</li><li><strong>IPMI 없는 호스트 (<code>AIKVM</code>, <a href="https://aikvm.net" target="_blank" rel="noopener">https://aikvm.net</a>):</strong> 일반 사무/가정용 PC, 구형 서버, 산업용 PC용으로 약 <strong><code>~$15</code> <code>AIKVMbox</code></strong>(중고 Amlogic S805 + MS2109 HDMI 캡처, 단일 바이너리 <code>7.5 MB</code>)를 사용합니다.</li><li><strong><code>1080p · Up to 60 FPS</code></strong>, <strong>하드웨어 H.264</strong>(MJPEG 자동 폴백), USB OTG HID, 가상 미디어(MSD) ISO 마운트 및 선택 ATX 전원 제어 지원.</li></ul>
+<ul><li><strong>USB 시리얼 클립보드 붙여넣기 및 순수 HID 유니코드/중국어 입력</strong>: <code>AIKVMbox</code>는 USB 시리얼 고속 붙여넣기(보안상 <code>allowClipboard</code> 기본 꺼짐)와 순수 HID 유니코드/중국어 입력 및 자동 폴백을 지원합니다.</li></ul>
 <figure class="guide-figure"><img src="../aikvm-control-h264.png" alt="AIKVMbox 1080p 하드웨어 H.264 BIOS 수준 제어 화면" loading="lazy" decoding="async"><figcaption>AIKVMbox 1080p 하드웨어 H.264 BIOS 수준 제어 화면</figcaption></figure>
 <hr>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch7"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">7장 · 워크스페이스(집계형 탭), 사이드바 고정 및 파워 워크벤치</span></a><a class="pager-card next" href="#ch9"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">9장 · 예약 작업 (Cron) 및 개방형 자동화</span></a></nav></section>
@@ -349,10 +370,14 @@ imcodes rcu &lt;machine&gt; shell_session1 [--timeout &lt;ms&gt;] [--json] (--st
 <ul><li><strong>GitHub:</strong> <code>workflow_run</code>, <code>check_suite</code>, <code>pull_request</code>, <code>issues</code>, <code>push</code>, <code>ping</code> (<code>x-hub-signature-256</code> <code>sha256=</code> 서명 검증).</li><li><strong>범용:</strong> HMAC(<code>x-imcodes-signature-256</code>) 또는 Bearer 인증 지원.</li><li><strong>필터 및 제한:</strong> <code>events</code>, <code>branches</code>, <code>conclusions</code>, <code>actions</code>, <code>labels</code> 필터, 최대 <code>256 KB</code>, 속도 제한 <code>20회/분</code>, 중복 제거 및 Pod 간 안전 전달.</li></ul>
 <hr>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch8"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">8장 · 내장 4K 원격 데스크톱 (AIDesk) 및 데스크톱 월</span></a><a class="pager-card next" href="#ch10"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">10장 · 클라우드 문서 및 팀 공유</span></a></nav></section>
-<section class="chapter" id="ch10-sec"><h2 id="ch10">10장 · 클라우드 문서 및 팀 공유<a class="heading-anchor" href="#ch10" aria-label="Link">#</a></h2>
+<section class="chapter" id="ch10-sec"><h2 id="ch10">제10장 · 클라우드 문서, 메모리 센터 및 지식 마운트<a class="heading-anchor" href="#ch10" aria-label="Link">#</a></h2>
+<h3 id="s10-1">10.1 클라우드 문서 협업 및 팀 공유<a class="heading-anchor" href="#s10-1" aria-label="Link">#</a></h3>
 <p>IM.codes에는 클라우드 문서 워크스페이스가 내장되어 있어 사양서, 스프레드시트, 슬라이드, 운영 런북이 코드와 같은 파이프라인에 공존합니다.</p>
 <ul><li><strong>Word (<code>.docx</code>)</strong>, <strong>Excel (<code>.xlsx</code>)</strong>, <strong>PowerPoint (<code>.pptx</code>)</strong>, <strong>Markdown (<code>.md</code>)</strong>, <strong>일반 텍스트 (<code>.txt</code>)</strong> 지원</li><li>에이전트가 <code>cloud_docs</code>(또는 <code>imcodes cloud-docs</code> CLI)로 문서를 직접 읽기, 생성, 편집, 변환, 업로드, 공유</li><li>별도 멤버 목록을 유지할 필요 없이 <strong>제어 노드 그룹</strong> 기준으로 보기/편집 권한 공유</li><li>자주 쓰는 런북을 <strong>AI 스킬 인덱스에 고정</strong>하면 에이전트가 필요할 때 자동으로 참조</li></ul>
 <figure class="guide-figure"><img src="./assets/en/11-clouddocs-collab.webp" alt="AI 편집과 그룹 공유를 지원하는 클라우드 문서 협업" loading="lazy" decoding="async"><figcaption>AI 편집과 그룹 공유를 지원하는 클라우드 문서 협업</figcaption></figure>
+<h3 id="s10-2">10.2 메모리 센터(4탭), 3계층 중요 메모리 및 3계층 지식 마운트<a class="heading-anchor" href="#s10-2" aria-label="Link">#</a></h3>
+<p>통합 <strong>메모리 센터</strong>는 규칙·중요 기억·문서 지식·기록을 <strong>4개 탭</strong>(중요 메모리, 지식 마운트, 신원 규칙, 자동 기록)으로 제공합니다:</p>
+<ul><li><strong>3계층 중요 메모리와 <code>memory_manage</code></strong>: 전역/조직/프로젝트 3계층을 통합 관리하며 신원+중요 메모리 합산 예산은 <strong><code>25,000</code> Tokens</strong>(상시 하한 <strong><code>4,000</code> Tokens</strong>), 비동기 <strong>4-in-1 압축 거버넌스</strong>를 지원;</li><li><strong>신원 규칙 및 15개 버전 기록</strong>: 최근 15개 스냅샷의 diff 확인과 원클릭 복원 지원;</li><li><strong>클라우드 문서 3계층 지식 마운트</strong>: <strong>무 LLM L0/L1 개요 + 범위 기반 L2 하이브리드 RAG</strong>로 권한 경계를 지키며 필요한 구절만 검색합니다.</li></ul>
 <hr>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch9"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">9장 · 예약 작업 (Cron) 및 개방형 자동화</span></a><a class="pager-card next" href="#ch11"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">11장 · 모바일, iPad 및 Apple Watch 커맨드 센터</span></a></nav></section>
 <section class="chapter" id="ch11-sec"><h2 id="ch11">11장 · 모바일, iPad 및 Apple Watch 커맨드 센터<a class="heading-anchor" href="#ch11" aria-label="Link">#</a></h2>
@@ -364,6 +389,9 @@ imcodes rcu &lt;machine&gt; shell_session1 [--timeout &lt;ms&gt;] [--json] (--st
 <h3 id="s11-2">Apple Watch 및 모바일 코드 리뷰<a class="heading-anchor" href="#s11-2" aria-label="Link">#</a></h3>
 <p>Apple Watch에서는 손목을 들어 읽지 않은 개수와 푸시 알림을 확인하고 음성으로 짧은 후속 지시를 보낼 수 있습니다. iPhone과 iPad에서는 이동 중에도 <strong>Git diff</strong>를 검토하고 고정 포트 localhost 미리보기 링크로 UI 빌드를 검증할 수 있습니다.</p>
 <figure class="guide-figure"><img src="./assets/en/13-mobile-watch-strip.webp" alt="iPhone과 Apple Watch 실시간 동기화 및 음성 배분" loading="lazy" decoding="async"><figcaption>iPhone과 Apple Watch 실시간 동기화 및 음성 배분</figcaption></figure>
+<h3 id="s11-3">11.3 개인 모바일 슈퍼 어시스턴트 및 실시간 Live Control<a class="heading-anchor" href="#s11-3" aria-label="Link">#</a></h3>
+<p>모바일이 양방향 <strong>개인 슈퍼 어시스턴트</strong> 및 실시간 음성/영상 <strong>Live Control</strong> 단말로 확장되었습니다:</p>
+<ul><li><strong>다중 소스 받은편지함</strong>: Android는 읽기 전용 증분 SMS/알림 동기화와 OTP 보호를, iOS는 <strong>단축어(AppIntents)</strong> 전달·첨부·동적 선택기를 지원;</li><li><strong>모바일 동작 역방향 엔진</strong>: <code>mobile_action_trigger</code>, <code>mobile_calendar_manage</code>, <code>mobile_alarm_manage</code> 연동. <strong>iOS 26 미만</strong>(AlarmKit 미지원)에서는 알람이 <strong>고우선순위 미리 알림 또는 캘린더 이벤트로 자동 폴백</strong>됩니다;</li><li><strong>실시간 음성/영상 Live Control</strong>: <strong>중간 끼어들기(barge-in), 카메라/화면 공유</strong>, 동일 계정 <strong>WebRTC P2P 직접 DataChannel</strong> 및 PC 앱 로컬 화면 캡처 지원.</li></ul>
 <hr>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch10"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">10장 · 클라우드 문서 및 팀 공유</span></a><a class="pager-card next" href="#ch12"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">12장 · 문제 해결, 보안 및 라이선스</span></a></nav></section>
 <section class="chapter" id="ch12-sec"><h2 id="ch12">12장 · 문제 해결, 보안 및 라이선스<a class="heading-anchor" href="#ch12" aria-label="Link">#</a></h2>

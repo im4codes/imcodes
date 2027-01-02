@@ -176,7 +176,7 @@ name: ${BUILTIN_SKILL_NAMES.IMCODES_GUIDE}
 description: Look up exact chapters from the bundled offline 7-language IM.codes user manual on demand when explaining features, setup, configuration, real-world use cases, or troubleshooting.
 category: general
 ${BUILTIN_SKILL_MARKER_KEY}: ${BUILTIN_SKILL_NAMES.IMCODES_GUIDE}
-${BUILTIN_SKILL_VERSION_KEY}: "2"
+${BUILTIN_SKILL_VERSION_KEY}: "3"
 ---
 # IM.codes Offline User Guide
 
@@ -195,12 +195,12 @@ Use this skill when introducing IM.codes core capabilities (including post-onboa
 3. Binding worker daemons, starting sessions & multi-machine setup
 4. Controlled nodes & Remote Computer Use (RCU)
 5. Switching models, BYOK & execution pools
-6. Task dispatch, sidebar, Global Task Mode, Quick-Collab & 4-tier identity
-7. Aggregated workspace, pinning & power workbench
-8. Built-in 4K Remote Desktop (AIDesk) & Desktop Wall
+6. Task dispatch, 4-tier identity (15-ver history), OPC 2.0 Chairman's Office & Advisory Council
+7. Aggregated workspace, pinning, top-right 🌐 Local Web Preview Bookmarks & Mini-Apps Runtime
+8. Built-in 4K Remote Desktop (AIDesk), Desktop Wall & AIKVMbox HID/clipboard
 9. Scheduled tasks (Cron, \`preCheck\`) & open automation
-10. Cloud Docs & team sharing
-11. Mobile, iPad & Apple Watch command center
+10. Cloud Docs, Memory Center (4 Tabs), Important Memory & 3-layer Knowledge Mounts
+11. Mobile, iPad, Apple Watch, Personal Super-Assistant & Live Control
 12. Troubleshooting, security & license
 13. Real-world use cases (official API chat bots, 0-token ops, solo workbench & webhooks)
 `;
@@ -219,7 +219,7 @@ export const DEFAULT_BUILTIN_SKILLS: readonly BuiltinSkillDefinition[] = [
   },
   {
     name: BUILTIN_SKILL_NAMES.IMCODES_GUIDE,
-    version: 2,
+    version: 3,
     markdown: IMCODES_GUIDE_MARKDOWN,
   },
 ] as const;

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <title>IM.codes 完全ユーザーガイド（日本語）</title>
-<meta name="description" content="IM.codes 全 13 章完全ガイド（v1.1）：実践ユースケース（Slack / LINE WORKS / Chatwork / Teams 公式 API 自動化・ゼロトークン監視・ソロ運用・Webhook 連携）収録：セルフホスト、QR スキャンとオンボーディング、制御ノードと Remote Computer Use、クイック連携と投票、7 種の統一インラインカプセル、業務報告と作業計画、ゼロトークン CLI/SDK、Webhook、スクショ OCR/翻訳、全画面音声入力、4K AI Desk、IPMI/AIKVM、モバイル完全対応。">
+<meta name="description" content="IM.codes 全 13 章完全ガイド（v1.2）：右上 🌐 ローカルWebプレビューのブックマークと Mini-Apps ランタイム（クロスホスト配備）、OPC 2.0 会長室・参謀団、メモリセンター（4 タブ）／3 層重要メモリ／クラウド文書 3 層ナレッジマウント、個人モバイルスーパーアシスタント＆ Live Control、AIKVMbox シリアルクリップボード・HID Unicode 入力を網羅。">
 <link rel="stylesheet" href="./guide.css">
 </head>
 <body>
@@ -74,12 +74,14 @@
 <a class="toc-h3" href="#s6-6" data-target="s6-6">6.6 入力欄ショートカットと 7 種の統一インライン参照カプセル</a>
 <a class="toc-h3" href="#s6-7" data-target="s6-7">6.7 成果物バー（Deliverables）</a>
 <a class="toc-h3" href="#s6-8" data-target="s6-8">6.8 クイック連携グループ（Quick-Collab）：エージェント追加・@ 通知・投票・添付</a>
-<a class="toc-h3" href="#s6-9" data-target="s6-9">6.9 業務報告センターとクローズドループ作業計画</a></div></div>
+<a class="toc-h3" href="#s6-9" data-target="s6-9">6.9 業務報告センターとクローズドループ作業計画</a>
+<a class="toc-h3" href="#s6-10" data-target="s6-10">6.10 一人グループ（OPC 2.0）会長室と参謀団</a></div></div>
 <div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch7" data-target="ch7">第 7 章 · ワークスペース・サイドバー固定・マルチウィンドウ効率化</a></div><div class="toc-sub"><a class="toc-h3" href="#s7-1" data-target="s7-1">7.1 マルチリレー統合ワークスペース</a>
 <a class="toc-h3" href="#s7-2" data-target="s7-2">7.2 複数サーバー対応サイドバー</a>
 <a class="toc-h3" href="#s7-3" data-target="s7-3">7.3 タブとサブセッション固定（誤停止防止・プール除外）</a>
 <a class="toc-h3" href="#s7-4" data-target="s7-4">7.4 分割表示・Git Diff・スティッキーポートローカルプレビュー</a>
-<a class="toc-h3" href="#s7-5" data-target="s7-5">7.5 スクショ/OCR/翻訳・全画面音声入力・内蔵プレビュー・安定化</a></div></div>
+<a class="toc-h3" href="#s7-5" data-target="s7-5">7.5 スクショ/OCR/翻訳・全画面音声入力・内蔵プレビュー・安定化</a>
+<a class="toc-h3" href="#s7-6" data-target="s7-6">7.6 Mini-Apps ランタイムと常時稼働サーバーへの一括配備</a></div></div>
 <div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch8" data-target="ch8">第 8 章 · 内蔵 4K リモートデスクトップ（AIDesk）と Desktop Wall</a></div><div class="toc-sub"><a class="toc-h3" href="#s8-1" data-target="s8-1">8.1 ポート開放不要の 4K 低遅延 WebRTC 遠隔デスクトップ</a>
 <a class="toc-h3" href="#s8-2" data-target="s8-2">8.2 Desktop Wall（最大 16 台同時監視）</a>
 <a class="toc-h3" href="#s8-3" data-target="s8-3">8.3 オプションハードウェア：IPMI と AIKVM（~$15 AIKVMbox）</a></div></div>
@@ -88,9 +90,11 @@
 <a class="toc-h3" href="#s9-3" data-target="s9-3">9.3 チャットからの MCP 管理と Agent Skills</a>
 <a class="toc-h3" href="#s9-4" data-target="s9-4">9.4 ゼロトークン制御ノード CLI 5 点セットと Python / TS SDK</a>
 <a class="toc-h3" href="#s9-5" data-target="s9-5">9.5 インバウンド自動化 Webhook（GitHub / 汎用）</a></div></div>
-<div class="toc-group"><div class="toc-row"><span class="toc-toggle"></span><a class="toc-h2" href="#ch10" data-target="ch10">第 10 章 · クラウドドキュメントとチーム共有</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch10" data-target="ch10">第 10 章 · クラウド文書・メモリセンター・ナレッジマウント</a></div><div class="toc-sub"><a class="toc-h3" href="#s10-1" data-target="s10-1">10.1 クラウド文書とチーム共有</a>
+<a class="toc-h3" href="#s10-2" data-target="s10-2">10.2 メモリセンター（4 タブ）、3 層重要メモリ、3 層ナレッジマウント</a></div></div>
 <div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch11" data-target="ch11">第 11 章 · スマホ・iPad・Apple Watch コマンドセンター</a></div><div class="toc-sub"><a class="toc-h3" href="#s11-1" data-target="s11-1">11.1 よく使う 3 つのモバイルワークフロー</a>
-<a class="toc-h3" href="#s11-2" data-target="s11-2">11.2 Apple Watch とモバイルコードレビュー</a></div></div>
+<a class="toc-h3" href="#s11-2" data-target="s11-2">11.2 Apple Watch とモバイルコードレビュー</a>
+<a class="toc-h3" href="#s11-3" data-target="s11-3">11.3 個人モバイルスーパーアシスタントと Live Control</a></div></div>
 <div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch12" data-target="ch12">第 12 章 · トラブルシューティング・セキュリティ・ライセンス</a></div><div class="toc-sub"><a class="toc-h3" href="#s12-1" data-target="s12-1">12.1 よくある問題の解決早見表</a>
 <a class="toc-h3" href="#s12-2" data-target="s12-2">12.2 セキュリティとデータ主権</a>
 <a class="toc-h3" href="#s12-3" data-target="s12-3">12.3 オープンソースとライセンス</a></div></div>
@@ -106,7 +110,7 @@
       <header class="doc-hero">
         <h1>IM.codes 完全ユーザーガイド（日本語）</h1>
         <div class="hero-quote"><p><strong>いくつものプロジェクト、タスク、デバイス、AI を自在に操る——呼吸するくらい自然に。</strong></p><p>ソース公開 · 個人利用完全無料 · セルフホスト型 AI 指揮・マルチマシン連携ワークスペース</p></div>
-        <div class="table-wrap"><table><thead><tr><th>項目</th><th>内容</th></tr></thead><tbody><tr><td>製品名</td><td>IM.codes（AI Desk 4K リモートデスクトップ内蔵）</td></tr><tr><td>公式サイト</td><td><a href="https://im.codes" target="_blank" rel="noopener">https://im.codes</a> · <a href="https://aidesk.to" target="_blank" rel="noopener">https://aidesk.to</a> · <a href="https://aikvm.net" target="_blank" rel="noopener">https://aikvm.net</a></td></tr><tr><td>オンライン体験中継</td><td><a href="https://app.im.codes" target="_blank" rel="noopener">https://app.im.codes</a></td></tr><tr><td>オープンソース倉庫</td><td><a href="https://github.com/im4codes/imcodes" target="_blank" rel="noopener">https://github.com/im4codes/imcodes</a></td></tr><tr><td>対応プラットフォーム</td><td>macOS / Linux / Windows / iOS / iPadOS / Android / Apple Watch / Web</td></tr><tr><td>ガイド版</td><td>v1.1（2026-12）</td></tr></tbody></table></div>
+        <div class="table-wrap"><table><thead><tr><th>項目</th><th>内容</th></tr></thead><tbody><tr><td>製品名</td><td>IM.codes（AI Desk 4K リモートデスクトップ内蔵）</td></tr><tr><td>公式サイト</td><td><a href="https://im.codes" target="_blank" rel="noopener">https://im.codes</a> · <a href="https://aidesk.to" target="_blank" rel="noopener">https://aidesk.to</a> · <a href="https://aikvm.net" target="_blank" rel="noopener">https://aikvm.net</a></td></tr><tr><td>オンライン体験中継</td><td><a href="https://app.im.codes" target="_blank" rel="noopener">https://app.im.codes</a></td></tr><tr><td>オープンソース倉庫</td><td><a href="https://github.com/im4codes/imcodes" target="_blank" rel="noopener">https://github.com/im4codes/imcodes</a></td></tr><tr><td>対応プラットフォーム</td><td>macOS / Linux / Windows / iOS / iPadOS / Android / Apple Watch / Web</td></tr><tr><td>ガイド版</td><td>v1.2（2027-01）</td></tr></tbody></table></div>
       </header>
       <section class="chapter" id="ch1-sec"><h2 id="ch1">第 1 章 · 全体像とコアコンセプト<a class="heading-anchor" href="#ch1" aria-label="Link">#</a></h2>
 <p>IM.codes は単なる AI エディタでも簡易チャットラッパーでもありません。自分のマシン上で動作する <strong>メッセージング・記憶・クロスベンダー相互監査・リモート制御・マルチマシン調度基盤</strong> です。数十個のターミナルに散らばった AI エージェントをひとつのリアルタイム・ワークスペースに集約し、デスクを離れてもスマホや Apple Watch ひとつですべてのタスクを指揮できます。</p>
@@ -235,6 +239,7 @@ imcodes repair-watchdog</code></pre></div>
 <h4>アイデンティティ vs Memory vs Agent Skills（役割の違い）</h4>
 <div class="table-wrap"><table><thead><tr><th>仕組み</th><th>役割</th><th>読み込み方</th><th>保存する内容</th></tr></thead><tbody><tr><td><strong>4 層アイデンティティ</strong></td><td>常駐ルール・役割設定</td><td>毎ターン自動注入（簡潔に保つ）</td><td>常に守る規則、役割、固定出力フォーマット</td></tr><tr><td><strong>Memory（記憶）</strong></td><td>オンデマンド履歴台帳</td><td>必要な時だけ検索（毎ターンの枠を圧迫しない）</td><td>過去のデバッグ経緯、原因、意思決定の背景</td></tr><tr><td><strong>Agent Skills</strong></td><td>オンデマンド手順書</td><td>特定タスクの時だけ読込</td><td>Word/PPT 作成、遠隔操作、専用スクリプト等の手順</td></tr></tbody></table></div>
 <div class="callout tip"><p><strong>運用のコツ</strong>：「毎回必ず守るルール」はアイデンティティ、「過去に起きたこと」は Memory、「時々使う専門手順」は Skills に分けると、トークンを抑えながら一貫性を保てます。</p></div>
+<div class="callout tip"><p><strong>上書き防止ガードと 15 世代履歴復元</strong>：4 層アイデンティティは置換防止ガード、楽観的同時実行制御（CAS）、最大 <strong>15 バージョン</strong>の差分プレビューとワンクリック復元に対応します。</p></div>
 <h3 id="s6-5">6.5 <code>/handoff</code> による高速コンテキストリセットとマシン間引き継ぎ<a class="heading-anchor" href="#s6-5" aria-label="Link">#</a></h3>
 <ul><li><strong>監査モード既定 ON（ディスパッチと分離）</strong>：異ベンダー <strong>Executor + Auditor</strong> 監査は既定で有効ですが、タスク投入とは分離されているため、必要に応じていつでも切り替えられます。</li><li><strong><code>/handoff</code>（<code>/compact</code> より圧倒的に高速な必須コマンド）</strong>：会話が長くなった時に <strong><code>/handoff</code></strong> を送ると、新しいクリーンなコンテキストを開き <strong>直近の履歴から進捗を即座に引き継ぎ</strong> ます。履歴タイムラインはそのまま残り、4 層アイデンティティも自動維持されます。</li><li><strong>クロス SDK 切替＆引き継ぎ</strong>：別ベンダー SDK へ切り替える際も <strong>切替して Handoff</strong> で作業状態を連続維持できます。</li><li><strong>クォータ上限到達時のマシン間即引き継ぎ</strong>：上限に達した端末の履歴を別マシンが <code>session_history</code> / <code>collab_send</code> で直接参照し、再説明ゼロで続行できます。</li></ul>
 <h3 id="s6-6">6.6 入力欄ショートカットと 7 種の統一インライン参照カプセル<a class="heading-anchor" href="#s6-6" aria-label="Link">#</a></h3>
@@ -248,6 +253,9 @@ imcodes repair-watchdog</code></pre></div>
 <h3 id="s6-9">6.9 業務報告センターとクローズドループ作業計画<a class="heading-anchor" href="#s6-9" aria-label="Link">#</a></h3>
 <p><strong>「業務報告」</strong> と <strong>「作業計画」</strong> の 2 タブで <strong>「計画 → 実行 → 結果フィードバック」</strong> を一貫管理します（内部のタスクペア進行・監査は「グローバルタスクモード」に集約し、リアルタイムの承認は対話型 <code>ask_question</code> でスマホロック画面/Watch からワンタップ確認します。「業務報告」は明示的な <code>submit_work_report</code>（マイルストーン、定期サマリー、障害通知、オフライン判断待ち）と作業計画のフィードバックに専念します）：</p>
 <div class="table-wrap"><table><thead><tr><th>モジュール</th><th>主な機能</th><th>MCP ツール</th></tr></thead><tbody><tr><td><strong>業務報告（Work Reports）</strong></td><td>タイムライン / プロジェクト別 / コンパクト表示、KPI カード（判断待ち・未読・本日完了・異常）、6 分類、スター、一括既読、<strong>日報・週報生成</strong>、Markdown / <strong>クラウド文書出力</strong>、個人メモ、<strong>元セッションへの遷移と追加指示</strong></td><td><code>submit_work_report</code>, <code>list_work_reports</code>, <code>delete_work_report</code></td></tr><tr><td><strong>作業計画（Work Plans）</strong></td><td>目標・周期（単発/継続）・ステータス・並べ替え可能なステップを管理。ワンクリックで<strong>「実行へ投入」</strong>または<strong>「このステップを実行」</strong>（失敗時は<strong>「再送」</strong>）し、紐づく報告を自動集約</td><td><code>submit_work_plan</code>, <code>update_work_plan</code>, <code>list_work_plans</code>, <code>delete_work_plan</code></td></tr></tbody></table></div>
+<h3 id="s6-10">6.10 一人グループ（OPC 2.0）会長室と参謀団<a class="heading-anchor" href="#s6-10" aria-label="Link">#</a></h3>
+<p><strong>OPC 2.0（一人グループ）</strong>は、複数のエージェントウィンドウを明確な部門と独立参謀団を備えた仮想組織へ整理します：</p>
+<ul><li><strong>最上位「会長室」</strong>：ユーザーが会長を務め、最上位 AI ハブを<strong>会長室</strong>として目標分解・部門委譲・集約判断を行います；</li><li><strong>30 秒セットアップと 6 業界ブループリント</strong>：貿易 SOHO、EC 店舗、メディア制作、コンサルティング、個人 SaaS、汎用オーナーの 6 種のブループリントを同梱；</li><li><strong>部門ディレクトリと責任者間連携</strong>：<code>org_units_manage</code> で部門階層・配下ディレクトリ・責任者間の直接ディスパッチ／報告を管理；</li><li><strong>参謀団とブラインド投票</strong>：<code>advisory_council_manage</code> により <code>general_3</code>（会長室デフォルト）、<code>lightweight_1</code>、<code>ops_infra_2</code>、<code>engineering_3</code>、<code>product_growth_3</code>、<code>executive_5</code> テンプレートとブラインド投票を提供；</li><li><strong>ビジュアル受入ゲート</strong>：UI・動画・画像・文書・外部公開フローに「最終成果物サンプリング → 独立 fail-closed 目視検査 → 公開後ライブ確認」を必須化します。</li></ul>
 <hr>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch5"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 5 章 · モデル切替・BYOK・実行プール設定</span></a><a class="pager-card next" href="#ch7"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 7 章 · ワークスペース・サイドバー固定・マルチウィンドウ効率化</span></a></nav></section>
 <section class="chapter" id="ch7-sec"><h2 id="ch7">第 7 章 · ワークスペース・サイドバー固定・マルチウィンドウ効率化<a class="heading-anchor" href="#ch7" aria-label="Link">#</a></h2>
@@ -264,8 +272,20 @@ imcodes repair-watchdog</code></pre></div>
 <h3 id="s7-4">7.4 分割表示・Git Diff・スティッキーポートローカルプレビュー<a class="heading-anchor" href="#s7-4" aria-label="Link">#</a></h3>
 <ul><li>タスクカードの分割ボタンから実行者と監査者を横並び監視。</li><li>エディタへ戻らずプロジェクトファイルと <strong>Git Diff</strong> を直接レビュー。</li><li>AI が起動した開発サーバーリンク（例：<code>http://127.0.0.1:19299</code>）をクリックすると、<strong>スティッキーポート代理</strong> が再接続時も同じ経路でそのまま表示します。</li></ul>
 <figure class="guide-figure"><img src="./assets/en/08-git-diff-preview.webp" alt="Git Diff レビューとスティッキーポートローカルプレビューの並列画面" loading="lazy" decoding="async"><figcaption>Git Diff レビューとスティッキーポートローカルプレビューの並列画面</figcaption></figure>
+<div class="callout tip"><p><strong>ブックマークと Mini-App カードの場所</strong>：端末間同期されるプレビュー用ブックマーク（<code>local_preview_bookmarks_manage</code>）と Mini-App カードは、画面<strong>右上の <code>🌐</code>（ローカルWebプレビュー）ブラウザボタン → 「ブックマーク」</strong>の中にあります（独立した最上位メニューはありません）。</p></div>
 <h3 id="s7-5">7.5 スクショ/OCR/翻訳・全画面音声入力・内蔵プレビュー・安定化<a class="heading-anchor" href="#s7-5" aria-label="Link">#</a></h3>
 <ul><li><strong>PC 版スクショ・注釈・録画・ローカル OCR・オンデバイス翻訳</strong>：既定ホットキーは <strong><code>CommandOrControl+Alt+A</code></strong>（範囲スクショ・注釈）、<strong><code>CommandOrControl+Alt+R</code></strong>（範囲録画）。設定で変更・リセット可能です（<code>CmdOrCtrl+Shift+S</code> はサーバー切替）。<code>imcodes-vision-ocr</code> とオンデバイス翻訳（Apple 翻訳 / オンデバイスモデル / <code>127.0.0.1</code> 限定ローカル LLM）を備え、任意の AI セッションへ直送信できます。</li><li><strong>全画面インライン音声入力とデスクトップ音声ホットキー</strong>：全入力欄で統一音声入力（<code>GlobalInlineVoiceController</code>）が利用でき、PC 版では前景アプリへ直接貼り付けるグローバル音声ホットキーも搭載（権限不足や管理者ウィンドウ時は自動でクリップボードへ退避）。</li><li><strong>内蔵 Daemon の自動整合アップグレード</strong>：デスクトップアプリ更新時に内蔵 Daemon を安全に更新し、既存のグローバル Daemon には干渉しません。</li><li><strong>Markdown の既定内蔵プレビュー</strong>：<code>.md</code> / <code>.markdown</code>（および <code>.csv</code>）は高速な<strong>内蔵プレビュー</strong>で開き、共同編集時は<strong>「クラウド文書プレビュー」</strong>ボタンで切り替えます。</li><li><strong>メモリ圧縮ウォッチドッグとレンダラー保護</strong>：圧縮停滞を検知して自動停止＋<code>continue</code> 送信し、LRU とメモリ保護で長時間稼働を安定化します。</li></ul>
+<h3 id="s7-6">7.6 Mini-Apps ランタイムと常時稼働サーバーへの一括配備<a class="heading-anchor" href="#s7-6" aria-label="Link">#</a></h3>
+<p>AI が作成した個人ダッシュボードやツールを、Daemon 管理の常駐 <strong>Mini-App</strong> としてそのまま運用できます：</p>
+<ul><li><strong>入口</strong>：画面<strong>右上の <code>🌐</code>（ローカルWebプレビュー）ブラウザボタン → 「ブックマーク」</strong>からピン留めカードとリアルタイムの緑／黄／赤ヘルスドットを確認できます（到達不能時はオフライン／不明を正直に表示）；</li><li><strong>ローカル管理範囲</strong>：Worker Daemon が <code>127.0.0.1:18400–18999</code> で Node.js アプリを隔離起動し、ヘルスチェック・ログローテーション・クラッシュ退避を管理；</li><li><strong>管理ドロワー</strong>：<strong>概要</strong>（保存形式・PID・稼働時間・再起動数）、<strong>ログ</strong>（自動追従）、<strong>AI Schema</strong>（オンデマンド）の確認に加え、<strong>起動／停止／再起動／バックアップ出力（最大 4 MB、モバイルネイティブ保存対応）／アンインストール</strong>が可能；</li><li><strong>常時稼働サーバーへのワンクリック配備</strong>：所有者の別オンライン Daemon へデータ保持（<code>--preserve-data</code>）と自動ロールバック付きでクロスホスト配備できます（制御ノード <code>imcodes-edge</code> は対象外）。</li></ul>
+<div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">コピー</button></div><pre><code class="lang-bash"># CLI から Mini-Apps を管理（MCP ツール: mini_apps_manage）
+imcodes apps list
+imcodes apps create notes --name &quot;Notes&quot; --port 18401
+imcodes apps status notes
+imcodes apps logs notes --lines 100
+imcodes apps backup notes --out ./notes-backup.tar.gz
+imcodes apps deploy notes --server &lt;targetServerId&gt; --preserve-data
+imcodes apps restart notes</code></pre></div>
 <hr>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch6"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 6 章 · タスク配信・タスクサイドバー・グローバルタスクモード・4 層アイデンティティ</span></a><a class="pager-card next" href="#ch8"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 8 章 · 内蔵 4K リモートデスクトップ（AIDesk）と Desktop Wall</span></a></nav></section>
 <section class="chapter" id="ch8-sec"><h2 id="ch8">第 8 章 · 内蔵 4K リモートデスクトップ（AIDesk）と Desktop Wall<a class="heading-anchor" href="#ch8" aria-label="Link">#</a></h2>
@@ -278,6 +298,7 @@ imcodes repair-watchdog</code></pre></div>
 <h3 id="s8-3">8.3 オプションハードウェア：IPMI と AIKVM（<code>~$15</code> AIKVMbox）<a class="heading-anchor" href="#s8-3" aria-label="Link">#</a></h3>
 <p>OS フリーズや BIOS 操作・クリーン再インストールには、マシンの管理機能に応じて使い分けます：</p>
 <ul><li><strong>IPMI / BMC 搭載サーバー</strong>：<strong>そのまま AI で直接管理可能</strong>（電源制御、帯域外コンソール、ISO マウント再インストール、障害復旧）。</li><li><strong>IPMI 非搭載ホスト（<code>AIKVM</code>、<a href="https://aikvm.net" target="_blank" rel="noopener">https://aikvm.net</a>）</strong>：一般 PC、旧型サーバー、産業用 PC 向け。約 <strong><code>~$15</code> の <code>AIKVMbox</code></strong>（中古 Amlogic S805 + MS2109 HDMI キャプチャ、単一バイナリ <code>7.5 MB</code>）を利用します。</li><li><strong><code>1080p · Up to 60 FPS</code></strong>、<strong>ハードウェア H.264</strong>（MJPEG 自動フォールバック）、USB OTG HID、仮想メディア（MSD）ISO マウント、オプション ATX 電源制御に対応。</li></ul>
+<ul><li><strong>USB シリアルクリップボード貼付と純 HID Unicode／中国語入力</strong>：<code>AIKVMbox</code> は USB シリアル経由の高速貼付（安全のため <code>allowClipboard</code> は既定オフ）と純 HID の Unicode／中国語入力、自動フォールバックに対応しました。</li></ul>
 <figure class="guide-figure"><img src="../aikvm-control-h264.png" alt="AIKVMbox 1080p ハードウェア H.264 BIOS レベル制御画面" loading="lazy" decoding="async"><figcaption>AIKVMbox 1080p ハードウェア H.264 BIOS レベル制御画面</figcaption></figure>
 <hr>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch7"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 7 章 · ワークスペース・サイドバー固定・マルチウィンドウ効率化</span></a><a class="pager-card next" href="#ch9"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 9 章 · スケジュールタスク（Cron）とオープン自動化</span></a></nav></section>
@@ -347,10 +368,14 @@ imcodes rcu &lt;machine&gt; shell_session1 [--timeout &lt;ms&gt;] [--json] (--st
 <ul><li><strong>GitHub プロバイダー</strong>：<code>workflow_run</code> / <code>check_suite</code> / <code>pull_request</code> / <code>issues</code> / <code>push</code> / <code>ping</code> を <code>x-hub-signature-256</code>（<code>sha256=</code>）で検証。</li><li><strong>汎用プロバイダー</strong>：HMAC（<code>x-imcodes-signature-256</code>）または Bearer 認証に対応。</li><li><strong>フィルターと制限</strong>：<code>events</code> / <code>branches</code> / <code>conclusions</code> / <code>actions</code> / <code>labels</code> による絞り込み、上限 <code>256 KB</code>、レート制限 <code>20 回/分</code>、重複排除と Pod 間安全配送を内蔵。</li></ul>
 <hr>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch8"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 8 章 · 内蔵 4K リモートデスクトップ（AIDesk）と Desktop Wall</span></a><a class="pager-card next" href="#ch10"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 10 章 · クラウドドキュメントとチーム共有</span></a></nav></section>
-<section class="chapter" id="ch10-sec"><h2 id="ch10">第 10 章 · クラウドドキュメントとチーム共有<a class="heading-anchor" href="#ch10" aria-label="Link">#</a></h2>
+<section class="chapter" id="ch10-sec"><h2 id="ch10">第 10 章 · クラウド文書・メモリセンター・ナレッジマウント<a class="heading-anchor" href="#ch10" aria-label="Link">#</a></h2>
+<h3 id="s10-1">10.1 クラウド文書とチーム共有<a class="heading-anchor" href="#s10-1" aria-label="Link">#</a></h3>
 <p>IM.codes にはクラウドドキュメントが内蔵されており、<strong>設計書・表計算・スライド・運用手順書</strong> をコードと同じパイプラインで扱えます：</p>
 <ul><li><strong>Word（<code>.docx</code>）・Excel（<code>.xlsx</code>）・PowerPoint（<code>.pptx</code>）・Markdown（<code>.md</code>）・プレーンテキスト（<code>.txt</code>）</strong> に対応。</li><li>AI が <code>cloud_docs</code> ツール（または <code>imcodes cloud-docs</code> CLI）で直接一覧・閲覧・作成・編集・変換・共有。</li><li><strong>制御ノードグループ単位</strong> で閲覧/編集権限をワンクリック共有し、メンバーリストの二重管理を不要化。</li><li>頻用手順書を <strong>AI スキルインデックスに固定</strong> すると、後続セッションがオンデマンドで自動参照します。</li></ul>
 <figure class="guide-figure"><img src="./assets/en/11-clouddocs-collab.webp" alt="クラウドドキュメント共同編集と AI 直接操作・グループ共有" loading="lazy" decoding="async"><figcaption>クラウドドキュメント共同編集と AI 直接操作・グループ共有</figcaption></figure>
+<h3 id="s10-2">10.2 メモリセンター（4 タブ）、3 層重要メモリ、3 層ナレッジマウント<a class="heading-anchor" href="#s10-2" aria-label="Link">#</a></h3>
+<p>統合された <strong>メモリセンター</strong> はルール・重要記憶・文書ナレッジ・履歴を <strong>4 タブ</strong>（重要メモリ・ナレッジマウント・アイデンティティルール・自動履歴）で管理します：</p>
+<ul><li><strong>3 層重要メモリと <code>memory_manage</code></strong>：グローバル／組織／プロジェクトの 3 層を統合管理。アイデンティティ＋重要メモリの合計予算上限は <strong><code>25,000</code> Tokens</strong>（常駐下限 <strong><code>4,000</code> Tokens</strong>）、非同期 <strong>4-in-1 圧縮ガバナンス</strong>に対応；</li><li><strong>15 世代アイデンティティ履歴</strong>：差分プレビューとワンクリック復元で過去 15 版を安全に管理；</li><li><strong>クラウド文書 3 層ナレッジマウント</strong>：<strong>LLM 不要の L0/L1 アウトライン目次＋スコープ付き L2 ハイブリッド RAG</strong> により、権限境界を守りながら必要箇所だけ取得できます。</li></ul>
 <hr>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch9"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 9 章 · スケジュールタスク（Cron）とオープン自動化</span></a><a class="pager-card next" href="#ch11"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 11 章 · スマホ・iPad・Apple Watch コマンドセンター</span></a></nav></section>
 <section class="chapter" id="ch11-sec"><h2 id="ch11">第 11 章 · スマホ・iPad・Apple Watch コマンドセンター<a class="heading-anchor" href="#ch11" aria-label="Link">#</a></h2>
@@ -361,6 +386,9 @@ imcodes rcu &lt;machine&gt; shell_session1 [--timeout &lt;ms&gt;] [--json] (--st
 <h3 id="s11-2">11.2 Apple Watch とモバイルコードレビュー<a class="heading-anchor" href="#s11-2" aria-label="Link">#</a></h3>
 <p>Apple Watch で未読数確認・プッシュ通知・手首からの音声タスク指示が可能。iPhone / iPad 上で <strong>Git Diff</strong> やスティッキーポートプレビューを開き、外出先でも画面と変更点を確認できます。</p>
 <figure class="guide-figure"><img src="./assets/en/13-mobile-watch-strip.webp" alt="iPhone と Apple Watch のリアルタイム同期と音声指示" loading="lazy" decoding="async"><figcaption>iPhone と Apple Watch のリアルタイム同期と音声指示</figcaption></figure>
+<h3 id="s11-3">11.3 個人モバイルスーパーアシスタントと Live Control<a class="heading-anchor" href="#s11-3" aria-label="Link">#</a></h3>
+<p>モバイルは双方向の<strong>個人スーパーアシスタント</strong>とリアルタイム音声／映像 <strong>Live Control</strong> 端末へ拡張されました：</p>
+<ul><li><strong>マルチソース受信箱</strong>：Android は読み取り専用増分 SMS／通知同期と OTP シールドに対応。iOS は <strong>ショートカット（AppIntents）</strong> で転送・添付・動的ピッカーに対応；</li><li><strong>逆方向スマホ操作エンジン</strong>：<code>mobile_action_trigger</code>・<code>mobile_calendar_manage</code>・<code>mobile_alarm_manage</code> を連携。<strong>iOS 26 未満</strong>（AlarmKit 非対応）ではアラーム作成時に<strong>高優先度リマインダーまたはカレンダーへ自動フォールバック</strong>します；</li><li><strong>リアルタイム音声／映像 Live Control</strong>：<strong>割り込み会話（barge-in）・カメラ／画面共有</strong>、同一アカウント間 <strong>WebRTC P2P 直接 DataChannel</strong> 共有、PC アプリのローカル画面キャプチャに対応。</li></ul>
 <hr>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch10"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 10 章 · クラウドドキュメントとチーム共有</span></a><a class="pager-card next" href="#ch12"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 12 章 · トラブルシューティング・セキュリティ・ライセンス</span></a></nav></section>
 <section class="chapter" id="ch12-sec"><h2 id="ch12">第 12 章 · トラブルシューティング・セキュリティ・ライセンス<a class="heading-anchor" href="#ch12" aria-label="Link">#</a></h2>
