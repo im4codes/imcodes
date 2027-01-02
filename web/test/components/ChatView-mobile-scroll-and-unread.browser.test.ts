@@ -210,6 +210,61 @@ describe('ChatView — mobile scroll & unread badge (390x844, dark + light Chrom
           }));
         };
 
+        // Track every idle bias-flush transition (`marginTop < 0 -> 0`) separately from
+        // natural touch momentum so a compensated `scrollTop` write is judged strictly by
+        // zero visual anchor movement, never mistaken for a momentum mismatch.
+        await page.evaluate(() => {
+          const el = document.querySelector('.chat-view') as HTMLElement;
+          const recorder = {
+            minMarginTop: 0,
+            lowScrollWithNegBias: false,
+            flushes: [] as Array<{
+              anchorId: string;
+              beforeTop: number;
+              afterTop: number;
+              scrollTopBefore: number;
+              scrollTopAfter: number;
+              marginBefore: number;
+            }>,
+            prevMargin: 0,
+            prevScrollTop: el.scrollTop,
+            prevAnchorId: null as string | null,
+            prevAnchorTop: 0,
+            active: true,
+          };
+          const sample = () => {
+            const spacer = el.querySelector('[data-virtual-spacer="true"]') as HTMLElement | null;
+            const margin = spacer ? parseFloat(spacer.style.marginTop || '0') || 0 : 0;
+            const rootTop = el.getBoundingClientRect().top;
+            const rows = Array.from(el.querySelectorAll<HTMLElement>('[data-event-id]'));
+            const vis = rows.find((n) => n.getBoundingClientRect().bottom - rootTop > 40) ?? rows[0];
+            const anchorId = vis?.getAttribute('data-event-id') ?? null;
+            const anchorTop = vis ? vis.getBoundingClientRect().top - rootTop : -999;
+            if (margin < recorder.minMarginTop) recorder.minMarginTop = margin;
+            if (margin < -100 && el.scrollTop < 320 && !el.querySelector('[data-event-id="m-0"]')) {
+              recorder.lowScrollWithNegBias = true;
+            }
+            if (recorder.prevMargin < 0 && margin === 0 && recorder.prevAnchorId) {
+              const afterEl = el.querySelector(`[data-event-id="${recorder.prevAnchorId}"]`) as HTMLElement | null;
+              recorder.flushes.push({
+                anchorId: recorder.prevAnchorId,
+                beforeTop: recorder.prevAnchorTop,
+                afterTop: afterEl ? afterEl.getBoundingClientRect().top - rootTop : -999,
+                scrollTopBefore: recorder.prevScrollTop,
+                scrollTopAfter: el.scrollTop,
+                marginBefore: recorder.prevMargin,
+              });
+            }
+            recorder.prevMargin = margin;
+            recorder.prevScrollTop = el.scrollTop;
+            recorder.prevAnchorId = anchorId;
+            recorder.prevAnchorTop = anchorTop;
+            if (recorder.active) requestAnimationFrame(sample);
+          };
+          (window as unknown as { __biasRecorder: typeof recorder }).__biasRecorder = recorder;
+          requestAnimationFrame(sample);
+        });
+
         for (let s = 0; s < 5; s += 1) {
           await sendTouch('touchStart', 220);
           await page.waitForTimeout(16);
@@ -221,9 +276,21 @@ describe('ChatView — mobile scroll & unread badge (390x844, dark + light Chrom
           await page.waitForTimeout(60);
         }
 
-        // Capture visible anchor + scrollTop immediately before waiting for idle settle.
-        const preIdle = await page.evaluate(() => {
+        // Phase 1: Wait for compositor momentum to settle completely before measuring idle state.
+        await settleMomentum();
+        await page.waitForTimeout(300);
+
+        const settledState = await page.evaluate(() => {
           const el = document.querySelector('.chat-view') as HTMLElement;
+          const recorder = (window as unknown as {
+            __biasRecorder: {
+              active: boolean;
+              minMarginTop: number;
+              lowScrollWithNegBias: boolean;
+              flushes: Array<{ anchorId: string; beforeTop: number; afterTop: number; scrollTopBefore: number; scrollTopAfter: number; marginBefore: number }>;
+            };
+          }).__biasRecorder;
+          recorder.active = false;
           const rootTop = el.getBoundingClientRect().top;
           const rows = Array.from(el.querySelectorAll<HTMLElement>('[data-event-id]'));
           const vis = rows.find((n) => n.getBoundingClientRect().bottom - rootTop > 40) ?? rows[0];
@@ -232,18 +299,24 @@ describe('ChatView — mobile scroll & unread badge (390x844, dark + light Chrom
             anchorId: vis?.getAttribute('data-event-id') ?? null,
             anchorTop: vis ? vis.getBoundingClientRect().top - rootTop : -1,
             scrollTop: el.scrollTop,
-            marginTop: spacer?.style.marginTop || '0px',
-            hasLoadOlder: (window as unknown as { __loadOlderCalls: number }).__loadOlderCalls,
+            marginTop: spacer ? parseFloat(spacer.style.marginTop || '0') || 0 : 0,
+            loadOlderCalls: (window as unknown as { __loadOlderCalls: number }).__loadOlderCalls,
+            flushes: recorder.flushes,
           };
         });
-        expect(preIdle.anchorId).not.toBeNull();
-        expect(preIdle.anchorId).not.toBe('m-0');
-        expect(preIdle.hasLoadOlder).toBe(0);
+        expect(settledState.anchorId).not.toBeNull();
+        expect(settledState.anchorId).not.toBe('m-0');
+        expect(settledState.marginTop).toBe(0);
+        expect(settledState.loadOlderCalls).toBe(0);
+        // Every recorded idle bias flush must preserve visual anchor position (<= 3px)
+        // regardless of the compensated scrollTop delta.
+        for (const flush of settledState.flushes) {
+          expect(flush.afterTop).not.toBe(-999);
+          expect(Math.abs(flush.afterTop - flush.beforeTop)).toBeLessThanOrEqual(3);
+        }
 
-        // Wait for momentum + idle reconcile (160ms): negative bias must flush back to 0px marginTop
-        // and any anchor movement must equal natural scrollTop movement (0px layout teleport).
-        await settleMomentum();
-        await page.waitForTimeout(300);
+        // Phase 2: Prove idle stability — with momentum finished, anchor stays mounted at exact position.
+        await page.waitForTimeout(220);
         const postIdle = await page.evaluate((anchorId) => {
           const el = document.querySelector('.chat-view') as HTMLElement;
           const rootTop = el.getBoundingClientRect().top;
@@ -252,34 +325,16 @@ describe('ChatView — mobile scroll & unread badge (390x844, dark + light Chrom
           return {
             found: Boolean(vis),
             anchorTop: vis ? vis.getBoundingClientRect().top - rootTop : -999,
-            scrollTop: el.scrollTop,
-            scrollHeight: el.scrollHeight,
-            spacerHeight: spacer ? parseFloat(spacer.style.height || '0') || 0 : 0,
             marginTop: spacer ? parseFloat(spacer.style.marginTop || '0') || 0 : 0,
             loadOlderCalls: (window as unknown as { __loadOlderCalls: number }).__loadOlderCalls,
           };
-        }, preIdle.anchorId);
-        // Any difference between anchorTop shift and -(scrollTop shift) indicates a real layout jump.
-        const scrollMoved = preIdle.scrollTop - postIdle.scrollTop;
-        const anchorMoved = postIdle.anchorTop - preIdle.anchorTop;
-        if (postIdle.found) {
-          expect(Math.abs(anchorMoved - scrollMoved)).toBeLessThanOrEqual(4);
-        }
-        // After momentum settles and idle reconcile completes, capture the final steady anchor.
-        const settledAnchor = await page.evaluate(() => {
-          const el = document.querySelector('.chat-view') as HTMLElement;
-          const rootTop = el.getBoundingClientRect().top;
-          const rows = Array.from(el.querySelectorAll<HTMLElement>('[data-event-id]'));
-          const vis = rows.find((n) => n.getBoundingClientRect().bottom - rootTop > 40) ?? rows[0];
-          return {
-            anchorId: vis?.getAttribute('data-event-id') ?? null,
-            anchorTop: vis ? vis.getBoundingClientRect().top - rootTop : -1,
-          };
-        });
-        expect(settledAnchor.anchorId).not.toBeNull();
-        expect(settledAnchor.anchorId).not.toBe('m-0');
+        }, settledState.anchorId);
+        expect(postIdle.found).toBe(true);
+        expect(Math.abs(postIdle.anchorTop - settledState.anchorTop)).toBeLessThanOrEqual(2);
         expect(postIdle.marginTop).toBe(0);
         expect(postIdle.loadOlderCalls).toBe(0);
+
+        const settledAnchor = { anchorId: settledState.anchorId, anchorTop: settledState.anchorTop };
 
         if (shotDir) {
           await page.screenshot({ path: join(shotDir, `01-upward-scroll-${theme}.png`) });

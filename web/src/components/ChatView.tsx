@@ -218,7 +218,11 @@ import {
   type ReaderRetentionState,
   type VisibilityHideSnapshot,
 } from '../chat-scroll-anchoring.js';
-import { getFinalUnreadTextEventIds } from '../chat-unread-count.js';
+import {
+  extractUnreadHeadBoundaryIds,
+  findPrependedPrefixEndIndex,
+  getFinalUnreadTextEntries,
+} from '../chat-unread-count.js';
 import { ExpandableTaskObjective } from './ExpandableTaskObjective.js';
 import {
   CHAT_MOUNT_SETTLE_MS,
@@ -5106,6 +5110,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const newSinceUnfollowRef = useRef(0);
   const [newSinceUnfollow, setNewSinceUnfollow] = useState(0);
   const countedFinalEventIdsRef = useRef<Set<string>>(new Set());
+  // Leading eventIds of the previous window so prepends/widenings absorb only older prefixes.
+  const previousUnreadHeadIdsRef = useRef<string[]>([]);
 
   // ── Pinned last-sent user message (appears only when scrolled off top) ──
   // When the user scrolls back through a long chat we want them to see what
@@ -6618,34 +6624,28 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   /** Loaded history the derivation window left out entirely. */
   const hasOlderOutsideWindow = derivedTail.windowStartIndex > 0;
   /**
-   * Finalized visible events, scanned over the same window.
+   * Finalized visible assistant text entries, scanned over the same window.
    *
-   * This feeds the unread badge, and the badge only ever asks about the recent
-   * end: a message finalized thousands of turns ago cannot become news.
-   * Scanning everything meant filtering every event, building a map of every
-   * event ID and walking it again on every streamed chunk.
-   *
-   * Widening the window later would make old messages look newly finalized, so
-   * the effect below absorbs them as already-counted instead.
+   * Each entry carries its latest chronological index so prepended older history
+   * (from `onLoadOlder`, `revealHiddenOlderItems`, or `windowStartIndex` widening)
+   * is absorbed strictly before the previous head boundary without swallowing
+   * tail replies or streaming completions arriving in the same render batch.
    */
-  const finalVisibleEventIds = useMemo(
-    () => getFinalUnreadTextEventIds(windowEvents, {
+  const finalUnreadEntries = useMemo(
+    () => getFinalUnreadTextEntries(windowEvents, {
       getDisplayText: (event) => projectAssistantEventForDisplay(event).text,
       isTaskPairNotification: (event) => Boolean(parseTaskPairEventNotification(event)),
     }),
     [windowEvents],
   );
-  const previousWindowStartRef = useRef(derivedTail.windowStartIndex);
-  useEffect(() => {
-    const previous = previousWindowStartRef.current;
-    previousWindowStartRef.current = derivedTail.windowStartIndex;
-    if (derivedTail.windowStartIndex >= previous) return;
-    // The window grew backwards — revealing older history, not receiving it.
-    // Counting those as arrivals would make the unread badge jump every time
-    // the reader scrolled up.
-    const counted = countedFinalEventIdsRef.current;
-    for (const eventId of finalVisibleEventIds) counted.add(eventId);
-  }, [derivedTail.windowStartIndex, finalVisibleEventIds]);
+  const finalVisibleEventIds = useMemo(
+    () => finalUnreadEntries.map((entry) => entry.eventId),
+    [finalUnreadEntries],
+  );
+  const syncCountedUnreadBaseline = () => {
+    countedFinalEventIdsRef.current = new Set(finalVisibleEventIds);
+    previousUnreadHeadIdsRef.current = extractUnreadHeadBoundaryIds(windowEvents);
+  };
   // Items the reader could see but is not being shown: the ones the window
   // holds beyond the cap, plus — if the window itself stopped short — whatever
   // is older than it. The exact count of the latter is unknown by design; the
@@ -7672,7 +7672,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       pendingEngageFollowRef.current = true;
       newSinceUnfollowRef.current = 0;
       setNewSinceUnfollow(0);
-      countedFinalEventIdsRef.current = new Set(finalVisibleEventIds);
+      syncCountedUnreadBaseline();
       setShowScrollBtn(false);
       suppressLoadOlder();
       readerRetentionStateRef.current = {
@@ -7929,7 +7929,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     hasInitialScrolledRef.current = false;
     newSinceUnfollowRef.current = 0;
     setNewSinceUnfollow(0);
-    countedFinalEventIdsRef.current = new Set(finalVisibleEventIds);
+    syncCountedUnreadBaseline();
     setShowScrollBtn(false);
     suppressLoadOlder();
     // Force scroll to bottom on server/tab switch — the auto-scroll effect may not fire
@@ -8392,7 +8392,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     lastClientHeightRef.current = 0;
     readerAnchorRef.current = null;
     newSinceUnfollowRef.current = 0;
-    countedFinalEventIdsRef.current = new Set(finalVisibleEventIds);
+    syncCountedUnreadBaseline();
   };
 
   const resetFollowUiStateForSwitch = () => {
@@ -8540,26 +8540,34 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     ? dockedPendingAskEntries.map((entry) => entry.event.eventId).join('\0')
     : null;
   const prevDockedAskKeyRef = useRef<string | null>(null);
+  const prevUnreadWindowEventsRef = useRef<readonly TimelineEvent[] | null>(null);
   useLayoutEffect(() => {
     const revisionChanged = renderedRevision !== prevRenderedRevisionRef.current;
     const contentBecameVisible = prevLoadingRef.current && !loading;
     const dockedAskChanged = dockedAskKey !== prevDockedAskKeyRef.current && dockedAskKey !== null;
+    const windowEventsChanged = windowEvents !== prevUnreadWindowEventsRef.current;
     prevRenderedRevisionRef.current = renderedRevision;
     prevLoadingRef.current = loading;
     prevDockedAskKeyRef.current = dockedAskKey;
-    if (!revisionChanged && !contentBecameVisible && !dockedAskChanged) return;
-    if (loadingOlder || scrollAnchorRef.current) return;
+    prevUnreadWindowEventsRef.current = windowEvents;
+    if (!revisionChanged && !contentBecameVisible && !dockedAskChanged && !windowEventsChanged) return;
     const shouldFollow = preview || autoScrollRef.current;
+    const prefixEnd = findPrependedPrefixEndIndex(windowEvents, previousUnreadHeadIdsRef.current);
+    previousUnreadHeadIdsRef.current = extractUnreadHeadBoundaryIds(windowEvents);
     if (!shouldFollow) {
-      // User is reading older content; do not yank the viewport. Surface the
-      // arrival via the unread counter on the "↓" affordance. Count only
-      // newly-finalized visible events: streaming updates for the same
-      // eventId should not inflate the badge on every chunk.
+      // Absorb only prepended/widened older history strictly before the previous
+      // window boundary, and count newly-finalized tail replies or streaming
+      // completions even if they arrive while `loadingOlder` / `scrollAnchorRef`
+      // is active so they are never swallowed or deferred into history backfill.
       let addedFinalEvents = 0;
       const nextCounted = new Set(countedFinalEventIdsRef.current);
-      for (const eventId of finalVisibleEventIds) {
-        if (nextCounted.has(eventId)) continue;
-        nextCounted.add(eventId);
+      for (const entry of finalUnreadEntries) {
+        if (entry.index < prefixEnd) {
+          nextCounted.add(entry.eventId);
+          continue;
+        }
+        if (nextCounted.has(entry.eventId)) continue;
+        nextCounted.add(entry.eventId);
         addedFinalEvents += 1;
       }
       countedFinalEventIdsRef.current = nextCounted;
@@ -8567,9 +8575,18 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         newSinceUnfollowRef.current += addedFinalEvents;
         setNewSinceUnfollow(newSinceUnfollowRef.current);
       }
-      layoutHandledVisibleTsRef.current = lastVisibleTs;
+      if (!loadingOlder && !scrollAnchorRef.current && (revisionChanged || contentBecameVisible || dockedAskChanged)) {
+        layoutHandledVisibleTsRef.current = lastVisibleTs;
+      }
       return;
     }
+    // Keep the counted baseline current while following so switching into reader
+    // mode later never treats already-displayed history as unread.
+    for (const entry of finalUnreadEntries) {
+      countedFinalEventIdsRef.current.add(entry.eventId);
+    }
+    if (!revisionChanged && !contentBecameVisible && !dockedAskChanged) return;
+    if (loadingOlder || scrollAnchorRef.current) return;
     if (!preview && hasActiveScrollAnchorLock()) {
       layoutHandledVisibleTsRef.current = lastVisibleTs;
       return;
@@ -8617,7 +8634,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     }
     scrollToBottom(false);
     layoutHandledVisibleTsRef.current = lastVisibleTs;
-  }, [preview, renderedRevision, loading, loadingOlder, lastVisibleTs, finalVisibleEventIds, dockedAskKey]);
+  }, [preview, renderedRevision, loading, loadingOlder, lastVisibleTs, windowEvents, finalUnreadEntries, dockedAskKey]);
 
   // Restore scroll position after Load Older / revealHiddenOlderItems prepends events
   useLayoutEffect(() => {
@@ -8729,7 +8746,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     autoScrollRef.current = false;
     newSinceUnfollowRef.current = 0;
     setNewSinceUnfollow(0);
-    countedFinalEventIdsRef.current = new Set(finalVisibleEventIds);
+    syncCountedUnreadBaseline();
     setShowScrollBtn(true);
     lastScrollActivityRef.current = Date.now();
     captureReaderAnchor();
@@ -9154,7 +9171,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       autoScrollRef.current = true;
       newSinceUnfollowRef.current = 0;
       setNewSinceUnfollow(0);
-      countedFinalEventIdsRef.current = new Set(finalVisibleEventIds);
+      syncCountedUnreadBaseline();
     }
     setShowScrollBtn(!autoScrollRef.current);
     if (!autoScrollRef.current) {

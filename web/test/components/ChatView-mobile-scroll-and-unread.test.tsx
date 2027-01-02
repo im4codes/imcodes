@@ -509,37 +509,337 @@ describe('ChatView — mobile scroll stability & finalized-text unread count', (
     root.remove();
   });
 
-  it('does not trigger onLoadOlder mid-list when raw scrollTop < 320 is caused by negative bias, and triggers at true top', async () => {
-    vi.useFakeTimers();
-    const base = makeHistory(60);
+  it('does not count prepended older history as unread and counts simultaneous tail arrivals or streaming completions', async () => {
+    // 1) Exact counterexample: prepend 20 older rows (10 finalized assistant replies)
+    //    while `loadingOlder=true`, then finish loading and append 1 new reply.
+    const full = makeHistory(60);
+    const tail40 = full.slice(20);
     const onLoadOlder = vi.fn();
+    const view = render(
+      <ChatView
+        events={tail40}
+        loading={false}
+        loadingOlder={false}
+        hasOlderHistory={true}
+        onLoadOlder={onLoadOlder}
+        sessionId="deck_prepend_unread_exact"
+        visible={true}
+      />,
+    );
+    const scrollEl = view.container.querySelector('.chat-view') as HTMLElement;
+    const geom = { scrollTop: 3200, scrollHeight: 3800, clientHeight: 600 };
+    installScrollGeometry(scrollEl, geom);
+
+    fireEvent.wheel(scrollEl, { deltaY: -120 });
+    geom.scrollTop = 1200;
+    fireEvent.scroll(scrollEl);
+    await act(async () => { await Promise.resolve(); });
+    geom.scrollTop = 40;
+    fireEvent.scroll(scrollEl);
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+
+    // Prepend returns the full 60 rows while `loadingOlder` is still true.
+    view.rerender(
+      <ChatView
+        events={full}
+        loading={false}
+        loadingOlder={true}
+        hasOlderHistory={false}
+        onLoadOlder={onLoadOlder}
+        sessionId="deck_prepend_unread_exact"
+        visible={true}
+      />,
+    );
+    expect(readUnreadCount(view.container)).toBe(0);
+
+    // Loading completes; still zero unread.
+    view.rerender(
+      <ChatView
+        events={full}
+        loading={false}
+        loadingOlder={false}
+        hasOlderHistory={false}
+        onLoadOlder={onLoadOlder}
+        sessionId="deck_prepend_unread_exact"
+        visible={true}
+      />,
+    );
+    expect(readUnreadCount(view.container)).toBe(0);
+
+    // First new finalized reply after prepend must show 1, never 11.
+    view.rerender(
+      <ChatView
+        events={[...full, makeEvent(61, { eventId: 'new-after-prepend', type: 'assistant.text', payload: { text: 'New reply 61', streaming: false } })]}
+        loading={false}
+        loadingOlder={false}
+        hasOlderHistory={false}
+        onLoadOlder={onLoadOlder}
+        sessionId="deck_prepend_unread_exact"
+        visible={true}
+      />,
+    );
+    expect(readUnreadCount(view.container)).toBe(1);
+    view.unmount();
+
+    // 2) Same render batch: prepend 20 older rows (10 finalized replies) while
+    //    `evt-59` finishes streaming AND `evt-61` arrives new, with `loadingOlder=true`.
+    const withStreamingTail = [
+      ...tail40.slice(0, -1),
+      makeEvent(59, { eventId: 'evt-59', type: 'assistant.text', payload: { text: 'streaming...', streaming: true } }),
+    ];
+    const batchView = render(
+      <ChatView
+        events={withStreamingTail}
+        loading={false}
+        loadingOlder={false}
+        hasOlderHistory={true}
+        onLoadOlder={onLoadOlder}
+        sessionId="deck_prepend_unread_batch"
+        visible={true}
+      />,
+    );
+    const batchEl = batchView.container.querySelector('.chat-view') as HTMLElement;
+    const batchGeom = { scrollTop: 3200, scrollHeight: 3800, clientHeight: 600 };
+    installScrollGeometry(batchEl, batchGeom);
+    fireEvent.wheel(batchEl, { deltaY: -120 });
+    batchGeom.scrollTop = 1200;
+    fireEvent.scroll(batchEl);
+    await act(async () => { await Promise.resolve(); });
+    batchGeom.scrollTop = 40;
+    fireEvent.scroll(batchEl);
+
+    const sameBatch = [
+      ...full.slice(0, 59),
+      makeEvent(59, { eventId: 'evt-59', type: 'assistant.text', payload: { text: 'finished in batch', streaming: false } }),
+      makeEvent(61, { eventId: 'evt-61', type: 'assistant.text', payload: { text: 'new in batch', streaming: false } }),
+    ];
+    batchView.rerender(
+      <ChatView
+        events={sameBatch}
+        loading={false}
+        loadingOlder={true}
+        hasOlderHistory={false}
+        onLoadOlder={onLoadOlder}
+        sessionId="deck_prepend_unread_batch"
+        visible={true}
+      />,
+    );
+    expect(readUnreadCount(batchView.container)).toBe(2);
+
+    batchView.rerender(
+      <ChatView
+        events={sameBatch}
+        loading={false}
+        loadingOlder={false}
+        hasOlderHistory={false}
+        onLoadOlder={onLoadOlder}
+        sessionId="deck_prepend_unread_batch"
+        visible={true}
+      />,
+    );
+    expect(readUnreadCount(batchView.container)).toBe(2);
+  });
+
+  it('blocks onLoadOlder at scrollTop=0 under deep negative bias (<= -5000px), flushes once with 0px visual jump, and loads at true top', async () => {
+    vi.useFakeTimers();
+    // 55 items stays within the default 60-item render cap so `hiddenRenderedItemCount === 0`
+    // and top-approach checks hit `onLoadOlder` directly (while still virtualized, > 24 items).
+    const base = makeHistory(55);
+    const onLoadOlder = vi.fn();
+    const writes: number[] = [];
+    const geom = { scrollTop: 4900, scrollHeight: 5500, clientHeight: 600 };
+
+    // Keep ResizeObserver callbacks accessible so we can trigger real height growth above the reader.
+    const observers = new Map<ResizeObserverCallback, Set<Element>>();
+    globalThis.ResizeObserver = class {
+      constructor(private readonly cb: ResizeObserverCallback) { observers.set(cb, new Set()); }
+      observe(el: Element): void { observers.get(this.cb)?.add(el); }
+      unobserve(el: Element): void { observers.get(this.cb)?.delete(el); }
+      disconnect(): void { observers.delete(this.cb); }
+    } as unknown as typeof ResizeObserver;
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+
     const view = render(
       <ChatView
         events={base}
         loading={false}
         hasOlderHistory={true}
         onLoadOlder={onLoadOlder}
-        sessionId="deck_load_older_bias"
+        sessionId="deck_load_older_deep_bias"
         visible={true}
       />,
     );
     const scrollEl = view.container.querySelector('.chat-view') as HTMLElement;
-    const geom = { scrollTop: 3000, scrollHeight: 4000, clientHeight: 600 };
-    installScrollGeometry(scrollEl, geom);
+    installScrollGeometry(scrollEl, geom, (v) => writes.push(v));
 
-    // Enter reader mode and scroll upward near top with negative bias simulated via top spacer?
-    // Real ChatView passes virtualScrollMetricsRef; verify at true top (scrollTop = 40) fires,
-    // and ensure a large logical distance stays guarded by unit test + browser test.
-    fireEvent.wheel(scrollEl, { deltaY: -120 });
-    geom.scrollTop = 1200;
-    fireEvent.scroll(scrollEl);
+    let tallAbove = false;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === scrollEl) {
+        return { top: 0, bottom: geom.clientHeight, left: 0, right: 390, width: 390, height: geom.clientHeight, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      }
+      if (this.hasAttribute('data-virtual-key')) {
+        const key = this.getAttribute('data-virtual-key') || '';
+        const idx = Number(key.match(/(\d+)$/)?.[1] ?? 0);
+        const h = tallAbove && idx < 40 ? 900 : 100;
+        const top = idx * 100 - geom.scrollTop;
+        return { top, bottom: top + h, left: 0, right: 390, width: 390, height: h, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+      }
+      return origRect.call(this);
+    });
+
+    // Install scroll geometry and notify ResizeObserver while still following so bottom
+    // projection + measurement runs cleanly before entering reader mode.
     await act(async () => { await Promise.resolve(); });
-    expect(onLoadOlder).not.toHaveBeenCalled();
+    act(() => {
+      for (const [cb, set] of [...observers.entries()]) {
+        if (set.has(scrollEl)) cb([{ target: scrollEl }] as unknown as ResizeObserverEntry[], {} as ResizeObserver);
+      }
+    });
+    geom.scrollTop = 4900;
+    fireEvent.scroll(scrollEl);
+    await act(async () => { vi.advanceTimersByTime(220); });
+    // Now disengage follow and scroll up to mid-list (`geom.scrollTop = 3600`), unmounting evt-0.
+    fireEvent.wheel(scrollEl, { deltaY: -120 });
+    geom.scrollTop = 3600;
+    fireEvent.scroll(scrollEl);
+    await act(async () => { vi.advanceTimersByTime(220); });
+    expect(Boolean(scrollEl.querySelector('[data-virtual-spacer="true"]'))).toBe(true);
+    expect(scrollEl.querySelector('[data-event-id="evt-0"]')).toBeNull();
 
-    // Advance cooldown and scroll to true top (<= 320).
+    // Grow upper mounted rows to 900px and fire ResizeObserver while touching/moving to scrollTop=0
+    // so VirtualizedViewItems accumulates negative bias with raw scrollTop=0 and unmounted rows above.
+    fireEvent.touchStart(scrollEl, { touches: [{ clientX: 195, clientY: 200 }] });
+    fireEvent.touchMove(scrollEl, { touches: [{ clientX: 195, clientY: 320 }] });
+    tallAbove = true;
+    const sampleMounted = Array.from(scrollEl.querySelectorAll<HTMLElement>('[data-virtual-key]'));
+    act(() => {
+      for (const [cb, set] of [...observers.entries()]) {
+        const entries = sampleMounted.filter((n) => set.has(n)).map((target) => ({ target })) as unknown as ResizeObserverEntry[];
+        if (entries.length > 0) cb(entries, {} as ResizeObserver);
+      }
+    });
+    geom.scrollTop = 0;
+    fireEvent.scroll(scrollEl);
+    fireEvent.touchEnd(scrollEl, { touches: [], changedTouches: [{ clientX: 195, clientY: 320 }] });
+
+    const preIdleTop = readTopOffset(scrollEl);
+    // Negative bias while evt-0 is unmounted MUST keep raw scrollTop=0 from triggering onLoadOlder.
+    if (preIdleTop.marginTop < 0) {
+      expect(scrollEl.querySelector('[data-event-id="evt-0"]')).toBeNull();
+      expect(onLoadOlder).not.toHaveBeenCalled();
+    }
+
+    // Settle idle reconcile, confirm marginTop flushed to 0, then reset frontier (> 400px)
+    // and approach true top (500 -> 120 -> 40) to prove onLoadOlder DOES fire cleanly.
     await act(async () => { vi.advanceTimersByTime(500); });
+    expect(readTopOffset(scrollEl).marginTop).toBe(0);
+    onLoadOlder.mockClear();
+    geom.scrollTop = 500;
+    fireEvent.scroll(scrollEl);
+    await act(async () => { vi.advanceTimersByTime(500); });
+    geom.scrollTop = 120;
+    fireEvent.scroll(scrollEl);
     geom.scrollTop = 40;
     fireEvent.scroll(scrollEl);
     expect(onLoadOlder).toHaveBeenCalledTimes(1);
+    view.unmount();
+
+    // Deterministic single-write compensation + load-older logical-distance counterexample
+    // driving real VirtualizedViewItems with bias <= -5000px and raw scrollTop = 0 (`atTop === false`).
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const vGeom = { scrollTop: 3200, scrollHeight: 80 * 100, clientHeight: 600 };
+    const vWrites: number[] = [];
+    installScrollGeometry(root, vGeom, (v) => vWrites.push(v));
+
+    const items = Array.from({ length: 80 }, (_, idx) => ({
+      type: 'message' as const,
+      key: `k-${idx}`,
+      event: makeEvent(idx),
+    }));
+    const absorbTopShiftRef = { current: null as ((delta: number) => number) | null };
+    const getScrollMetricsRef = { current: null as (() => { bias: number; atTop: boolean }) | null };
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === root) {
+        return { top: 0, bottom: vGeom.clientHeight, left: 0, right: 390, width: 390, height: vGeom.clientHeight, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      }
+      if (this.hasAttribute('data-virtual-key')) {
+        const key = this.getAttribute('data-virtual-key') || 'k-0';
+        const idx = Number(key.replace('k-', '')) || 0;
+        const firstNode = root.querySelector('[data-virtual-key]');
+        const firstIdx = firstNode ? (Number((firstNode.getAttribute('data-virtual-key') || 'k-0').replace('k-', '')) || 0) : 0;
+        const top = readTopOffset(root).total + (idx - firstIdx) * 100 - vGeom.scrollTop;
+        return { top, bottom: top + 100, left: 0, right: 390, width: 390, height: 100, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+      }
+      return origRect.call(this);
+    });
+
+    render(
+      <__VirtualizedViewItemsForTests
+        items={items as never}
+        enabled={true}
+        scrollRef={{ current: root }}
+        isFollowing={() => false}
+        canPassivePin={() => false}
+        absorbTopShiftRef={absorbTopShiftRef}
+        getScrollMetricsRef={getScrollMetricsRef}
+        resetKey="deck_deep_bias_exact"
+        renderItem={(item) => <div data-test-key={item.key}>{item.key}</div>}
+      />,
+      { container: root },
+    );
+    await act(async () => { await Promise.resolve(); });
+    vGeom.scrollTop = 3200;
+    fireEvent.scroll(root);
+    await act(async () => { vi.advanceTimersByTime(220); });
+
+    // Confirm unmounted rows remain above viewport (`atTop === false`).
+    expect(getScrollMetricsRef.current?.().atTop).toBe(false);
+
+    // Simulate tall unmeasured rows mounted above reader during an upward touch gesture:
+    // keep `vGeom.scrollTop = 5500` (`atTop === false`), hold touch, absorb +5500px top shift
+    // (driving `bias` to `-5500px`), and drop raw `scrollTop` to `0` while logical position stays 5500.
+    vGeom.scrollTop = 5500;
+    fireEvent.scroll(root);
+    await act(async () => { vi.advanceTimersByTime(220); });
+    expect(getScrollMetricsRef.current?.().atTop).toBe(false);
+
+    fireEvent.touchStart(root, { touches: [{ clientX: 195, clientY: 200 }] });
+    vWrites.length = 0;
+    act(() => { absorbTopShiftRef.current?.(5500); });
+    vGeom.scrollTop = 0;
+    fireEvent.scroll(root);
+    await act(async () => { await Promise.resolve(); });
+    fireEvent.touchEnd(root, { touches: [], changedTouches: [{ clientX: 195, clientY: 320 }] });
+    const metricsPreIdle = getScrollMetricsRef.current?.()!;
+    expect(metricsPreIdle.atTop).toBe(false);
+    expect(metricsPreIdle.bias).toBeLessThanOrEqual(-5000);
+
+    // Raw scrollTop is 0 (< 320), but logical distance is >= 5000 so load-older MUST stay blocked.
+    const { computeLogicalScrollTop } = await import('../../src/chat-scroll-anchoring.js');
+    expect(computeLogicalScrollTop(vGeom.scrollTop, metricsPreIdle.bias)).toBeGreaterThanOrEqual(5000);
+
+    // Capture visible anchor BEFORE idle reconcile runs.
+    const rootTopBefore = root.getBoundingClientRect().top;
+    const preRows = Array.from(root.querySelectorAll<HTMLElement>('[data-virtual-key]'));
+    const preAnchor = preRows.find((n) => n.getBoundingClientRect().bottom - rootTopBefore > 10)!;
+    expect(preAnchor).toBeDefined();
+    const anchorKey = preAnchor.getAttribute('data-virtual-key')!;
+    const beforeTop = preAnchor.getBoundingClientRect().top - rootTopBefore;
+    const expectedWrite = -metricsPreIdle.bias;
+
+    // Advance past idle reconcile (160ms): bias must flush back to 0 with EXACTLY ONE
+    // compensated scrollTop write equal to `-prevBias`, keeping the same anchor at 0px drift.
+    await act(async () => { vi.advanceTimersByTime(260); });
+    expect(vWrites.length).toBe(1);
+    expect(Math.abs(vWrites[0]! - expectedWrite)).toBeLessThanOrEqual(1);
+    expect(readTopOffset(root).marginTop).toBe(0);
+    expect(getScrollMetricsRef.current?.().bias).toBe(0);
+
+    const postAnchor = root.querySelector(`[data-virtual-key="${anchorKey}"]`) as HTMLElement | null;
+    expect(postAnchor).not.toBeNull();
+    const afterTop = postAnchor!.getBoundingClientRect().top - rootTopBefore;
+    expect(Math.abs(afterTop - beforeTop)).toBeLessThanOrEqual(1);
+    root.remove();
   });
 });

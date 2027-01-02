@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { getFinalUnreadTextEventIds } from '../src/chat-unread-count.js';
+import {
+  extractUnreadHeadBoundaryIds,
+  findPrependedPrefixEndIndex,
+  getFinalUnreadTextEntries,
+  getFinalUnreadTextEventIds,
+} from '../src/chat-unread-count.js';
 import type { TimelineEvent } from '../src/ws-client.js';
 
 function ev(overrides: Partial<TimelineEvent> & { eventId: string; type: string }): TimelineEvent {
@@ -88,5 +93,35 @@ describe('getFinalUnreadTextEventIds', () => {
       getDisplayText: (e) => String(e.payload.text ?? '').replace(/<!--[\s\S]*?-->/g, ''),
       isTaskPairNotification: () => false,
     })).toEqual(['a-real']);
+  });
+
+  it('locates prepended history prefixes without swallowing simultaneous tail arrivals or streaming completions', () => {
+    const prev = [
+      ev({ eventId: 'evt-20', type: 'user.message', payload: { text: 'u20' } }),
+      ev({ eventId: 'evt-21', type: 'assistant.text', payload: { text: 'a21', streaming: true } }),
+      ev({ eventId: 'evt-22', type: 'assistant.text', payload: { text: 'a22' } }),
+    ];
+    const headIds = extractUnreadHeadBoundaryIds(prev);
+    expect(headIds).toEqual(['evt-20', 'evt-21', 'evt-22']);
+
+    const next = [
+      ev({ eventId: 'evt-18', type: 'user.message', payload: { text: 'u18' } }),
+      ev({ eventId: 'evt-19', type: 'assistant.text', payload: { text: 'a19' } }),
+      ev({ eventId: 'evt-20', type: 'user.message', payload: { text: 'u20' } }),
+      ev({ eventId: 'evt-21', type: 'assistant.text', payload: { text: 'a21 final', streaming: false } }),
+      ev({ eventId: 'evt-22', type: 'assistant.text', payload: { text: 'a22' } }),
+      ev({ eventId: 'evt-23', type: 'assistant.text', payload: { text: 'a23 new' } }),
+    ];
+    const prefixEnd = findPrependedPrefixEndIndex(next, headIds);
+    expect(prefixEnd).toBe(2);
+
+    const entries = getFinalUnreadTextEntries(next, deps);
+    expect(entries.filter((e) => e.index < prefixEnd).map((e) => e.eventId)).toEqual(['evt-19']);
+    expect(entries.filter((e) => e.index >= prefixEnd).map((e) => e.eventId)).toEqual(['evt-21', 'evt-22', 'evt-23']);
+
+    // Complete replacement finds no shared head boundary and returns 0.
+    expect(findPrependedPrefixEndIndex([ev({ eventId: 'x-1', type: 'assistant.text', payload: { text: 'x' } })], headIds)).toBe(0);
+    // First event removed still anchors cleanly on the second boundary eventId.
+    expect(findPrependedPrefixEndIndex(next.filter((e) => e.eventId !== 'evt-20'), headIds)).toBe(2);
   });
 });
