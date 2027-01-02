@@ -8,16 +8,20 @@
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
   statSync,
-  writeFileSync,
+  unlinkSync,
+  writeSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -304,8 +308,62 @@ export async function exportMiniAppBackup(
       throw new MiniAppError('symlink_escape', 'Backup destination parent directory must not be a symlink');
     }
 
-    // Kernel O_CREAT | O_EXCL (`wx`) guarantees we never follow a leaf symlink or overwrite an existing file.
-    writeFileSync(archivePath, archiveBuf, { flag: 'wx', mode: 0o600 });
+    // Write full archive to a unique temp file in the same validated directory, then
+    // publish without overwriting via hard link (`linkSync`). If hard links are
+    // unsupported on the target volume, fall back to exclusive fd write and clean up
+    // only the newly created target on failure.
+    const tmpArchive = join(archiveParent, `.tmp-bak-${process.pid}-${randomBytes(6).toString('hex')}.tar.gz`);
+    let tmpCreated = false;
+    let targetCreatedByFallback = false;
+    try {
+      const tmpFd = openSync(tmpArchive, 'wx', 0o600);
+      tmpCreated = true;
+      try {
+        let written = 0;
+        while (written < archiveBuf.length) {
+          written += writeSync(tmpFd, archiveBuf, written, archiveBuf.length - written);
+        }
+      } finally {
+        closeSync(tmpFd);
+      }
+
+      try {
+        linkSync(tmpArchive, archivePath);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EEXIST') {
+          throw new MiniAppError('backup_failed', `Refusing to overwrite existing path at backup destination: ${archivePath}`);
+        }
+        const noHardLinks = code === 'EPERM' || code === 'ENOTSUP' || code === 'EXDEV' || code === 'ENOSYS';
+        if (!noHardLinks) throw err;
+
+        const targetFd = openSync(archivePath, 'wx', 0o600);
+        targetCreatedByFallback = true;
+        try {
+          let written = 0;
+          while (written < archiveBuf.length) {
+            written += writeSync(targetFd, archiveBuf, written, archiveBuf.length - written);
+          }
+        } catch (writeErr) {
+          try { closeSync(targetFd); } catch { /* ignore */ }
+          if (targetCreatedByFallback) {
+            try { unlinkSync(archivePath); } catch { /* ignore */ }
+            targetCreatedByFallback = false;
+          }
+          throw writeErr;
+        }
+        closeSync(targetFd);
+      }
+    } catch (err) {
+      if (targetCreatedByFallback) {
+        try { unlinkSync(archivePath); } catch { /* ignore */ }
+      }
+      throw err;
+    } finally {
+      if (tmpCreated) {
+        try { unlinkSync(tmpArchive); } catch { /* ignore */ }
+      }
+    }
 
     const finalSize = statSync(archivePath).size;
     return {

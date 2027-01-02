@@ -10,6 +10,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import http from 'node:http';
 import { createRequire } from 'node:module';
@@ -711,15 +712,24 @@ describe('Mini-Apps Runtime (Phase 1A)', () => {
     await expect(manager.updateApp('dos', { port: uno.manifest.port })).rejects.toMatchObject({ code: 'port_conflict' });
     expect((await manager.getApp('dos')).manifest.port).toBe(dos.manifest.port);
 
-    // Second-write failure rollback: simulate failing registry write during updateApp.
+    // Second-write failure rollback: pick a distinct 3rd unreserved port and inject a
+    // registry write failure during manager.updateApp; manifest, registry, and event count
+    // MUST all stay at the original port.
+    let pThird = -1;
+    for (let cand = pBase + 2; cand <= 18995; cand += 1) {
+      if (await probeLoopbackPortFree(cand)) { pThird = cand; break; }
+    }
+    expect(pThird).toBeGreaterThanOrEqual(18400);
+    const origDosPort = dos.manifest.port!;
     const origWriteReg = (manager.store as unknown as { writeRegistryUnlocked: () => void }).writeRegistryUnlocked;
     const eventsBeforeFail = portEvents.length;
     (manager.store as unknown as { writeRegistryUnlocked: () => void }).writeRegistryUnlocked = () => {
       throw new Error('simulated registry write failure');
     };
     try {
-      await expect(manager.store.updateApp('dos', { port: dos.manifest.port })).rejects.toThrow('simulated registry write failure');
-      expect((await manager.getApp('dos')).manifest.port).toBe(dos.manifest.port);
+      await expect(manager.updateApp('dos', { port: pThird })).rejects.toThrow('simulated registry write failure');
+      expect((await manager.getApp('dos')).manifest.port).toBe(origDosPort);
+      expect((await manager.store.readRegistry()).apps.dos?.port).toBe(origDosPort);
       expect(portEvents).toHaveLength(eventsBeforeFail);
     } finally {
       (manager.store as unknown as { writeRegistryUnlocked: () => void }).writeRegistryUnlocked = origWriteReg;
@@ -816,6 +826,64 @@ describe('Mini-Apps Runtime (Phase 1A)', () => {
     const symParent = join(outsideDir, 'sym-to-app');
     symlinkSync(unoDir, symParent);
     await expect(manager.exportBackup('uno', join(symParent, 'escape.tar.gz'))).rejects.toMatchObject({ code: 'symlink_escape' });
+
+    // AC6 atomic publish: simulated partial write error (EFBIG via ulimit -f 1 on POSIX)
+    // must NOT leave a corrupt archive at destination, and same-path retry must succeed.
+    if (process.platform !== 'win32') {
+      const randomPayload = randomBytes(8192);
+      const atomicAppDir = join(tempHome, 'apps', 'bak-atomic');
+      mkdirSync(atomicAppDir, { recursive: true });
+      writeFileSync(join(atomicAppDir, 'app.json'), JSON.stringify({
+        manifestVersion: 1,
+        id: 'bak-atomic',
+        name: 'Atomic Backup',
+        version: '1.0.0',
+        description: '',
+        entry: 'server.mjs',
+        port: pBase,
+        healthPath: '/api/health',
+        schemaPath: '/api/schema',
+        autoStart: false,
+        env: {},
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }));
+      writeFileSync(join(atomicAppDir, 'server.mjs'), 'console.log("ok");\n');
+      writeFileSync(join(atomicAppDir, 'big-sample.bin'), randomPayload);
+      const retryDest = join(outsideDir, 'atomic-retry.tar.gz');
+      const scriptPath = join(outsideDir, 'run-backup.mjs');
+      const distBackupUrl = new URL('../../../dist/src/daemon/mini-apps/backup.js', import.meta.url).href;
+      const distStoreUrl = new URL('../../../dist/src/daemon/mini-apps/store.js', import.meta.url).href;
+      writeFileSync(scriptPath, `
+        import { exportMiniAppBackup } from ${JSON.stringify(distBackupUrl)};
+        import { MiniAppStore } from ${JSON.stringify(distStoreUrl)};
+        process.on('SIGXFSZ', () => {});
+        await exportMiniAppBackup({ store: new MiniAppStore(), appId: 'bak-atomic', outputPath: ${JSON.stringify(retryDest)} });
+      `);
+      let failed = false;
+      let errText = '';
+      try {
+        await execFileP('bash', ['-c', 'ulimit -f 1 && exec "$1" "$2"', 'sh', process.execPath, scriptPath], {
+          env: { ...process.env, IMCODES_HOME: tempHome },
+          timeout: 5_000,
+          windowsHide: true,
+        });
+      } catch (err) {
+        failed = true;
+        errText = String((err as { stderr?: string; message?: string }).stderr || '') + String((err as { message?: string }).message || '');
+      }
+      expect(failed).toBe(true);
+      expect(errText).toContain('EFBIG');
+      expect(existsSync(retryDest)).toBe(false);
+      // Confirm no orphaned .tmp-bak-* files left behind either.
+      expect(readdirSync(outsideDir).filter((f) => f.startsWith('.tmp-bak-'))).toEqual([]);
+
+      // Retrying the exact same destination with normal limits MUST succeed with readable tar.gz.
+      const retried = await manager.exportBackup('bak-atomic', retryDest);
+      expect(retried.sizeBytes).toBeGreaterThan(8000);
+      const entries = parseUstarEntries(readFileSync(retryDest));
+      expect(entries.get('big-sample.bin')?.equals(randomPayload)).toBe(true);
+    }
   });
 
   it('closes Round 1 P0s: symlinked apps root, corrupt SQLite fatal failure, and template internal symlink checks', async () => {
@@ -855,6 +923,7 @@ describe('Mini-Apps Runtime (Phase 1A)', () => {
           cwd: corruptAppDir,
           env: { ...process.env, PORT: '18987', HOST: '127.0.0.1' },
           timeout: 3_000,
+          windowsHide: true,
         });
       } catch (err) {
         failed = true;
@@ -872,6 +941,7 @@ describe('Mini-Apps Runtime (Phase 1A)', () => {
         cwd: corruptAppDir,
         env: { ...process.env, PORT: '18986', HOST: '127.0.0.1' },
         timeout: 3_000,
+        windowsHide: true,
       })).rejects.toThrow();
 
       // P0-6c: symlinked static/ escaping app dir MUST be rejected.
@@ -882,6 +952,7 @@ describe('Mini-Apps Runtime (Phase 1A)', () => {
         cwd: corruptAppDir,
         env: { ...process.env, PORT: '18985', HOST: '127.0.0.1' },
         timeout: 3_000,
+        windowsHide: true,
       })).rejects.toThrow();
 
       // P0-5b: simulated pre-22.5 Node without node:sqlite falls back to JSON cleanly,
@@ -903,6 +974,7 @@ describe('Mini-Apps Runtime (Phase 1A)', () => {
           cwd: jsonAppDir,
           env: { ...process.env, PORT: '18984', HOST: '127.0.0.1' },
           stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
         });
         try {
           const readyDeadline = Date.now() + 3_000;
