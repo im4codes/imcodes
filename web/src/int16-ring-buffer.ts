@@ -52,7 +52,10 @@ export class Int16RingBuffer {
 
     if (len >= effectiveCap) {
       this.ensureCapacity(effectiveCap);
-      this.buf.set(samples.subarray(len - effectiveCap), 0);
+      const srcOffset = len - effectiveCap;
+      for (let i = 0; i < effectiveCap; i += 1) {
+        this.buf[i] = samples[srcOffset + i]!;
+      }
       this.head = 0;
       this.size = effectiveCap;
       return;
@@ -67,16 +70,20 @@ export class Int16RingBuffer {
     const cap = this.buf.length;
     const writeStart = (this.head + this.size) % cap;
     const firstPart = Math.min(len, cap - writeStart);
-    this.buf.set(samples.subarray(0, firstPart), writeStart);
-    if (firstPart < len) {
-      this.buf.set(samples.subarray(firstPart), 0);
+    for (let i = 0; i < firstPart; i += 1) {
+      this.buf[writeStart + i] = samples[i]!;
+    }
+    const remaining = len - firstPart;
+    for (let i = 0; i < remaining; i += 1) {
+      this.buf[i] = samples[firstPart + i]!;
     }
     this.size += len;
   }
 
   /**
    * Copy and remove up to `count` (default `dest.length`) samples into `dest`
-   * without allocating. Returns the number of samples copied.
+   * without allocating any intermediate `Int16Array` or view objects.
+   * Returns the number of samples copied.
    */
   shiftInto(dest: Int16Array, count?: number): number {
     const wanted = count !== undefined ? Math.min(Math.max(0, Math.trunc(count)), dest.length) : dest.length;
@@ -84,10 +91,14 @@ export class Int16RingBuffer {
     if (take <= 0) return 0;
 
     const cap = this.buf.length;
-    const firstPart = Math.min(take, cap - this.head);
-    dest.set(this.buf.subarray(this.head, this.head + firstPart), 0);
-    if (firstPart < take) {
-      dest.set(this.buf.subarray(0, take - firstPart), firstPart);
+    const head = this.head;
+    const firstPart = Math.min(take, cap - head);
+    for (let i = 0; i < firstPart; i += 1) {
+      dest[i] = this.buf[head + i]!;
+    }
+    const remaining = take - firstPart;
+    for (let i = 0; i < remaining; i += 1) {
+      dest[firstPart + i] = this.buf[i]!;
     }
     this.advanceHead(take);
     return take;
@@ -107,10 +118,14 @@ export class Int16RingBuffer {
     if (this.size === 0) return new Int16Array(0);
     const out = new Int16Array(this.size);
     const cap = this.buf.length;
-    const firstPart = Math.min(this.size, cap - this.head);
-    out.set(this.buf.subarray(this.head, this.head + firstPart), 0);
-    if (firstPart < this.size) {
-      out.set(this.buf.subarray(0, this.size - firstPart), firstPart);
+    const head = this.head;
+    const firstPart = Math.min(this.size, cap - head);
+    for (let i = 0; i < firstPart; i += 1) {
+      out[i] = this.buf[head + i]!;
+    }
+    const remaining = this.size - firstPart;
+    for (let i = 0; i < remaining; i += 1) {
+      out[firstPart + i] = this.buf[i]!;
     }
     return out;
   }
@@ -156,10 +171,14 @@ export class Int16RingBuffer {
     const nextBuf = new Int16Array(nextCap);
     if (this.size > 0) {
       const cap = this.buf.length;
-      const firstPart = Math.min(this.size, cap - this.head);
-      nextBuf.set(this.buf.subarray(this.head, this.head + firstPart), 0);
-      if (firstPart < this.size) {
-        nextBuf.set(this.buf.subarray(0, this.size - firstPart), firstPart);
+      const head = this.head;
+      const firstPart = Math.min(this.size, cap - head);
+      for (let i = 0; i < firstPart; i += 1) {
+        nextBuf[i] = this.buf[head + i]!;
+      }
+      const remaining = this.size - firstPart;
+      for (let i = 0; i < remaining; i += 1) {
+        nextBuf[firstPart + i] = this.buf[i]!;
       }
     }
     this.buf = nextBuf;

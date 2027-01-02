@@ -122,6 +122,27 @@ describe('VoiceInput.prewarm remote voice guard', () => {
     expect(speechApi.available).not.toHaveBeenCalled();
   });
 
+  it('still probes remote mic permission and skips local prewarm when remote provider is offline and StreamingSpeech is unavailable', async () => {
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: () => false,
+    };
+    remoteState.providers = [{
+      deviceId: 'remote-dev-1',
+      name: 'Official ASR',
+      online: false,
+      enabled: true,
+      isDefault: true,
+    }];
+
+    await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+
+    expect(probeRemoteMicPermissionMock).toHaveBeenCalledTimes(1);
+    expect(speechApi.prewarm).not.toHaveBeenCalled();
+    expect(speechApi.available).not.toHaveBeenCalled();
+  });
+
   it('resumes local StreamingSpeech.prewarm() after switching back from remote to local builtin engine', async () => {
     await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
     expect(speechApi.prewarm).not.toHaveBeenCalled();

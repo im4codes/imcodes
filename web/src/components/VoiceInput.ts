@@ -2672,7 +2672,7 @@ export async function prewarm(options?: { requestPermission?: boolean; forceRefr
     invalidateRemoteMicPermissionCache();
   }
   const hasRemotePrimary = getRemoteVoiceState().primaryDeviceId !== null;
-  const remoteProbePromise = (hasOnlinePrimaryRemoteProvider() || !isNative() || getNativeRawPcmCapture() !== null || isStreamingSpeechAvailable())
+  const remoteProbePromise = (hasRemotePrimary || hasOnlinePrimaryRemoteProvider() || !isNative() || getNativeRawPcmCapture() !== null || isStreamingSpeechAvailable())
     ? withTimeout(
         probeRemoteMicPermission({ forceRefresh }),
         NATIVE_PREWARM_CALL_TIMEOUT_MS,

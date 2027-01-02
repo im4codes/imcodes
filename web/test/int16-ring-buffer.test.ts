@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Int16RingBuffer } from '../src/int16-ring-buffer.js';
 
 describe('Int16RingBuffer', () => {
@@ -99,5 +99,40 @@ describe('Int16RingBuffer', () => {
     rb.push(Int16Array.from([4, 5]), 0);
     expect(rb.length).toBe(0);
     expect(Array.from(rb.toInt16Array())).toEqual([]);
+  });
+
+  it('drains 1,500 Opus-sized frames across wrap boundaries with zero subarray or slice view allocations', () => {
+    const frameSamples = 320;
+    const totalFrames = 1_500;
+    // Use a capacity that is not a multiple of 320 so shifts repeatedly cross the tail boundary.
+    const rb = new Int16RingBuffer(1_000, 1_000);
+    const input = new Int16Array(frameSamples);
+    const reusableFrame = new Int16Array(frameSamples);
+
+    const subarraySpy = vi.spyOn(Int16Array.prototype, 'subarray');
+    const sliceSpy = vi.spyOn(Int16Array.prototype, 'slice');
+    try {
+      let expectedSeq = 0;
+      let writeSeq = 0;
+      for (let f = 0; f < totalFrames; f += 1) {
+        for (let i = 0; i < frameSamples; i += 1) {
+          input[i] = (writeSeq++) & 0x7fff;
+        }
+        rb.push(input);
+        const read = rb.shiftInto(reusableFrame, frameSamples);
+        expect(read).toBe(frameSamples);
+        for (let i = 0; i < frameSamples; i += 1) {
+          if (reusableFrame[i] !== ((expectedSeq++) & 0x7fff)) {
+            throw new Error(`Sample mismatch at frame=${f}, index=${i}`);
+          }
+        }
+      }
+      expect(subarraySpy).not.toHaveBeenCalled();
+      expect(sliceSpy).not.toHaveBeenCalled();
+      expect(rb.length).toBe(0);
+    } finally {
+      subarraySpy.mockRestore();
+      sliceSpy.mockRestore();
+    }
   });
 });
