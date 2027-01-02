@@ -44,7 +44,7 @@
 "Display Name" = "Display Name";
 "Event Category" = "Event Category";
 "Email" = "Email";
-"Apple Pay Transaction" = "Apple Pay Transaction";
+"Payment Transaction" = "Payment Transaction";
 "Clipboard & Share" = "Clipboard & Share";
 "NFC & Device Event" = "NFC & Device Event";
 "SMS" = "SMS";
@@ -91,7 +91,7 @@
 "Voice Chat" = "Voice Chat";
 "Start voice chat in ${applicationName}" = "Start voice chat in ${applicationName}";
 "Forward Event to IM.codes" = "Forward Event to IM.codes";
-"Forward an email, Apple Pay transaction, clipboard item, NFC event, or SMS to IM.codes in the background." = "Forward an email, Apple Pay transaction, clipboard item, NFC event, or SMS to IM.codes in the background.";
+"Forward an email, payment transaction, clipboard item, NFC event, or SMS to IM.codes in the background." = "Forward an email, payment transaction, clipboard item, NFC event, or SMS to IM.codes in the background.";
 "Category" = "Category";
 "Source event category" = "Source event category";
 "Source" = "Source";
@@ -105,7 +105,7 @@
 "Forward Event" = "Forward Event";
 "Forward event to ${applicationName}" = "Forward event to ${applicationName}";
 "Check Today's IM.codes Brief" = "Check Today's IM.codes Brief";
-"Fetch active tasks, pending approvals, and unread reports for Siri readback." = "Fetch active tasks, pending approvals, and unread reports for Siri readback.";
+"Fetch active tasks, pending approvals, and unread reports for voice readback." = "Fetch active tasks, pending approvals, and unread reports for voice readback.";
 "Check today's IM.codes brief" = "Check today's IM.codes brief";
 "Daily Brief" = "Daily Brief";
 "Check brief in ${applicationName}" = "Check brief in ${applicationName}";

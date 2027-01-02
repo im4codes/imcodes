@@ -44,7 +44,7 @@
 "Display Name" = "顯示名稱";
 "Event Category" = "事件類型";
 "Email" = "電子郵件";
-"Apple Pay Transaction" = "Apple Pay 交易";
+"Payment Transaction" = "支付交易";
 "Clipboard & Share" = "剪貼簿與分享";
 "NFC & Device Event" = "NFC 與裝置事件";
 "SMS" = "簡訊";
@@ -91,7 +91,7 @@
 "Voice Chat" = "語音對話";
 "Start voice chat in ${applicationName}" = "開始 ${applicationName} 語音對話";
 "Forward Event to IM.codes" = "轉發事件到 IM.codes";
-"Forward an email, Apple Pay transaction, clipboard item, NFC event, or SMS to IM.codes in the background." = "在背景將電子郵件、Apple Pay 交易、剪貼簿內容、NFC 事件或簡訊轉發給 IM.codes。";
+"Forward an email, payment transaction, clipboard item, NFC event, or SMS to IM.codes in the background." = "在背景將電子郵件、支付交易、剪貼簿內容、NFC 事件或簡訊轉發給 IM.codes。";
 "Category" = "類型";
 "Source event category" = "事件來源類型";
 "Source" = "來源";
@@ -105,7 +105,7 @@
 "Forward Event" = "轉發事件";
 "Forward event to ${applicationName}" = "轉發事件到 ${applicationName}";
 "Check Today's IM.codes Brief" = "查看今日彙報與待審批";
-"Fetch active tasks, pending approvals, and unread reports for Siri readback." = "取得進行中任務、待審批項與未讀彙報，支援 Siri 語音播報。";
+"Fetch active tasks, pending approvals, and unread reports for voice readback." = "取得進行中任務、待審批項與未讀彙報，支援語音播報。";
 "Check today's IM.codes brief" = "查看 IM.codes 今日彙報與待審批";
 "Daily Brief" = "今日彙報";
 "Check brief in ${applicationName}" = "查看 ${applicationName} 今日彙報";

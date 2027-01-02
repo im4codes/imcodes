@@ -167,7 +167,7 @@ struct StartImcodesVoiceIntent: AppIntent {
 @available(iOS 16.0, *)
 struct ForwardEventToImcodesIntent: AppIntent {
     static var title: LocalizedStringResource = "Forward Event to IM.codes"
-    static var description = IntentDescription("Forward an email, Apple Pay transaction, clipboard item, NFC event, or SMS to IM.codes in the background.")
+    static var description = IntentDescription("Forward an email, payment transaction, clipboard item, NFC event, or SMS to IM.codes in the background.")
     static var openAppWhenRun: Bool = false
     static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
 
@@ -228,7 +228,7 @@ struct ForwardEventToImcodesIntent: AppIntent {
 @available(iOS 16.0, *)
 struct CheckChairmanBriefIntent: AppIntent {
     static var title: LocalizedStringResource = "Check Today's IM.codes Brief"
-    static var description = IntentDescription("Fetch active tasks, pending approvals, and unread reports for Siri readback.")
+    static var description = IntentDescription("Fetch active tasks, pending approvals, and unread reports for voice readback.")
     static var openAppWhenRun: Bool = false
     static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
 

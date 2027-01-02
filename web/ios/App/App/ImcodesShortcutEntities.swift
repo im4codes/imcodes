@@ -157,7 +157,7 @@ enum ImcodesEventCategoryAppEnum: String, AppEnum {
 
     static var caseDisplayRepresentations: [ImcodesEventCategoryAppEnum: DisplayRepresentation] = [
         .email: "Email",
-        .transaction: "Apple Pay Transaction",
+        .transaction: "Payment Transaction",
         .clipboardShare: "Clipboard & Share",
         .nfcDevice: "NFC & Device Event",
         .sms: "SMS",
