@@ -864,22 +864,26 @@ describe('pair identity in MCP tools', () => {
     await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
       identityScope: 'project',
       localOverride: true,
-      content: 'Machine-local updated',
+      expectedContentHash: store.get(localKey)!.contentHash,
+      mode: 'compress',
+      changeSummary: 'test local override update',
+      content: 'Machine-local rule only\nMachine-local updated',
     })).resolves.toMatchObject({ status: 'ok', saved: true, localOverride: true });
     expect(store.get(canonicalProjectId)?.content).toBe(syncedInitial);
-    expect(store.get(localKey)?.content).toBe('Machine-local updated');
+    expect(store.get(localKey)?.content).toBe('Machine-local rule only\nMachine-local updated');
 
     // Reading via session_identity_get exposes BOTH hidden synced profile and localOverride separately.
     const fetched = await handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_GET]({}) as {
       status: string;
       projectSyncedIdentity?: string;
+      projectSyncedContentHash?: string;
       projectLocalOverride?: string;
       projectLocalOverrideActive?: boolean;
       effectiveIdentity?: string;
     };
     expect(fetched.status).toBe('ok');
     expect(fetched.projectSyncedIdentity).toBe(syncedInitial);
-    expect(fetched.projectLocalOverride).toBe('Machine-local updated');
+    expect(fetched.projectLocalOverride).toBe('Machine-local rule only\nMachine-local updated');
     expect(fetched.projectLocalOverrideActive).toBe(true);
     expect(fetched.effectiveIdentity).toContain('Machine-local updated');
     expect(fetched.effectiveIdentity).not.toContain('Shared repo rule');
@@ -889,13 +893,14 @@ describe('pair identity in MCP tools', () => {
     await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
       identityScope: 'project',
       localOverride: false,
+      expectedContentHash: fetched.projectSyncedContentHash,
       content: nextSynced,
     })).resolves.toMatchObject({ status: 'ok', saved: true, localOverride: false });
     expect(store.get(canonicalProjectId)?.content).toContain('Shared repo rule');
     expect(store.get(canonicalProjectId)?.content).toContain('<!-- IMCODES_PROJECT_PREFERENCES_START -->');
     expect(store.get(canonicalProjectId)?.content).toContain('New synced rule');
     expect(store.get(canonicalProjectId)?.content).not.toContain('Machine-local');
-    expect(store.get(localKey)?.content).toBe('Machine-local updated');
+    expect(store.get(localKey)?.content).toBe('Machine-local rule only\nMachine-local updated');
   });
 
   it('overwrites pair identity cleanly without reading or concatenating prior content', async () => {
@@ -953,11 +958,12 @@ describe('pair identity in MCP tools', () => {
     const res = await brainHandlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
       identityScope: 'session',
       content: 'compact shared session rule',
+      expectedContentHash: identity('session', 'srv-1:deck_proj_brain', 'stale rule').contentHash,
       all: true,
     });
 
     expect(res).toMatchObject({ status: 'ok', saved: true, target: 'deck_proj_brain', all: true });
-    expect(getIdentityProfile).not.toHaveBeenCalled();
+    expect(getIdentityProfile).toHaveBeenCalledTimes(1);
     expect(setIdentityProfile).toHaveBeenCalledWith(
       expect.objectContaining({ scope: 'session', scopeKey: 'srv-1:deck_proj_brain', content: 'compact shared session rule' }),
       {},
@@ -1003,6 +1009,7 @@ describe('pair identity in MCP tools', () => {
     await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
       identityScope: 'project',
       content: 'machine-local override',
+      expectedContentHash: identity('project', `local:srv-1:${canonicalProjectId}`, 'local-only rule').contentHash,
       localOverride: true,
     })).resolves.toMatchObject({
       status: 'ok',
@@ -1019,6 +1026,7 @@ describe('pair identity in MCP tools', () => {
     await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
       identityScope: 'project',
       content: 'cloud rule',
+      expectedContentHash: identity('project', canonicalProjectId, 'cloud-synced rule').contentHash,
       localOverride: false,
     })).resolves.toMatchObject({
       status: 'ok',
@@ -1156,6 +1164,24 @@ describe('pair identity in MCP tools', () => {
       const sentReports: Array<Record<string, unknown>> = [];
       setSessionIdentityReportSender((report) => {
         sentReports.push(report as unknown as Record<string, unknown>);
+        if ((report.type === SESSION_IDENTITY_WS.USER_REPORT || report.type === SESSION_IDENTITY_WS.PROJECT_REPORT) && typeof report.content === 'string') {
+          return {
+            type: SESSION_IDENTITY_WS.REPORT_ACK,
+            requestId: String(report.requestId ?? ''),
+            ok: true,
+            status: 'saved',
+            profile: {
+              scope: report.type === SESSION_IDENTITY_WS.USER_REPORT ? 'user' : 'project',
+              scopeKey: report.type === SESSION_IDENTITY_WS.USER_REPORT ? '' : String(report.scopeKey ?? ''),
+              content: report.content,
+              contentHash: 'h',
+              revision: 1,
+              updatedAt: Date.now(),
+              source: 'mcp',
+            },
+          };
+        }
+        return undefined;
       });
       setDaemonCliControlEnabled(true, { sharedHost: true });
 
@@ -1270,6 +1296,24 @@ describe('pair identity in MCP tools', () => {
       const sentReports: Array<Record<string, unknown>> = [];
       setSessionIdentityReportSender((report) => {
         sentReports.push(report as unknown as Record<string, unknown>);
+        if ((report.type === SESSION_IDENTITY_WS.USER_REPORT || report.type === SESSION_IDENTITY_WS.PROJECT_REPORT) && typeof report.content === 'string') {
+          return {
+            type: SESSION_IDENTITY_WS.REPORT_ACK,
+            requestId: String(report.requestId ?? ''),
+            ok: true,
+            status: 'saved',
+            profile: {
+              scope: report.type === SESSION_IDENTITY_WS.USER_REPORT ? 'user' : 'project',
+              scopeKey: report.type === SESSION_IDENTITY_WS.USER_REPORT ? '' : String(report.scopeKey ?? ''),
+              content: report.content,
+              contentHash: 'h',
+              revision: 1,
+              updatedAt: Date.now(),
+              source: 'mcp',
+            },
+          };
+        }
+        return undefined;
       });
 
       const boundSessions = [

@@ -376,6 +376,7 @@ import {
   handleSessionIdentityMigrateResponse,
   handleSessionIdentityPush,
 } from './session-identity-server-sync.js';
+import { resolveSessionIdentityReportAck } from './session-identity-report-rpc.js';
 import {
   normalizeSessionIdentityContent,
   sessionIdentityContentError,
@@ -3432,6 +3433,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       break;
     case SESSION_IDENTITY_WS.MIGRATE_RESPONSE:
       void handleSessionIdentityMigrateResponse(cmd, serverLink);
+      break;
+    case SESSION_IDENTITY_WS.REPORT_ACK:
+      resolveSessionIdentityReportAck(cmd as unknown as Record<string, unknown>);
       break;
     case ORG_UNIT_WS.PUSH:
       void handleOrgUnitsPush(cmd);

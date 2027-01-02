@@ -1,10 +1,9 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import http from 'node:http';
 import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
-import { assertNotRealImcodesPathInTests, isRealImcodesPath, isUnderTestRunner } from '../util/test-home-guard.js';
+import { assertNotRealImcodesPathInTests } from '../util/test-home-guard.js';
 import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warning.js';
 import logger from '../util/logger.js';
 import {
@@ -12,116 +11,52 @@ import {
   isCanonicalProjectIdentityKey,
   isLocalProjectIdentityOverrideKey,
   normalizeSessionIdentityContent,
-  sessionIdentityContentError,
   sessionIdentityContentLength,
   truncateSessionIdentityForSync,
   type SessionIdentityProfile,
   type SessionIdentityScope,
 } from '../../shared/session-identity.js';
+import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
+import type {
+  SessionIdentityInternalManagedBlock,
+  SessionIdentitySetMode,
+} from '../../shared/session-identity-guard.js';
 import {
-  SESSION_IDENTITY_HOOK_TOKEN_HEADER,
-  SESSION_IDENTITY_REPORT_HOOK_PATH,
-  SESSION_IDENTITY_WS,
-} from '../../shared/session-identity-ws.js';
+  ensureSessionIdentityHistorySchema,
+  getLocalSessionIdentityHistoryEntryWithDb,
+  listLocalSessionIdentityHistoryWithDb,
+  recordLocalIdentityHistoryInTx,
+  restoreLocalSessionIdentityFromHistoryWithDb,
+  type LocalIdentityHistoryRecord,
+  type LocalIdentityHistorySummary,
+  type RestoreLocalIdentityOutcome,
+} from './session-identity-history-store.js';
 import {
-  HOOK_SESSION_CREDENTIAL_ENV,
-  hookCredentialHeaders,
-} from '../../shared/hook-session-credential.js';
-import { imcodesHomeDir, readLocalDaemonServerToken, resolveHookAuthority } from './hook-port.js';
+  SessionIdentityGuardError,
+  assertLocalIdentityDeleteAllowed,
+  buildCloudIdentityReportPayload,
+  dispatchLocalIdentityDeleteReport,
+  dispatchSessionIdentityReport,
+  getSessionIdentityReportSender,
+  resolveGuardedLocalIdentityContent,
+  setSessionIdentityReportSender,
+  settleSessionIdentityReportAck,
+  type SessionIdentityReportSender,
+} from './session-identity-report-rpc.js';
 import { isDaemonHostConfirmedShared } from './cli-control-state.js';
 import { registerMemoryProbe } from './memory-probes.js';
+
+export {
+  SessionIdentityGuardError,
+  getSessionIdentityReportSender,
+  setSessionIdentityReportSender,
+  type SessionIdentityReportSender,
+};
 
 const require = createRequire(import.meta.url);
 suppressSqliteExperimentalWarning();
 const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
 type DatabaseSyncInstance = InstanceType<typeof DatabaseSync>;
-
-/**
- * Set once at daemon startup (lifecycle.ts, where the server WS connection
- * is available) so a local write can report itself to the server -- keeping
- * its metadata row (PROJECT/SESSION) or its content (USER) in step. Never
- * required for the write itself to succeed: the local write is already
- * durable by the time this fires, and a report that fails to send (daemon
- * offline) is simply caught up by the next MIGRATE/PUSH cycle or the next
- * write's report. Fire-and-forget by design -- this is not the daemon->server
- * HTTP path the owner rule eliminates, it is its WS replacement.
- */
-export type SessionIdentityReportSender = (report: Record<string, unknown>) => void;
-let reportSender: SessionIdentityReportSender | null = null;
-export function setSessionIdentityReportSender(sender: SessionIdentityReportSender | null): void {
-  reportSender = sender;
-}
-export function getSessionIdentityReportSender(): SessionIdentityReportSender | null {
-  return reportSender;
-}
-
-const HOOK_IDENTITY_REPORT_TIMEOUT_MS = 1500;
-
-async function forwardSessionIdentityReportViaHook(payload: Record<string, unknown>): Promise<void> {
-  if (isUnderTestRunner() && isRealImcodesPath(imcodesHomeDir())) return;
-  try {
-    const resolution = await resolveHookAuthority();
-    // Fail closed on legacy hook-port records with no verified owner identity so
-    // server.json credentials and identity content are never sent to an unverified listener.
-    if (!resolution.ok || !resolution.owner) return;
-    const hookToken = readLocalDaemonServerToken();
-    const sessionName = process.env.IMCODES_SESSION?.trim() || process.env.IMCODES_DAEMON_SESSION_NAME?.trim();
-    const sessionCred = process.env[HOOK_SESSION_CREDENTIAL_ENV]?.trim();
-    if (!hookToken && !(sessionName && sessionCred)) return;
-
-    const body = JSON.stringify(payload);
-    const headers: Record<string, string | number> = {
-      'Content-Type': 'application/json',
-      'Content-Length': Buffer.byteLength(body),
-      ...(hookToken ? { [SESSION_IDENTITY_HOOK_TOKEN_HEADER]: hookToken } : {}),
-      ...(sessionName && (sessionCred || !hookToken)
-        ? { 'x-imcodes-session': sessionName, ...hookCredentialHeaders(process.env) }
-        : {}),
-    };
-
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        resolve();
-      };
-      const req = http.request({
-        agent: false,
-        hostname: '127.0.0.1',
-        port: resolution.port,
-        path: SESSION_IDENTITY_REPORT_HOOK_PATH,
-        method: 'POST',
-        headers,
-      }, (res) => {
-        res.resume();
-        res.on('end', done);
-        res.on('error', done);
-      });
-      req.setTimeout(HOOK_IDENTITY_REPORT_TIMEOUT_MS, () => {
-        req.destroy();
-        done();
-      });
-      req.on('error', done);
-      req.write(body);
-      req.end();
-    });
-  } catch {
-    // Best-effort; local write already succeeded.
-  }
-}
-
-async function dispatchReport(payload: Record<string, unknown>): Promise<void> {
-  if (reportSender) {
-    try {
-      reportSender(payload);
-    } catch {
-      // Best-effort; the local write already succeeded.
-    }
-    return;
-  }
-  await forwardSessionIdentityReportViaHook(payload);
-}
 
 const STORE_FILE = 'session-identities.json';
 const DB_FILE = 'session-identities.sqlite';
@@ -572,6 +507,7 @@ function getDb(): DatabaseSyncInstance {
         ON session_identity_profiles(scope, scope_key, content_hash, revision, updated_at, source, source_file);
     `);
 
+    ensureSessionIdentityHistorySchema(db);
     migrateLegacyJson(db);
     sanitizeStoredProtectedCloudDocs(db);
     checkpointWal(db, dbPath, 'startup');
@@ -718,6 +654,19 @@ export async function applyCanonicalProjectCloudSync(input: {
           db.exec('ROLLBACK');
           return { applied: false };
         }
+        if (existingRow) {
+          recordLocalIdentityHistoryInTx(db, {
+            scope: SESSION_IDENTITY_SCOPES.PROJECT,
+            scopeKey,
+            content: existingRow.content,
+            contentHash: existingRow.content_hash,
+            revision: existingRow.revision,
+            source: existingRow.source,
+            action: 'before_cloud_delete',
+            isDeleted: false,
+            createdAt: input.updatedAt ?? Date.now(),
+          });
+        }
         const delRes = db.prepare(`
           DELETE FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
         `).run(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey);
@@ -770,6 +719,19 @@ export async function applyCanonicalProjectCloudSync(input: {
       }
       const updatedAt = typeof input.updatedAt === 'number' && Number.isFinite(input.updatedAt) ? input.updatedAt : Date.now();
       const source: 'web' | 'mcp' = input.onlyIfAbsent ? 'mcp' : 'web';
+      if (existingRow && existingRow.content_hash !== sanitized.contentHash) {
+        recordLocalIdentityHistoryInTx(db, {
+          scope: SESSION_IDENTITY_SCOPES.PROJECT,
+          scopeKey,
+          content: existingRow.content,
+          contentHash: existingRow.content_hash,
+          revision: existingRow.revision,
+          source: existingRow.source,
+          action: 'before_cloud_sync',
+          isDeleted: false,
+          createdAt: updatedAt,
+        });
+      }
       db.prepare(`
         INSERT OR REPLACE INTO session_identity_profiles
           (scope, scope_key, content, content_hash, revision, updated_at, source, source_file)
@@ -828,6 +790,25 @@ export interface LocalIdentityWrite {
   sourceFile?: string;
   /** Suppress outbound server report (e.g. when executing a server-initiated LOCAL_REQUEST). */
   skipReport?: boolean;
+  /** Deterministic lossless rule additions (mutually exclusive with full-content overwrite semantics). */
+  addRules?: string[];
+  /** Anti-replacement guard mode for `user`/`project` MCP writes (`merge` default, `compress` <= 30% loss). */
+  mode?: SessionIdentitySetMode;
+  /** Required explanation when `mode === 'compress'`. */
+  changeSummary?: string;
+  changeReason?: string;
+  keptSummary?: string;
+  removedSummary?: string;
+  requireReflection?: boolean;
+  /** Trusted daemon-internal managed-block writer marker (never exposed in MCP schema). */
+  internalManagedBlock?: SessionIdentityInternalManagedBlock;
+  /** Override bounded ACK wait timeout (e.g. 1s for `pair_create` collab topology). */
+  reportTimeoutMs?: number;
+}
+
+export interface LocalIdentityProfileWithSyncMeta extends SessionIdentityProfile {
+  cloudSynced?: boolean;
+  previousHistoryId?: number;
 }
 
 export class SessionIdentityRevisionConflictError extends Error {
@@ -974,51 +955,99 @@ export async function getLocalSessionIdentityProfileStrict(
   return row ? rowToProfile(row) : null;
 }
 
-export async function getLocalSessionIdentityProfile(
-  scope: SessionIdentityScope,
-  scopeKey: string,
-): Promise<SessionIdentityProfile | null> {
-  try {
-    return await getLocalSessionIdentityProfileStrict(scope, scopeKey);
-  } catch {
-    return null;
-  }
+export async function getLocalSessionIdentityProfile(scope: SessionIdentityScope, scopeKey: string): Promise<SessionIdentityProfile | null> {
+  try { return await getLocalSessionIdentityProfileStrict(scope, scopeKey); } catch { return null; }
 }
 
-export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite): Promise<SessionIdentityProfile> {
-  const diskRaw = stripProtectedCloudDocsFromUserIdentity(input.content).stripped;
-  const content = normalizeSessionIdentityContent(diskRaw);
-  const error = sessionIdentityContentError(content, input.scope);
-  if (error) throw new Error(error);
+export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite): Promise<LocalIdentityProfileWithSyncMeta> {
+  const hasAddRules = Array.isArray(input.addRules) && input.addRules.length > 0;
+  const isUserCloudWrite = input.scope === SESSION_IDENTITY_SCOPES.USER && !input.skipReport && !isDaemonHostConfirmedShared();
+  const isCanonicalProjectCloudWrite = (
+    input.scope === SESSION_IDENTITY_SCOPES.PROJECT
+    && !input.skipReport
+    && !isLocalProjectIdentityOverrideKey(input.scopeKey)
+    && isCanonicalProjectIdentityKey(input.scopeKey)
+    && !isDaemonHostConfirmedShared()
+  );
 
-  const profile = await enqueueMutation(async () => {
+  // Pre-validate locally inside SQLite without holding locks across network I/O.
+  const precheck = await enqueueMutation(async () => {
+    const db = getDb();
+    const previous = db.prepare(`
+      SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
+      FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
+    `).get(input.scope, input.scopeKey) as ProfileRow | undefined;
+    const prevProfile = previous ? rowToProfile(previous) : null;
+
+    if (input.expectedRevision !== undefined && !hasAddRules) {
+      const actualRevision = prevProfile?.revision ?? null;
+      if (actualRevision !== input.expectedRevision) {
+        throw new SessionIdentityRevisionConflictError(
+          `identity revision conflict (${input.scope}:${input.scopeKey}: expected=${String(input.expectedRevision)}, actual=${String(actualRevision)})`,
+        );
+      }
+    }
+    if (input.expectedContentHash !== undefined && !hasAddRules) {
+      const actualHash = prevProfile?.contentHash ?? null;
+      if (actualHash !== input.expectedContentHash) {
+        throw new SessionIdentityRevisionConflictError(
+          `identity content conflict (${input.scope}:${input.scopeKey})`,
+        );
+      }
+    }
+
+    const { content, formattedChangeSummary } = resolveGuardedLocalIdentityContent({
+      scope: input.scope, source: input.source, rawContent: input.content,
+      strippedContent: stripProtectedCloudDocsFromUserIdentity(input.content).stripped,
+      prevProfile, addRules: input.addRules, mode: input.mode,
+      changeSummary: input.changeSummary, changeReason: input.changeReason,
+      keptSummary: input.keptSummary, removedSummary: input.removedSummary,
+      requireReflection: input.requireReflection, internalManagedBlock: input.internalManagedBlock,
+    });
+    const baseHash = prevProfile?.contentHash ?? null;
+    if (isUserCloudWrite) return { content, baseHash, prevProfile, formattedChangeSummary, localProfile: null as LocalIdentityProfileWithSyncMeta | null };
+
     const hash = contentHash(content);
     const now = Date.now();
-    const db = getDb();
     let revision = 1;
-
+    let previousHistoryId: number | undefined;
     db.exec('BEGIN IMMEDIATE');
     try {
-      const previous = db.prepare(`
-        SELECT revision, content_hash FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
-      `).get(input.scope, input.scopeKey) as { revision: number; content_hash: string } | undefined;
-      if (input.expectedRevision !== undefined) {
-        const actualRevision = previous?.revision ?? null;
+      const freshPrev = db.prepare(`
+        SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
+        FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
+      `).get(input.scope, input.scopeKey) as ProfileRow | undefined;
+      if (input.expectedRevision !== undefined && !hasAddRules) {
+        const actualRevision = freshPrev?.revision ?? null;
         if (actualRevision !== input.expectedRevision) {
           throw new SessionIdentityRevisionConflictError(
             `identity revision conflict (${input.scope}:${input.scopeKey}: expected=${String(input.expectedRevision)}, actual=${String(actualRevision)})`,
           );
         }
       }
-      if (input.expectedContentHash !== undefined) {
-        const actualHash = previous?.content_hash ?? null;
+      if (input.expectedContentHash !== undefined && !hasAddRules) {
+        const actualHash = freshPrev?.content_hash ?? null;
         if (actualHash !== input.expectedContentHash) {
           throw new SessionIdentityRevisionConflictError(
             `identity content conflict (${input.scope}:${input.scopeKey})`,
           );
         }
       }
-      revision = Math.max(previous?.revision ?? 0, input.revision ?? 0) + 1;
+      if (freshPrev && freshPrev.content_hash !== hash) {
+        previousHistoryId = recordLocalIdentityHistoryInTx(db, {
+          scope: input.scope,
+          scopeKey: input.scopeKey,
+          content: freshPrev.content,
+          contentHash: freshPrev.content_hash,
+          revision: freshPrev.revision,
+          source: freshPrev.source,
+          action: input.internalManagedBlock ? `before_${input.internalManagedBlock}` : 'before_update',
+          changeSummary: formattedChangeSummary ?? input.changeSummary ?? null,
+          isDeleted: false,
+          createdAt: now,
+        });
+      }
+      revision = Math.max(freshPrev?.revision ?? 0, input.revision ?? 0) + 1;
       db.prepare(`
         INSERT OR REPLACE INTO session_identity_profiles
           (scope, scope_key, content, content_hash, revision, updated_at, source, source_file)
@@ -1035,13 +1064,13 @@ export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite):
       );
       db.exec('COMMIT');
     } catch (err) {
-      db.exec('ROLLBACK');
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
 
     checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
 
-    const next: DiskProfile = {
+    const localProfile: LocalIdentityProfileWithSyncMeta = {
       scope: input.scope,
       scopeKey: input.scopeKey,
       content,
@@ -1050,42 +1079,59 @@ export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite):
       updatedAt: now,
       source: input.source,
       ...(input.sourceFile ? { sourceFile: input.sourceFile } : {}),
+      ...(previousHistoryId ? { previousHistoryId } : {}),
     };
-    return next;
+    return { content, baseHash, prevProfile, formattedChangeSummary, localProfile };
   });
 
-  if (!input.skipReport) {
-    if (profile.scope === 'user') {
-      if (!isDaemonHostConfirmedShared()) {
-        await dispatchReport({
-          type: SESSION_IDENTITY_WS.USER_REPORT,
-          content: truncateSessionIdentityForSync(profile.content, SESSION_IDENTITY_SCOPES.USER).content,
-          source: profile.source, sourceFile: profile.sourceFile,
-        });
-      }
-    } else if (profile.scope === 'project') {
-      if (
-        !isLocalProjectIdentityOverrideKey(profile.scopeKey)
-        && isCanonicalProjectIdentityKey(profile.scopeKey)
-        && !isDaemonHostConfirmedShared()
-      ) {
-        await dispatchReport({
-          type: SESSION_IDENTITY_WS.PROJECT_REPORT,
-          scopeKey: profile.scopeKey,
-          content: truncateSessionIdentityForSync(profile.content, SESSION_IDENTITY_SCOPES.PROJECT).content,
-          source: profile.source,
-          ...(profile.sourceFile ? { sourceFile: profile.sourceFile } : {}),
-        });
-      }
-      // Non-canonical projects (tmp / local/...), local:* overrides, and confirmed shared hosts never report or sync to server.
-    } else {
-      await dispatchReport({
-        type: SESSION_IDENTITY_WS.LOCAL_REPORT, scope: profile.scope, scopeKey: profile.scopeKey,
-        contentHash: profile.contentHash, contentLength: sessionIdentityContentLength(profile.content),
-        revision: profile.revision, updatedAt: profile.updatedAt,
-        source: profile.source, sourceFile: profile.sourceFile,
-      });
-    }
+  if (isUserCloudWrite || isCanonicalProjectCloudWrite) {
+    const isUser = isUserCloudWrite;
+    const reportPayload = buildCloudIdentityReportPayload({
+      isUser, scope: input.scope, scopeKey: input.scopeKey, content: precheck.content,
+      baseHash: precheck.baseHash, source: input.source, sourceFile: input.sourceFile,
+      addRules: input.addRules, mode: input.mode,
+      changeSummary: precheck.formattedChangeSummary ?? input.changeSummary,
+      changeReason: input.changeReason, keptSummary: input.keptSummary, removedSummary: input.removedSummary,
+      internalManagedBlock: input.internalManagedBlock,
+    });
+
+    const ack = await dispatchSessionIdentityReport(reportPayload, input.reportTimeoutMs);
+    return settleSessionIdentityReportAck({
+      ack,
+      isUser,
+      scope: input.scope as 'user' | 'project',
+      baseHash: precheck.baseHash,
+      applyAuthoritative: (serverProfile) => putLocalSessionIdentityProfileExact({
+        scope: input.scope,
+        scopeKey: input.scopeKey,
+        content: serverProfile.content,
+        contentHash: serverProfile.contentHash,
+        revision: serverProfile.revision,
+        updatedAt: serverProfile.updatedAt,
+        source: serverProfile.source,
+        ...(serverProfile.sourceFile ? { sourceFile: serverProfile.sourceFile } : {}),
+      }),
+      removeAuthoritative: async () => {
+        await removeLocalSessionIdentityProfileQuiet(input.scope, input.scopeKey);
+      },
+      localFallback: precheck.localProfile ?? precheck.prevProfile,
+      localPreviousHistoryId: precheck.localProfile?.previousHistoryId,
+    });
+  }
+
+  const profile = precheck.localProfile!;
+  if (!input.skipReport && profile.scope !== SESSION_IDENTITY_SCOPES.USER && profile.scope !== SESSION_IDENTITY_SCOPES.PROJECT) {
+    void dispatchSessionIdentityReport({
+      type: SESSION_IDENTITY_WS.LOCAL_REPORT,
+      scope: profile.scope,
+      scopeKey: profile.scopeKey,
+      contentHash: profile.contentHash,
+      contentLength: sessionIdentityContentLength(profile.content),
+      revision: profile.revision,
+      updatedAt: profile.updatedAt,
+      source: profile.source,
+      sourceFile: profile.sourceFile,
+    });
   }
   return { ...profile };
 }
@@ -1106,20 +1152,44 @@ export async function putLocalSessionIdentityProfileExact(input: {
   });
   return enqueueMutation(async () => {
     const db = getDb();
-    db.prepare(`
-      INSERT OR REPLACE INTO session_identity_profiles
-        (scope, scope_key, content, content_hash, revision, updated_at, source, source_file)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      input.scope,
-      input.scopeKey,
-      content,
-      effectiveHash,
-      input.revision,
-      input.updatedAt,
-      input.source,
-      input.sourceFile ?? null,
-    );
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = db.prepare(`
+        SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
+        FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
+      `).get(input.scope, input.scopeKey) as ProfileRow | undefined;
+      if (existing && existing.content_hash !== effectiveHash) {
+        recordLocalIdentityHistoryInTx(db, {
+          scope: input.scope,
+          scopeKey: input.scopeKey,
+          content: existing.content,
+          contentHash: existing.content_hash,
+          revision: existing.revision,
+          source: existing.source,
+          action: 'before_sync_apply',
+          isDeleted: false,
+          createdAt: input.updatedAt,
+        });
+      }
+      db.prepare(`
+        INSERT OR REPLACE INTO session_identity_profiles
+          (scope, scope_key, content, content_hash, revision, updated_at, source, source_file)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        input.scope,
+        input.scopeKey,
+        content,
+        effectiveHash,
+        input.revision,
+        input.updatedAt,
+        input.source,
+        input.sourceFile ?? null,
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
 
     checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
 
@@ -1168,32 +1238,38 @@ export async function removeLocalSessionIdentityProfileQuiet(
   scope: SessionIdentityScope,
   scopeKey: string,
   expected?: LocalIdentityDeleteExpected,
+  changeSummary?: string | null,
 ): Promise<boolean> {
   return enqueueMutation(async () => {
     const db = getDb();
-    const hasExpectation = expected && (expected.expectedRevision !== undefined || expected.expectedContentHash !== undefined);
     db.exec('BEGIN IMMEDIATE');
     try {
-      if (hasExpectation) {
-        const previous = db.prepare(`
-          SELECT revision, content_hash FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
-        `).get(scope, scopeKey) as { revision: number; content_hash: string } | undefined;
-        if (expected.expectedRevision !== undefined) {
-          const actualRevision = previous?.revision ?? null;
-          if (actualRevision !== expected.expectedRevision) {
-            throw new SessionIdentityRevisionConflictError(
-              `identity revision conflict (${scope}:${scopeKey}: expected=${String(expected.expectedRevision)}, actual=${String(actualRevision)})`,
-            );
-          }
+      const previous = db.prepare(`
+        SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
+        FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
+      `).get(scope, scopeKey) as ProfileRow | undefined;
+      if (expected && expected.expectedRevision !== undefined) {
+        const actualRevision = previous?.revision ?? null;
+        if (actualRevision !== expected.expectedRevision) {
+          throw new SessionIdentityRevisionConflictError(
+            `identity revision conflict (${scope}:${scopeKey}: expected=${String(expected.expectedRevision)}, actual=${String(actualRevision)})`,
+          );
         }
-        if (expected.expectedContentHash !== undefined) {
-          const actualHash = previous?.content_hash ?? null;
-          if (actualHash !== expected.expectedContentHash) {
-            throw new SessionIdentityRevisionConflictError(
-              `identity content conflict (${scope}:${scopeKey})`,
-            );
-          }
+      }
+      if (expected && expected.expectedContentHash !== undefined) {
+        const actualHash = previous?.content_hash ?? null;
+        if (actualHash !== expected.expectedContentHash) {
+          throw new SessionIdentityRevisionConflictError(
+            `identity content conflict (${scope}:${scopeKey})`,
+          );
         }
+      }
+      if (previous) {
+        recordLocalIdentityHistoryInTx(db, {
+          scope, scopeKey, content: previous.content, contentHash: previous.content_hash,
+          revision: previous.revision, source: previous.source, action: 'before_delete',
+          changeSummary: changeSummary ?? null, isDeleted: false, createdAt: Date.now(),
+        });
       }
       const result = db.prepare(`
         DELETE FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
@@ -1218,30 +1294,66 @@ export async function removeLocalSessionIdentityProfileQuiet(
 export async function removeLocalSessionIdentityProfile(
   scope: SessionIdentityScope,
   scopeKey: string,
-  opts?: { skipReport?: boolean } & LocalIdentityDeleteExpected,
+  opts?: {
+    skipReport?: boolean; source?: 'web' | 'mcp';
+    internalManagedBlock?: SessionIdentityInternalManagedBlock;
+    clearReason?: string; previousContentReview?: string; reportTimeoutMs?: number;
+  } & LocalIdentityDeleteExpected,
 ): Promise<boolean> {
-  const existed = await removeLocalSessionIdentityProfileQuiet(scope, scopeKey, {
-    expectedRevision: opts?.expectedRevision,
-    expectedContentHash: opts?.expectedContentHash,
-  });
-  if (existed && !opts?.skipReport) {
-    if (scope === 'user') {
-      if (!isDaemonHostConfirmedShared()) {
-        await dispatchReport({ type: SESSION_IDENTITY_WS.USER_REPORT, deleted: true });
-      }
-    } else if (scope === 'project') {
-      if (
-        !isLocalProjectIdentityOverrideKey(scopeKey)
-        && isCanonicalProjectIdentityKey(scopeKey)
-        && !isDaemonHostConfirmedShared()
-      ) {
-        await dispatchReport({ type: SESSION_IDENTITY_WS.PROJECT_REPORT, scopeKey, deleted: true });
-      }
-    } else {
-      await dispatchReport({ type: SESSION_IDENTITY_WS.LOCAL_REPORT, scope, scopeKey, deleted: true });
+  const source = opts?.source ?? 'mcp';
+  const isCanonicalProject = scope === SESSION_IDENTITY_SCOPES.PROJECT && !isLocalProjectIdentityOverrideKey(scopeKey) && isCanonicalProjectIdentityKey(scopeKey);
+  const isLocalProjectOverride = scope === SESSION_IDENTITY_SCOPES.PROJECT && isLocalProjectIdentityOverrideKey(scopeKey);
+  const isProtectedScope = scope === SESSION_IDENTITY_SCOPES.USER || isCanonicalProject || scope === SESSION_IDENTITY_SCOPES.SESSION;
+  let clearChangeSummary: string | null = null;
+  if (source === 'mcp' && !opts?.skipReport && isProtectedScope && !isLocalProjectOverride) {
+    const existing = await getLocalSessionIdentityProfileStrict(scope, scopeKey);
+    if (opts?.expectedRevision !== undefined && (existing?.revision ?? null) !== opts.expectedRevision) {
+      throw new SessionIdentityRevisionConflictError(`identity revision conflict (${scope}:${scopeKey}: expected=${String(opts.expectedRevision)}, actual=${String(existing?.revision ?? null)})`);
     }
+    if (opts?.expectedContentHash !== undefined && (existing?.contentHash ?? null) !== opts.expectedContentHash) {
+      throw new SessionIdentityRevisionConflictError(`identity content conflict (${scope}:${scopeKey})`);
+    }
+    clearChangeSummary = assertLocalIdentityDeleteAllowed({
+      scope, isCanonicalProject, existing, internalManagedBlock: opts?.internalManagedBlock,
+      expectedContentHash: opts?.expectedContentHash, clearReason: opts?.clearReason, previousContentReview: opts?.previousContentReview,
+    });
+  }
+  const existed = await removeLocalSessionIdentityProfileQuiet(scope, scopeKey, {
+    expectedRevision: opts?.expectedRevision, expectedContentHash: opts?.expectedContentHash,
+  }, clearChangeSummary);
+  if (existed && !opts?.skipReport) {
+    await dispatchLocalIdentityDeleteReport({
+      scope, scopeKey, isCanonicalProject, isSharedHost: isDaemonHostConfirmedShared(), source,
+      internalManagedBlock: opts?.internalManagedBlock, expectedContentHash: opts?.expectedContentHash,
+      clearReason: opts?.clearReason, previousContentReview: opts?.previousContentReview, reportTimeoutMs: opts?.reportTimeoutMs,
+      applyAuthoritative: (serverProfile) => putLocalSessionIdentityProfileExact({
+        scope, scopeKey, content: serverProfile.content, contentHash: serverProfile.contentHash,
+        revision: serverProfile.revision, updatedAt: serverProfile.updatedAt, source: serverProfile.source,
+        ...(serverProfile.sourceFile ? { sourceFile: serverProfile.sourceFile } : {}),
+      }),
+    });
   }
   return existed;
+}
+
+export async function listLocalSessionIdentityHistory(scope: SessionIdentityScope, scopeKey: string, includeContent = false): Promise<Array<LocalIdentityHistoryRecord | LocalIdentityHistorySummary>> {
+  return listLocalSessionIdentityHistoryWithDb(getDb(), scope, scopeKey, includeContent);
+}
+export async function getLocalSessionIdentityHistoryEntry(id: number): Promise<LocalIdentityHistoryRecord | null> {
+  return getLocalSessionIdentityHistoryEntryWithDb(getDb(), id);
+}
+export async function restoreLocalSessionIdentityFromHistory(
+  scope: SessionIdentityScope,
+  scopeKey: string,
+  historyId: number,
+  expectedContentHash?: string | null,
+): Promise<RestoreLocalIdentityOutcome> {
+  return enqueueMutation(async () => {
+    const db = getDb();
+    const out = restoreLocalSessionIdentityFromHistoryWithDb(db, { scope, scopeKey, historyId, expectedContentHash });
+    if (out.status === 'restored') checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
+    return out;
+  });
 }
 
 /**

@@ -8,6 +8,7 @@
  */
 import { createHash } from 'node:crypto';
 import {
+  SESSION_IDENTITY_LOCAL_OPS,
   SESSION_IDENTITY_WS,
   type SessionIdentityProjectSyncCandidate,
 } from '../../shared/session-identity-ws.js';
@@ -25,15 +26,18 @@ import { listSessions, type SessionRecord } from '../store/session-store.js';
 import type { ServerLink } from './server-link.js';
 import {
   applyCanonicalProjectCloudSync,
+  getLocalSessionIdentityHistoryEntry,
   getLocalSessionIdentityProfile,
   getLocalUserIdentityDeletionSeq,
   isSessionIdentityMigrated,
+  listLocalSessionIdentityHistory,
   listLocalSessionIdentityMetadata,
   markSessionIdentityMigrated,
   putLocalSessionIdentityProfile,
   putLocalSessionIdentityProfileExact,
   removeLocalSessionIdentityProfile,
   removeLocalSessionIdentityProfileQuiet,
+  restoreLocalSessionIdentityFromHistory,
   stripProtectedCloudDocsFromUserIdentity,
 } from './session-identity-local-store.js';
 import {
@@ -100,6 +104,76 @@ export async function handleSessionIdentityLocalRequest(cmd: Record<string, unkn
     if (op === 'delete') {
       await removeLocalSessionIdentityProfile(scope, scopeKey, { skipReport: true });
       reply({ status: 'ok' });
+      void syncSessionIdentities();
+      return;
+    }
+    if (op === SESSION_IDENTITY_LOCAL_OPS.HISTORY) {
+      if (scope === SESSION_IDENTITY_SCOPES.PAIR) {
+        reply({ status: 'error', error: 'identity_scope_invalid' });
+        return;
+      }
+      if (typeof cmd.historyId === 'number' && Number.isInteger(cmd.historyId) && cmd.historyId > 0) {
+        const entry = await getLocalSessionIdentityHistoryEntry(cmd.historyId);
+        if (!entry || entry.scope !== scope || entry.scopeKey !== scopeKey) {
+          reply({ status: 'error', error: 'not_found' });
+          return;
+        }
+        reply({ status: 'ok', entry });
+        return;
+      }
+      const includeContent = cmd.includeContent === true;
+      const entries = await listLocalSessionIdentityHistory(scope, scopeKey, includeContent);
+      reply({ status: 'ok', entries });
+      return;
+    }
+    if (op === SESSION_IDENTITY_LOCAL_OPS.RESTORE) {
+      if (scope === SESSION_IDENTITY_SCOPES.PAIR) {
+        reply({ status: 'error', error: 'identity_scope_invalid' });
+        return;
+      }
+      const historyId = typeof cmd.historyId === 'number' && Number.isInteger(cmd.historyId) && cmd.historyId > 0
+        ? cmd.historyId
+        : null;
+      if (historyId === null) {
+        reply({ status: 'error', error: 'identity_history_id_invalid' });
+        return;
+      }
+      const expectedContentHash = cmd.expectedContentHash === undefined
+        ? undefined
+        : (cmd.expectedContentHash === null
+          ? null
+          : (typeof cmd.expectedContentHash === 'string' ? cmd.expectedContentHash.trim() || null : undefined));
+      const outcome = await restoreLocalSessionIdentityFromHistory(scope, scopeKey, historyId, expectedContentHash);
+      if (outcome.status === 'not_found') {
+        reply({ status: 'error', error: 'not_found' });
+        return;
+      }
+      if (outcome.status === 'conflict') {
+        reply({ status: 'error', error: 'revision_conflict', currentContentHash: outcome.currentContentHash });
+        return;
+      }
+      reply({
+        status: 'ok',
+        restored: true,
+        deleted: outcome.deleted,
+        contentHash: outcome.profile?.contentHash,
+        revision: outcome.revision,
+        updatedAt: outcome.updatedAt,
+        previousHistoryId: outcome.previousHistoryId,
+        ...(outcome.profile ? { content: outcome.profile.content } : {}),
+      });
+      if (scope === SESSION_IDENTITY_SCOPES.SESSION && outcome.profile) {
+        serverLink.send({
+          type: SESSION_IDENTITY_WS.LOCAL_REPORT,
+          scope,
+          scopeKey,
+          contentHash: outcome.profile.contentHash,
+          contentLength: outcome.profile.content.length,
+          revision: outcome.revision,
+          updatedAt: outcome.updatedAt,
+          source: 'web',
+        });
+      }
       void syncSessionIdentities();
       return;
     }

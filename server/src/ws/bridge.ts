@@ -487,12 +487,8 @@ import {
 } from '../../../shared/enterprise-delegation.js';
 import {
   confirmMigratedSessionIdentity,
-  deleteCanonicalProjectIdentityAtomic,
   getSessionIdentityProfile as getServerSessionIdentityProfile,
   getSessionIdentityProfileState as getServerSessionIdentityProfileState,
-  upsertCanonicalProjectIdentityAtomic,
-  upsertSessionIdentityProfile as upsertServerSessionIdentityProfile,
-  deleteSessionIdentityProfile as deleteServerSessionIdentityProfile,
   executeCanonicalProjectBackfill,
   upsertSessionIdentityMetadata,
   getSessionIdentityMetadata,
@@ -500,6 +496,11 @@ import {
   emitSessionIdentityNotify,
   projectProfileForSync,
 } from '../db/session-identity-queries.js';
+import {
+  deleteServerIdentityReportAtomic,
+  mutateServerIdentityReportAtomic,
+  parseServerIdentityReportMeta,
+} from '../services/session-identity-report.js';
 import {
   SESSION_IDENTITY_SCOPES,
   SESSION_IDENTITY_SYNC_MAX_PROFILES,
@@ -24994,7 +24995,18 @@ export class WsBridge {
   /** Rejects with 'daemon_offline' or 'timeout'; never HTTP. */
   sendSessionIdentityLocalRequest(
     requestId: string,
-    payload: { op: 'get' | 'set' | 'delete'; scope: 'project' | 'session' | 'pair'; scopeKey: string; content?: string; source?: 'web' | 'mcp'; sourceFile?: string },
+    payload: {
+      op: 'get' | 'set' | 'delete' | 'history' | 'restore';
+      scope: 'project' | 'session' | 'pair';
+      scopeKey: string;
+      content?: string;
+      source?: 'web' | 'mcp';
+      sourceFile?: string;
+      sessionName?: string;
+      historyId?: number;
+      includeContent?: boolean;
+      expectedContentHash?: string | null;
+    },
     timeoutMs: number = SESSION_IDENTITY_LOCAL_RPC_TIMEOUT_MS,
   ): Promise<Record<string, unknown>> {
     if (!this.isDaemonConnected()) {
@@ -26415,12 +26427,29 @@ export class WsBridge {
    * this carries the full content and gets persisted, then re-pushed to the
    * account's other online daemons.
    */
+  private sendIdentityReportAck(
+    requestId: string | undefined,
+    ack: Record<string, unknown>,
+  ): void {
+    if (!requestId) return;
+    this.sendToDaemon(JSON.stringify({
+      type: SESSION_IDENTITY_WS.REPORT_ACK,
+      requestId,
+      ...ack,
+    }));
+  }
+
   private async handleSessionIdentityUserReport(msg: Record<string, unknown>): Promise<void> {
     const userId = this.daemonOwnerUserId;
-    if (!userId || !this.db) return;
+    const meta = parseServerIdentityReportMeta(msg);
+    if (!userId || !this.db) {
+      this.sendIdentityReportAck(meta.requestId, { ok: false, status: 'rejected', error: 'identity_store_unavailable' });
+      return;
+    }
     try {
       if (await isSharedOrContributedServer(this.db, this.serverId)) {
         logger.warn({ serverId: this.serverId, userId }, 'rejected session identity user report from shared/contributed host');
+        this.sendIdentityReportAck(meta.requestId, { ok: false, status: 'rejected', error: 'shared_host_forbidden' });
         return;
       }
       const plugin = getLoadedEnterpriseServerPlugin();
@@ -26428,241 +26457,176 @@ export class WsBridge {
       const hasNormalize = typeof plugin?.normalizeReportedUserIdentity === 'function';
       if (msg.deleted === true) {
         const myOpSeq = WsBridge.nextUserIdentityOpSeq(userId);
-        const { superseded, committedSeq, seqAfterLock } = await WsBridge.withUserIdentityDbMutation(userId, async () => {
-          if (WsBridge.isUserIdentityOpSuperseded(userId, myOpSeq)) {
-            return { superseded: true as const, committedSeq: null as number | null, seqAfterLock: 0 };
-          }
-          const outcome = await deleteServerSessionIdentityProfile(this.db!, userId, 'user', '');
-          if (outcome === 'deleted') {
-            const seq = WsBridge.commitUserIdentityMutation(userId, myOpSeq);
-            return { superseded: false as const, committedSeq: seq, seqAfterLock: seq };
-          }
-          WsBridge.markUserIdentityValidOp(userId, myOpSeq);
-          return {
-            superseded: false as const,
-            committedSeq: null as number | null,
-            seqAfterLock: WsBridge.getUserIdentityCommittedSeq(userId),
-          };
+        const delResult = await deleteServerIdentityReportAtomic(this.db, {
+          userId,
+          scope: SESSION_IDENTITY_SCOPES.USER,
+          scopeKey: '',
+          source: meta.source,
+          ...(meta.baseContentHash !== undefined ? { baseContentHash: meta.baseContentHash } : {}),
+          ...(meta.clearReason ? { clearReason: meta.clearReason } : {}),
+          ...(meta.previousContentReview ? { previousContentReview: meta.previousContentReview } : {}),
+          ...(meta.internalManagedBlock ? { internalManagedBlock: meta.internalManagedBlock } : {}),
         });
-        if (superseded) return;
-        const reportSource = msg.source === 'web' ? 'web' : 'mcp';
-        if (hasCompose) {
-          await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(this.db, userId, {
-            preloadedPersonal: null,
-            expectedCommittedSeq: committedSeq ?? seqAfterLock,
-            // Do not exclude the reporting daemon so remaining org identity is restored immediately.
-            resolveExcludeServerId: (effective) => (effective && effective.content ? undefined : this.serverId),
-          });
-          const updatedAt = Date.now();
-          WsBridge.broadcastSessionIdentityChanged({
-            ownerUserId: userId,
-            scope: SESSION_IDENTITY_SCOPES.USER,
-            scopeKey: '',
-            updatedAt,
-            source: reportSource,
-          });
-          void emitSessionIdentityNotify(this.db, {
-            userId,
-            scope: SESSION_IDENTITY_SCOPES.USER,
-            scopeKey: '',
-            revision: 0,
-            deleted: true,
-            source: reportSource,
-            updatedAt,
-            originPodId: getPodIdentity(),
-          }).catch(() => {});
-          return;
-        }
-        if (committedSeq !== null) {
+        if (delResult.shouldBroadcast) {
+          const committedSeq = WsBridge.commitUserIdentityMutation(userId, myOpSeq);
+          const excludeServerId = hasCompose ? undefined : this.serverId;
           await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(this.db, userId, {
             preloadedPersonal: null,
             expectedCommittedSeq: committedSeq,
-            excludeServerId: this.serverId,
+            ...(hasCompose
+              ? { resolveExcludeServerId: (effective: EffectiveUserIdentityPayload | null) => (effective && effective.content ? undefined : this.serverId) }
+              : { excludeServerId }),
           });
-          const updatedAt = Date.now();
           WsBridge.broadcastSessionIdentityChanged({
             ownerUserId: userId,
             scope: SESSION_IDENTITY_SCOPES.USER,
             scopeKey: '',
             deleted: true,
-            updatedAt,
-            source: reportSource,
+            revision: delResult.revision,
+            updatedAt: delResult.updatedAt,
+            source: meta.source,
           });
           void emitSessionIdentityNotify(this.db, {
             userId,
             scope: SESSION_IDENTITY_SCOPES.USER,
             scopeKey: '',
-            revision: 0,
+            revision: delResult.revision,
             deleted: true,
-            excludeServerId: this.serverId,
-            source: reportSource,
-            updatedAt,
+            ...(excludeServerId ? { excludeServerId } : {}),
+            source: meta.source,
+            updatedAt: delResult.updatedAt,
             originPodId: getPodIdentity(),
           }).catch(() => {});
-          return;
+        } else if (delResult.ack.ok && delResult.ack.status === 'unchanged') {
+          WsBridge.markUserIdentityValidOp(userId, myOpSeq);
+          const seqAfterLock = WsBridge.getUserIdentityCommittedSeq(userId);
+          if (hasCompose) {
+            await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(this.db, userId, {
+              preloadedPersonal: null,
+              expectedCommittedSeq: seqAfterLock,
+              resolveExcludeServerId: (effective) => (effective && effective.content ? undefined : this.serverId),
+            });
+          } else if (seqAfterLock === WsBridge.getUserIdentityCommittedSeq(userId)) {
+            await WsBridge.broadcastSessionIdentityUserPush(userId, (bridge) => bridge.sendToDaemon(JSON.stringify({
+              type: SESSION_IDENTITY_WS.PUSH,
+              scope: 'user',
+              deleted: true,
+            })), this.serverId);
+          }
         }
-        // No-plugin MCP clear when DB row is already absent: restore open-source broadcast
-        // (excluding sender) so siblings drop local cache, without displacing any newer commit.
-        if (WsBridge.getUserIdentityCommittedSeq(userId) === seqAfterLock) {
-          await WsBridge.broadcastSessionIdentityUserPush(userId, (bridge) => bridge.sendToDaemon(JSON.stringify({
-            type: SESSION_IDENTITY_WS.PUSH,
-            scope: 'user',
-            deleted: true,
-          })), this.serverId);
-          const updatedAt = Date.now();
-          WsBridge.broadcastSessionIdentityChanged({
-            ownerUserId: userId,
-            scope: SESSION_IDENTITY_SCOPES.USER,
-            scopeKey: '',
-            deleted: true,
-            updatedAt,
-            source: reportSource,
-          });
-          void emitSessionIdentityNotify(this.db, {
-            userId,
-            scope: SESSION_IDENTITY_SCOPES.USER,
-            scopeKey: '',
-            revision: 0,
-            deleted: true,
-            excludeServerId: this.serverId,
-            source: reportSource,
-            updatedAt,
-            originPodId: getPodIdentity(),
-          }).catch(() => {});
-        }
+        this.sendIdentityReportAck(meta.requestId, delResult.ack);
         return;
       }
-      if (typeof msg.content !== 'string') return;
+
+      if (typeof msg.content !== 'string' && !meta.addRules) {
+        this.sendIdentityReportAck(meta.requestId, { ok: false, status: 'rejected', error: 'identity_content_invalid' });
+        return;
+      }
       const myOpSeq = WsBridge.nextUserIdentityOpSeq(userId);
-      const rawContent = msg.content;
+      const rawContent = typeof msg.content === 'string' ? msg.content : '';
       const rawHash = createHash('sha256').update(rawContent, 'utf8').digest('hex');
-      const normalizedInput = hasNormalize
+      // Normalize outside the advisory-lock transaction when content is supplied directly.
+      const normalizedDirectContent = (!meta.addRules && hasNormalize)
         ? await plugin!.normalizeReportedUserIdentity!(this.db, userId, rawContent)
         : rawContent;
-      if (WsBridge.isUserIdentityOpSuperseded(userId, myOpSeq)) return;
-      const truncatedUser = truncateSessionIdentityForSync(normalizedInput, SESSION_IDENTITY_SCOPES.USER);
-      const content = truncatedUser.content;
-      const sourceFile = typeof msg.sourceFile === 'string' ? msg.sourceFile : undefined;
-      const source = msg.source === 'web' ? 'web' : 'mcp';
-
-      if (hasCompose || hasNormalize) {
-        const dbResult = await WsBridge.withUserIdentityDbMutation(userId, async () => {
-          if (WsBridge.isUserIdentityOpSuperseded(userId, myOpSeq)) {
-            return { aborted: true as const };
-          }
-          if (content.length === 0) {
-            const outcome = await deleteServerSessionIdentityProfile(this.db!, userId, 'user', '');
-            if (outcome === 'deleted') {
-              const committedSeq = WsBridge.commitUserIdentityMutation(userId, myOpSeq);
-              return { aborted: false as const, personalPayload: null as EffectiveUserIdentityPayload | null, committedSeq };
-            }
-            WsBridge.markUserIdentityValidOp(userId, myOpSeq);
-            return {
-              aborted: false as const,
-              personalPayload: null as EffectiveUserIdentityPayload | null,
-              committedSeq: WsBridge.getUserIdentityCommittedSeq(userId),
-            };
-          }
-          const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
-          const result = await upsertServerSessionIdentityProfile(this.db!, {
-            userId, scope: 'user', scopeKey: '', content, contentHash, source, sourceFile,
+      if (WsBridge.isUserIdentityOpSuperseded(userId, myOpSeq)) {
+        const latest = await getServerSessionIdentityProfile(this.db, userId, 'user', '');
+        this.sendIdentityReportAck(meta.requestId, {
+          ok: false,
+          status: 'conflict',
+          profile: latest,
+          code: 'revision_conflict',
+          error: 'Identity update superseded by a newer write. Refresh with session_identity_get and retry.',
+        });
+        return;
+      }
+      const result = await mutateServerIdentityReportAtomic(this.db, {
+        userId,
+        scope: SESSION_IDENTITY_SCOPES.USER,
+        scopeKey: '',
+        source: meta.source,
+        ...(meta.sourceFile ? { sourceFile: meta.sourceFile } : {}),
+        ...(meta.addRules ? { addRules: meta.addRules } : { content: normalizedDirectContent }),
+        ...(meta.baseContentHash !== undefined ? { baseContentHash: meta.baseContentHash } : {}),
+        ...(meta.mode ? { mode: meta.mode } : {}),
+        ...(meta.changeSummary ? { changeSummary: meta.changeSummary } : {}),
+        ...(meta.changeReason ? { changeReason: meta.changeReason } : {}),
+        ...(meta.keptSummary ? { keptSummary: meta.keptSummary } : {}),
+        ...(meta.removedSummary ? { removedSummary: meta.removedSummary } : {}),
+        ...(meta.internalManagedBlock ? { internalManagedBlock: meta.internalManagedBlock } : {}),
+        ...(meta.addRules && hasNormalize
+          ? { normalizeContent: (raw: string) => plugin!.normalizeReportedUserIdentity!(this.db!, userId, raw) }
+          : {}),
+      });
+      if (result.shouldBroadcast && result.profile) {
+        const committedSeq = WsBridge.commitUserIdentityMutation(userId, myOpSeq);
+        const saved = result.profile;
+        const senderMatches = !meta.addRules
+          && !result.truncated
+          && saved.content === rawContent
+          && saved.contentHash === rawHash;
+        const excludeServerId = (hasCompose || hasNormalize || !senderMatches) ? undefined : this.serverId;
+        if (hasCompose || hasNormalize) {
+          await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(this.db, userId, {
+            preloadedPersonal: saved as EffectiveUserIdentityPayload,
+            expectedCommittedSeq: committedSeq,
+            resolveExcludeServerId: (effective) => {
+              if (effective && effective.content) {
+                return (!meta.addRules && !result.truncated && effective.content === rawContent && effective.contentHash === rawHash)
+                  ? this.serverId
+                  : undefined;
+              }
+              return undefined;
+            },
           });
-          if (result === 'revision_conflict') {
-            return { aborted: true as const };
-          }
-          const committedSeq = WsBridge.commitUserIdentityMutation(userId, myOpSeq);
-          return { aborted: false as const, personalPayload: result as EffectiveUserIdentityPayload, committedSeq };
-        });
-        if (dbResult.aborted) return;
-        await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(this.db, userId, {
-          preloadedPersonal: dbResult.personalPayload,
-          expectedCommittedSeq: dbResult.committedSeq,
-          resolveExcludeServerId: (effective) => {
-            if (effective && effective.content) {
-              const senderMatches = !truncatedUser.truncated && effective.content === rawContent && effective.contentHash === rawHash;
-              return senderMatches ? this.serverId : undefined;
-            }
-            return rawContent.length === 0 ? this.serverId : undefined;
-          },
-        });
-        const updatedAt = dbResult.personalPayload?.updatedAt ?? Date.now();
+        } else {
+          await WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(userId, saved, excludeServerId);
+        }
         WsBridge.broadcastSessionIdentityChanged({
           ownerUserId: userId,
           scope: SESSION_IDENTITY_SCOPES.USER,
           scopeKey: '',
-          ...(dbResult.personalPayload
-            ? {
-                deleted: false,
-                revision: dbResult.personalPayload.revision,
-                updatedAt,
-              }
-            : { updatedAt }),
-          source,
+          deleted: false,
+          revision: saved.revision,
+          updatedAt: saved.updatedAt,
+          source: meta.source,
         });
         void emitSessionIdentityNotify(this.db, {
           userId,
           scope: SESSION_IDENTITY_SCOPES.USER,
           scopeKey: '',
-          revision: dbResult.personalPayload?.revision ?? 0,
-          deleted: !dbResult.personalPayload,
-          source,
-          updatedAt,
+          revision: saved.revision,
+          deleted: false,
+          ...(excludeServerId ? { excludeServerId } : {}),
+          source: meta.source,
+          updatedAt: saved.updatedAt,
           originPodId: getPodIdentity(),
         }).catch(() => {});
-        return;
       }
-
-      const dbResult = await WsBridge.withUserIdentityDbMutation(userId, async () => {
-        if (WsBridge.isUserIdentityOpSuperseded(userId, myOpSeq)) return null;
-        const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
-        const result = await upsertServerSessionIdentityProfile(this.db!, {
-          userId, scope: 'user', scopeKey: '', content, contentHash, source, sourceFile,
-        });
-        if (result === 'revision_conflict') return null;
-        const committedSeq = WsBridge.commitUserIdentityMutation(userId, myOpSeq);
-        return { row: result, committedSeq };
-      });
-      if (!dbResult || WsBridge.getUserIdentityCommittedSeq(userId) !== dbResult.committedSeq) return;
-      await WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(
-        userId,
-        dbResult.row,
-        truncatedUser.truncated ? undefined : this.serverId,
-      );
-      WsBridge.broadcastSessionIdentityChanged({
-        ownerUserId: userId,
-        scope: SESSION_IDENTITY_SCOPES.USER,
-        scopeKey: '',
-        deleted: false,
-        revision: dbResult.row.revision,
-        updatedAt: dbResult.row.updatedAt,
-        source,
-      });
-      void emitSessionIdentityNotify(this.db, {
-        userId,
-        scope: SESSION_IDENTITY_SCOPES.USER,
-        scopeKey: '',
-        revision: dbResult.row.revision,
-        deleted: false,
-        ...(truncatedUser.truncated ? {} : { excludeServerId: this.serverId }),
-        source,
-        updatedAt: dbResult.row.updatedAt,
-        originPodId: getPodIdentity(),
-      }).catch(() => {});
+      this.sendIdentityReportAck(meta.requestId, result.ack);
     } catch (error) {
       logger.warn({ err: error, serverId: this.serverId }, 'session identity user report failed');
+      this.sendIdentityReportAck(meta.requestId, { ok: false, status: 'rejected', error: 'identity_report_failed' });
     }
   }
 
   /**
-   * Daemon -> server, fire-and-forget: an MCP-driven write/delete of a canonical
-   * cross-device PROJECT profile. Truncates >100K sync content to 100K, persists
-   * in PostgreSQL under per-key mutex, emits PG NOTIFY, and pushes to sibling
-   * eligible daemons. Never accepts `local:*` or non-canonical project keys.
+   * Daemon -> server: an MCP-driven write/delete of a canonical cross-device
+   * PROJECT profile. Runs atomically under PG advisory lock with CAS,
+   * anti-replacement guard, 15-version history, PG NOTIFY, and correlated
+   * `REPORT_ACK` (always sent when `requestId` is supplied).
    */
   private async handleSessionIdentityProjectReport(msg: Record<string, unknown>): Promise<void> {
     const userId = this.daemonOwnerUserId;
-    if (!userId || !this.db) return;
-    if (this.daemonNodeRole !== NODE_ROLE.FULL || this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return;
+    const meta = parseServerIdentityReportMeta(msg);
+    if (!userId || !this.db) {
+      this.sendIdentityReportAck(meta.requestId, { ok: false, status: 'rejected', error: 'identity_store_unavailable' });
+      return;
+    }
+    if (this.daemonNodeRole !== NODE_ROLE.FULL || this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) {
+      this.sendIdentityReportAck(meta.requestId, { ok: false, status: 'rejected', error: 'node_unavailable' });
+      return;
+    }
     const scopeKey = typeof msg.scopeKey === 'string' ? msg.scopeKey.trim() : '';
     if (
       !scopeKey
@@ -26670,79 +26634,98 @@ export class WsBridge {
       || isLocalProjectIdentityOverrideKey(scopeKey)
       || !isCanonicalProjectIdentityKey(scopeKey)
     ) {
+      this.sendIdentityReportAck(meta.requestId, { ok: false, status: 'rejected', error: 'identity_scope_key_invalid' });
       return;
     }
     try {
       if (await isSharedOrContributedServer(this.db, this.serverId)) {
         logger.warn({ serverId: this.serverId, userId, scopeKey }, 'rejected session identity project report from shared/contributed host');
+        this.sendIdentityReportAck(meta.requestId, { ok: false, status: 'rejected', error: 'shared_host_forbidden' });
         return;
       }
       this.syncedCanonicalProjectKeys.add(scopeKey);
       if (msg.deleted === true) {
-        const outcome = await deleteCanonicalProjectIdentityAtomic(this.db, {
+        const delResult = await deleteServerIdentityReportAtomic(this.db, {
           userId,
+          scope: SESSION_IDENTITY_SCOPES.PROJECT,
           scopeKey,
-          source: msg.source === 'web' ? 'web' : 'mcp',
+          source: meta.source,
           excludeServerId: this.serverId,
+          ...(meta.baseContentHash !== undefined ? { baseContentHash: meta.baseContentHash } : {}),
+          ...(meta.clearReason ? { clearReason: meta.clearReason } : {}),
+          ...(meta.previousContentReview ? { previousContentReview: meta.previousContentReview } : {}),
+          ...(meta.internalManagedBlock ? { internalManagedBlock: meta.internalManagedBlock } : {}),
         });
-        if (!outcome.deleted) return;
+        if (delResult.shouldBroadcast) {
+          WsBridge.pushProjectIdentityToLocalDaemons({
+            userId,
+            scopeKey,
+            deleted: true,
+            revision: delResult.revision,
+            updatedAt: delResult.updatedAt,
+            excludeServerId: this.serverId,
+          });
+          WsBridge.broadcastSessionIdentityChanged({
+            ownerUserId: userId,
+            scope: SESSION_IDENTITY_SCOPES.PROJECT,
+            scopeKey,
+            deleted: true,
+            revision: delResult.revision,
+            updatedAt: delResult.updatedAt,
+            source: meta.source,
+          });
+        }
+        this.sendIdentityReportAck(meta.requestId, delResult.ack);
+        return;
+      }
+
+      if (typeof msg.content !== 'string' && !meta.addRules) {
+        this.sendIdentityReportAck(meta.requestId, { ok: false, status: 'rejected', error: 'identity_content_invalid' });
+        return;
+      }
+      const result = await mutateServerIdentityReportAtomic(this.db, {
+        userId,
+        scope: SESSION_IDENTITY_SCOPES.PROJECT,
+        scopeKey,
+        source: meta.source,
+        excludeServerId: meta.addRules ? undefined : this.serverId,
+        ...(meta.sourceFile ? { sourceFile: meta.sourceFile } : {}),
+        ...(meta.addRules ? { addRules: meta.addRules } : { content: msg.content as string }),
+        ...(meta.baseContentHash !== undefined ? { baseContentHash: meta.baseContentHash } : {}),
+        ...(meta.mode ? { mode: meta.mode } : {}),
+        ...(meta.changeSummary ? { changeSummary: meta.changeSummary } : {}),
+        ...(meta.changeReason ? { changeReason: meta.changeReason } : {}),
+        ...(meta.keptSummary ? { keptSummary: meta.keptSummary } : {}),
+        ...(meta.removedSummary ? { removedSummary: meta.removedSummary } : {}),
+        ...(meta.internalManagedBlock ? { internalManagedBlock: meta.internalManagedBlock } : {}),
+      });
+      if (result.shouldBroadcast && result.profile) {
+        const saved = result.profile;
+        const excludeServerId = (result.truncated || meta.addRules) ? undefined : this.serverId;
         WsBridge.pushProjectIdentityToLocalDaemons({
           userId,
           scopeKey,
-          deleted: true,
-          revision: outcome.revision,
-          updatedAt: outcome.deletedAt,
-          excludeServerId: this.serverId,
+          deleted: false,
+          content: saved.content,
+          contentHash: saved.contentHash,
+          revision: saved.revision,
+          updatedAt: saved.updatedAt,
+          excludeServerId,
         });
         WsBridge.broadcastSessionIdentityChanged({
           ownerUserId: userId,
           scope: SESSION_IDENTITY_SCOPES.PROJECT,
           scopeKey,
-          deleted: true,
-          revision: outcome.revision,
-          updatedAt: outcome.deletedAt,
-          source: msg.source === 'web' ? 'web' : 'mcp',
+          deleted: false,
+          revision: saved.revision,
+          updatedAt: saved.updatedAt,
+          source: meta.source,
         });
-        return;
       }
-
-      if (typeof msg.content !== 'string') return;
-      const { content, truncated } = truncateSessionIdentityForSync(msg.content, SESSION_IDENTITY_SCOPES.PROJECT);
-      if (!content) return;
-      const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
-      const source = msg.source === 'web' ? 'web' : 'mcp';
-      const sourceFile = typeof msg.sourceFile === 'string' ? msg.sourceFile.trim() : undefined;
-      const excludeServerId = truncated ? undefined : this.serverId;
-      const row = await upsertCanonicalProjectIdentityAtomic(this.db, {
-        userId,
-        scopeKey,
-        content,
-        contentHash,
-        source,
-        sourceFile: sourceFile || undefined,
-        ...(excludeServerId ? { excludeServerId } : {}),
-      });
-      WsBridge.pushProjectIdentityToLocalDaemons({
-        userId,
-        scopeKey,
-        deleted: false,
-        content: row.content,
-        contentHash: row.contentHash,
-        revision: row.revision,
-        updatedAt: row.updatedAt,
-        excludeServerId,
-      });
-      WsBridge.broadcastSessionIdentityChanged({
-        ownerUserId: userId,
-        scope: SESSION_IDENTITY_SCOPES.PROJECT,
-        scopeKey,
-        deleted: false,
-        revision: row.revision,
-        updatedAt: row.updatedAt,
-        source,
-      });
+      this.sendIdentityReportAck(meta.requestId, result.ack);
     } catch (error) {
       logger.warn({ err: error, serverId: this.serverId, scopeKey }, 'session identity project report failed');
+      this.sendIdentityReportAck(meta.requestId, { ok: false, status: 'rejected', error: 'identity_report_failed' });
     }
   }
 

@@ -2767,7 +2767,7 @@
     },
     {
       "name": "session_identity_set",
-      "description": "Overwrite identity (user/project: Brain; pair: exec/aud/Brain). No append: dedup & drop conflicts without over-compressing or losing core meaning; get once if hidden/localOverride. content/filePath.",
+      "description": "Overwrite identity (user/project: Brain; pair: exec/aud/Brain). No append: use addRules, or dedup & drop conflicts without over-compressing or losing core meaning; get once if hidden/localOverride.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2819,7 +2819,7 @@
     },
     {
       "name": "session_identity_clear",
-      "description": "Clear identity scope (user/project: Brain; pair: executor/auditor/Brain).",
+      "description": "Clear identity (non-empty user/project/session needs expectedContentHash + clearReason + previousContentReview).",
       "inputSchema": {
         "type": "object",
         "properties": {

@@ -2,7 +2,12 @@ import {
   SESSION_IDENTITY_MAX_CHARS,
   SESSION_IDENTITY_SCOPE_KEY_MAX_CHARS,
   SESSION_IDENTITY_SOURCE_FILE_MAX_CHARS,
+  type SessionIdentityProfile,
 } from './session-identity.js';
+import type {
+  SessionIdentityInternalManagedBlock,
+  SessionIdentitySetMode,
+} from './session-identity-guard.js';
 
 /**
  * PROJECT/SESSION-scope identity content lives on the owning daemon's local
@@ -73,6 +78,12 @@ export const SESSION_IDENTITY_WS = {
    */
   PROJECT_REPORT: 'session_identity.project_report',
   /**
+   * Server -> daemon, correlated by `requestId`: bounded CAS acknowledgement
+   * for `USER_REPORT` and `PROJECT_REPORT` writes (emitted even when sibling
+   * broadcast dedup short-circuits or sender is excluded from broadcast).
+   */
+  REPORT_ACK: 'session_identity.report_ack',
+  /**
    * Daemon -> server, on connect/reconnect or new canonical project session:
    * daemon declares ONLY the canonical project keys it holds locally along with
    * their current synced contentHash/revision so server pushes only changed entries.
@@ -109,11 +120,17 @@ export type SessionIdentityWsType = typeof SESSION_IDENTITY_WS[keyof typeof SESS
 
 /** Each attempt must settle well inside the browser's HTTP request lifetime. */
 export const SESSION_IDENTITY_LOCAL_RPC_TIMEOUT_MS = 8_000;
+/** Bounded WS wait for `REPORT_ACK` on USER_REPORT / PROJECT_REPORT mutations. */
+export const SESSION_IDENTITY_REPORT_ACK_TIMEOUT_MS = 4_000;
+/** Hook HTTP IPC wait covering the WS ack round-trip plus local framing margin. */
+export const SESSION_IDENTITY_REPORT_HOOK_TIMEOUT_MS = 5_000;
 
 export const SESSION_IDENTITY_LOCAL_OPS = {
   GET: 'get',
   SET: 'set',
   DELETE: 'delete',
+  HISTORY: 'history',
+  RESTORE: 'restore',
 } as const;
 
 export type SessionIdentityLocalOp = typeof SESSION_IDENTITY_LOCAL_OPS[keyof typeof SESSION_IDENTITY_LOCAL_OPS];
@@ -128,6 +145,11 @@ export interface SessionIdentityLocalRequest {
   content?: string;
   source?: 'web' | 'mcp';
   sourceFile?: string;
+  /** HISTORY only. */
+  historyId?: number;
+  includeContent?: boolean;
+  /** RESTORE only. */
+  expectedContentHash?: string | null;
 }
 
 export interface SessionIdentityLocalResponse {
@@ -139,10 +161,17 @@ export interface SessionIdentityLocalResponse {
   scopeKey: string;
   /** GET only, when found. */
   content?: string;
-  /** GET (found)/SET: absent means "no profile" (GET miss, or DELETE result). */
+  /** GET (found)/SET/RESTORE: absent means "no profile" (GET miss, or DELETE result). */
   contentHash?: string;
   revision?: number;
   updatedAt?: number;
+  /** HISTORY / RESTORE only. */
+  entries?: unknown[];
+  entry?: unknown;
+  restored?: boolean;
+  deleted?: boolean;
+  previousHistoryId?: number;
+  currentContentHash?: string | null;
   error?: string;
 }
 
@@ -174,6 +203,31 @@ export interface SessionIdentityProjectReport {
   content?: string;
   source?: 'web' | 'mcp';
   sourceFile?: string;
+  requestId?: string;
+  baseContentHash?: string | null;
+  mode?: SessionIdentitySetMode;
+  changeSummary?: string;
+  addRules?: string[];
+  internalManagedBlock?: SessionIdentityInternalManagedBlock;
+}
+
+export type SessionIdentityReportAckStatus =
+  | 'saved'
+  | 'unchanged'
+  | 'conflict'
+  | 'blocked'
+  | 'rejected';
+
+export interface SessionIdentityReportAck {
+  type: typeof SESSION_IDENTITY_WS.REPORT_ACK;
+  requestId: string;
+  ok: boolean;
+  status: SessionIdentityReportAckStatus;
+  profile?: SessionIdentityProfile | null;
+  previousHistoryId?: number;
+  error?: string;
+  code?: string;
+  missingUnitPreviews?: string[];
 }
 
 export interface SessionIdentityProjectSyncCandidate {
@@ -266,6 +320,12 @@ export interface SessionIdentityUserReport {
   content?: string;
   source?: 'web' | 'mcp';
   sourceFile?: string;
+  requestId?: string;
+  baseContentHash?: string | null;
+  mode?: SessionIdentitySetMode;
+  changeSummary?: string;
+  addRules?: string[];
+  internalManagedBlock?: SessionIdentityInternalManagedBlock;
 }
 
 export interface SessionIdentityResolveQuery {

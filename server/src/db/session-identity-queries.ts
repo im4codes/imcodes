@@ -17,6 +17,7 @@ import {
   SESSION_IDENTITY_NOTIFY_CHANNEL,
   type SessionIdentityNotifyPayload,
 } from '../../../shared/session-identity-ws.js';
+import { recordServerIdentityHistoryInTx } from './session-identity-history-queries.js';
 
 interface IdentityProfileRow {
   scope: SessionIdentityScope;
@@ -269,6 +270,21 @@ export async function upsertCanonicalProjectIdentityAtomic(
   const lockKey = `identity:project:${input.userId}:${input.scopeKey}`;
   return runIdentityTransaction(db, lockKey, async (tx) => {
     const now = Date.now();
+    const existing = await getSessionIdentityProfileState(tx, input.userId, SESSION_IDENTITY_SCOPES.PROJECT, input.scopeKey);
+    if (existing && !existing.isDeleted && existing.hasContent && existing.profile.contentHash !== input.contentHash) {
+      await recordServerIdentityHistoryInTx(tx, {
+        userId: input.userId,
+        scope: SESSION_IDENTITY_SCOPES.PROJECT,
+        scopeKey: input.scopeKey,
+        content: existing.profile.content,
+        contentHash: existing.profile.contentHash,
+        revision: existing.profile.revision,
+        source: existing.profile.source,
+        action: 'before_update',
+        isDeleted: false,
+        createdAt: now,
+      });
+    }
     const row = await tx.queryOne<IdentityProfileRow>(
       `INSERT INTO session_identity_profiles
          (user_id, scope, scope_key, content, content_hash, source, revision, updated_at, source_file, deleted_at)
@@ -331,6 +347,20 @@ export async function deleteCanonicalProjectIdentityAtomic(
       };
     }
     const now = Date.now();
+    if (existing && !existing.isDeleted && existing.hasContent) {
+      await recordServerIdentityHistoryInTx(tx, {
+        userId: input.userId,
+        scope: SESSION_IDENTITY_SCOPES.PROJECT,
+        scopeKey: input.scopeKey,
+        content: existing.profile.content,
+        contentHash: existing.profile.contentHash,
+        revision: existing.profile.revision,
+        source: existing.profile.source,
+        action: 'before_delete',
+        isDeleted: false,
+        createdAt: now,
+      });
+    }
     const minNextRevision = existing
       ? existing.profile.revision + 1
       : Math.max(1, (existingMeta?.revision ?? 0) + 1);
@@ -620,39 +650,72 @@ export async function upsertSessionIdentityProfile(
     contentHash: string;
     source: 'web' | 'mcp';
     expectedRevision?: number;
+    expectedContentHash?: string | null;
     sourceFile?: string;
+    changeSummary?: string;
   },
 ): Promise<SessionIdentityProfile | 'revision_conflict'> {
-  const now = Date.now();
-  const values: unknown[] = [
-    input.userId,
-    input.scope,
-    input.scopeKey,
-    input.content,
-    input.contentHash,
-    input.source,
-    now,
-    input.expectedRevision ?? null,
-    input.sourceFile ?? null,
-  ];
-  const row = await db.queryOne<IdentityProfileRow>(
-    `INSERT INTO session_identity_profiles
-       (user_id, scope, scope_key, content, content_hash, source, revision, updated_at, source_file, deleted_at)
-     SELECT $1, $2, $3, $4, $5, $6, 1, $7, $9, NULL
-      WHERE $8::bigint IS NULL OR $8::bigint = 0
-     ON CONFLICT (user_id, scope, scope_key) DO UPDATE SET
-       content = excluded.content,
-       content_hash = excluded.content_hash,
-       source = excluded.source,
-       source_file = excluded.source_file,
-       deleted_at = NULL,
-       revision = session_identity_profiles.revision + 1,
-       updated_at = excluded.updated_at
-      WHERE $8::bigint IS NULL OR session_identity_profiles.revision = $8::bigint
-     RETURNING scope, scope_key, content, content_hash, revision, updated_at, source, source_file, deleted_at`,
-    values,
-  );
-  return row ? mapRow(row) : 'revision_conflict';
+  const lockKey = `identity:${input.scope}:${input.userId}:${input.scopeKey}`;
+  return runIdentityTransaction(db, lockKey, async (tx) => {
+    const existing = await getSessionIdentityProfileState(tx, input.userId, input.scope, input.scopeKey);
+    const liveExisting = existing && !existing.isDeleted && existing.hasContent ? existing.profile : null;
+
+    if (input.expectedRevision !== undefined) {
+      const actualRevision = liveExisting ? liveExisting.revision : 0;
+      if (actualRevision !== input.expectedRevision) {
+        return 'revision_conflict';
+      }
+    }
+    if (input.expectedContentHash !== undefined) {
+      const actualHash = liveExisting ? liveExisting.contentHash : null;
+      if (actualHash !== input.expectedContentHash) {
+        return 'revision_conflict';
+      }
+    }
+
+    const now = Date.now();
+    if (liveExisting && liveExisting.contentHash !== input.contentHash) {
+      await recordServerIdentityHistoryInTx(tx, {
+        userId: input.userId,
+        scope: input.scope,
+        scopeKey: input.scopeKey,
+        content: liveExisting.content,
+        contentHash: liveExisting.contentHash,
+        revision: liveExisting.revision,
+        source: liveExisting.source,
+        action: 'before_update',
+        changeSummary: input.changeSummary ?? null,
+        isDeleted: false,
+        createdAt: now,
+      });
+    }
+
+    const row = await tx.queryOne<IdentityProfileRow>(
+      `INSERT INTO session_identity_profiles
+         (user_id, scope, scope_key, content, content_hash, source, revision, updated_at, source_file, deleted_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, NULL)
+       ON CONFLICT (user_id, scope, scope_key) DO UPDATE SET
+         content = excluded.content,
+         content_hash = excluded.content_hash,
+         source = excluded.source,
+         source_file = excluded.source_file,
+         deleted_at = NULL,
+         revision = session_identity_profiles.revision + 1,
+         updated_at = excluded.updated_at
+       RETURNING scope, scope_key, content, content_hash, revision, updated_at, source, source_file, deleted_at`,
+      [
+        input.userId,
+        input.scope,
+        input.scopeKey,
+        input.content,
+        input.contentHash,
+        input.source,
+        now,
+        input.sourceFile ?? null,
+      ],
+    );
+    return row ? mapRow(row) : 'revision_conflict';
+  });
 }
 
 export async function deleteSessionIdentityProfile(
@@ -661,16 +724,44 @@ export async function deleteSessionIdentityProfile(
   scope: SessionIdentityScope,
   scopeKey: string,
   expectedRevision?: number,
+  source: 'web' | 'mcp' = 'web',
 ): Promise<'deleted' | 'not_found' | 'revision_conflict'> {
-  const result = await db.execute(
-    `DELETE FROM session_identity_profiles
-      WHERE user_id = $1 AND scope = $2 AND scope_key = $3
-        AND ($4::bigint IS NULL OR revision = $4::bigint)`,
-    [userId, scope, scopeKey, expectedRevision ?? null],
-  );
-  if (result.changes > 0) return 'deleted';
-  if (expectedRevision === undefined) return 'not_found';
-  return await getSessionIdentityProfile(db, userId, scope, scopeKey)
-    ? 'revision_conflict'
-    : 'not_found';
+  const lockKey = `identity:${scope}:${userId}:${scopeKey}`;
+  return runIdentityTransaction(db, lockKey, async (tx) => {
+    const existing = await getSessionIdentityProfileState(tx, userId, scope, scopeKey);
+    if (!existing || existing.isDeleted) return 'not_found';
+    if (expectedRevision !== undefined && existing.profile.revision !== expectedRevision) {
+      return 'revision_conflict';
+    }
+    const now = Date.now();
+    if (existing.hasContent) {
+      await recordServerIdentityHistoryInTx(tx, {
+        userId,
+        scope,
+        scopeKey,
+        content: existing.profile.content,
+        contentHash: existing.profile.contentHash,
+        revision: existing.profile.revision,
+        source: existing.profile.source,
+        action: 'before_delete',
+        isDeleted: false,
+        createdAt: now,
+      });
+    }
+    // Soft-delete via tombstone so revision stays strictly monotonic across delete/recreate.
+    const row = await tx.queryOne<IdentityProfileRow>(
+      `UPDATE session_identity_profiles
+          SET content = NULL,
+              content_hash = '',
+              deleted_at = $4,
+              revision = session_identity_profiles.revision + 1,
+              updated_at = $4,
+              source = $5,
+              source_file = NULL
+        WHERE user_id = $1 AND scope = $2 AND scope_key = $3 AND deleted_at IS NULL
+        RETURNING scope, scope_key, content, content_hash, revision, updated_at, source, source_file, deleted_at`,
+      [userId, scope, scopeKey, now, source],
+    );
+    return row ? 'deleted' : 'not_found';
+  });
 }

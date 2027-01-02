@@ -236,6 +236,10 @@ import {
 import { runOrderedDaemonShutdown } from './ordered-shutdown.js';
 import { startSessionIdentitySync, stopSessionIdentitySync } from './session-identity-sync.js';
 import { setSessionIdentityReportSender } from './session-identity-local-store.js';
+import {
+  cancelAllPendingSessionIdentityReportAcks,
+  sendSessionIdentityReportWithAck,
+} from './session-identity-report-rpc.js';
 import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
 import {
   maybeSyncCanonicalProjectForSession,
@@ -2311,13 +2315,34 @@ export async function startup(): Promise<DaemonContext> {
   // tsk_cd_identity_daemon_storage). Set once here; session-identity-local-store.ts
   // calls it on every local write.
   if (serverLink) {
-    setSessionIdentityReportSender((report) => {
+    setSessionIdentityReportSender((report, timeoutMs) => {
+      const needsAck = (
+        (report.type === SESSION_IDENTITY_WS.USER_REPORT || report.type === SESSION_IDENTITY_WS.PROJECT_REPORT)
+        && typeof report.requestId === 'string'
+        && report.requestId.trim().length > 0
+      );
+      if (needsAck) {
+        if (!serverLink!.isConnected()) {
+          return Promise.resolve(null);
+        }
+        const ackPromise = sendSessionIdentityReportWithAck(
+          (payload) => serverLink!.send(payload),
+          report,
+          timeoutMs,
+        );
+        if (report.type === SESSION_IDENTITY_WS.PROJECT_REPORT) {
+          void ackPromise.then(() => syncActiveProjectSubscriptions(serverLink!).catch(() => {})).catch(() => {});
+        }
+        return ackPromise;
+      }
       serverLink!.send(report);
       if (report.type === SESSION_IDENTITY_WS.PROJECT_REPORT) {
         void syncActiveProjectSubscriptions(serverLink!).catch(() => {});
       }
+      return undefined;
     });
     serverLink.onOpen(() => {
+      cancelAllPendingSessionIdentityReportAcks();
       resetSyncedCanonicalProjectCache();
       resetPlainUserPushWatermark();
       void requestSessionIdentityMigration(serverLink!);

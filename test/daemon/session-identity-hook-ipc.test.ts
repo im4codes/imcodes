@@ -92,6 +92,29 @@ describe('stdio MCP -> daemon hook IPC identity reporting', () => {
     );
     chmodSync(join(home, 'server.json'), 0o600);
 
+    const makeAck = (payload: Record<string, unknown>) => {
+      if (
+        (payload.type === SESSION_IDENTITY_WS.USER_REPORT || payload.type === SESSION_IDENTITY_WS.PROJECT_REPORT)
+        && typeof payload.content === 'string'
+      ) {
+        return {
+          type: SESSION_IDENTITY_WS.REPORT_ACK,
+          requestId: String(payload.requestId ?? ''),
+          ok: true,
+          status: 'saved' as const,
+          profile: {
+            scope: (payload.type === SESSION_IDENTITY_WS.USER_REPORT ? 'user' : 'project') as 'user' | 'project',
+            scopeKey: payload.type === SESSION_IDENTITY_WS.USER_REPORT ? '' : String(payload.scopeKey ?? ''),
+            content: payload.content,
+            contentHash: 'h',
+            revision: 1,
+            updatedAt: Date.now(),
+            source: (payload.source === 'web' ? 'web' : 'mcp') as 'web' | 'mcp',
+          },
+        };
+      }
+      return undefined;
+    };
     const forwarded: Array<Record<string, unknown>> = [];
     const started1 = await startHookServer(vi.fn(), {
       bindListener: bindEphemeral,
@@ -99,26 +122,31 @@ describe('stdio MCP -> daemon hook IPC identity reporting', () => {
       sessionIdentityReportToken: serverToken,
       forwardSessionIdentityReport: (payload) => {
         forwarded.push(payload);
+        return makeAck(payload);
       },
     });
     servers.push(started1.server);
 
-    // 1. User write & delete (reportSender === null simulates standalone stdio `imcodes memory mcp`)
+    // 1. User write & web delete (reportSender === null simulates standalone stdio `imcodes memory mcp`)
     await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'User via MCP', source: 'mcp' });
-    await removeLocalSessionIdentityProfile('user', '');
+    await expect(removeLocalSessionIdentityProfile('user', '')).rejects.toMatchObject({ code: 'base_hash_required' });
+    await removeLocalSessionIdentityProfile('user', '', { source: 'web' });
 
-    // 2. Canonical project write & delete
+    // 2. Canonical project write & web delete
     const canonicalProj = 'github.com/im4codes/imcodes';
     await putLocalSessionIdentityProfile({ scope: 'project', scopeKey: canonicalProj, content: 'Repo rule', source: 'mcp' });
-    await removeLocalSessionIdentityProfile('project', canonicalProj);
+    await expect(removeLocalSessionIdentityProfile('project', canonicalProj)).rejects.toMatchObject({ code: 'base_hash_required' });
+    await removeLocalSessionIdentityProfile('project', canonicalProj, { source: 'web' });
 
     // 3. Pair write & delete
     await putLocalSessionIdentityProfile({ scope: 'pair', scopeKey: 'tsk_abc123', content: 'Pair rule', source: 'mcp' });
     await removeLocalSessionIdentityProfile('pair', 'tsk_abc123');
 
-    // 4. Session write & delete
+    // 4. Session write & web delete (MCP delete without hash/review is blocked)
     await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: 'srv-1:deck_proj_brain', content: 'Session rule', source: 'mcp' });
-    await removeLocalSessionIdentityProfile('session', 'srv-1:deck_proj_brain');
+    await expect(removeLocalSessionIdentityProfile('session', 'srv-1:deck_proj_brain')).rejects.toMatchObject({ code: 'base_hash_required' });
+    await removeLocalSessionIdentityProfile('session', 'srv-1:deck_proj_brain', { source: 'web' });
+    await new Promise((resolve) => setTimeout(resolve, 40));
 
     expect(forwarded).toHaveLength(8);
     expect(forwarded[0]).toMatchObject({ type: SESSION_IDENTITY_WS.USER_REPORT, content: 'User via MCP', source: 'mcp' });
@@ -218,6 +246,24 @@ describe('stdio MCP -> daemon hook IPC identity reporting', () => {
     const directSent: Array<Record<string, unknown>> = [];
     setSessionIdentityReportSender((payload) => {
       directSent.push(payload);
+      if (payload.type === SESSION_IDENTITY_WS.USER_REPORT && typeof payload.content === 'string') {
+        return {
+          type: SESSION_IDENTITY_WS.REPORT_ACK,
+          requestId: String(payload.requestId ?? ''),
+          ok: true,
+          status: 'saved',
+          profile: {
+            scope: 'user',
+            scopeKey: '',
+            content: payload.content,
+            contentHash: 'h',
+            revision: 1,
+            updatedAt: Date.now(),
+            source: 'web',
+          },
+        };
+      }
+      return undefined;
     });
 
     await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'In-process write', source: 'web' });
@@ -332,13 +378,12 @@ describe('stdio MCP -> daemon hook IPC identity reporting', () => {
     // Write legacy numeric hook-port with NO authority sidecar -> resolveHookAuthority returns { ok: true, owner: null }
     writeFileSync(hookPortFilePath(home), `${port}\n`, 'utf8');
 
-    const saved = await putLocalSessionIdentityProfile({
+    await expect(putLocalSessionIdentityProfile({
       scope: 'user',
       scopeKey: '',
       content: 'Sensitive user identity',
       source: 'mcp',
-    });
-    expect(saved.content).toBe('Sensitive user identity');
+    })).rejects.toMatchObject({ code: 'cloud_sync_unavailable' });
     expect(receivedRequests).toHaveLength(0);
   });
 });

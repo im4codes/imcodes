@@ -1,0 +1,407 @@
+import { createHash } from 'node:crypto';
+import { mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  getLocalSessionIdentityProfile,
+  listLocalSessionIdentityHistory,
+  putLocalSessionIdentityProfile,
+  removeLocalSessionIdentityProfile,
+  removeSessionIdentitiesForSession,
+  resetIdentityStoreCacheForTests,
+  setSessionIdentityReportSender,
+} from '../../src/daemon/session-identity-local-store.js';
+import { handleSessionIdentityLocalRequest } from '../../src/daemon/session-identity-server-sync.js';
+import {
+  cancelAllPendingSessionIdentityReportAcks,
+  resolveSessionIdentityReportAck,
+  sendSessionIdentityReportWithAck,
+} from '../../src/daemon/session-identity-report-rpc.js';
+import {
+  clearSessionIdentityProfile,
+  setSessionIdentityProfile,
+} from '../../src/daemon/session-identity-mcp-client.js';
+import { createMemoryMcpToolHandlers, type McpRuntimeCaller } from '../../src/daemon/memory-mcp-tools.js';
+import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
+import { SESSION_IDENTITY_GUARD_ERROR } from '../../shared/session-identity-guard.js';
+import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
+import { setDaemonCliControlEnabled, resetDaemonCliControlState } from '../../src/daemon/cli-control-state.js';
+
+function sha256(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+describe('daemon session identity history, CAS healing, and MCP clear guards', () => {
+  const home = mkdtempSync(join(tmpdir(), 'imcodes-id-hist-cas-'));
+  const canonicalProject = 'github.com/im4codes/imcodes';
+
+  beforeEach(async () => {
+    vi.stubEnv('IMCODES_HOME', home);
+    resetIdentityStoreCacheForTests();
+    resetDaemonCliControlState();
+    setDaemonCliControlEnabled(true, { sharedHost: false });
+    await rm(home, { recursive: true, force: true });
+  });
+
+  afterEach(async () => {
+    cancelAllPendingSessionIdentityReportAcks();
+    setSessionIdentityReportSender(null);
+    resetDaemonCliControlState();
+    resetIdentityStoreCacheForTests();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true });
+  });
+
+  it('requires exact expectedContentHash and substantive clearReview for MCP clear on non-empty user/project/session while allowing pair and localOverride', async () => {
+    const caller: McpRuntimeCaller = {
+      sessionName: 'deck_proj_brain',
+      namespace: { scope: 'user_private', userId: 'user-1', projectId: canonicalProject },
+    };
+    const brain = {
+      name: 'deck_proj_brain',
+      projectName: 'proj',
+      projectDir: home,
+      role: 'brain',
+      state: 'running',
+      agentType: 'claude-code-sdk',
+      contextNamespace: { scope: 'user_private', userId: 'user-1', projectId: canonicalProject },
+    };
+    const handlers = createMemoryMcpToolHandlers(caller, {
+      sendDeps: { listSessions: () => [brain as never] },
+      identityOptions: { endpoint: { serverId: 'srv-1', workerUrl: 'http://localhost', token: 'tok' } },
+      applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
+    });
+
+    // Seed non-empty user and synced project locally.
+    const userSeed = await putLocalSessionIdentityProfile({
+      scope: 'user',
+      scopeKey: '',
+      content: 'Important global rule for production migrations.',
+      source: 'web',
+      skipReport: true,
+    });
+    const projSeed = await putLocalSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: canonicalProject,
+      content: 'Important shared repo deployment policy.',
+      source: 'web',
+      skipReport: true,
+    });
+
+    // Missing expectedContentHash rejected.
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]({
+      identityScope: 'user',
+    })).resolves.toMatchObject({
+      status: 'error',
+      code: SESSION_IDENTITY_GUARD_ERROR.BASE_HASH_REQUIRED,
+      currentContentHash: userSeed.contentHash,
+    });
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]({
+      identityScope: 'project',
+    })).resolves.toMatchObject({
+      status: 'error',
+      code: SESSION_IDENTITY_GUARD_ERROR.BASE_HASH_REQUIRED,
+      currentContentHash: projSeed.contentHash,
+    });
+
+    // Filler clearReason rejected.
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]({
+      identityScope: 'user',
+      expectedContentHash: userSeed.contentHash,
+      clearReason: '清空',
+      previousContentReview: 'old',
+    })).resolves.toMatchObject({
+      status: 'error',
+      code: SESSION_IDENTITY_GUARD_ERROR.CLEAR_CONFIRMATION_REQUIRED,
+    });
+
+    // Valid expectedContentHash + substantive clearReason + previousContentReview succeeds and snapshots history.
+    setSessionIdentityReportSender((report) => ({
+      type: SESSION_IDENTITY_WS.REPORT_ACK,
+      requestId: String(report.requestId ?? ''),
+      ok: true,
+      status: 'saved',
+      profile: null,
+    }));
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]({
+      identityScope: 'project',
+      expectedContentHash: projSeed.contentHash,
+      clearReason: 'Project repository rules are being migrated to a new canonical repo identity',
+      previousContentReview: 'Previously contained shared repo deployment policy only',
+    })).resolves.toMatchObject({ status: 'ok', deleted: true });
+    const projHist = await listLocalSessionIdentityHistory('project', canonicalProject);
+    expect(projHist[0]?.action).toBe('before_delete');
+    expect(projHist[0]?.changeSummary).toContain('Clear reason:');
+
+    // localOverride remains exempt from reflection requirement.
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'project',
+      localOverride: true,
+      content: 'Local machine override only',
+    })).resolves.toMatchObject({ status: 'ok', saved: true, localOverride: true });
+
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]({
+      identityScope: 'project',
+      localOverride: true,
+    })).resolves.toMatchObject({ status: 'ok', deleted: true, localOverride: true });
+
+    await expect(clearSessionIdentityProfile('user', '')).resolves.toMatchObject({
+      status: 'error',
+      code: SESSION_IDENTITY_GUARD_ERROR.BASE_HASH_REQUIRED,
+    });
+  });
+
+  it('heals stale local SQLite on server CAS conflict without returning fake saved:true', async () => {
+    const serverContent = 'Server authoritative v5 rule';
+    const serverProfile = {
+      scope: 'user' as const,
+      scopeKey: '',
+      content: serverContent,
+      contentHash: sha256(serverContent),
+      revision: 5,
+      updatedAt: 5000,
+      source: 'web' as const,
+    };
+
+    // Seed stale local user copy (skipReport).
+    await putLocalSessionIdentityProfile({
+      scope: 'user',
+      scopeKey: '',
+      content: 'Old local v1 rule',
+      source: 'web',
+      skipReport: true,
+    });
+
+    setSessionIdentityReportSender((report) => ({
+      type: SESSION_IDENTITY_WS.REPORT_ACK,
+      requestId: String(report.requestId ?? ''),
+      ok: false,
+      status: 'conflict',
+      code: SESSION_IDENTITY_GUARD_ERROR.REVISION_CONFLICT,
+      error: 'Identity conflict on user profile',
+      profile: serverProfile,
+    }));
+
+    const res = await setSessionIdentityProfile({
+      scope: 'user',
+      scopeKey: '',
+      content: 'Old local v1 rule\nAdded offline rule',
+    });
+    expect(res).toMatchObject({
+      status: 'error',
+      reason: 'revision_conflict',
+      code: SESSION_IDENTITY_GUARD_ERROR.REVISION_CONFLICT,
+      currentContentHash: serverProfile.contentHash,
+    });
+
+    // Local SQLite must now match authoritative server v5.
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({
+      content: serverContent,
+      contentHash: serverProfile.contentHash,
+      revision: 5,
+    });
+  });
+
+  it('fails closed on offline user writes and marks offline canonical project writes cloudSynced=false', async () => {
+    setSessionIdentityReportSender(() => null);
+
+    await expect(putLocalSessionIdentityProfile({
+      scope: 'user',
+      scopeKey: '',
+      content: 'Should not persist offline',
+      source: 'mcp',
+    })).rejects.toMatchObject({ code: SESSION_IDENTITY_GUARD_ERROR.CLOUD_SYNC_UNAVAILABLE });
+    expect(await getLocalSessionIdentityProfile('user', '')).toBeNull();
+
+    const projSaved = await putLocalSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: canonicalProject,
+      content: 'Guarded local project write',
+      source: 'mcp',
+    });
+    expect(projSaved.cloudSynced).toBe(false);
+    expect(await getLocalSessionIdentityProfile('project', canonicalProject)).toMatchObject({
+      content: 'Guarded local project write',
+    });
+  });
+
+  it('bounds sendSessionIdentityReportWithAck timeout and resolves correlated ACKs', async () => {
+    const okPromise = sendSessionIdentityReportWithAck(
+      (payload) => {
+        setTimeout(() => {
+          resolveSessionIdentityReportAck({
+            type: SESSION_IDENTITY_WS.REPORT_ACK,
+            requestId: payload.requestId,
+            ok: true,
+            status: 'unchanged',
+            profile: null,
+          });
+        }, 10);
+      },
+      { type: SESSION_IDENTITY_WS.USER_REPORT, content: 'x' },
+      500,
+    );
+    await expect(okPromise).resolves.toMatchObject({ ok: true, status: 'unchanged' });
+
+    const timeoutPromise = sendSessionIdentityReportWithAck(() => true, { type: SESSION_IDENTITY_WS.USER_REPORT }, 120);
+    await expect(timeoutPromise).resolves.toBeNull();
+  });
+
+  it('retains up to 15 unique local history entries and deduplicates A/B jitter without evicting older snapshots', async () => {
+    for (let i = 1; i <= 17; i += 1) {
+      await putLocalSessionIdentityProfile({
+        scope: 'session',
+        scopeKey: 'srv-1:deck_hist_brain',
+        content: `Rule version ${i}`,
+        source: 'web',
+      });
+    }
+
+    let history = await listLocalSessionIdentityHistory('session', 'srv-1:deck_hist_brain');
+    expect(history).toHaveLength(15);
+
+    // Repeat A/B jitter using version 16 (already in history) and live 17; older distinct snapshots stay intact.
+    const beforeHashes = new Set(history.map((e) => e.contentHash));
+    await putLocalSessionIdentityProfile({
+      scope: 'session',
+      scopeKey: 'srv-1:deck_hist_brain',
+      content: 'Rule version 16',
+      source: 'web',
+    });
+    await putLocalSessionIdentityProfile({
+      scope: 'session',
+      scopeKey: 'srv-1:deck_hist_brain',
+      content: 'Rule version 17',
+      source: 'web',
+    });
+
+    history = await listLocalSessionIdentityHistory('session', 'srv-1:deck_hist_brain');
+    expect(history).toHaveLength(15);
+    expect(history[0]?.contentHash).toBeDefined();
+    expect(new Set(history.map((e) => e.contentHash))).toContain([...beforeHashes][0]);
+    expect(history.length).toBe(15);
+
+    await removeLocalSessionIdentityProfile('session', 'srv-1:deck_hist_brain', { source: 'web' });
+    history = await listLocalSessionIdentityHistory('session', 'srv-1:deck_hist_brain');
+    expect(history).toHaveLength(15);
+    expect(history[0]?.action).toBe('before_delete');
+  });
+
+  it('guards session scope via MCP (baseHash, anti-replacement, clear forbidden) while keeping pair exempt and LOCAL_REQUEST history/restore working', async () => {
+    const caller: McpRuntimeCaller = {
+      sessionName: 'deck_proj_brain',
+      namespace: { scope: 'user_private', userId: 'user-1', projectId: canonicalProject },
+    };
+    const brain = {
+      name: 'deck_proj_brain',
+      projectName: 'proj',
+      projectDir: home,
+      role: 'brain',
+      state: 'running',
+      agentType: 'claude-code-sdk',
+      contextNamespace: { scope: 'user_private', userId: 'user-1', projectId: canonicalProject },
+    };
+    const handlers = createMemoryMcpToolHandlers(caller, {
+      sendDeps: { listSessions: () => [brain as never] },
+      identityOptions: { endpoint: { serverId: 'srv-1', workerUrl: 'http://localhost', token: 'tok' } },
+      applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
+    });
+
+    // Empty session slot creation is allowed without expectedContentHash.
+    const initialRes = await handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'session',
+      content: 'Initial window persona rules for release coordination.',
+    }) as { status: string; saved: boolean; profile: { scopeKey: string } };
+    expect(initialRes).toMatchObject({ status: 'ok', saved: true });
+    const actualSessionKey = initialRes.profile.scopeKey;
+
+    // Non-empty session full overwrite without expectedContentHash fails closed.
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'session',
+      content: 'Completely replaced short text.',
+    })).resolves.toMatchObject({ status: 'error', code: SESSION_IDENTITY_GUARD_ERROR.BASE_HASH_REQUIRED });
+
+    // MCP clear on non-empty session scope requires exact expectedContentHash + substantive review.
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]({
+      identityScope: 'session',
+    })).resolves.toMatchObject({ status: 'error', code: SESSION_IDENTITY_GUARD_ERROR.BASE_HASH_REQUIRED });
+
+    // addRules works losslessly on session scope.
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'session',
+      addRules: ['Keep canary checks enabled before deploy.'],
+    })).resolves.toMatchObject({ status: 'ok', saved: true });
+
+    // Non-lossless overwrite with matching hash but no reflection fields fails with REFLECTION_REQUIRED.
+    const current = await getLocalSessionIdentityProfile('session', actualSessionKey);
+    expect(current).not.toBeNull();
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'session',
+      expectedContentHash: current!.contentHash,
+      content: 'Unrelated replacement.',
+    })).resolves.toMatchObject({ status: 'error', code: SESSION_IDENTITY_GUARD_ERROR.REFLECTION_REQUIRED });
+
+    // Even with substantive reflection fields, dropping existing content is blocked by anti-replacement guard.
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'session',
+      expectedContentHash: current!.contentHash,
+      content: 'Unrelated replacement.',
+      changeReason: 'Attempting to replace window persona rules with a shorter summary',
+      keptSummary: 'Tried to summarize release coordination guidance only',
+      removedSummary: 'Dropped canary check rule to shorten text',
+    })).resolves.toMatchObject({ status: 'error', code: SESSION_IDENTITY_GUARD_ERROR.DESTRUCTIVE_REPLACEMENT_BLOCKED });
+
+    // Non-lossless compress update that keeps core rules with substantive reflection succeeds and records changeSummary in history.
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'session',
+      expectedContentHash: current!.contentHash,
+      mode: 'compress',
+      content: 'Initial window persona rules for release coordination.\n- Keep canary checks enabled before deploy.',
+      changeReason: 'Normalized bullet formatting for readability without losing meaning',
+      keptSummary: 'Kept window persona release coordination and canary check rules',
+      removedSummary: 'none',
+    })).resolves.toMatchObject({ status: 'ok', saved: true });
+    const sessionHistAfterCompress = await listLocalSessionIdentityHistory('session', actualSessionKey);
+    expect(sessionHistAfterCompress[0]?.changeSummary).toContain('Reason: Normalized bullet formatting');
+
+    // LOCAL_REQUEST op=history and op=restore proxy local SQLite history and pin oldest entry.
+    const sent: Array<Record<string, unknown>> = [];
+    const fakeLink = { send: (msg: Record<string, unknown>) => sent.push(msg) } as never;
+    await handleSessionIdentityLocalRequest({
+      type: SESSION_IDENTITY_WS.LOCAL_REQUEST,
+      requestId: 'hist-1',
+      op: 'history',
+      scope: 'session',
+      scopeKey: actualSessionKey,
+    }, fakeLink);
+    const histResp = sent.pop() as { status: string; entries: Array<{ id: number; preview: string }> };
+    expect(histResp.status).toBe('ok');
+    expect(histResp.entries.length).toBeGreaterThanOrEqual(1);
+
+    await handleSessionIdentityLocalRequest({
+      type: SESSION_IDENTITY_WS.LOCAL_REQUEST,
+      requestId: 'restore-1',
+      op: 'restore',
+      scope: 'session',
+      scopeKey: actualSessionKey,
+      historyId: histResp.entries[histResp.entries.length - 1]!.id,
+    }, fakeLink);
+    const restoreResp = sent.find((m) => m.requestId === 'restore-1') as { status: string; restored: boolean; content: string };
+    expect(restoreResp).toMatchObject({
+      status: 'ok',
+      restored: true,
+      content: 'Initial window persona rules for release coordination.',
+    });
+
+    // Pair scope remains completely exempt from overwrite guard and clear restriction.
+    await putLocalSessionIdentityProfile({ scope: 'pair', scopeKey: 'tsk_exempt', content: 'Long initial pair note', source: 'mcp' });
+    await expect(putLocalSessionIdentityProfile({ scope: 'pair', scopeKey: 'tsk_exempt', content: 'Short', source: 'mcp' }))
+      .resolves.toMatchObject({ content: 'Short' });
+    await expect(removeLocalSessionIdentityProfile('pair', 'tsk_exempt')).resolves.toBe(true);
+
+    // Internal session_close cleanup bypasses MCP clear guard.
+    await expect(removeSessionIdentitiesForSession('deck_proj_brain')).resolves.toBe(1);
+  });
+});

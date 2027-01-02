@@ -7,7 +7,9 @@ import {
 import {
   handleSessionIdentityDelete,
   handleSessionIdentityGet,
+  handleSessionIdentityHistoryGet,
   handleSessionIdentityPut,
+  handleSessionIdentityRestore,
 } from './session-identity-http.js';
 import { SERVER_ID_HEADER } from '../../../shared/http-header-names.js';
 
@@ -44,4 +46,12 @@ sessionIdentityRoutes.put('/', async (c) => {
 
 sessionIdentityRoutes.delete('/', async (c) => {
   return handleSessionIdentityDelete(c, c.get('userId' as never) as string, undefined, requestServerId(c));
+});
+
+sessionIdentityRoutes.get('/history', async (c) => {
+  return handleSessionIdentityHistoryGet(c, c.get('userId' as never) as string, requestServerId(c));
+});
+
+sessionIdentityRoutes.post('/restore', async (c) => {
+  return handleSessionIdentityRestore(c, c.get('userId' as never) as string, requestServerId(c));
 });

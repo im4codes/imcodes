@@ -13,12 +13,40 @@ import {
 import {
   localSessionIdentityDbPath,
   resetIdentityStoreCacheForTests,
+  setSessionIdentityReportSender,
 } from '../../src/daemon/session-identity-local-store.js';
+import { createHash } from 'node:crypto';
+import { beforeEach } from 'vitest';
+import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
+
+beforeEach(() => {
+  setSessionIdentityReportSender((report) => {
+    if (report.type === SESSION_IDENTITY_WS.USER_REPORT && typeof report.content === 'string') {
+      return {
+        type: SESSION_IDENTITY_WS.REPORT_ACK,
+        requestId: String(report.requestId ?? ''),
+        ok: true,
+        status: 'saved',
+        profile: {
+          scope: 'user',
+          scopeKey: '',
+          content: report.content,
+          contentHash: createHash('sha256').update(report.content, 'utf8').digest('hex'),
+          revision: 1,
+          updatedAt: Date.now(),
+          source: report.source === 'web' ? 'web' : 'mcp',
+        },
+      };
+    }
+    return undefined;
+  });
+});
 
 const home = mkdtempSync(join(tmpdir(), 'imcodes-identity-client-'));
 const endpoint = { workerUrl: 'https://im.example.test/', serverId: 'srv-1', token: 'secret-token' };
 
 afterEach(async () => {
+  setSessionIdentityReportSender(null);
   vi.unstubAllEnvs();
   await rm(home, { recursive: true, force: true });
 });

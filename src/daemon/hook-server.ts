@@ -185,6 +185,14 @@ import {
 } from '../../shared/session-identity.js';
 import { getSessionIdentityReportSender } from './session-identity-local-store.js';
 import {
+  SESSION_IDENTITY_CHANGE_SUMMARY_MAX_CHARS,
+  SESSION_IDENTITY_INTERNAL_MANAGED_BLOCKS,
+  SESSION_IDENTITY_SET_MODES,
+  type SessionIdentityInternalManagedBlock,
+  type SessionIdentitySetMode,
+} from '../../shared/session-identity-guard.js';
+import type { SessionIdentityReportAck } from '../../shared/session-identity-ws.js';
+import {
   readProcessSharedMachineParticipants,
   refreshOwnerTurnAuthorityForSession,
   resolveSessionEffectiveSharedMachineAuthority,
@@ -1486,7 +1494,9 @@ export interface HookServerOptions {
   /** Test seam overriding the local `server.json` token used to authorize `/session-identity/report`. */
   sessionIdentityReportToken?: string;
   /** Test seam for forwarding validated `/session-identity/report` payloads to ServerLink. */
-  forwardSessionIdentityReport?: (report: Record<string, unknown>) => void | Promise<void>;
+  forwardSessionIdentityReport?: (
+    report: Record<string, unknown>,
+  ) => void | SessionIdentityReportAck | null | Promise<void | SessionIdentityReportAck | null>;
 }
 
 function readHookBearerOrHeaderToken(headers: http.IncomingHttpHeaders): string | null {
@@ -1518,25 +1528,68 @@ function validateSessionIdentityReportPayload(raw: unknown): Record<string, unkn
     }
     sourceFile = trimmedSourceFile;
   }
+function parseOptionalIdentityReportGuardFields(record: Record<string, unknown>): Record<string, unknown> {
+  const extra: Record<string, unknown> = {};
+  if (typeof record.requestId === 'string') {
+    const reqId = record.requestId.trim();
+    if (reqId && reqId.length <= 128 && !/[\u0000-\u001f\u007f]/u.test(reqId)) {
+      extra.requestId = reqId;
+    }
+  }
+  if (record.baseContentHash === null) {
+    extra.baseContentHash = null;
+  } else if (typeof record.baseContentHash === 'string') {
+    const trimmed = record.baseContentHash.trim();
+    if (!trimmed) {
+      extra.baseContentHash = null;
+    } else if (trimmed.length <= 128 && !/[\u0000-\u001f\u007f]/u.test(trimmed)) {
+      extra.baseContentHash = trimmed;
+    }
+  }
+  if (record.mode === SESSION_IDENTITY_SET_MODES.MERGE || record.mode === SESSION_IDENTITY_SET_MODES.COMPRESS) {
+    extra.mode = record.mode as SessionIdentitySetMode;
+  }
+  for (const field of ['changeSummary', 'changeReason', 'keptSummary', 'removedSummary', 'clearReason', 'previousContentReview'] as const) {
+    if (typeof record[field] === 'string') {
+      const trimmed = record[field].trim().slice(0, SESSION_IDENTITY_CHANGE_SUMMARY_MAX_CHARS);
+      if (trimmed) extra[field] = trimmed;
+    }
+  }
+  if (Array.isArray(record.addRules) && record.addRules.length > 0 && record.addRules.length <= 50 && record.addRules.every((r) => typeof r === 'string')) {
+    extra.addRules = record.addRules;
+  }
+  if (
+    record.internalManagedBlock === SESSION_IDENTITY_INTERNAL_MANAGED_BLOCKS.COLLAB_TOPOLOGY
+    || record.internalManagedBlock === SESSION_IDENTITY_INTERNAL_MANAGED_BLOCKS.PROJECT_PREFERENCES
+  ) {
+    extra.internalManagedBlock = record.internalManagedBlock as SessionIdentityInternalManagedBlock;
+  }
+  return extra;
+}
+
   switch (record.type) {
     case SESSION_IDENTITY_WS.USER_REPORT: {
+      const guardFields = parseOptionalIdentityReportGuardFields(record);
       if (record.deleted === true) {
         return {
           type: SESSION_IDENTITY_WS.USER_REPORT,
           deleted: true,
           ...(source ? { source } : {}),
+          ...guardFields,
         };
       }
-      if (typeof record.content !== 'string') return null;
-      if (sessionIdentityContentError(record.content, SESSION_IDENTITY_SCOPES.USER) !== null) return null;
+      if (typeof record.content !== 'string' && !Array.isArray(guardFields.addRules)) return null;
+      if (typeof record.content === 'string' && sessionIdentityContentError(record.content, SESSION_IDENTITY_SCOPES.USER) !== null) return null;
       return {
         type: SESSION_IDENTITY_WS.USER_REPORT,
-        content: record.content,
+        ...(typeof record.content === 'string' ? { content: record.content } : {}),
         ...(source ? { source } : {}),
         ...(sourceFile !== undefined ? { sourceFile } : {}),
+        ...guardFields,
       };
     }
     case SESSION_IDENTITY_WS.PROJECT_REPORT: {
+      const guardFields = parseOptionalIdentityReportGuardFields(record);
       const scopeKey = typeof record.scopeKey === 'string' ? record.scopeKey.trim() : '';
       if (
         !scopeKey
@@ -1552,16 +1605,18 @@ function validateSessionIdentityReportPayload(raw: unknown): Record<string, unkn
           scopeKey,
           deleted: true,
           ...(source ? { source } : {}),
+          ...guardFields,
         };
       }
-      if (typeof record.content !== 'string') return null;
-      if (sessionIdentityContentError(record.content, SESSION_IDENTITY_SCOPES.PROJECT) !== null) return null;
+      if (typeof record.content !== 'string' && !Array.isArray(guardFields.addRules)) return null;
+      if (typeof record.content === 'string' && sessionIdentityContentError(record.content, SESSION_IDENTITY_SCOPES.PROJECT) !== null) return null;
       return {
         type: SESSION_IDENTITY_WS.PROJECT_REPORT,
         scopeKey,
-        content: record.content,
+        ...(typeof record.content === 'string' ? { content: record.content } : {}),
         ...(source ? { source } : {}),
         ...(sourceFile !== undefined ? { sourceFile } : {}),
+        ...guardFields,
       };
     }
     case SESSION_IDENTITY_WS.LOCAL_REPORT: {
@@ -2102,7 +2157,17 @@ export async function startHookServer(
           && (validated.type === SESSION_IDENTITY_WS.USER_REPORT || validated.type === SESSION_IDENTITY_WS.PROJECT_REPORT);
         const forward = blockedSharedHostReport ? null : (options.forwardSessionIdentityReport ?? getSessionIdentityReportSender());
         if (forward) {
-          await forward(validated);
+          const ack = await forward(validated);
+          if (ack && typeof ack === 'object' && 'status' in ack) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: ack.ok, forwarded: true, ack }));
+            return;
+          }
+          if (ack === null && typeof validated.requestId === 'string') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, forwarded: false, ack: null }));
+            return;
+          }
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, forwarded: Boolean(forward) }));

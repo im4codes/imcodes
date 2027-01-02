@@ -39,6 +39,11 @@ import {
   sessionIdentityContentError,
   sessionIdentityScopeKeyError,
 } from '../../../shared/session-identity.js';
+import {
+  getServerSessionIdentityHistoryEntry,
+  listServerSessionIdentityHistory,
+  restoreServerSessionIdentityFromHistory,
+} from '../db/session-identity-history-queries.js';
 
 type IdentityHttpEnv<TVariables extends object> = { Bindings: Env; Variables: TVariables };
 
@@ -182,7 +187,18 @@ async function callDaemonLocal<
 >(
   c: Context<IdentityHttpEnv<TVariables>, TPath, TInput>,
   serverId: string | undefined,
-  payload: { op: 'get' | 'set' | 'delete'; scope: 'project' | 'session' | 'pair'; scopeKey: string; content?: string; source?: 'web' | 'mcp'; sourceFile?: string; sessionName?: string },
+  payload: {
+    op: 'get' | 'set' | 'delete' | 'history' | 'restore';
+    scope: 'project' | 'session' | 'pair';
+    scopeKey: string;
+    content?: string;
+    source?: 'web' | 'mcp';
+    sourceFile?: string;
+    sessionName?: string;
+    historyId?: number;
+    includeContent?: boolean;
+    expectedContentHash?: string | null;
+  },
   sessionCoveredParticipant = false,
 ): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false; response: Response }> {
   if (!serverId) {
@@ -206,7 +222,15 @@ async function callDaemonLocal<
       SESSION_IDENTITY_LOCAL_RPC_TIMEOUT_MS,
     );
     if (body.status !== 'ok') {
-      return { ok: false, response: c.json({ error: typeof body.error === 'string' ? body.error : 'identity_local_failed' }, 502) };
+      const errCode = typeof body.error === 'string' ? body.error : 'identity_local_failed';
+      const status = errCode === 'not_found' ? 404 : (errCode === 'revision_conflict' ? 409 : 502);
+      return {
+        ok: false,
+        response: c.json({
+          error: errCode,
+          ...(body.currentContentHash !== undefined ? { currentContentHash: body.currentContentHash } : {}),
+        }, status),
+      };
     }
     return { ok: true, body };
   } catch (err) {
@@ -763,4 +787,223 @@ export async function handleSessionIdentityDelete<
     });
   }
   return c.json({ deleted });
+}
+
+export async function handleSessionIdentityHistoryGet<
+  TVariables extends object,
+  TPath extends string,
+  TInput extends Input,
+>(
+  c: Context<IdentityHttpEnv<TVariables>, TPath, TInput>,
+  ownerUserId: string,
+  serverId?: string,
+): Promise<Response> {
+  const actingUserId = c.get('userId' as never) as string | undefined;
+  if (!actingUserId || actingUserId !== ownerUserId) {
+    return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
+  }
+  const scope = readScope(c);
+  if (
+    !scope
+    || (scope !== SESSION_IDENTITY_SCOPES.USER
+      && scope !== SESSION_IDENTITY_SCOPES.PROJECT
+      && scope !== SESSION_IDENTITY_SCOPES.SESSION)
+  ) {
+    return c.json({ error: 'identity_scope_invalid' }, 400);
+  }
+  const localOnly = isLocalOnlyFlag(c.req.query('localOnly'));
+  const rawScopeKey = scope === SESSION_IDENTITY_SCOPES.USER ? '' : (c.req.query('scopeKey') ?? '').trim();
+  const historyIdRaw = c.req.query('historyId');
+  let historyId: number | undefined;
+  if (historyIdRaw !== undefined && historyIdRaw !== '') {
+    historyId = Number.parseInt(historyIdRaw, 10);
+    if (!Number.isInteger(historyId) || historyId <= 0) {
+      return c.json({ error: 'identity_history_id_invalid' }, 400);
+    }
+  }
+  const includeContent = c.req.query('includeContent') === '1' || c.req.query('includeContent') === 'true';
+
+  if (scope === SESSION_IDENTITY_SCOPES.SESSION || (scope === SESSION_IDENTITY_SCOPES.PROJECT && (localOnly || isLocalProjectIdentityOverrideKey(rawScopeKey)))) {
+    let targetScopeKey = rawScopeKey;
+    if (scope === SESSION_IDENTITY_SCOPES.PROJECT) {
+      const resolved = resolveProjectIdentityTarget(rawScopeKey, serverId, true);
+      if (!resolved.ok) return c.json({ error: resolved.error }, 400);
+      targetScopeKey = resolved.scopeKey;
+    } else if (!targetScopeKey || sessionIdentityScopeKeyError(scope, targetScopeKey) !== null) {
+      return c.json({ error: 'identity_scope_key_invalid' }, 400);
+    }
+    const daemon = await callDaemonLocal(c, serverId, {
+      op: 'history',
+      scope,
+      scopeKey: targetScopeKey,
+      ...(historyId !== undefined ? { historyId } : { includeContent }),
+    });
+    if (!daemon.ok) return daemon.response;
+    if (historyId !== undefined) return c.json({ entry: daemon.body.entry ?? null });
+    return c.json({ scope, scopeKey: targetScopeKey, entries: Array.isArray(daemon.body.entries) ? daemon.body.entries : [] });
+  }
+
+  if (scope === SESSION_IDENTITY_SCOPES.PROJECT) {
+    if (
+      !rawScopeKey
+      || sessionIdentityScopeKeyError(scope, rawScopeKey) !== null
+      || isLocalProjectIdentityOverrideKey(rawScopeKey)
+      || !isCanonicalProjectIdentityKey(rawScopeKey)
+    ) {
+      return c.json({ error: 'identity_scope_key_invalid' }, 400);
+    }
+    if (await denyCrossDeviceCanonicalProjectAccess(c.env.DB, actingUserId, ownerUserId, serverId)) {
+      return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
+    }
+  }
+  if (historyId !== undefined) {
+    const entry = await getServerSessionIdentityHistoryEntry(c.env.DB, ownerUserId, scope, rawScopeKey, historyId);
+    if (!entry) return c.json({ error: 'not_found' }, 404);
+    return c.json({ entry });
+  }
+  const entries = await listServerSessionIdentityHistory(c.env.DB, ownerUserId, scope, rawScopeKey, includeContent);
+  return c.json({ scope, scopeKey: rawScopeKey, entries });
+}
+
+export async function handleSessionIdentityRestore<
+  TVariables extends object,
+  TPath extends string,
+  TInput extends Input,
+>(
+  c: Context<IdentityHttpEnv<TVariables>, TPath, TInput>,
+  ownerUserId: string,
+  serverId?: string,
+): Promise<Response> {
+  const actingUserId = c.get('userId' as never) as string | undefined;
+  if (!actingUserId || actingUserId !== ownerUserId) {
+    return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
+  }
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  if (!body) return c.json({ error: 'identity_request_invalid' }, 400);
+  const scope = body.scope === SESSION_IDENTITY_SCOPES.USER
+    || body.scope === SESSION_IDENTITY_SCOPES.PROJECT
+    || body.scope === SESSION_IDENTITY_SCOPES.SESSION
+    ? body.scope
+    : null;
+  if (!scope) return c.json({ error: 'identity_scope_invalid' }, 400);
+  const localOnly = body.localOnly === true;
+  const scopeKey = scope === SESSION_IDENTITY_SCOPES.USER
+    ? ''
+    : (typeof body.scopeKey === 'string' ? body.scopeKey.trim() : '');
+  const historyId = typeof body.historyId === 'number' && Number.isInteger(body.historyId) && body.historyId > 0
+    ? body.historyId
+    : null;
+  if (historyId === null) return c.json({ error: 'identity_history_id_invalid' }, 400);
+  const expectedContentHash = body.expectedContentHash === undefined
+    ? undefined
+    : (body.expectedContentHash === null
+      ? null
+      : (typeof body.expectedContentHash === 'string' ? body.expectedContentHash.trim() || null : undefined));
+
+  if (scope === SESSION_IDENTITY_SCOPES.SESSION || (scope === SESSION_IDENTITY_SCOPES.PROJECT && (localOnly || isLocalProjectIdentityOverrideKey(scopeKey)))) {
+    let targetScopeKey = scopeKey;
+    if (scope === SESSION_IDENTITY_SCOPES.PROJECT) {
+      const resolved = resolveProjectIdentityTarget(scopeKey, serverId, true);
+      if (!resolved.ok) return c.json({ error: resolved.error }, 400);
+      targetScopeKey = resolved.scopeKey;
+    } else if (!targetScopeKey || sessionIdentityScopeKeyError(scope, targetScopeKey) !== null) {
+      return c.json({ error: 'identity_scope_key_invalid' }, 400);
+    }
+    const daemon = await callDaemonLocal(c, serverId, {
+      op: 'restore',
+      scope,
+      scopeKey: targetScopeKey,
+      historyId,
+      ...(expectedContentHash !== undefined ? { expectedContentHash } : {}),
+    });
+    if (!daemon.ok) return daemon.response;
+    const deleted = daemon.body.deleted === true;
+    const revision = typeof daemon.body.revision === 'number' ? daemon.body.revision : undefined;
+    const updatedAt = typeof daemon.body.updatedAt === 'number' ? daemon.body.updatedAt : Date.now();
+    WsBridge.broadcastSessionIdentityChanged?.({
+      ownerUserId,
+      scope,
+      scopeKey: targetScopeKey,
+      deleted,
+      ...(revision !== undefined ? { revision } : {}),
+      updatedAt,
+      source: 'web',
+      ...(serverId ? { serverId } : {}),
+    });
+    return c.json({
+      restored: true,
+      deleted,
+      profile: deleted ? null : {
+        scope,
+        scopeKey: targetScopeKey,
+        content: typeof daemon.body.content === 'string' ? daemon.body.content : '',
+        contentHash: typeof daemon.body.contentHash === 'string' ? daemon.body.contentHash : '',
+        revision: revision ?? 1,
+        updatedAt,
+        source: 'web',
+      },
+      previousHistoryId: typeof daemon.body.previousHistoryId === 'number' ? daemon.body.previousHistoryId : null,
+      revision,
+      updatedAt,
+    });
+  }
+
+  if (scope === SESSION_IDENTITY_SCOPES.PROJECT) {
+    if (!scopeKey || sessionIdentityScopeKeyError(scope, scopeKey) !== null || isLocalProjectIdentityOverrideKey(scopeKey) || !isCanonicalProjectIdentityKey(scopeKey)) {
+      return c.json({ error: 'identity_scope_key_invalid' }, 400);
+    }
+    if (await denyCrossDeviceCanonicalProjectAccess(c.env.DB, actingUserId, ownerUserId, serverId)) {
+      return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
+    }
+  }
+
+  const outcome = await restoreServerSessionIdentityFromHistory(c.env.DB, {
+    userId: ownerUserId,
+    scope,
+    scopeKey,
+    historyId,
+    ...(expectedContentHash !== undefined ? { expectedContentHash } : {}),
+  });
+  if (outcome.status === 'not_found') return c.json({ error: 'not_found' }, 404);
+  if (outcome.status === 'conflict') {
+    return c.json({ error: 'revision_conflict', currentContentHash: outcome.currentContentHash }, 409);
+  }
+
+  if (scope === SESSION_IDENTITY_SCOPES.USER) {
+    void WsBridge.pushEffectiveUserIdentityToOnlineDaemons(c.env.DB, ownerUserId, {
+      preloadedPersonal: outcome.profile,
+    }).catch(() => {});
+  } else {
+    WsBridge.pushProjectIdentityToLocalDaemons({
+      userId: ownerUserId,
+      scopeKey,
+      deleted: outcome.deleted,
+      ...(outcome.profile ? {
+        content: outcome.profile.content,
+        contentHash: outcome.profile.contentHash,
+      } : {}),
+      revision: outcome.revision,
+      updatedAt: outcome.updatedAt,
+    });
+    maybeSyncLegacyProjectDaemon(serverId, outcome.deleted
+      ? { op: 'delete', scopeKey }
+      : { op: 'set', scopeKey, content: outcome.profile?.content ?? '' });
+  }
+  WsBridge.broadcastSessionIdentityChanged?.({
+    ownerUserId,
+    scope,
+    scopeKey,
+    deleted: outcome.deleted,
+    revision: outcome.revision,
+    updatedAt: outcome.updatedAt,
+    source: 'web',
+  });
+  return c.json({
+    restored: true,
+    deleted: outcome.deleted,
+    profile: outcome.profile,
+    previousHistoryId: outcome.previousHistoryId,
+    revision: outcome.revision,
+    updatedAt: outcome.updatedAt,
+  });
 }

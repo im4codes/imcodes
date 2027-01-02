@@ -231,7 +231,7 @@ describe('metadata-first steady-state session identity reconciliation', () => {
     resetSessionIdentityResolverCacheForTests();
 
     const userContent = `user-global:${'U'.repeat(90_000)}`;
-    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: userContent, source: 'web' });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: userContent, source: 'web', skipReport: true });
     const projContent = `proj-rules:${'😀'.repeat(60_000)}`;
     await putLocalSessionIdentityProfile({ scope: 'project', scopeKey: 'repo-1', content: projContent, source: 'mcp' });
 
@@ -300,7 +300,7 @@ describe('metadata-first steady-state session identity reconciliation', () => {
       scope: 'session',
       scopeKey: 'srv-9:deck_proj_worker_7',
       content: 'worker-7-updated',
-      source: 'mcp',
+      source: 'web',
     });
     const updateRes = await syncSessionIdentities({
       listLocalSessions: () => liveSessions,
@@ -326,7 +326,7 @@ describe('metadata-first steady-state session identity reconciliation', () => {
     resetIdentityStoreCacheForTests();
     resetSessionIdentityResolverCacheForTests();
 
-    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'base-user', source: 'web' });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'base-user', source: 'web', skipReport: true });
     await putLocalSessionIdentityProfile({ scope: 'pair', scopeKey: 'tsk_round_1', content: 'pair-one', source: 'mcp' });
     await putLocalSessionIdentityProfile({ scope: 'pair', scopeKey: 'tsk_round_2', content: 'pair-two', source: 'mcp' });
 
@@ -374,7 +374,7 @@ describe('metadata-first steady-state session identity reconciliation', () => {
     resetIdentityStoreCacheForTests();
     resetSessionIdentityResolverCacheForTests();
 
-    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'valid', source: 'web' });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'valid', source: 'web', skipReport: true });
     resetIdentityStoreCacheForTests();
     await writeFile(localSessionIdentityDbPath(), 'corrupted sqlite bytes');
 

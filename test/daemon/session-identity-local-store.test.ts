@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFile, rm, stat, writeFile, mkdir } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -34,8 +35,36 @@ const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
 
 const home = mkdtempSync(join(tmpdir(), 'imcodes-identity-local-store-'));
 
+function installLoopbackAckSender(capture?: Array<Record<string, unknown>>): void {
+  setSessionIdentityReportSender((report) => {
+    capture?.push(report);
+    if (
+      (report.type === SESSION_IDENTITY_WS.USER_REPORT || report.type === SESSION_IDENTITY_WS.PROJECT_REPORT)
+      && typeof report.content === 'string'
+    ) {
+      return {
+        type: SESSION_IDENTITY_WS.REPORT_ACK,
+        requestId: String(report.requestId ?? ''),
+        ok: true,
+        status: 'saved',
+        profile: {
+          scope: report.type === SESSION_IDENTITY_WS.USER_REPORT ? 'user' : 'project',
+          scopeKey: report.type === SESSION_IDENTITY_WS.USER_REPORT ? '' : String(report.scopeKey ?? ''),
+          content: report.content,
+          contentHash: createHash('sha256').update(report.content, 'utf8').digest('hex'),
+          revision: 1,
+          updatedAt: Date.now(),
+          source: report.source === 'web' ? 'web' : 'mcp',
+        },
+      };
+    }
+    return undefined;
+  });
+}
+
 beforeEach(async () => {
   resetIdentityStoreCacheForTests();
+  installLoopbackAckSender();
   await rm(home, { recursive: true, force: true });
 });
 
@@ -88,7 +117,7 @@ describe('daemon-local session identity store', () => {
     await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'user', source: 'mcp' });
     await putLocalSessionIdentityProfile({ scope: 'project', scopeKey: 'repo', content: 'project', source: 'mcp' });
     expect((await listLocalSessionIdentityProfiles()).map((profile) => profile.scope)).toEqual(['user', 'project']);
-    await expect(removeLocalSessionIdentityProfile('user', '')).resolves.toBe(true);
+    await expect(removeLocalSessionIdentityProfile('user', '', { source: 'web' })).resolves.toBe(true);
     expect(await getLocalSessionIdentityProfile('project', 'repo')).toMatchObject({ content: 'project' });
     expect(await getLocalSessionIdentityProfile('user', '')).toBeNull();
   });
@@ -196,7 +225,7 @@ describe('daemon-local session identity store', () => {
         scope: 'session',
         scopeKey: `srv-1:sess-${i % 8}`,
         content: `${i}:${largePayload}`,
-        source: 'mcp',
+        source: 'web',
       });
     }
     const readOne = await getLocalSessionIdentityProfile('session', 'srv-1:sess-3');
@@ -297,11 +326,11 @@ describe('daemon-local session identity store', () => {
       }, { timeout: 3_000 });
 
       // 3. Subsequent writes and reads keep monotonic revision and normal busy_timeout intact.
-      const w1 = await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'after-truncate-1', source: 'mcp' });
-      const w2 = await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'after-truncate-2', source: 'mcp' });
+      const w1 = await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'after-truncate-1', source: 'web', skipReport: true });
+      const w2 = await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'after-truncate-1\nafter-truncate-2', source: 'web', skipReport: true });
       expect(w1.revision).toBe(2);
       expect(w2.revision).toBe(3);
-      expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({ content: 'after-truncate-2', revision: 3 });
+      expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({ content: 'after-truncate-1\nafter-truncate-2', revision: 3 });
     } finally {
       try { pinReader.close(); } catch { /* ignore */ }
     }
@@ -386,7 +415,10 @@ describe('daemon-local session identity store', () => {
       { scope: 'user', scopeKey: '' },
       { scope: 'session', scopeKey: 'srv-1:missing' },
     ]);
-    expect(fetched).toEqual([savedUser, savedProj]);
+    expect(fetched).toMatchObject([
+      { scope: savedUser.scope, scopeKey: savedUser.scopeKey, content: savedUser.content, contentHash: savedUser.contentHash, revision: savedUser.revision },
+      savedProj,
+    ]);
     const afterPkStats = identityStoreReadStatsForTests();
     expect(afterPkStats.pkReads).toBe(afterMetaStats.pkReads + 3);
     expect(afterPkStats.listScans).toBe(beforeStats.listScans);
@@ -458,7 +490,7 @@ describe('daemon-local session identity store', () => {
     legacyDb.close();
 
     expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({ content: 'legacy' });
-    expect(await removeLocalSessionIdentityProfile('user', '')).toBe(true);
+    expect(await removeLocalSessionIdentityProfile('user', '', { source: 'web' })).toBe(true);
     const legacyCheck = new DatabaseSync(localSessionIdentityDbPath());
     try {
       const av = legacyCheck.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum?: number };
@@ -581,9 +613,7 @@ describe('daemon-local session identity store', () => {
   it('suppresses USER_REPORT and canonical PROJECT_REPORT when host is confirmed shared while still reporting LOCAL_REPORT and unshared hosts', async () => {
     vi.stubEnv('IMCODES_HOME', home);
     const reports: Array<Record<string, unknown>> = [];
-    setSessionIdentityReportSender((report) => {
-      reports.push(report as unknown as Record<string, unknown>);
-    });
+    installLoopbackAckSender(reports);
 
     setDaemonCliControlEnabled(false, { sharedHost: true });
     await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'shared user', source: 'mcp' });
@@ -593,8 +623,8 @@ describe('daemon-local session identity store', () => {
       content: 'shared canonical',
       source: 'mcp',
     });
-    await removeLocalSessionIdentityProfile('user', '');
-    await removeLocalSessionIdentityProfile('project', 'github.com/im4codes/imcodes');
+    await removeLocalSessionIdentityProfile('user', '', { source: 'web' });
+    await removeLocalSessionIdentityProfile('project', 'github.com/im4codes/imcodes', { source: 'web' });
     await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: 'srv-1:deck_p_brain', content: 'local session', source: 'mcp' });
     expect(reports.map((r) => r.type)).toEqual([SESSION_IDENTITY_WS.LOCAL_REPORT]);
 

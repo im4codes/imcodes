@@ -139,7 +139,7 @@ describe('cross-device PROJECT identity daemon sync & local override isolation',
       source: 'mcp',
     });
 
-    await removeLocalSessionIdentityProfile('project', CANONICAL_PROJECT);
+    await removeLocalSessionIdentityProfile('project', CANONICAL_PROJECT, { source: 'web' });
     expect(reports).toHaveLength(2);
     expect(reports[1]).toMatchObject({
       type: SESSION_IDENTITY_WS.PROJECT_REPORT,

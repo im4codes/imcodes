@@ -691,11 +691,27 @@ describe('Cross-device shared PROJECT identity & security boundaries (server)', 
       revision: 2,
     });
 
-    // Delete via PROJECT_REPORT writes an authoritative tombstone (content=NULL, deleted_at!=NULL)
+    // MCP delete on canonical PROJECT is blocked; human Web source delete writes an authoritative tombstone.
+    srvA.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.PROJECT_REPORT,
+      requestId: 'req-del-mcp-blocked',
+      scopeKey: CANONICAL_PROJECT,
+      deleted: true,
+      source: 'mcp',
+    })));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(mem.profiles.get(`user-1\0project\0${CANONICAL_PROJECT}`)?.content).toBe(pod2Content);
+    expect(srvA.sent.find((m) => m.type === SESSION_IDENTITY_WS.REPORT_ACK && m.requestId === 'req-del-mcp-blocked')).toMatchObject({
+      ok: false,
+      status: 'blocked',
+      code: 'base_hash_required',
+    });
+
     srvA.emit('message', Buffer.from(JSON.stringify({
       type: SESSION_IDENTITY_WS.PROJECT_REPORT,
       scopeKey: CANONICAL_PROJECT,
       deleted: true,
+      source: 'web',
     })));
     await new Promise((resolve) => setTimeout(resolve, 25));
     const tombstoned = mem.profiles.get(`user-1\0project\0${CANONICAL_PROJECT}`);
@@ -1742,7 +1758,7 @@ describe('Cross-device shared PROJECT identity & security boundaries (server)', 
     try {
       clearChanged();
 
-      // 1. Daemon USER_REPORT set & delete -> owner only
+      // 1. Daemon USER_REPORT set & delete (MCP delete blocked, web delete broadcasts) -> owner only
       daemon.emit('message', Buffer.from(JSON.stringify({
         type: SESSION_IDENTITY_WS.USER_REPORT,
         content: 'Owner MCP user prompt',
@@ -1755,17 +1771,26 @@ describe('Cross-device shared PROJECT identity & security boundaries (server)', 
         source: 'mcp',
       })));
       await flushAsync();
+      expect(changedOf(ownerBrowser)).toEqual([
+        expect.objectContaining({ scope: 'user', scopeKey: '', deleted: false, source: 'mcp' }),
+      ]);
+      daemon.emit('message', Buffer.from(JSON.stringify({
+        type: SESSION_IDENTITY_WS.USER_REPORT,
+        deleted: true,
+        source: 'web',
+      })));
+      await flushAsync();
 
       expect(changedOf(ownerBrowser)).toEqual([
         expect.objectContaining({ scope: 'user', scopeKey: '', deleted: false, source: 'mcp' }),
-        expect.objectContaining({ scope: 'user', scopeKey: '', deleted: true, source: 'mcp' }),
+        expect.objectContaining({ scope: 'user', scopeKey: '', deleted: true, source: 'web' }),
       ]);
       expect(changedOf(crossAccountBrowser)).toHaveLength(0);
       expect(changedOf(viewerShareBrowser)).toHaveLength(0);
       expect(changedOf(serverParticipantBrowser)).toHaveLength(0);
       expect(changedOf(sessionParticipantBrowser)).toHaveLength(0);
 
-      // 2. Daemon canonical PROJECT_REPORT set & delete -> owner only
+      // 2. Daemon canonical PROJECT_REPORT set & delete (MCP delete blocked, web delete broadcasts) -> owner only
       clearChanged();
       daemon.emit('message', Buffer.from(JSON.stringify({
         type: SESSION_IDENTITY_WS.PROJECT_REPORT,
@@ -1781,10 +1806,20 @@ describe('Cross-device shared PROJECT identity & security boundaries (server)', 
         source: 'mcp',
       })));
       await flushAsync();
+      expect(changedOf(ownerBrowser)).toEqual([
+        expect.objectContaining({ scope: 'project', scopeKey: CANONICAL_PROJECT, deleted: false, source: 'mcp' }),
+      ]);
+      daemon.emit('message', Buffer.from(JSON.stringify({
+        type: SESSION_IDENTITY_WS.PROJECT_REPORT,
+        scopeKey: CANONICAL_PROJECT,
+        deleted: true,
+        source: 'web',
+      })));
+      await flushAsync();
 
       expect(changedOf(ownerBrowser)).toEqual([
         expect.objectContaining({ scope: 'project', scopeKey: CANONICAL_PROJECT, deleted: false, source: 'mcp' }),
-        expect.objectContaining({ scope: 'project', scopeKey: CANONICAL_PROJECT, deleted: true, source: 'mcp' }),
+        expect.objectContaining({ scope: 'project', scopeKey: CANONICAL_PROJECT, deleted: true, source: 'web' }),
       ]);
       expect(changedOf(crossAccountBrowser)).toHaveLength(0);
       expect(changedOf(viewerShareBrowser)).toHaveLength(0);

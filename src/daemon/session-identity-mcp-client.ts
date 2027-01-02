@@ -18,13 +18,20 @@ import {
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import {
+  SessionIdentityGuardError,
   SessionIdentityRevisionConflictError,
   getLocalSessionIdentityProfile,
   getLocalSessionIdentityProfileStrict,
   listLocalSessionIdentityProfiles,
   putLocalSessionIdentityProfile,
   removeLocalSessionIdentityProfile,
+  type LocalIdentityProfileWithSyncMeta,
 } from './session-identity-local-store.js';
+import {
+  SESSION_IDENTITY_GUARD_ERROR,
+  type SessionIdentityInternalManagedBlock,
+  type SessionIdentitySetMode,
+} from '../../shared/session-identity-guard.js';
 
 export interface SessionIdentityEndpoint {
   serverId: string;
@@ -39,9 +46,21 @@ export interface SessionIdentityClientOptions {
   timeoutMs?: number;
 }
 
-type Failure = { status: 'error'; reason: MCPErrorReason; message: string };
+type Failure = {
+  status: 'error';
+  reason: MCPErrorReason;
+  message: string;
+  code?: string;
+  currentContentHash?: string | null;
+  missingUnitPreviews?: string[];
+};
 export type IdentityGetResult = { status: 'ok'; profile: SessionIdentityProfile | null } | Failure;
-export type IdentityWriteResult = { status: 'ok'; profile: SessionIdentityProfile } | Failure;
+export type IdentityWriteResult = {
+  status: 'ok';
+  profile: SessionIdentityProfile;
+  cloudSynced?: boolean;
+  previousHistoryId?: number;
+} | Failure;
 export type IdentityDeleteResult = { status: 'ok'; deleted: boolean } | Failure;
 export type IdentityListResult = {
   status: 'ok';
@@ -50,8 +69,39 @@ export type IdentityListResult = {
   truncated: boolean;
 } | Failure;
 
-function failure(reason: MCPErrorReason, message: string): Failure {
-  return { status: 'error', reason, message: sanitizeMcpErrorMessage(message) };
+function failure(
+  reason: MCPErrorReason,
+  message: string,
+  extra?: { code?: string; currentContentHash?: string | null; missingUnitPreviews?: string[] },
+): Failure {
+  return {
+    status: 'error',
+    reason,
+    message: sanitizeMcpErrorMessage(message),
+    ...(extra?.code ? { code: extra.code } : {}),
+    ...(extra?.currentContentHash !== undefined ? { currentContentHash: extra.currentContentHash } : {}),
+    ...(extra?.missingUnitPreviews && extra.missingUnitPreviews.length > 0 ? { missingUnitPreviews: extra.missingUnitPreviews } : {}),
+  };
+}
+
+function mapIdentityError(err: unknown, fallbackReason: MCPErrorReason): Failure {
+  const message = err instanceof Error ? err.message : String(err);
+  if (err instanceof SessionIdentityGuardError) {
+    const reason = err.code === SESSION_IDENTITY_GUARD_ERROR.REVISION_CONFLICT
+      ? MCP_ERROR_REASONS.REVISION_CONFLICT
+      : (err.code === SESSION_IDENTITY_GUARD_ERROR.CLOUD_SYNC_UNAVAILABLE
+          ? MCP_ERROR_REASONS.TARGET_UNAVAILABLE
+          : MCP_ERROR_REASONS.VALIDATION_FAILED);
+    return failure(reason, message, {
+      code: err.code,
+      currentContentHash: err.currentContentHash,
+      missingUnitPreviews: err.missingUnitPreviews,
+    });
+  }
+  const reason = err instanceof SessionIdentityRevisionConflictError
+    ? MCP_ERROR_REASONS.REVISION_CONFLICT
+    : fallbackReason;
+  return failure(reason, message);
 }
 
 async function resolveServerId(options: SessionIdentityClientOptions): Promise<string> {
@@ -95,11 +145,20 @@ export async function setSessionIdentityProfile(
     expectedRevision?: number | null;
     expectedContentHash?: string | null;
     sourceFile?: string;
+    addRules?: string[];
+    mode?: SessionIdentitySetMode;
+    changeSummary?: string;
+    changeReason?: string;
+    keptSummary?: string;
+    removedSummary?: string;
+    requireReflection?: boolean;
+    internalManagedBlock?: SessionIdentityInternalManagedBlock;
+    reportTimeoutMs?: number;
   },
   _options: SessionIdentityClientOptions = {},
 ): Promise<IdentityWriteResult> {
   try {
-    const profile = await putLocalSessionIdentityProfile({
+    const saved: LocalIdentityProfileWithSyncMeta = await putLocalSessionIdentityProfile({
       scope: input.scope,
       scopeKey: input.scopeKey,
       content: input.content,
@@ -107,14 +166,25 @@ export async function setSessionIdentityProfile(
       ...(input.expectedContentHash !== undefined ? { expectedContentHash: input.expectedContentHash } : {}),
       source: 'mcp',
       sourceFile: input.sourceFile,
+      ...(input.addRules ? { addRules: input.addRules } : {}),
+      ...(input.mode ? { mode: input.mode } : {}),
+      ...(input.changeSummary ? { changeSummary: input.changeSummary } : {}),
+      ...(input.changeReason ? { changeReason: input.changeReason } : {}),
+      ...(input.keptSummary ? { keptSummary: input.keptSummary } : {}),
+      ...(input.removedSummary ? { removedSummary: input.removedSummary } : {}),
+      ...(input.requireReflection !== undefined ? { requireReflection: input.requireReflection } : {}),
+      ...(input.internalManagedBlock ? { internalManagedBlock: input.internalManagedBlock } : {}),
+      ...(input.reportTimeoutMs !== undefined ? { reportTimeoutMs: input.reportTimeoutMs } : {}),
     });
-    return { status: 'ok', profile };
+    const { cloudSynced, previousHistoryId, ...profile } = saved;
+    return {
+      status: 'ok',
+      profile,
+      ...(cloudSynced !== undefined ? { cloudSynced } : {}),
+      ...(previousHistoryId !== undefined ? { previousHistoryId } : {}),
+    };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    const reason = err instanceof SessionIdentityRevisionConflictError
-      ? MCP_ERROR_REASONS.REVISION_CONFLICT
-      : MCP_ERROR_REASONS.VALIDATION_FAILED;
-    return failure(reason, message);
+    return mapIdentityError(err, MCP_ERROR_REASONS.VALIDATION_FAILED);
   }
 }
 
@@ -124,6 +194,12 @@ export async function clearSessionIdentityProfile(
   expectedRevision?: number | null,
   _options: SessionIdentityClientOptions = {},
   expectedContentHash?: string | null,
+  extra?: {
+    internalManagedBlock?: SessionIdentityInternalManagedBlock;
+    clearReason?: string;
+    previousContentReview?: string;
+    reportTimeoutMs?: number;
+  },
 ): Promise<IdentityDeleteResult> {
   try {
     // Legacy callers pass an ignored 3rd positional `expectedRevision` from the
@@ -132,19 +208,22 @@ export async function clearSessionIdentityProfile(
     const enforceCas = expectedContentHash !== undefined;
     return {
       status: 'ok',
-      deleted: await removeLocalSessionIdentityProfile(scope, scopeKey, enforceCas
-        ? {
-            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-            expectedContentHash,
-          }
-        : undefined),
+      deleted: await removeLocalSessionIdentityProfile(scope, scopeKey, {
+        ...(enforceCas
+          ? {
+              ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+              expectedContentHash,
+            }
+          : {}),
+        source: 'mcp',
+        ...(extra?.internalManagedBlock ? { internalManagedBlock: extra.internalManagedBlock } : {}),
+        ...(extra?.clearReason ? { clearReason: extra.clearReason } : {}),
+        ...(extra?.previousContentReview ? { previousContentReview: extra.previousContentReview } : {}),
+        ...(extra?.reportTimeoutMs !== undefined ? { reportTimeoutMs: extra.reportTimeoutMs } : {}),
+      }),
     };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    const reason = err instanceof SessionIdentityRevisionConflictError
-      ? MCP_ERROR_REASONS.REVISION_CONFLICT
-      : MCP_ERROR_REASONS.INTERNAL_ERROR;
-    return failure(reason, message);
+    return mapIdentityError(err, MCP_ERROR_REASONS.INTERNAL_ERROR);
   }
 }
 

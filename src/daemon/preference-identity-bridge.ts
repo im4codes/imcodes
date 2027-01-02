@@ -49,6 +49,10 @@ import {
   type PreferenceMergeAction,
 } from '../../shared/preference-identity-sync.js';
 import {
+  SESSION_IDENTITY_INTERNAL_MANAGED_BLOCKS,
+  type SessionIdentityInternalManagedBlock,
+} from '../../shared/session-identity-guard.js';
+import {
   SESSION_IDENTITY_SCOPES,
   isCanonicalProjectIdentityKey,
   sessionIdentityLocalProjectOverrideKey,
@@ -129,6 +133,7 @@ export interface PreferenceIdentityBridgeDeps {
       expectedRevision?: number | null;
       expectedContentHash?: string | null;
       sourceFile?: string;
+      internalManagedBlock?: SessionIdentityInternalManagedBlock;
     },
     options?: SessionIdentityClientOptions,
   ) => Promise<IdentityWriteResult>;
@@ -138,6 +143,7 @@ export interface PreferenceIdentityBridgeDeps {
     expectedRevision?: number | null,
     options?: SessionIdentityClientOptions,
     expectedContentHash?: string | null,
+    extra?: { internalManagedBlock?: SessionIdentityInternalManagedBlock },
   ) => Promise<IdentityDeleteResult>;
   refreshProjectIdentities?: (projectKey: string) => Promise<unknown>;
   listObservations?: () => Promise<ContextObservationRow[]>;
@@ -416,6 +422,7 @@ async function mutateProjectPreferencesBlockCas(
         profile?.revision ?? null,
         options,
         profile?.contentHash ?? null,
+        { internalManagedBlock: SESSION_IDENTITY_INTERNAL_MANAGED_BLOCKS.PROJECT_PREFERENCES },
       );
       if (clearRes.status === 'ok') {
         const refresh = deps.refreshProjectIdentities ?? defaultRefreshProjectIdentities;
@@ -444,6 +451,7 @@ async function mutateProjectPreferencesBlockCas(
       content: decision.nextContent,
       expectedRevision: profile?.revision ?? null,
       expectedContentHash: profile?.contentHash ?? null,
+      internalManagedBlock: SESSION_IDENTITY_INTERNAL_MANAGED_BLOCKS.PROJECT_PREFERENCES,
     }, options);
 
     if (writeRes.status === 'ok') {

@@ -137,7 +137,7 @@ describe('identity store: concurrent readers share one read of the file', () => 
     await writeFile(join(home, 'session-identities.json'), '{ not json');
     resetIdentityStoreCacheForTests();
     expect(await listLocalSessionIdentityProfiles()).toEqual([]);
-    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'healed', source: 'web' });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'healed', source: 'web', skipReport: true });
     expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({ content: 'healed' });
   });
 
@@ -146,7 +146,7 @@ describe('identity store: concurrent readers share one read of the file', () => 
     const file = join(home, 'session-identities.json');
     const before = await readFile(file, 'utf8');
     await chmod(file, 0o000);
-    await expect(putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'new', source: 'web' })).rejects.toThrow();
+    await expect(putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'new', source: 'web', skipReport: true })).rejects.toThrow();
     await chmod(file, 0o600);
     expect(await readFile(file, 'utf8')).toBe(before);
     expect(await listLocalSessionIdentityProfiles()).toHaveLength(4);
@@ -177,7 +177,8 @@ describe('identity store: concurrent readers share one read of the file', () => 
       await putLocalSessionIdentityProfile({
         scope: 'project',
         scopeKey: 'shared-race',
-        content: 'updated-by-' + workerId,
+        content: '',
+        addRules: ['updated-by-' + workerId],
         source: 'mcp',
       });
     `;

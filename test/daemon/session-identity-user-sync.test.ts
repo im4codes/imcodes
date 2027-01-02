@@ -201,10 +201,11 @@ describe('cross-machine plain personal USER identity push sync with ACL epoch wa
       revision: 9,
     });
 
-    // Clear locally via MCP-equivalent path; server excludes originator so NO deleted:true push frame arrives
-    const existed = await removeLocalSessionIdentityProfile('user', '');
-    expect(existed).toBe(true);
-    expect(sentReports).toEqual([{ type: SESSION_IDENTITY_WS.USER_REPORT, deleted: true }]);
+    // Clear locally via Web-equivalent path; server excludes originator so NO deleted:true push frame arrives
+    await expect(removeLocalSessionIdentityProfile('user', '', { source: 'web' })).resolves.toBe(true);
+    expect(sentReports).toEqual([
+      expect.objectContaining({ type: SESSION_IDENTITY_WS.USER_REPORT, deleted: true, source: 'web' }),
+    ]);
     expect(await getLocalSessionIdentityProfile('user', '')).toBeNull();
 
     // Another machine recreates the personal profile starting at rev 1

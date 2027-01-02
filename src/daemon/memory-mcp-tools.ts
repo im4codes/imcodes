@@ -456,6 +456,14 @@ import {
   setSessionIdentityProfile,
   type SessionIdentityClientOptions,
 } from './session-identity-mcp-client.js';
+import {
+  SESSION_IDENTITY_GUARD_ERROR,
+  SESSION_IDENTITY_INTERNAL_MANAGED_BLOCKS,
+  SESSION_IDENTITY_SET_MODES,
+  isGuardedIdentityScope,
+  validateSessionIdentityClearReview,
+  type SessionIdentitySetMode,
+} from '../../shared/session-identity-guard.js';
 import { getLocalSessionIdentityProfile } from './session-identity-local-store.js';
 import { defaultActivePairTaskIdForSession } from './session-identity-resolver.js';
 import { taskPairFocusOf } from './task-pairs/focus.js';
@@ -3602,6 +3610,8 @@ function createPairSupportHelpers(
         content: upserted.content,
         expectedRevision: existing.profile?.revision ?? null,
         expectedContentHash: existing.profile?.contentHash ?? null,
+        internalManagedBlock: SESSION_IDENTITY_INTERNAL_MANAGED_BLOCKS.COLLAB_TOPOLOGY,
+        reportTimeoutMs: 1_000,
       }, identityHelpers.identityOptions).catch(() => null);
       if (!saved || saved.status !== 'ok') {
         const reason = saved?.status === 'error' && saved.reason === MCP_ERROR_REASONS.REVISION_CONFLICT
@@ -5587,6 +5597,12 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (result.status !== 'ok') return result;
       const prompt = renderSessionIdentityProfiles(result.profiles);
       const pairProfile = result.profiles.find((p) => p.scope === SESSION_IDENTITY_SCOPES.PAIR);
+      const contentHashMap = {
+        user: result.profiles.find((p) => p.scope === SESSION_IDENTITY_SCOPES.USER)?.contentHash ?? null,
+        project: result.profiles.find((p) => p.scope === SESSION_IDENTITY_SCOPES.PROJECT)?.contentHash ?? null,
+        pair: pairProfile?.contentHash ?? null,
+        session: result.profiles.find((p) => p.scope === SESSION_IDENTITY_SCOPES.SESSION)?.contentHash ?? null,
+      };
       let projectExtra: Record<string, unknown> = {};
       if (baseProjectKey && isCanonicalProjectIdentityKey(baseProjectKey) && (!deps.getEffectiveIdentityProfiles || deps.getIdentityProfile)) {
         const overrideKey = identityProjectScopeKey(target, true);
@@ -5596,9 +5612,13 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         ]);
         const syncedContent = syncedRes?.status === 'ok' ? (syncedRes.profile?.content ?? null) : null;
         const overrideContent = overrideRes?.status === 'ok' ? (overrideRes.profile?.content ?? null) : null;
+        const syncedHash = syncedRes?.status === 'ok' ? (syncedRes.profile?.contentHash ?? null) : null;
+        const overrideHash = overrideRes?.status === 'ok' ? (overrideRes.profile?.contentHash ?? null) : null;
         projectExtra = {
           projectSyncedIdentity: syncedContent,
+          projectSyncedContentHash: syncedHash,
           projectLocalOverride: overrideContent,
+          projectLocalOverrideContentHash: overrideHash,
           projectLocalOverrideActive: Boolean(overrideContent),
         };
       }
@@ -5608,6 +5628,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         projectName: target.projectName,
         pairTaskId: activePairTaskId ?? null,
         pairIdentity: pairProfile?.content ?? null,
+        contentHash: contentHashMap,
         ...projectExtra,
         profiles: result.profiles,
         effectiveIdentity: prompt ?? null,
@@ -5620,7 +5641,12 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE,
         );
       }
-      const args = pickAllowedMcpArgs(input, ['identityScope', 'target', 'taskId', 'content', 'filePath', 'expectedRevision', 'all', 'localOverride']);
+      const args = pickAllowedMcpArgs(input, [
+        'identityScope', 'target', 'taskId', 'content', 'filePath',
+        'addRules', 'expectedContentHash', 'mode', 'changeSummary',
+        'changeReason', 'keptSummary', 'removedSummary',
+        'expectedRevision', 'all', 'localOverride',
+      ]);
       const scopeValue = stringArg(args, 'identityScope');
       if (!isSessionIdentityScope(scopeValue)) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'scope is invalid');
       const all = boolArg(args, 'all') ?? defaultIdentityRefreshAll(scopeValue);
@@ -5628,13 +5654,32 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (localOverride && scopeValue !== SESSION_IDENTITY_SCOPES.PROJECT) {
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'localOverride is only supported for project scope');
       }
+      const addRules = Array.isArray(args.addRules) ? args.addRules : undefined;
+      const inline = stringArg(args, 'content');
+      const filePath = stringArg(args, 'filePath');
+      if (addRules !== undefined && (Boolean(inline) || Boolean(filePath))) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'addRules is mutually exclusive with content and filePath');
+      }
+      const rawMode = stringArg(args, 'mode');
+      if (rawMode !== undefined && rawMode !== SESSION_IDENTITY_SET_MODES.MERGE && rawMode !== SESSION_IDENTITY_SET_MODES.COMPRESS) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'mode must be "merge" or "compress"');
+      }
+      const mode: SessionIdentitySetMode | undefined = rawMode as SessionIdentitySetMode | undefined;
+      const changeSummary = stringArg(args, 'changeSummary');
+      const changeReason = stringArg(args, 'changeReason');
+      const keptSummary = stringArg(args, 'keptSummary');
+      const removedSummary = stringArg(args, 'removedSummary');
+      const expectedContentHashArg = args.expectedContentHash === null
+        ? null
+        : stringArg(args, 'expectedContentHash');
 
       if (scopeValue === SESSION_IDENTITY_SCOPES.PAIR) {
+        if (addRules !== undefined) {
+          return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'addRules is only supported for user, project, and session scopes');
+        }
         const pairResolved = await resolvePairForIdentity(stringArg(args, 'target'), stringArg(args, 'taskId'));
         if (pairResolved.status === 'error') return pairResolved.result;
         const { pair, taskId } = pairResolved;
-        const inline = stringArg(args, 'content');
-        const filePath = stringArg(args, 'filePath');
         if (Boolean(inline) === Boolean(filePath)) {
           return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'provide exactly one of content or filePath');
         }
@@ -5680,33 +5725,81 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const mutation = await resolveNonPairIdentityMutation(scopeValue, stringArg(args, 'target'), localOverride, 'modify');
       if (mutation.status === 'error') return mutation.result;
       const { target, sharedHost, effectiveLocalOverride, downgradedToLocalOverride } = mutation;
-      const inline = stringArg(args, 'content');
-      const filePath = stringArg(args, 'filePath');
-      if (Boolean(inline) === Boolean(filePath)) {
-        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'provide exactly one of content or filePath');
-      }
-      let content: string;
-      try {
-        content = filePath
-          ? await readIdentityFile(
-            filePath,
-            target.projectDir,
-            scopeValue === SESSION_IDENTITY_SCOPES.SESSION,
-          )
-          : inline ?? '';
-      } catch (err) {
-        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, err instanceof Error ? err.message : 'identity_file_invalid');
-      }
       const targetScopeKey = scopeValue === SESSION_IDENTITY_SCOPES.PROJECT
         ? identityProjectScopeKey(target, effectiveLocalOverride)
         : identityScopeKey(scopeValue, target);
-      const contentReason = sessionIdentityContentError(content, scopeValue);
-      if (contentReason) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, contentReason);
+
+      let content = '';
+      let casHashToForward: string | null | undefined = expectedContentHashArg;
+      let hasExistingGuardedContent = false;
+      if (addRules !== undefined) {
+        if (addRules.length === 0 || !addRules.every((item) => typeof item === 'string')) {
+          return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'addRules must be a non-empty array of strings');
+        }
+      } else {
+        if (Boolean(inline) === Boolean(filePath)) {
+          return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'provide exactly one of content, filePath, or addRules');
+        }
+        try {
+          content = filePath
+            ? await readIdentityFile(
+              filePath,
+              target.projectDir,
+              scopeValue === SESSION_IDENTITY_SCOPES.SESSION,
+            )
+            : inline ?? '';
+        } catch (err) {
+          return error(MCP_ERROR_REASONS.VALIDATION_FAILED, err instanceof Error ? err.message : 'identity_file_invalid');
+        }
+        content = normalizeSessionIdentityContent(content);
+        const contentReason = sessionIdentityContentError(content, scopeValue);
+        if (contentReason) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, contentReason);
+
+        // Require expectedContentHash on full overwrites of non-empty user/project/session profiles.
+        if (isGuardedIdentityScope(scopeValue)) {
+          const existingRes = await identityGet(scopeValue, targetScopeKey, identityOptions).catch(() => null);
+          const existingProfile = existingRes?.status === 'ok' ? existingRes.profile : null;
+          if (existingProfile && existingProfile.content) {
+            hasExistingGuardedContent = true;
+            if (!expectedContentHashArg) {
+              return {
+                status: 'error',
+                reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+                code: SESSION_IDENTITY_GUARD_ERROR.BASE_HASH_REQUIRED,
+                currentContentHash: existingProfile.contentHash,
+                message: `Full overwrite of non-empty ${scopeValue} identity requires expectedContentHash matching ${existingProfile.contentHash}. Use addRules to add rules losslessly, or call session_identity_get first and pass expectedContentHash.`,
+              };
+            }
+            if (expectedContentHashArg !== existingProfile.contentHash) {
+              return {
+                status: 'error',
+                reason: MCP_ERROR_REASONS.REVISION_CONFLICT,
+                code: SESSION_IDENTITY_GUARD_ERROR.REVISION_CONFLICT,
+                currentContentHash: existingProfile.contentHash,
+                message: `Identity conflict on ${scopeValue} profile: expected ${expectedContentHashArg}, current is ${existingProfile.contentHash}. Refresh with session_identity_get and retry.`,
+              };
+            }
+            casHashToForward = existingProfile.contentHash;
+          }
+        }
+      }
+
+      const requireReflection = hasExistingGuardedContent
+        && addRules === undefined
+        && !(scopeValue === SESSION_IDENTITY_SCOPES.PROJECT && effectiveLocalOverride);
       const saved = await identitySet({
         scope: scopeValue,
         scopeKey: targetScopeKey,
-        content: normalizeSessionIdentityContent(content),
+        content,
         ...(filePath ? { sourceFile: filePath } : {}),
+        ...(addRules !== undefined ? { addRules: addRules as string[] } : {}),
+        ...(casHashToForward !== undefined && addRules === undefined ? { expectedContentHash: casHashToForward } : {}),
+        ...(mode ? { mode } : {}),
+        ...(changeSummary ? { changeSummary } : {}),
+        ...(changeReason ? { changeReason } : {}),
+        ...(keptSummary ? { keptSummary } : {}),
+        ...(removedSummary ? { removedSummary } : {}),
+        ...(requireReflection ? { requireReflection: true } : {}),
       }, identityOptions);
       if (saved.status !== 'ok') return saved;
       // Session scope is keyed per exact session name, so `all` must also
@@ -5721,8 +5814,9 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           result: await identitySet({
             scope: scopeValue,
             scopeKey: identityScopeKey(scopeValue, session),
-            content: normalizeSessionIdentityContent(content),
+            content: addRules !== undefined ? '' : content,
             ...(filePath ? { sourceFile: filePath } : {}),
+            ...(addRules !== undefined ? { addRules: addRules as string[] } : {}),
           }, identityOptions),
         })));
         fanoutWritten = results.filter((entry) => entry.result.status === 'ok').map((entry) => entry.session.name);
@@ -5734,6 +5828,8 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         saved: true,
         target: target.name,
         all,
+        ...(saved.cloudSynced !== undefined ? { cloudSynced: saved.cloudSynced } : {}),
+        ...(saved.previousHistoryId !== undefined ? { previousHistoryId: saved.previousHistoryId } : {}),
         ...(scopeValue === SESSION_IDENTITY_SCOPES.PROJECT ? { localOverride: effectiveLocalOverride } : {}),
         ...(sharedHost && scopeValue === SESSION_IDENTITY_SCOPES.PROJECT ? {
           sharedHostLocalOnly: true,
@@ -5749,7 +5845,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       };
     },
     [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_CLEAR]: async (input) => {
-      const args = pickAllowedMcpArgs(input, ['identityScope', 'target', 'taskId', 'expectedRevision', 'all', 'localOverride']);
+      const args = pickAllowedMcpArgs(input, [
+        'identityScope', 'target', 'taskId', 'expectedContentHash',
+        'clearReason', 'previousContentReview', 'expectedRevision', 'all', 'localOverride',
+      ]);
       const scopeValue = stringArg(args, 'identityScope');
       if (!isSessionIdentityScope(scopeValue)) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'scope is invalid');
       const all = boolArg(args, 'all') ?? defaultIdentityRefreshAll(scopeValue);
@@ -5790,12 +5889,61 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const targetScopeKey = scopeValue === SESSION_IDENTITY_SCOPES.PROJECT
         ? identityProjectScopeKey(target, effectiveLocalOverride)
         : identityScopeKey(scopeValue, target);
-      const cleared = await identityClear(
-        scopeValue,
-        targetScopeKey,
-        undefined,
-        identityOptions,
+      const needsClearReview = (
+        scopeValue === SESSION_IDENTITY_SCOPES.USER
+        || scopeValue === SESSION_IDENTITY_SCOPES.SESSION
+        || (scopeValue === SESSION_IDENTITY_SCOPES.PROJECT && !effectiveLocalOverride)
       );
+      const expectedContentHashArg = args.expectedContentHash === null ? null : stringArg(args, 'expectedContentHash');
+      const clearReason = stringArg(args, 'clearReason');
+      const previousContentReview = stringArg(args, 'previousContentReview');
+      if (needsClearReview) {
+        const existingRes = await identityGet(scopeValue, targetScopeKey, identityOptions).catch(() => null);
+        const existingProfile = existingRes?.status === 'ok' ? existingRes.profile : null;
+        if (existingProfile && existingProfile.content) {
+          if (!expectedContentHashArg) {
+            return {
+              status: 'error',
+              reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+              code: SESSION_IDENTITY_GUARD_ERROR.BASE_HASH_REQUIRED,
+              currentContentHash: existingProfile.contentHash,
+              message: `Clearing non-empty ${scopeValue} identity via MCP requires exact expectedContentHash matching ${existingProfile.contentHash} plus substantive clearReason and previousContentReview. Prior content is snapshotted to 15-version history.`,
+            };
+          }
+          if (expectedContentHashArg !== existingProfile.contentHash) {
+            return {
+              status: 'error',
+              reason: MCP_ERROR_REASONS.REVISION_CONFLICT,
+              code: SESSION_IDENTITY_GUARD_ERROR.REVISION_CONFLICT,
+              currentContentHash: existingProfile.contentHash,
+              message: `Identity conflict on ${scopeValue} clear: expected ${expectedContentHashArg}, current is ${existingProfile.contentHash}. Refresh with session_identity_get and retry.`,
+            };
+          }
+          const review = validateSessionIdentityClearReview({ clearReason, previousContentReview });
+          if (!review.ok) {
+            return {
+              status: 'error',
+              reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+              code: review.code,
+              currentContentHash: existingProfile.contentHash,
+              message: review.message,
+            };
+          }
+        }
+      }
+      const extraClearOpts = (clearReason || previousContentReview)
+        ? { ...(clearReason ? { clearReason } : {}), ...(previousContentReview ? { previousContentReview } : {}) }
+        : undefined;
+      const cleared = (expectedContentHashArg !== undefined || extraClearOpts)
+        ? await identityClear(
+            scopeValue,
+            targetScopeKey,
+            undefined,
+            identityOptions,
+            needsClearReview && expectedContentHashArg !== undefined ? expectedContentHashArg : undefined,
+            needsClearReview ? extraClearOpts : undefined,
+          )
+        : await identityClear(scopeValue, targetScopeKey, undefined, identityOptions);
       if (cleared.status !== 'ok') return cleared;
       // See the matching note in SESSION_IDENTITY_SET: session scope is keyed
       // per exact session name, so `all` must also CLEAR each sub-session's

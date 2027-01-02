@@ -1279,7 +1279,7 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
       aclEpoch: getSharedMemoryAclEpoch(),
       authorizedSessionNames: new Set(['sess-restart']),
     });
-    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Static', source: 'web' });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Static', source: 'web', skipReport: true });
 
     // 1. Server omitting instance/epoch confirmation in targets -> fail closed
     mockBatchAuthFetch(() => ({
@@ -1608,7 +1608,7 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     const mockRuntime = {
       getTurnOriginSummary: () => ({ state: 'owner' as const, actorUserId: null, authority: 'owner-kv2' }),
     };
-    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'KimiV2 Plain Rule', source: 'web' });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'KimiV2 Plain Rule', source: 'web', skipReport: true });
     setLiveProtectedUserIdentityOverlay({
       content: 'KimiV2 Plain Rule\n[CloudDoc: D1 | id=cdoc_1] KimiV2 Secret',
       aclEpoch: getSharedMemoryAclEpoch(),
@@ -1725,7 +1725,7 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     const mockRuntime = {
       getTurnOriginSummary: () => ({ state: 'owner' as const, actorUserId: null, authority: 'owner-codex' }),
     };
-    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Codex Plain Rule', source: 'web' });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Codex Plain Rule', source: 'web', skipReport: true });
     const authorizeCodex = async () => {
       setLiveProtectedUserIdentityOverlay({
         content: 'Codex Plain Rule\n[CloudDoc: D1 | id=cdoc_1] Codex Secret',
@@ -1854,7 +1854,7 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     const mockRuntime = {
       getTurnOriginSummary: () => ({ state: 'owner' as const, actorUserId: null, authority: 'owner-ksdk' }),
     };
-    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'KimiSdk Plain Rule', source: 'web' });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'KimiSdk Plain Rule', source: 'web', skipReport: true });
     setLiveProtectedUserIdentityOverlay({
       content: 'KimiSdk Plain Rule\n[CloudDoc: D1 | id=cdoc_1] KimiSdk Secret',
       aclEpoch: getSharedMemoryAclEpoch(),
@@ -2021,7 +2021,7 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
       aclEpoch: getSharedMemoryAclEpoch(),
       authorizedSessionNames: new Set(['sess-strict-proof']),
     });
-    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Strict Plain', source: 'web' });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Strict Plain', source: 'web', skipReport: true });
 
     // 1. Complete strict confirmation -> succeeds and records confirmedTargetAuthorization
     mockBatchAuthFetch(() => ({ allowedDocIds: ['cdoc_1'] }));
@@ -2136,7 +2136,7 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     const mockRuntime = {
       getTurnOriginSummary: () => ({ state: 'owner' as const, actorUserId: null, authority: 'owner-unwired' }),
     };
-    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Unwired Plain', source: 'web' });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Unwired Plain', source: 'web', skipReport: true });
     setLiveProtectedUserIdentityOverlay({
       content: 'Unwired Plain\n[CloudDoc: D1 | id=cdoc_1] Unwired Secret',
       aclEpoch: getSharedMemoryAclEpoch(),
@@ -2220,7 +2220,7 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     const ent1Runtime = makeRuntime('part-ent1', 'user-1');
     const ent2Runtime = makeRuntime('part-ent2', 'user-2');
 
-    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Epoch Plain', source: 'web' });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Epoch Plain', source: 'web', skipReport: true });
     setLiveProtectedUserIdentityOverlay({
       content: 'Epoch Plain\n[CloudDoc: D1 | id=cdoc_1] Epoch Secret',
       aclEpoch: 5,
@@ -2481,7 +2481,7 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     const mockRuntime = {
       getTurnOriginSummary: () => ({ state: 'owner' as const, actorUserId: null, authority: 'owner-mono' }),
     };
-    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Mono Plain', source: 'web' });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Mono Plain', source: 'web', skipReport: true });
     setLiveProtectedUserIdentityOverlay({
       content: 'Mono Plain\n[CloudDoc: D1 | id=cdoc_1] Mono Secret',
       aclEpoch: 5,
