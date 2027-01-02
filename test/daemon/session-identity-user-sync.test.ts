@@ -1,0 +1,367 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
+import { mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
+import {
+  getLocalSessionIdentityProfile,
+  localSessionIdentityDbPath,
+  putLocalSessionIdentityProfileExact,
+  resetIdentityStoreCacheForTests,
+  setSessionIdentityReportSender,
+} from '../../src/daemon/session-identity-local-store.js';
+import {
+  resetSessionIdentityResolverCacheForTests,
+  resolveEffectiveIdentities,
+} from '../../src/daemon/session-identity-resolver.js';
+import {
+  handleSessionIdentityPush,
+  resetUserPushWatermarkForTests,
+} from '../../src/daemon/session-identity-server-sync.js';
+import {
+  __resetSharedMemoryAclStateForTests,
+  getSharedMemoryAclEpoch,
+  invalidateSharedMemoryAcl,
+} from '../../src/daemon/shared-context-acl-state.js';
+import * as sessionIdentitySync from '../../src/daemon/session-identity-sync.js';
+import { getSession, listSessions, removeSession, upsertSession } from '../../src/store/session-store.js';
+
+const require = createRequire(import.meta.url);
+const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+
+function makeHome(): string {
+  return mkdtempSync(join(tmpdir(), 'imcodes-user-sync-test-'));
+}
+
+function sha256(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+describe('cross-machine plain personal USER identity push sync with ACL epoch watermark', () => {
+  let home = '';
+
+  beforeEach(() => {
+    home = makeHome();
+    vi.stubEnv('IMCODES_HOME', home);
+    for (const s of listSessions()) removeSession(s.name);
+    resetIdentityStoreCacheForTests();
+    resetSessionIdentityResolverCacheForTests();
+    resetUserPushWatermarkForTests();
+    __resetSharedMemoryAclStateForTests();
+    setSessionIdentityReportSender(null);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    for (const s of listSessions()) removeSession(s.name);
+    setSessionIdentityReportSender(null);
+    resetIdentityStoreCacheForTests();
+    resetSessionIdentityResolverCacheForTests();
+    resetUserPushWatermarkForTests();
+    __resetSharedMemoryAclStateForTests();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true });
+  });
+
+  it('persists plain personal USER push when global ACL epoch > 0 and seqBefore > 0 even over higher local source=mcp revision', async () => {
+    const syncSpy = vi.spyOn(sessionIdentitySync, 'syncSessionIdentities').mockResolvedValue();
+
+    // Simulate daemon having prior ACL invalidations (global epoch 23)
+    invalidateSharedMemoryAcl(23);
+    invalidateSharedMemoryAcl(undefined, { actorUserId: 'user-a', scope: 'project_shared', enterpriseId: 'ent-1' });
+    expect(getSharedMemoryAclEpoch()).toBe(23);
+
+    // Seed stale local source='mcp' row with numerically higher per-machine revision (25)
+    await putLocalSessionIdentityProfileExact({
+      scope: 'user',
+      scopeKey: '',
+      content: 'stale local mcp rule',
+      contentHash: sha256('stale local mcp rule'),
+      revision: 25,
+      updatedAt: 9_999,
+      source: 'mcp',
+    });
+
+    // Server sends plain personal push (no aclEpoch, no authorizedSessionNames, no protected entries) at rev 9
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'fresh server personal rule',
+      contentHash: sha256('fresh server personal rule'),
+      revision: 9,
+      updatedAt: 1_000,
+    });
+
+    const stored = await getLocalSessionIdentityProfile('user', '');
+    expect(stored).toMatchObject({
+      content: 'fresh server personal rule',
+      contentHash: sha256('fresh server personal rule'),
+      revision: 9,
+      updatedAt: 1_000,
+      source: 'web',
+    });
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects out-of-order delayed plain USER pushes and resets watermark after delete so recreated rev 1 is accepted', async () => {
+    vi.spyOn(sessionIdentitySync, 'syncSessionIdentities').mockResolvedValue();
+    invalidateSharedMemoryAcl(12);
+
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'rev-9',
+      contentHash: sha256('rev-9'),
+      revision: 9,
+      updatedAt: 9_000,
+    });
+    // Older revision rejected even with newer updatedAt
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'delayed-rev-8',
+      contentHash: sha256('delayed-rev-8'),
+      revision: 8,
+      updatedAt: 99_999,
+    });
+    // Equal revision with older updatedAt rejected
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'delayed-rev-9-older',
+      contentHash: sha256('delayed-rev-9-older'),
+      revision: 9,
+      updatedAt: 8_999,
+    });
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({
+      content: 'rev-9',
+      revision: 9,
+      updatedAt: 9_000,
+    });
+
+    // Delete clears watermark; recreated row at rev 1 must be accepted
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      deleted: true,
+      revision: 10,
+      updatedAt: 10_000,
+    });
+    expect(await getLocalSessionIdentityProfile('user', '')).toBeNull();
+
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'recreated-rev-1',
+      contentHash: sha256('recreated-rev-1'),
+      revision: 1,
+      updatedAt: 11_000,
+    });
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({
+      content: 'recreated-rev-1',
+      revision: 1,
+      updatedAt: 11_000,
+      source: 'web',
+    });
+  });
+
+  it('keeps protected CloudDoc ACL invariants intact: plain push does not wipe active overlay, and un-epoched protected/target pushes stay rejected', async () => {
+    vi.spyOn(sessionIdentitySync, 'syncSessionIdentities').mockResolvedValue();
+    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const rawBody = typeof init?.body === 'string' ? JSON.parse(init.body) as {
+        targets?: Array<{ sessionName: string; sessionInstanceId?: string; runtimeEpoch?: string; actorKind?: string; actorUserId?: string | null }>;
+      } : {};
+      const reqTargets = Array.isArray(rawBody.targets) ? rawBody.targets : [];
+      return new Response(JSON.stringify({
+        allowedDocIds: ['cdoc_1'],
+        authorizedSessionNames: ['sess-auth'],
+        aclEpoch: 5,
+        targets: reqTargets.map((t) => ({
+          serverId: 'srv-1',
+          sessionName: t.sessionName,
+          ...(t.sessionInstanceId !== undefined ? { sessionInstanceId: t.sessionInstanceId } : {}),
+          ...(t.runtimeEpoch !== undefined ? { runtimeEpoch: t.runtimeEpoch } : {}),
+          ...(t.actorKind !== undefined ? { actorKind: t.actorKind } : {}),
+          actorUserId: t.actorUserId ?? 'owner-1',
+          aclEpoch: 5,
+          authorized: t.sessionName === 'sess-auth',
+          allowedDocIds: ['cdoc_1'],
+        })),
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }));
+    const { writeFileSync } = await import('node:fs');
+    writeFileSync(join(home, 'server.json'), JSON.stringify({
+      workerUrl: 'https://cloud.example.test',
+      serverId: 'srv-1',
+      token: 'tok-1',
+    }));
+
+    upsertSession({
+      name: 'sess-auth',
+      projectName: 'p',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      projectDir: '/tmp/p',
+      state: 'idle',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1,
+      updatedAt: 1,
+      sessionInstanceId: 'inst-1',
+      runtimeEpoch: 'epoch-1',
+      contextNamespace: { scope: 'org_shared', enterpriseId: 'ent-1', projectId: 'p1' },
+    });
+    const rec = getSession('sess-auth')!;
+    const targetRef = {
+      name: 'sess-auth',
+      sessionInstanceId: rec.sessionInstanceId,
+      runtimeEpoch: rec.runtimeEpoch,
+      contextNamespace: { enterpriseId: 'ent-1', projectId: 'p1' },
+    };
+
+    invalidateSharedMemoryAcl(5);
+
+    // 1. Accepted epoch-bearing push establishes active protected overlay
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'Base v5\n[CloudDoc: Doc 1 | id=cdoc_1] Protected Secret V5',
+      contentHash: sha256('Base v5\n[CloudDoc: Doc 1 | id=cdoc_1] Protected Secret V5'),
+      revision: 5,
+      updatedAt: 500,
+      aclEpoch: 5,
+      authorizedSessionNames: ['sess-auth'],
+    });
+    const before = await resolveEffectiveIdentities([targetRef], {
+      boundServerId: async () => 'srv-1',
+    });
+    expect(before.get('sess-auth')?.prompt).toContain('Protected Secret V5');
+
+    // 2. Un-epoched push WITH protected entries / authorizedSessionNames MUST remain rejected
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'Bad NoEpoch\n[CloudDoc: Doc 1 | id=cdoc_1] Stale NoEpoch Body',
+      contentHash: sha256('bad'),
+      revision: 6,
+      updatedAt: 600,
+      authorizedSessionNames: ['sess-auth'],
+    });
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'Bad Entries',
+      contentHash: sha256('bad-entries'),
+      revision: 6,
+      updatedAt: 601,
+      protectedCloudDocEntries: [{ docId: 'cdoc_1', text: 'Forged Entry Secret' }],
+    });
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'Stale Epoch',
+      contentHash: sha256('stale-epoch'),
+      revision: 99,
+      updatedAt: 99_999,
+      aclEpoch: 4,
+      authorizedSessionNames: ['sess-auth'],
+    });
+
+    const afterRejected = await resolveEffectiveIdentities([targetRef], {
+      boundServerId: async () => 'srv-1',
+    });
+    expect(afterRejected.get('sess-auth')?.prompt).not.toContain('Stale NoEpoch Body');
+    expect(afterRejected.get('sess-auth')?.prompt).not.toContain('Forged Entry Secret');
+    expect(afterRejected.get('sess-auth')?.prompt).toContain('Protected Secret V5');
+
+    // 3. Plain personal push at rev 7 updates plain <user> row WITHOUT wiping active overlay
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'Updated Plain Base v7',
+      contentHash: sha256('Updated Plain Base v7'),
+      revision: 7,
+      updatedAt: 700,
+    });
+
+    const afterPlain = await resolveEffectiveIdentities([targetRef], {
+      boundServerId: async () => 'srv-1',
+    });
+    expect(afterPlain.get('sess-auth')?.prompt).toContain('Updated Plain Base v7');
+    expect(afterPlain.get('sess-auth')?.prompt).toContain('Protected Secret V5');
+
+    // Raw SQLite row contains ONLY plain content (never protected CloudDoc secret)
+    resetIdentityStoreCacheForTests();
+    const rawDb = new DatabaseSync(localSessionIdentityDbPath(), { readOnly: true });
+    try {
+      const row = rawDb.prepare(
+        `SELECT content FROM session_identity_profiles WHERE scope = 'user' AND scope_key = ''`,
+      ).get() as { content: string } | undefined;
+      expect(row?.content).toBe('Updated Plain Base v7');
+    } finally {
+      rawDb.close();
+    }
+  });
+
+  it('serializes concurrent USER pushes/deletes cleanly and ignores malformed non-finite revision/updatedAt', async () => {
+    const appliedOrder: string[] = [];
+    vi.spyOn(sessionIdentitySync, 'syncSessionIdentities').mockImplementation(async () => {
+      const cur = await getLocalSessionIdentityProfile('user', '');
+      appliedOrder.push(cur?.content ?? '<deleted>');
+    });
+    invalidateSharedMemoryAcl(3);
+
+    await Promise.all([
+      handleSessionIdentityPush({
+        type: SESSION_IDENTITY_WS.PUSH,
+        scope: 'user',
+        content: 'first-rev-1',
+        contentHash: sha256('first-rev-1'),
+        revision: 1,
+        updatedAt: 100,
+      }),
+      handleSessionIdentityPush({
+        type: SESSION_IDENTITY_WS.PUSH,
+        scope: 'user',
+        content: 'second-rev-2',
+        contentHash: sha256('second-rev-2'),
+        revision: 2,
+        updatedAt: 200,
+      }),
+      handleSessionIdentityPush({
+        type: SESSION_IDENTITY_WS.PUSH,
+        scope: 'user',
+        content: 'delayed-rev-1',
+        contentHash: sha256('delayed-rev-1'),
+        revision: 1,
+        updatedAt: 999,
+      }),
+      handleSessionIdentityPush({
+        type: SESSION_IDENTITY_WS.PUSH,
+        scope: 'user',
+        content: 'nan-rev',
+        contentHash: sha256('nan-rev'),
+        revision: Number.NaN,
+        updatedAt: 500,
+      }),
+      handleSessionIdentityPush({
+        type: SESSION_IDENTITY_WS.PUSH,
+        scope: 'user',
+        content: 'inf-ts',
+        contentHash: sha256('inf-ts'),
+        revision: 99,
+        updatedAt: Number.POSITIVE_INFINITY,
+      }),
+    ]);
+
+    expect(appliedOrder).toEqual(['first-rev-1', 'second-rev-2']);
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({
+      content: 'second-rev-2',
+      revision: 2,
+      updatedAt: 200,
+    });
+  });
+});

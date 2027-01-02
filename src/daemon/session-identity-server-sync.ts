@@ -108,21 +108,33 @@ export async function handleSessionIdentityLocalRequest(cmd: Record<string, unkn
   }
 }
 
-const projectPushQueues = new Map<string, Promise<void>>();
+const identityPushQueues = new Map<string, Promise<void>>();
+const USER_PUSH_QUEUE_KEY = 'user\0';
 
-function enqueueProjectPush(scopeKey: string, fn: () => Promise<void>): Promise<void> {
-  const prev = projectPushQueues.get(scopeKey) ?? Promise.resolve();
+let lastAcceptedPlainUserPush: { revision: number; updatedAt: number } | null = null;
+
+/** Reset the in-memory plain USER push watermark (for isolated unit tests). */
+export function resetUserPushWatermarkForTests(): void {
+  lastAcceptedPlainUserPush = null;
+}
+
+function enqueueIdentityPush(queueKey: string, fn: () => Promise<void>): Promise<void> {
+  const prev = identityPushQueues.get(queueKey) ?? Promise.resolve();
   const next = prev.then(fn, fn);
   const tail = next.then(
     () => {
-      if (projectPushQueues.get(scopeKey) === tail) projectPushQueues.delete(scopeKey);
+      if (identityPushQueues.get(queueKey) === tail) identityPushQueues.delete(queueKey);
     },
     () => {
-      if (projectPushQueues.get(scopeKey) === tail) projectPushQueues.delete(scopeKey);
+      if (identityPushQueues.get(queueKey) === tail) identityPushQueues.delete(queueKey);
     },
   );
-  projectPushQueues.set(scopeKey, tail);
+  identityPushQueues.set(queueKey, tail);
   return next;
+}
+
+function enqueueProjectPush(scopeKey: string, fn: () => Promise<void>): Promise<void> {
+  return enqueueIdentityPush(`project\0${scopeKey}`, fn);
 }
 
 /** Server -> daemon: USER or canonical PROJECT content changed (or was cleared) -- apply it locally. */
@@ -164,104 +176,145 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
     return;
   }
   if (cmd.scope !== 'user') return;
-  try {
-    if (cmd.deleted === true) {
-      const currentGlobalEpoch = Math.max(getKnownServerAclEpochWatermark(), getLastKnownEffectiveAclEpoch());
-      const pushEpoch = typeof cmd.aclEpoch === 'number' && Number.isFinite(cmd.aclEpoch)
-        ? Math.trunc(cmd.aclEpoch)
-        : undefined;
-      if (pushEpoch !== undefined && pushEpoch < currentGlobalEpoch) {
-        return;
-      }
-      setLiveProtectedUserIdentityOverlay(null);
-      await removeLocalSessionIdentityProfileQuiet(SESSION_IDENTITY_SCOPES.USER, '');
-    } else if (typeof cmd.content === 'string' && typeof cmd.contentHash === 'string'
-      && typeof cmd.revision === 'number' && typeof cmd.updatedAt === 'number') {
-      const { stripped: rawStripped, protectedOverlay } = stripProtectedCloudDocsFromUserIdentity(cmd.content);
-      const { content: stripped, truncated: userTruncated } = truncateSessionIdentityForSync(rawStripped, SESSION_IDENTITY_SCOPES.USER);
-      const effectiveContentHash = userTruncated
-        ? createHash('sha256').update(stripped, 'utf8').digest('hex')
-        : cmd.contentHash;
-      const structuredEntries: ProtectedCloudDocEntry[] = [];
-      if (Array.isArray(cmd.protectedCloudDocEntries)) {
-        for (const rawEntry of cmd.protectedCloudDocEntries) {
-          if (!rawEntry || typeof rawEntry !== 'object') continue;
-          const entry = rawEntry as Record<string, unknown>;
-          const docId = typeof entry.docId === 'string' ? entry.docId.trim() : '';
-          const text = typeof entry.text === 'string' ? entry.text.trim() : '';
-          if (!docId || !text) continue;
-          structuredEntries.push({ docId, docIds: [docId], text });
+  await enqueueIdentityPush(USER_PUSH_QUEUE_KEY, async () => {
+    try {
+      if (cmd.deleted === true) {
+        const currentGlobalEpoch = Math.max(getKnownServerAclEpochWatermark(), getLastKnownEffectiveAclEpoch());
+        const pushEpoch = typeof cmd.aclEpoch === 'number' && Number.isFinite(cmd.aclEpoch)
+          ? Math.trunc(cmd.aclEpoch)
+          : undefined;
+        if (pushEpoch !== undefined && pushEpoch < currentGlobalEpoch) {
+          return;
         }
-      }
-      const explicitOverlay = typeof cmd.protectedCloudDocsOverlay === 'string' && cmd.protectedCloudDocsOverlay.trim()
-        ? cmd.protectedCloudDocsOverlay.trim()
-        : null;
-      const legacyOverlayText = [protectedOverlay, explicitOverlay].filter(Boolean).join('\n\n').trim();
-      const parsedEntries = structuredEntries.length > 0
-        ? structuredEntries
-        : extractProtectedCloudDocEntries(legacyOverlayText);
-      // Version skew: server not sending authorizedSessionNames keeps previous safe behaviour (no protected content).
-      const hasExplicitTargets = Array.isArray(cmd.authorizedSessionNames);
-      const authorizedSessions = hasExplicitTargets
-        ? new Set((cmd.authorizedSessionNames as unknown[]).filter((item): item is string => typeof item === 'string'))
-        : null;
-      // Compare ONLY against global server epoch (never mixed with local scoped invalidation counters).
-      const currentGlobalEpoch = Math.max(getKnownServerAclEpochWatermark(), getLastKnownEffectiveAclEpoch());
-      const seqBefore = getAclInvalidationSeq();
-      const globalSeqBefore = getGlobalAclInvalidationSeq();
-      const pushEpoch = typeof cmd.aclEpoch === 'number' && Number.isFinite(cmd.aclEpoch)
-        ? Math.trunc(cmd.aclEpoch)
-        : undefined;
-      const watermark = getInvalidatedPushWatermark();
-      const acceptedWatermark = getLastAcceptedPushWatermark();
-      let isStalePush = false;
-      if (pushEpoch === undefined) {
-        isStalePush = currentGlobalEpoch > 0 || seqBefore > 0;
-      } else if (pushEpoch < currentGlobalEpoch) {
-        isStalePush = true;
-      } else if (watermark && pushEpoch === watermark.globalEpoch) {
-        // After a scoped or same-epoch invalidation, reject delayed pre-invalidation pushes whose server version didn't advance.
-        const versionAdvanced = cmd.revision > watermark.revision || cmd.updatedAt > watermark.updatedAt;
-        if (!versionAdvanced) {
-          isStalePush = true;
-        }
-      }
-      if (!isStalePush && acceptedWatermark && pushEpoch !== undefined && pushEpoch === acceptedWatermark.globalEpoch) {
-        // Reject out-of-order delayed older frames arriving after an already-recovered push.
-        if (cmd.revision < acceptedWatermark.revision || (cmd.revision === acceptedWatermark.revision && cmd.updatedAt < acceptedWatermark.updatedAt)) {
-          isStalePush = true;
-        }
-      }
-      if (isStalePush) {
-        // Ignore stale/delayed frame cleanly WITHOUT wiping an already-recovered or unaffected overlay.
-        return;
-      }
-      setLiveProtectedUserIdentityOverlay(
-        parsedEntries.length > 0 && hasExplicitTargets
-          ? {
-              content: '',
-              entries: parsedEntries,
-              aclEpoch: pushEpoch ?? currentGlobalEpoch,
-              serverRevision: cmd.revision,
-              serverUpdatedAt: cmd.updatedAt,
-              authorizedSessionNames: authorizedSessions!,
-            }
-          : null,
-      );
-      await putLocalSessionIdentityProfileExact({
-        scope: SESSION_IDENTITY_SCOPES.USER, scopeKey: '', content: stripped, contentHash: effectiveContentHash,
-        revision: cmd.revision, updatedAt: cmd.updatedAt, source: 'web',
-      });
-      if (getGlobalAclInvalidationSeq() !== globalSeqBefore) {
+        lastAcceptedPlainUserPush = null;
         setLiveProtectedUserIdentityOverlay(null);
+        await removeLocalSessionIdentityProfileQuiet(SESSION_IDENTITY_SCOPES.USER, '');
+      } else if (typeof cmd.content === 'string' && typeof cmd.contentHash === 'string'
+        && typeof cmd.revision === 'number' && Number.isFinite(cmd.revision)
+        && typeof cmd.updatedAt === 'number' && Number.isFinite(cmd.updatedAt)) {
+        const { stripped: rawStripped, protectedOverlay } = stripProtectedCloudDocsFromUserIdentity(cmd.content);
+        const { content: stripped, truncated: userTruncated } = truncateSessionIdentityForSync(rawStripped, SESSION_IDENTITY_SCOPES.USER);
+        const effectiveContentHash = userTruncated
+          ? createHash('sha256').update(stripped, 'utf8').digest('hex')
+          : cmd.contentHash;
+        const hasNonEmptyRawProtectedEntries = Array.isArray(cmd.protectedCloudDocEntries)
+          && cmd.protectedCloudDocEntries.length > 0;
+        const structuredEntries: ProtectedCloudDocEntry[] = [];
+        if (Array.isArray(cmd.protectedCloudDocEntries)) {
+          for (const rawEntry of cmd.protectedCloudDocEntries) {
+            if (!rawEntry || typeof rawEntry !== 'object') continue;
+            const entry = rawEntry as Record<string, unknown>;
+            const docId = typeof entry.docId === 'string' ? entry.docId.trim() : '';
+            const text = typeof entry.text === 'string' ? entry.text.trim() : '';
+            if (!docId || !text) continue;
+            structuredEntries.push({ docId, docIds: [docId], text });
+          }
+        }
+        const explicitOverlay = typeof cmd.protectedCloudDocsOverlay === 'string' && cmd.protectedCloudDocsOverlay.trim()
+          ? cmd.protectedCloudDocsOverlay.trim()
+          : null;
+        const legacyOverlayText = [protectedOverlay, explicitOverlay].filter(Boolean).join('\n\n').trim();
+        const parsedEntries = structuredEntries.length > 0
+          ? structuredEntries
+          : extractProtectedCloudDocEntries(legacyOverlayText);
+        // Version skew: server not sending authorizedSessionNames keeps previous safe behaviour (no protected content).
+        const hasExplicitTargets = Array.isArray(cmd.authorizedSessionNames);
+        const authorizedSessions = hasExplicitTargets
+          ? new Set((cmd.authorizedSessionNames as unknown[]).filter((item): item is string => typeof item === 'string'))
+          : null;
+        // Compare ONLY against global server epoch (never mixed with local scoped invalidation counters).
+        const currentGlobalEpoch = Math.max(getKnownServerAclEpochWatermark(), getLastKnownEffectiveAclEpoch());
+        const seqBefore = getAclInvalidationSeq();
+        const globalSeqBefore = getGlobalAclInvalidationSeq();
+        const pushEpoch = typeof cmd.aclEpoch === 'number' && Number.isFinite(cmd.aclEpoch)
+          ? Math.trunc(cmd.aclEpoch)
+          : undefined;
+
+        const isPlainPersonalPush = pushEpoch === undefined
+          && parsedEntries.length === 0
+          && !hasNonEmptyRawProtectedEntries
+          && !hasExplicitTargets
+          && !protectedOverlay
+          && !explicitOverlay;
+
+        if (isPlainPersonalPush) {
+          // Plain personal USER pushes omit aclEpoch/authorizedSessionNames and must continue syncing
+          // even after ACL invalidations raised currentGlobalEpoch/seqBefore. Guard strictly against
+          // delayed out-of-order server pushes without comparing against local source='mcp' revisions.
+          if (
+            lastAcceptedPlainUserPush
+            && (
+              cmd.revision < lastAcceptedPlainUserPush.revision
+              || (cmd.revision === lastAcceptedPlainUserPush.revision && cmd.updatedAt < lastAcceptedPlainUserPush.updatedAt)
+            )
+          ) {
+            return;
+          }
+          // Never wipe an active protected overlay when ACL epoch state is active.
+          if (currentGlobalEpoch === 0 && seqBefore === 0) {
+            setLiveProtectedUserIdentityOverlay(null);
+          }
+          await putLocalSessionIdentityProfileExact({
+            scope: SESSION_IDENTITY_SCOPES.USER, scopeKey: '', content: stripped, contentHash: effectiveContentHash,
+            revision: cmd.revision, updatedAt: cmd.updatedAt, source: 'web',
+          });
+          lastAcceptedPlainUserPush = { revision: cmd.revision, updatedAt: cmd.updatedAt };
+          await syncSessionIdentities();
+          return;
+        }
+
+        const watermark = getInvalidatedPushWatermark();
+        const acceptedWatermark = getLastAcceptedPushWatermark();
+        let isStalePush = false;
+        if (pushEpoch === undefined) {
+          isStalePush = currentGlobalEpoch > 0 || seqBefore > 0;
+        } else if (pushEpoch < currentGlobalEpoch) {
+          isStalePush = true;
+        } else if (watermark && pushEpoch === watermark.globalEpoch) {
+          // After a scoped or same-epoch invalidation, reject delayed pre-invalidation pushes whose server version didn't advance.
+          const versionAdvanced = cmd.revision > watermark.revision || cmd.updatedAt > watermark.updatedAt;
+          if (!versionAdvanced) {
+            isStalePush = true;
+          }
+        }
+        if (!isStalePush && acceptedWatermark && pushEpoch !== undefined && pushEpoch === acceptedWatermark.globalEpoch) {
+          // Reject out-of-order delayed older frames arriving after an already-recovered push.
+          if (cmd.revision < acceptedWatermark.revision || (cmd.revision === acceptedWatermark.revision && cmd.updatedAt < acceptedWatermark.updatedAt)) {
+            isStalePush = true;
+          }
+        }
+        if (isStalePush) {
+          // Ignore stale/delayed frame cleanly WITHOUT wiping an already-recovered or unaffected overlay.
+          return;
+        }
+        setLiveProtectedUserIdentityOverlay(
+          parsedEntries.length > 0 && hasExplicitTargets
+            ? {
+                content: '',
+                entries: parsedEntries,
+                aclEpoch: pushEpoch ?? currentGlobalEpoch,
+                serverRevision: cmd.revision,
+                serverUpdatedAt: cmd.updatedAt,
+                authorizedSessionNames: authorizedSessions!,
+              }
+            : null,
+        );
+        await putLocalSessionIdentityProfileExact({
+          scope: SESSION_IDENTITY_SCOPES.USER, scopeKey: '', content: stripped, contentHash: effectiveContentHash,
+          revision: cmd.revision, updatedAt: cmd.updatedAt, source: 'web',
+        });
+        lastAcceptedPlainUserPush = { revision: cmd.revision, updatedAt: cmd.updatedAt };
+        if (getGlobalAclInvalidationSeq() !== globalSeqBefore) {
+          setLiveProtectedUserIdentityOverlay(null);
+        }
+      } else {
+        return;
       }
-    } else {
-      return;
+      await syncSessionIdentities();
+    } catch {
+      // Best-effort: the next push or the periodic local reconciliation catches up.
     }
-    await syncSessionIdentities();
-  } catch {
-    // Best-effort: the next push or the periodic local reconciliation catches up.
-  }
+  });
 }
 
 /** Daemon -> server, once at startup: propose the scope keys this daemon owns for migration. */
