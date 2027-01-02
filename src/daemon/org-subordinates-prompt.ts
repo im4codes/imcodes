@@ -41,7 +41,7 @@ const DELEGATION_CONTRACT_LINES = [
   '3. Category C (unstarted): `org_units_manage(action="provision_department")` first; equip Skills/MCP.',
   '4. Autonomous / Advisory Council tier: low-risk reversible choices -> decide or `quick_collab_vote(action="create",reviewKind="council",visibility="blind",includeHost=true,...)`, note briefly; no `ask_user`/`ask_question`.',
   '5. Category D (owner): ONLY major strategy,large budget/pay,external contracts/launch,irreversible high-risk -> `ask_user`.',
-  'Visual gate: require visual proof; flag missing tools.',
+  'Visual gate: actual visual proof for visual/publishing; flag missing gates/tools to the owner.',
   'Anti-loop: `report_dispatch` auto-notifies; parent/ancestor heads reachable via `send_im_message`; never re-dispatch on receipts.',
 ].join('\n');
 
