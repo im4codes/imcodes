@@ -2389,6 +2389,61 @@ describe('ask.question timeline card option clickability & indicators', () => {
     expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
   });
 
+  it('never resurrects an expired 17:00 non-blocking ask into the bottom dock or as an interactive pending card in scrollback', () => {
+    const t0 = 1_797_300_000_000;
+    const oldAsk: TimelineEvent = {
+      eventId: 'transport-ask:deck_cd_brain:call_7919',
+      type: 'ask.question',
+      ts: t0,
+      seq: 1,
+      epoch: 1,
+      sessionId: 'deck_proj_brain',
+      source: 'daemon',
+      confidence: 'high',
+      payload: {
+        toolUseId: 'call_7919',
+        nonBlocking: true,
+        [TIMELINE_SUPPRESS_PUSH_FIELD]: true,
+        questions: [{ header: 'Old 17:00', question: 'Old question from 17:00?', options: [{ label: 'Old A' }, { label: 'Old B' }] }],
+      },
+    };
+    const plainReply: TimelineEvent = makeTextEvent('u-1710', 'user.message', 'plain reply moving conversation on', false, t0 + 10 * 60_000);
+    const assistantReply: TimelineEvent = makeTextEvent('a-1710', 'assistant.text', 'Got it, moving on.', false, t0 + 10 * 60_000 + 40_000);
+    const newerAsk: TimelineEvent = {
+      eventId: 'transport-ask:deck_cd_brain:call_1455',
+      type: 'ask.question',
+      ts: t0 + 10 * 60_000 + 41_000,
+      seq: 4,
+      epoch: 1,
+      sessionId: 'deck_proj_brain',
+      source: 'daemon',
+      confidence: 'high',
+      payload: {
+        toolUseId: 'call_1455',
+        nonBlocking: true,
+        questions: [{ header: 'Newer', question: 'Active newer question?', options: [{ label: 'New Yes' }] }],
+      },
+    };
+    const { container } = render(
+      <ChatView
+        events={[oldAsk, plainReply, assistantReply, newerAsk]}
+        sessionId="deck_proj_brain"
+        serverId="srv-1"
+        loading={false}
+        onAskAnswer={vi.fn(() => true)}
+      />,
+    );
+
+    const dock = container.querySelector('[data-testid="chat-pending-ask-dock"]');
+    expect(dock).not.toBeNull();
+    expect(dock!.querySelector('[data-event-id="transport-ask:deck_cd_brain:call_7919"]')).toBeNull();
+    expect(dock!.querySelector('[data-event-id="transport-ask:deck_cd_brain:call_1455"]')?.getAttribute('data-ask-state')).toBe('pending');
+
+    const oldInline = container.querySelector('[data-event-id="transport-ask:deck_cd_brain:call_7919"]');
+    expect(oldInline).not.toBeNull();
+    expect(oldInline?.getAttribute('data-ask-state')).not.toBe('pending');
+  });
+
   it('docks multiple simultaneous non-blocking questions without duplication, isolates session/server switches, and returns each card to timeline on answer or inline cancel', () => {
     const t0 = 1_797_258_100_000;
     const sessionId = 'deck_sub_worker_1';
@@ -2601,12 +2656,12 @@ describe('ask.question timeline card option clickability & indicators', () => {
     };
     const fillerEvents: TimelineEvent[] = Array.from({ length: 500 }, (_, i) => ({
       eventId: `filler-msg-${i}`,
-      type: i % 2 === 0 ? 'user.message' : 'assistant.text',
+      type: 'assistant.text',
       ts: t0 + 1_000 + i * 100,
       seq: 3 + i,
       epoch: 1,
       sessionId,
-      source: i % 2 === 0 ? 'user' : 'daemon',
+      source: 'daemon',
       confidence: 'high',
       payload: { text: `Filler line ${i}` },
     }));
@@ -2812,8 +2867,8 @@ describe('ask.question timeline card option clickability & indicators', () => {
       sessionId,
       ts: t0 + 2000 + i * 10,
       seq: 4 + i,
-      type: i % 2 === 0 ? 'user.message' : 'assistant.text',
-      source: i % 2 === 0 ? 'user' : 'daemon',
+      type: 'assistant.text',
+      source: 'daemon',
       confidence: 'high',
       payload: { text: `Message ${i}` },
     }));

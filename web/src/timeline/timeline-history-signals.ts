@@ -10,7 +10,7 @@ import {
 } from '@shared/ask-question-normalize.js';
 import {
   extractToolResultIdentity,
-  findPendingAsyncQuestions,
+  findPendingAsyncQuestionsWithMeta,
   findTrailingAskQuestionWithBoundary,
   isHumanUserMessage,
   mergeAskPlaceholderToolCalls,
@@ -68,6 +68,7 @@ export interface TimelineHistorySignals {
   readonly askLifecycleEntries: ReadonlyArray<{ readonly index: number; readonly event: TimelineEvent }>;
   readonly toolBoundaries: readonly AskToolBoundary[];
   readonly pendingAsyncAskEntries: ReadonlyArray<{ readonly index: number; readonly event: TimelineEvent }>;
+  readonly nextDockExpiryTs: number;
   readonly lastVisibleTs: number;
   readonly lastVisibleIndex: number;
 }
@@ -243,11 +244,34 @@ function isAskLifecycleCandidate(event: TimelineEvent): boolean {
   return false;
 }
 
-function derivePendingAsyncAskEntries(
+function isAskTurnBoundaryEvent(event: TimelineEvent): boolean {
+  if (event.hidden) return false;
+  if (event.type === 'assistant.text' && isUserVisible(event)) return true;
+  if (event.type === 'session.state') {
+    const state = event.payload?.state;
+    return state === 'idle' || state === 'stopped' || state === 'error';
+  }
+  return false;
+}
+
+function shouldAppendAskLifecycleEvent(
+  currentEntries: ReadonlyArray<{ readonly index: number; readonly event: TimelineEvent }>,
+  event: TimelineEvent,
+): boolean {
+  if (isAskLifecycleCandidate(event)) return true;
+  if (!isAskTurnBoundaryEvent(event)) return false;
+  if (currentEntries.length === 0) return false;
+  return !isAskTurnBoundaryEvent(currentEntries[currentEntries.length - 1]!.event);
+}
+
+function derivePendingAsyncAskState(
   entries: ReadonlyArray<{ readonly index: number; readonly event: TimelineEvent }>,
   toolBoundaries: readonly AskToolBoundary[],
-): Array<{ index: number; event: TimelineEvent }> {
-  if (entries.length === 0) return [];
+  anchorTs?: number,
+): { pendingAsyncAskEntries: Array<{ index: number; event: TimelineEvent }>; nextDockExpiryTs: number } {
+  if (entries.length === 0) {
+    return { pendingAsyncAskEntries: [], nextDockExpiryTs: Number.POSITIVE_INFINITY };
+  }
   let hasAskEvent = false;
   for (let i = 0; i < entries.length; i += 1) {
     const t = entries[i]!.event.type;
@@ -256,7 +280,9 @@ function derivePendingAsyncAskEntries(
       break;
     }
   }
-  if (!hasAskEvent) return [];
+  if (!hasAskEvent) {
+    return { pendingAsyncAskEntries: [], nextDockExpiryTs: Number.POSITIVE_INFINITY };
+  }
   const mergedEvents = mergeAskPlaceholderToolCalls(
     entries.map((entry) => entry.event),
     {
@@ -264,11 +290,17 @@ function derivePendingAsyncAskEntries(
       toolBoundaries,
     },
   );
-  const pending = findPendingAsyncQuestions(
+  const { questions: pending, nextDockExpiryTs } = findPendingAsyncQuestionsWithMeta(
     mergedEvents,
-    { includeExpiredAndSuppressed: true, skipPlaceholderMerge: true },
+    {
+      dockMode: true,
+      skipPlaceholderMerge: true,
+      ...(typeof anchorTs === 'number' && Number.isFinite(anchorTs) ? { anchorTs } : {}),
+    },
   );
-  if (pending.length === 0) return [];
+  if (pending.length === 0) {
+    return { pendingAsyncAskEntries: [], nextDockExpiryTs };
+  }
   const resolved: Array<{ index: number; event: TimelineEvent }> = [];
   for (const question of pending) {
     let fallbackEntry: { index: number; event: TimelineEvent } | null = null;
@@ -294,7 +326,7 @@ function derivePendingAsyncAskEntries(
       resolved.push(fallbackEntry);
     }
   }
-  return resolved;
+  return { pendingAsyncAskEntries: resolved, nextDockExpiryTs };
 }
 
 function resolveCanonicalTrailingAskEntry(
@@ -406,7 +438,7 @@ function buildFullTimelineHistorySignals(
 
   for (let i = 0; i < events.length; i += 1) {
     const event = events[i];
-    if (isAskLifecycleCandidate(event)) {
+    if (shouldAppendAskLifecycleEvent(askLifecycleEntries, event)) {
       askLifecycleEntries.push({ index: i, event });
     }
     const toolBoundary = extractAskToolBoundary(event, i);
@@ -458,7 +490,11 @@ function buildFullTimelineHistorySignals(
     ? resolveCanonicalTrailingAskEntry(askLifecycleEntries, askScan.question, rawTrailingAskEvent, askScan.stopIndex)
     : { event: null, index: -1 };
   const trailingAskEvent = canonicalTrailing.event;
-  const pendingAsyncAskEntries = derivePendingAsyncAskEntries(askLifecycleEntries, toolBoundaries);
+  const { pendingAsyncAskEntries, nextDockExpiryTs } = derivePendingAsyncAskState(
+    askLifecycleEntries,
+    toolBoundaries,
+    lastVisibleIndex >= 0 ? lastVisibleTs : undefined,
+  );
   return {
     sessionId,
     events,
@@ -482,6 +518,7 @@ function buildFullTimelineHistorySignals(
     askLifecycleEntries,
     toolBoundaries,
     pendingAsyncAskEntries,
+    nextDockExpiryTs,
     lastVisibleTs,
     lastVisibleIndex,
   };
@@ -542,7 +579,8 @@ export function evaluateTimelineHistorySignals(
 
   for (let i = tailStart; i < events.length; i += 1) {
     const event = events[i];
-    if (isAskLifecycleCandidate(event)) {
+    const currentAskLifecycle = askLifecycleEntriesCopy ?? prev.askLifecycleEntries;
+    if (shouldAppendAskLifecycleEvent(currentAskLifecycle, event)) {
       askLifecycleMutated = true;
       if (!askLifecycleEntriesCopy) {
         askLifecycleEntriesCopy = prev.askLifecycleEntries.filter((entry) => entry.index < tailStart);
@@ -632,9 +670,16 @@ export function evaluateTimelineHistorySignals(
     : (prev.trailingAskQuestion === null ? prev.trailingAskStopIndex : -1);
   const askLifecycleEntries = askLifecycleEntriesCopy ?? prev.askLifecycleEntries;
   const toolBoundaries = toolBoundariesCopy ?? prev.toolBoundaries;
-  const pendingAsyncAskEntries = askLifecycleMutated || toolBoundariesMutated
-    ? derivePendingAsyncAskEntries(askLifecycleEntries, toolBoundaries)
-    : prev.pendingAsyncAskEntries;
+  const dockAnchorExpired = lastVisibleIndex >= 0 && lastVisibleTs > prev.nextDockExpiryTs;
+  const pendingAsyncAskState = askLifecycleMutated || toolBoundariesMutated || dockAnchorExpired
+    ? derivePendingAsyncAskState(
+        askLifecycleEntries,
+        toolBoundaries,
+        lastVisibleIndex >= 0 ? lastVisibleTs : undefined,
+      )
+    : { pendingAsyncAskEntries: prev.pendingAsyncAskEntries, nextDockExpiryTs: prev.nextDockExpiryTs };
+  const pendingAsyncAskEntries = pendingAsyncAskState.pendingAsyncAskEntries;
+  const nextDockExpiryTs = pendingAsyncAskState.nextDockExpiryTs;
   const rawTrailingAskEvent = !askScan.question || askScan.stopIndex < 0
     ? null
     : (askScan.stopIndex === prev.trailingAskStopIndex && prev.trailingAskEvent && askScan.stopIndex < tailStart
@@ -675,6 +720,7 @@ export function evaluateTimelineHistorySignals(
     askLifecycleEntries,
     toolBoundaries,
     pendingAsyncAskEntries,
+    nextDockExpiryTs,
     lastVisibleTs,
     lastVisibleIndex,
   };

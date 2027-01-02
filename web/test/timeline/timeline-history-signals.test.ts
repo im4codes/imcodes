@@ -473,7 +473,7 @@ describe('timeline-history-meta & timeline-history-signals', () => {
 
   it('keeps 5,000-event streaming tail updates O(1) with zero prefix/lifecycle scans and stabilizes mergedSubmittedAskAnswers reference', () => {
     const seed = Array.from({ length: 5_000 }, (_, i) => (
-      i === 10
+      i === 4_995
         ? makeEvent(i, {
             eventId: 'old-ask-perf',
             type: 'ask.question',
@@ -553,5 +553,33 @@ describe('timeline-history-meta & timeline-history-signals', () => {
     const mergedUpdated = mergeSubmittedAskAnswersAcrossHistory(window1, nextSignals, {}, ctxUpdated, authSet, 'deck_signals', undefined, prev);
     expect(mergedUpdated).not.toBe(merged1);
     expect(mergedUpdated['old-ask-perf']).toBe('Stop');
+  });
+
+  it('collapses consecutive completed-turn boundaries, expires old 17:00-style asks, and triggers Rule (c) expiry via nextDockExpiryTs', () => {
+    const t0 = 1_797_300_000_000;
+    const ask = { ...makeEvent(0, { eventId: 'ask-exp', type: 'ask.question', payload: { toolUseId: 'tu-exp', nonBlocking: true, questions: [{ question: 'Old?', options: [{ label: 'Yes' }] }] } }), ts: t0 };
+    const u1 = { ...makeEvent(1, { eventId: 'u-exp-1', type: 'user.message', source: 'user', payload: { text: 'plain reply' } }), ts: t0 + 1_000 };
+    const a1 = { ...makeEvent(2, { eventId: 'a-exp-1', type: 'assistant.text', payload: { text: 'final 1' } }), ts: t0 + 2_000 };
+    const a2 = { ...makeEvent(3, { eventId: 'a-exp-2', type: 'assistant.text', payload: { text: 'final 2' } }), ts: t0 + 3_000 };
+
+    let timeline = markTimelineHistoryReset([ask, u1, a1, a2]);
+    let signals = evaluateTimelineHistorySignals(null, 'deck_signals', timeline);
+    // Consecutive finalized assistant messages collapse to a single boundary entry
+    expect(signals.askLifecycleEntries.map((e) => e.event.eventId)).toEqual(['ask-exp', 'u-exp-1', 'a-exp-1']);
+    expect(signals.pendingAsyncAskEntries.map((e) => e.event.eventId)).toEqual(['ask-exp']);
+    expect(signals.nextDockExpiryTs).toBe(t0 + 30 * 60_000);
+
+    // Streaming delta before expiry preserves exact references
+    const deltaEarly = { ...makeEvent(4, { eventId: 'a-exp-delta', type: 'assistant.text', payload: { text: 'early', streaming: true } }), ts: t0 + 29 * 60_000 };
+    timeline = markTimelineTailUpdate(timeline, [...timeline, deltaEarly], timeline.length);
+    const earlySignals = evaluateTimelineHistorySignals(signals, 'deck_signals', timeline);
+    expect(earlySignals.pendingAsyncAskEntries).toBe(signals.pendingAsyncAskEntries);
+
+    // Streaming delta crossing nextDockExpiryTs triggers recompute and expires ask-exp
+    const deltaLate = { ...makeEvent(4, { eventId: 'a-exp-delta', type: 'assistant.text', payload: { text: 'late', streaming: true } }), ts: t0 + 31 * 60_000 };
+    timeline = markTimelineTailUpdate(timeline, [...timeline.slice(0, 4), deltaLate], 4);
+    const lateSignals = evaluateTimelineHistorySignals(earlySignals, 'deck_signals', timeline);
+    expect(lateSignals.pendingAsyncAskEntries).toEqual([]);
+    expect(lateSignals.nextDockExpiryTs).toBe(Number.POSITIVE_INFINITY);
   });
 });

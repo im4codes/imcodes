@@ -20,8 +20,18 @@ import { isHumanUserMessage } from '@shared/chat-message-origin.js';
 export { isHumanUserMessage };
 import { PUSH_TIMELINE_EVENT_MAX_AGE_MS, TIMELINE_SUPPRESS_PUSH_FIELD } from '@shared/push-notifications.js';
 
+import {
+  ASYNC_ASK_QUESTION_MAX_AGE_MS,
+  TERMINAL_SESSION_STATES,
+  hasDistinctAskIn,
+  isCompletedTurnBoundaryEvent,
+  recordAskIdentity,
+  type AskLogicalIdentity,
+  type FindPendingAsyncQuestionsOptions,
+} from './ask-question-dock-expiry.js';
+export { ASYNC_ASK_QUESTION_MAX_AGE_MS, type FindPendingAsyncQuestionsOptions };
+
 export const PRE_ASK_FLUSH_REORDER_WINDOW_MS = 2000;
-export const ASYNC_ASK_QUESTION_MAX_AGE_MS = 30 * 60 * 1000;
 export const UNIDENTIFIED_TOOL_RESULT_MAX_GAP = 10;
 
 function isUnidentifiedToolResultWithinRange(
@@ -33,15 +43,10 @@ function isUnidentifiedToolResultWithinRange(
     && unidentifiedResultIndex - ownerIndex <= UNIDENTIFIED_TOOL_RESULT_MAX_GAP;
 }
 
-const TERMINAL_SESSION_STATES = new Set(['stopped', 'error']);
-
-export interface FindPendingAsyncQuestionsOptions {
-  /** Optional wall-clock reference (`Date.now()`) for age-based expiry of historical async prompts. */
-  nowMs?: number;
-  /** Keep push-suppressed and turn/age-expired prompts active (for persistent inline ChatView bottom docking until answered or inline-dismissed). */
-  includeExpiredAndSuppressed?: boolean;
-  /** Skip running `mergeAskPlaceholderToolCalls` internally when caller already merged with original boundaries. */
-  skipPlaceholderMerge?: boolean;
+export interface PendingAsyncQuestionsResult {
+  questions: TrailingAskQuestion[];
+  /** Earliest `event.ts + ASYNC_ASK_QUESTION_MAX_AGE_MS` among kept dockMode asks with a completed human turn after them. */
+  nextDockExpiryTs: number;
 }
 
 export interface TrailingAskQuestionOptions {
@@ -428,21 +433,50 @@ export function mergeAskPlaceholderToolCalls<T extends MinimalEvent>(
   return changed ? out : (events as T[]);
 }
 
-export function findPendingAsyncQuestions(
+export function findPendingAsyncQuestionsWithMeta(
   events: readonly MinimalEvent[],
   options?: FindPendingAsyncQuestionsOptions,
-): TrailingAskQuestion[] {
+): PendingAsyncQuestionsResult {
   const sourceEvents = options?.skipPlaceholderMerge ? events : mergeAskPlaceholderToolCalls(events);
+  let hasNonBlockingAsk = false;
+  for (let i = 0; i < sourceEvents.length; i += 1) {
+    const ev = sourceEvents[i]!;
+    if (!ev.hidden && isInteractiveNonBlockingAskEvent(ev)) {
+      hasNonBlockingAsk = true;
+      break;
+    }
+  }
+  if (!hasNonBlockingAsk) {
+    return { questions: [], nextDockExpiryTs: Number.POSITIVE_INFINITY };
+  }
+
+  // Compute causal & structured unattributed answers upfront so answering a sibling
+  // non-blocking ask via `[Header] Choice` does not count as an unrelated move-on turn.
+  const causal = buildCausalAskAnswerIndex(sourceEvents);
+  const structuredAnswers = resolveStructuredUnattributedAsyncAnswers(
+    sourceEvents,
+    causal,
+  );
+
   const seen = new Set<string>();
-  const pending: Array<TrailingAskQuestion & { eventIndex: number }> = [];
+  const pending: Array<TrailingAskQuestion & { eventIndex: number; expiryTs: number | null }> = [];
   const includeExpiredAndSuppressed = options?.includeExpiredAndSuppressed === true;
+  const dockMode = options?.dockMode === true && !includeExpiredAndSuppressed;
   const explicitNow = typeof options?.nowMs === 'number' && Number.isFinite(options.nowMs)
     ? options.nowMs
     : undefined;
+  const explicitAnchor = typeof options?.anchorTs === 'number' && Number.isFinite(options.anchorTs)
+    ? options.anchorTs
+    : undefined;
+  const baseAnchor = explicitNow !== undefined && explicitAnchor !== undefined
+    ? Math.max(explicitNow, explicitAnchor)
+    : (explicitNow ?? explicitAnchor);
   let maxLaterTs: number | undefined;
   let humanUsersAfter = 0;
   let sawCompletedTurnAfter = false;
   let sawHumanWithCompletedTurnAfter = false;
+  const asksAfter: AskLogicalIdentity[] = [];
+  const asksAfterHuman: AskLogicalIdentity[] = [];
   const failedToolIds = new Set<string>();
 
   for (let index = sourceEvents.length - 1; index >= 0; index--) {
@@ -454,8 +488,16 @@ export function findPendingAsyncQuestions(
       if (failedId) failedToolIds.add(failedId);
     }
 
+    const isAskEvent = isAskTimelineEvent(event);
+    const toolUseId = isAskEvent ? resolveAskQuestionEventToolUseId(event) : '';
+    const isFailedAskToolCall = event.type === 'tool.call'
+      && (event.payload?._toolFailed === true || Boolean(toolUseId && failedToolIds.has(toolUseId)));
+    const currentIdentity: AskLogicalIdentity = {
+      toolUseId,
+      eventId: typeof event.eventId === 'string' ? event.eventId.trim() : '',
+    };
+
     if (isInteractiveNonBlockingAskEvent(event)) {
-      const toolUseId = resolveAskQuestionEventToolUseId(event);
       if (event.type === 'tool.call' && toolUseId && failedToolIds.has(toolUseId)) {
         continue;
       }
@@ -463,42 +505,66 @@ export function findPendingAsyncQuestions(
         ? `pair:${toolUseId}\0${event.eventId}`
         : toolUseId
           ? `tool:${toolUseId}`
-          : (includeExpiredAndSuppressed && typeof event.eventId === 'string' && event.eventId ? `event:${event.eventId}` : '');
+          : ((includeExpiredAndSuppressed || dockMode) && typeof event.eventId === 'string' && event.eventId ? `event:${event.eventId}` : '');
       if (dedupKey && !seen.has(dedupKey)) {
         seen.add(dedupKey);
         const questions = event.type === 'tool.call'
           ? extractAskQuestionsFromToolCallPayload(event.payload)
           : normalizeAskQuestionsPayload(event.payload?.questions);
         if (questions.length > 0) {
-          const expiredByTurn = !includeExpiredAndSuppressed && (humanUsersAfter >= 2 || sawHumanWithCompletedTurnAfter);
-          const anchorTs = explicitNow !== undefined && maxLaterTs !== undefined
-            ? Math.max(explicitNow, maxLaterTs)
-            : explicitNow ?? maxLaterTs;
-          const expiredByAge = !includeExpiredAndSuppressed
-            && typeof event.ts === 'number'
-            && Number.isFinite(event.ts)
+          const anchorTs = baseAnchor !== undefined && maxLaterTs !== undefined
+            ? Math.max(baseAnchor, maxLaterTs)
+            : (baseAnchor ?? maxLaterTs);
+          const hasFiniteTs = typeof event.ts === 'number' && Number.isFinite(event.ts);
+          const isAged = hasFiniteTs
             && anchorTs !== undefined
-            && anchorTs - event.ts > ASYNC_ASK_QUESTION_MAX_AGE_MS;
-          const suppressed = !includeExpiredAndSuppressed && isAskQuestionPushSuppressed(event);
+            && anchorTs - event.ts! > ASYNC_ASK_QUESTION_MAX_AGE_MS;
+          const sawHumanBeforeNewerAsk = hasDistinctAskIn(asksAfterHuman, currentIdentity);
+          const expiredByTurn = includeExpiredAndSuppressed
+            ? false
+            : dockMode
+              ? (humanUsersAfter >= 2 || sawHumanBeforeNewerAsk)
+              : (humanUsersAfter >= 2 || sawHumanWithCompletedTurnAfter);
+          const expiredByAge = includeExpiredAndSuppressed
+            ? false
+            : dockMode
+              ? (sawHumanWithCompletedTurnAfter && isAged)
+              : isAged;
+          const suppressed = !includeExpiredAndSuppressed && !dockMode && isAskQuestionPushSuppressed(event);
           if (!suppressed && !expiredByTurn && !expiredByAge) {
-            pending.push({ toolUseId, eventId: event.eventId, questions, nonBlocking: true, eventIndex: index });
+            pending.push({
+              toolUseId,
+              eventId: event.eventId,
+              questions,
+              nonBlocking: true,
+              eventIndex: index,
+              expiryTs: dockMode && sawHumanWithCompletedTurnAfter && hasFiniteTs
+                ? event.ts! + ASYNC_ASK_QUESTION_MAX_AGE_MS
+                : null,
+            });
           }
         }
       }
+      if (isAskEvent && !isFailedAskToolCall && !causal.placeholderIndices.has(index)) {
+        recordAskIdentity(asksAfter, currentIdentity);
+      }
+    } else if (isAskEvent && !isFailedAskToolCall && !causal.placeholderIndices.has(index)) {
+      recordAskIdentity(asksAfter, currentIdentity);
     } else if (
       isHumanUserMessage(event)
       && isUserVisible(event)
       && !readUserMessageAskToolUseId(event.payload)
       && !readUserMessageAskQuestionEventId(event.payload)
+      && !structuredAnswers.claimedUserMsgIndices.has(index)
     ) {
       humanUsersAfter += 1;
       if (sawCompletedTurnAfter) {
         sawHumanWithCompletedTurnAfter = true;
       }
-    } else if (
-      (event.type === 'assistant.text' && isUserVisible(event))
-      || (event.type === 'session.state' && event.payload?.state === 'idle')
-    ) {
+      for (const askId of asksAfter) {
+        recordAskIdentity(asksAfterHuman, askId);
+      }
+    } else if (isCompletedTurnBoundaryEvent(event)) {
       sawCompletedTurnAfter = true;
     }
 
@@ -506,18 +572,27 @@ export function findPendingAsyncQuestions(
       maxLaterTs = maxLaterTs === undefined ? event.ts : Math.max(maxLaterTs, event.ts);
     }
   }
-  if (pending.length === 0) return pending;
-  const causal = buildCausalAskAnswerIndex(sourceEvents);
-  const structuredAnswers = resolveStructuredUnattributedAsyncAnswers(
-    sourceEvents,
-    causal,
-  );
-  return pending.reverse().filter((question) => {
+  if (pending.length === 0) {
+    return { questions: [], nextDockExpiryTs: Number.POSITIVE_INFINITY };
+  }
+  let nextDockExpiryTs = Number.POSITIVE_INFINITY;
+  const kept = pending.reverse().filter((question) => {
     if (causal.explicitByEventIndex.has(question.eventIndex)) return false;
     if (causal.nativeByEventIndex.has(question.eventIndex)) return false;
     if (structuredAnswers.byEventIndex.has(question.eventIndex)) return false;
+    if (question.expiryTs !== null && question.expiryTs < nextDockExpiryTs) {
+      nextDockExpiryTs = question.expiryTs;
+    }
     return true;
-  }).map(({ eventIndex: _eventIndex, ...rest }) => rest);
+  }).map(({ eventIndex: _eventIndex, expiryTs: _expiryTs, ...rest }) => rest);
+  return { questions: kept, nextDockExpiryTs };
+}
+
+export function findPendingAsyncQuestions(
+  events: readonly MinimalEvent[],
+  options?: FindPendingAsyncQuestionsOptions,
+): TrailingAskQuestion[] {
+  return findPendingAsyncQuestionsWithMeta(events, options).questions;
 }
 
 export interface HistoryAskQuestionSnapshot {
@@ -1101,6 +1176,7 @@ interface StructuredUnattributedAsyncMatch {
   byEventIndex: Map<number, string>;
   byToolUseId: Map<string, string>;
   byEventId: Map<string, string>;
+  claimedUserMsgIndices: Set<number>;
 }
 
 function resolveStructuredUnattributedAsyncAnswers(
@@ -1112,6 +1188,7 @@ function resolveStructuredUnattributedAsyncAnswers(
   const byEventIndex = new Map<number, string>();
   const byToolUseId = new Map<string, string>();
   const byEventId = new Map<string, string>();
+  const claimedUserMsgIndices = new Set<number>();
   const failedToolIds = new Set<string>();
   for (const ev of sourceEvents) {
     if (!ev.hidden && ev.type === 'tool.result' && isFailedToolResultPayload(ev.payload)) {
@@ -1147,14 +1224,13 @@ function resolveStructuredUnattributedAsyncAnswers(
       isHeadered: getHeaderedQuestionIndices(questions).length > 0,
     });
   }
-  if (askEntries.length === 0) return { byEventIndex, byToolUseId, byEventId };
+  if (askEntries.length === 0) return { byEventIndex, byToolUseId, byEventId, claimedUserMsgIndices };
 
   // Pass 1: pre-reserve ALL known/submitted/dismissed asks and track the
   // timeline index where each resolved so an earlier same-header ask cannot
   // steal a later ask's already-submitted reply AND headerless matching knows
   // which asks were still unresolved at any given message index `j`.
   const resolvedAtIndexByLogicalKey = new Map<string, number>();
-  const claimedUserMsgIndices = new Set<number>();
   const toolCounts = new Map<string, number>();
   for (const entry of askEntries) {
     if (entry.toolUseId) toolCounts.set(entry.toolUseId, (toolCounts.get(entry.toolUseId) ?? 0) + 1);
@@ -1249,7 +1325,7 @@ function resolveStructuredUnattributedAsyncAnswers(
     if (entry.toolUseId && !byToolUseId.has(entry.toolUseId)) byToolUseId.set(entry.toolUseId, matched);
     if (entry.eventId && !byEventId.has(entry.eventId)) byEventId.set(entry.eventId, matched);
   }
-  return { byEventIndex, byToolUseId, byEventId };
+  return { byEventIndex, byToolUseId, byEventId, claimedUserMsgIndices };
 }
 
 /**

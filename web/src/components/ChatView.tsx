@@ -6489,22 +6489,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     contextSubmittedAnswers,
     sessionId,
   ]);
-  const isInlineTimelineAskPending = (ev: TimelineEvent): boolean => {
-    if (dockedEventIdSet.has(ev.eventId)) return true;
-    if (preview || !isInteractiveNonBlockingAskEvent(ev)) return false;
-    const tid = resolveAskQuestionEventToolUseId(ev);
-    if (ev.type === 'tool.call' && tid && failedFallbackToolIds.has(tid)) return false;
-    if (askAnswerMap.has(ev.eventId)) return false;
-    if (mergedSubmittedAskAnswers[ev.eventId] || (!ev.eventId && tid && mergedSubmittedAskAnswers[tid])) return false;
-    const ownerSession = ev.sessionId || sessionId || '';
-    const hasContextAnswer = resolvedAskRecords
-      ? Boolean(findAskQuestionResolvedRecord(resolvedAskRecords, ownerSession, tid, ev.eventId)?.answer)
-      : getPendingQuestionMapValue(contextSubmittedAnswers, ownerSession, tid, ev.eventId) !== undefined;
-    if (hasContextAnswer) return false;
-    const disposition = getPendingQuestionClosureDisposition(closedQuestions, ownerSession, tid, ev.eventId, resolvedAskRecords);
-    if (disposition === 'answered' || disposition === 'inline_dismissed') return false;
-    return true;
-  };
+  const isInlineTimelineAskPending = (ev: TimelineEvent): boolean => dockedEventIdSet.has(ev.eventId);
   const dockedEventIdSet = useMemo(
     () => new Set(dockedPendingAskEntries.map((entry) => entry.event.eventId)),
     [dockedPendingAskEntries],
