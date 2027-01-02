@@ -16,6 +16,15 @@ const mockUninstallMiniApp = vi.fn();
 const mockDownloadMiniAppBackup = vi.fn();
 const mockCanUseNativeFileShare = vi.fn(() => false);
 const mockShareBlobOrDownload = vi.fn();
+let mockCurrentUserId = 'user-1';
+const mockAuthListeners = new Set<() => void>();
+
+function switchMockAccount(nextUserId: string) {
+  mockCurrentUserId = nextUserId;
+  for (const listener of [...mockAuthListeners]) {
+    listener();
+  }
+}
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -35,8 +44,11 @@ vi.mock('../src/api.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/api.js')>();
   return {
     ...actual,
-    getExpectedUserId: () => 'user-1',
-    subscribeAuthIdentityChange: () => () => {},
+    getExpectedUserId: () => mockCurrentUserId,
+    subscribeAuthIdentityChange: (cb: () => void) => {
+      mockAuthListeners.add(cb);
+      return () => { mockAuthListeners.delete(cb); };
+    },
   };
 });
 
@@ -129,8 +141,11 @@ const dummyT = (key: string, params?: Record<string, unknown>) => {
 
 afterEach(() => {
   cleanup();
-  vi.clearAllMocks();
+  vi.resetAllMocks();
+  mockCanUseNativeFileShare.mockReturnValue(false);
   vi.useRealTimers();
+  mockCurrentUserId = 'user-1';
+  mockAuthListeners.clear();
   Object.defineProperty(navigator, 'share', { value: undefined, configurable: true });
 });
 
@@ -476,5 +491,348 @@ describe('mini-apps UI components', () => {
       expect(flatten(json.miniApps!), `${loc} key mismatch`).toEqual(expected);
       expect(json.miniApps?.error?.backupTooLarge ?? '').toMatch(/4\s*(MB|МБ)/);
     }
+  });
+
+  it('discards stale loadDetail responses/errors after stop/uninstall, keeps unconfirmed reconnect cards Checking, and updates port indexes', async () => {
+    const healthyNotes = makeRecord('notes', 'Notes', 18401, 'healthy');
+    const stoppedNotes = makeRecord('notes', 'Notes', 18401, 'stopped');
+    const otherApp = makeRecord('dash', 'Dash', 18402, 'healthy');
+    mockListMiniApps.mockResolvedValueOnce([healthyNotes, otherApp]);
+    mockStopMiniApp.mockResolvedValue(stoppedNotes.runtime);
+    mockUninstallMiniApp.mockResolvedValue({ appId: 'notes', keepBookmark: false });
+
+    let hook!: ReturnType<typeof useMiniApps>;
+    function Probe({ servers }: { servers: Array<{ id: string; name: string; online: boolean }> }) {
+      hook = useMiniApps({
+        bookmarks: [
+          makeBookmark('bm-notes', 'Notes', 18401, 'notes', 'srv-1'),
+          makeBookmark('bm-dash', 'Dash', 18402, 'dash', 'srv-1'),
+        ],
+        servers,
+        enabled: true,
+      });
+      return (
+        <LocalPreviewBookmarksView
+          bookmarks={[
+            makeBookmark('bm-notes', 'Notes', 18401, 'notes', 'srv-1'),
+            makeBookmark('bm-dash', 'Dash', 18402, 'dash', 'srv-1'),
+          ]}
+          servers={servers}
+          currentServerId="srv-1"
+          filter="all"
+          loading={false}
+          saving={false}
+          error={null}
+          onLaunch={() => {}}
+          onEdit={() => {}}
+          onTogglePin={() => {}}
+          onDelete={() => {}}
+          miniAppsByKey={hook.appsByKey}
+          miniAppsByPortKey={hook.appsByPortKey}
+          miniAppHealthConfirmedByKey={hook.healthConfirmedByKey}
+          miniAppServerStatusById={hook.serverStatusById}
+        />
+      );
+    }
+
+    const { rerender } = render(<Probe servers={[{ id: 'srv-1', name: 'S1', online: true }]} />);
+    await waitFor(() => expect(hook.serverStatusById['srv-1']).toBe('ok'));
+
+    // 1. Delayed healthy detail MUST NOT roll back stop() in appsByKey or appsByPortKey.
+    let resolveStaleDetail!: (r: MiniAppRecord) => void;
+    mockGetMiniApp.mockImplementationOnce(() => new Promise((res) => { resolveStaleDetail = res; }));
+    let detailPromise!: Promise<MiniAppRecord | null>;
+    act(() => {
+      detailPromise = hook.loadDetail('srv-1', 'notes');
+    });
+    await act(async () => {
+      await hook.stop('srv-1', 'notes');
+    });
+    await act(async () => {
+      resolveStaleDetail(healthyNotes);
+      expect(await detailPromise).toBeNull();
+    });
+    expect(hook.appsByKey[miniAppRecordKey('srv-1', 'notes')]?.runtime.state).toBe('stopped');
+    expect(hook.appsByPortKey[miniAppPortKey('srv-1', 18401)]?.runtime.state).toBe('stopped');
+
+    // 2. Delayed detail error MUST NOT flip serverStatusById after stop().
+    let rejectStaleDetail!: (err: unknown) => void;
+    mockGetMiniApp.mockImplementationOnce(() => new Promise((_res, rej) => { rejectStaleDetail = rej; }));
+    let staleErrPromise!: Promise<MiniAppRecord | null>;
+    act(() => {
+      staleErrPromise = hook.loadDetail('srv-1', 'notes');
+    });
+    await act(async () => {
+      await hook.stop('srv-1', 'notes');
+    });
+    await act(async () => {
+      rejectStaleDetail(new ApiError(503, 'daemon_offline'));
+      expect(await staleErrPromise).toBeNull();
+    });
+    expect(hook.serverStatusById['srv-1']).toBe('ok');
+
+    // 3. Offline -> reconnect with hanging list keeps cards 'unknown', never stale green Running.
+    rerender(<Probe servers={[{ id: 'srv-1', name: 'S1', online: false }]} />);
+    await waitFor(() => expect(hook.serverStatusById['srv-1']).toBe('offline'));
+
+    mockListMiniApps.mockImplementationOnce(() => new Promise(() => {}));
+    rerender(<Probe servers={[{ id: 'srv-1', name: 'S1', online: true }]} />);
+    await waitFor(() => expect(hook.serverStatusById['srv-1']).toBe('loading'));
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="unknown"]')).not.toBeNull();
+    expect(screen.getByTestId('lpb-card-bm-dash').querySelector('[data-state="unknown"]')).not.toBeNull();
+
+    // 4. Single-app loadDetail confirms ONLY that app (and updates port index cleanly) without promoting whole server.
+    const movedNotes = makeRecord('notes', 'Notes', 18409, 'healthy');
+    mockGetMiniApp.mockResolvedValueOnce(movedNotes);
+    await act(async () => {
+      await hook.loadDetail('srv-1', 'notes');
+    });
+    expect(hook.serverStatusById['srv-1']).toBe('loading');
+    expect(hook.appsByPortKey[miniAppPortKey('srv-1', 18401)]).toBeUndefined();
+    expect(hook.appsByPortKey[miniAppPortKey('srv-1', 18409)]?.manifest.id).toBe('notes');
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="healthy"]')).not.toBeNull();
+    expect(screen.getByTestId('lpb-card-bm-dash').querySelector('[data-state="unknown"]')).not.toBeNull();
+
+    // 5. Delayed healthy detail MUST NOT resurrect an uninstalled app.
+    let resolveAfterUninstall!: (r: MiniAppRecord) => void;
+    mockGetMiniApp.mockImplementationOnce(() => new Promise((res) => { resolveAfterUninstall = res; }));
+    let afterUninstallPromise!: Promise<MiniAppRecord | null>;
+    act(() => {
+      afterUninstallPromise = hook.loadDetail('srv-1', 'notes');
+    });
+    await act(async () => {
+      await hook.uninstall('srv-1', 'notes', false);
+    });
+    await act(async () => {
+      resolveAfterUninstall(movedNotes);
+      expect(await afterUninstallPromise).toBeNull();
+    });
+    expect(hook.appsByKey[miniAppRecordKey('srv-1', 'notes')]).toBeUndefined();
+    expect(hook.appsByPortKey[miniAppPortKey('srv-1', 18409)]).toBeUndefined();
+  });
+
+  it('drops delayed backup exports on account switch and closes drawer clearing staged Web Share backup', async () => {
+    let resolveBackup!: (res: { blob: Blob; filename: string; sizeBytes: number }) => void;
+    let capturedSignal: AbortSignal | undefined;
+    mockDownloadMiniAppBackup.mockImplementationOnce((_srv: string, _app: string, sig?: AbortSignal) => {
+      capturedSignal = sig;
+      return new Promise((res) => { resolveBackup = res; });
+    });
+
+    let hook!: ReturnType<typeof useMiniApps>;
+    function HookHost() {
+      hook = useMiniApps({ bookmarks: [], servers: [], enabled: false });
+      return null;
+    }
+    render(<HookHost />);
+
+    let exportPromise!: Promise<unknown>;
+    act(() => {
+      exportPromise = hook.exportBackup('srv-1', 'notes');
+    });
+    expect(mockDownloadMiniAppBackup).toHaveBeenCalledTimes(1);
+    expect(capturedSignal?.aborted).toBe(false);
+
+    // Switch account before the backup blob finishes downloading.
+    act(() => {
+      switchMockAccount('user-2');
+    });
+    expect(capturedSignal?.aborted).toBe(true);
+
+    let exportResult: unknown;
+    await act(async () => {
+      resolveBackup({ blob: new Blob(['secret'], { type: 'application/gzip' }), filename: 'notes.tar.gz', sizeBytes: 6 });
+      exportResult = await exportPromise;
+    });
+    expect(exportResult).toEqual({ status: 'stale', filename: '', sizeBytes: 0 });
+    expect(mockShareBlobOrDownload).not.toHaveBeenCalled();
+
+    // Control: normal export under active account delivers normally.
+    mockShareBlobOrDownload.mockResolvedValueOnce('downloaded');
+    mockDownloadMiniAppBackup.mockResolvedValueOnce({ blob: new Blob(['ok'], { type: 'application/gzip' }), filename: 'ok.tar.gz', sizeBytes: 2 });
+    const okRes = await hook.exportBackup('srv-1', 'notes');
+    expect(okRes.status).toBe('downloaded');
+    expect(mockShareBlobOrDownload).toHaveBeenCalledTimes(1);
+
+    // Staged Web Share backup in drawer closes and clears on account switch.
+    const onClose = vi.fn();
+    const stagedBlob = new Blob(['staged'], { type: 'application/gzip' });
+    render(
+      <MiniAppManageDrawer
+        open
+        serverId="srv-1"
+        serverName="Host 1"
+        appId="notes"
+        record={makeRecord('notes', 'Notes', 18401, 'healthy')}
+        serverStatus="ok"
+        busyAction={null}
+        error={null}
+        onClose={onClose}
+        onRefresh={async () => {}}
+        onStart={async () => null}
+        onStop={async () => null}
+        onRestart={async () => null}
+        onExportBackup={async () => ({ status: 'ready', filename: 'staged.tar.gz', sizeBytes: 6, blob: stagedBlob })}
+        onUninstall={async () => true}
+        onLoadLogs={async () => ({ appId: 'notes', lines: [], truncated: false, totalLines: 0 })}
+        onLoadSchema={async () => ({ appId: 'notes', available: false, reason: 'app_not_running', statusCode: null, schema: null })}
+        onClearError={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('ma-action-backup'));
+    await waitFor(() => expect(screen.getByTestId('ma-save-backup-btn')).toBeTruthy());
+
+    act(() => {
+      switchMockAccount('user-3');
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('ma-save-backup-btn')).toBeNull();
+  });
+
+  it('hides stale PID and stops uptime ticking in drawer while reconnecting until confirmed', () => {
+    vi.useFakeTimers();
+    const rec = makeRecord('notes', 'Notes', 18401, 'healthy');
+    const { rerender } = render(
+      <MiniAppManageDrawer
+        open
+        serverId="srv-1"
+        serverName="Host 1"
+        appId="notes"
+        record={rec}
+        serverStatus="loading"
+        recordConfirmed={false}
+        busyAction={null}
+        error={null}
+        onClose={() => {}}
+        onRefresh={async () => {}}
+        onStart={async () => null}
+        onStop={async () => null}
+        onRestart={async () => null}
+        onExportBackup={async () => ({ status: 'downloaded', filename: 'x.tar.gz', sizeBytes: 1 })}
+        onUninstall={async () => true}
+        onLoadLogs={async () => ({ appId: 'notes', lines: [], truncated: false, totalLines: 0 })}
+        onLoadSchema={async () => ({ appId: 'notes', available: false, reason: 'app_not_running', statusCode: null, schema: null })}
+        onClearError={() => {}}
+      />,
+    );
+    expect(screen.getByTestId('ma-uptime-value').textContent).toBe('—');
+    expect(screen.getByTestId('ma-manage-drawer').querySelector('[data-state="unknown"]')).not.toBeNull();
+    expect(screen.getByTestId('ma-stale-banner')).toBeTruthy();
+
+    rerender(
+      <MiniAppManageDrawer
+        open
+        serverId="srv-1"
+        serverName="Host 1"
+        appId="notes"
+        record={rec}
+        serverStatus="loading"
+        recordConfirmed
+        busyAction={null}
+        error={null}
+        onClose={() => {}}
+        onRefresh={async () => {}}
+        onStart={async () => null}
+        onStop={async () => null}
+        onRestart={async () => null}
+        onExportBackup={async () => ({ status: 'downloaded', filename: 'x.tar.gz', sizeBytes: 1 })}
+        onUninstall={async () => true}
+        onLoadLogs={async () => ({ appId: 'notes', lines: [], truncated: false, totalLines: 0 })}
+        onLoadSchema={async () => ({ appId: 'notes', available: false, reason: 'app_not_running', statusCode: null, schema: null })}
+        onClearError={() => {}}
+      />,
+    );
+    expect(screen.getByTestId('ma-uptime-value').textContent).not.toBe('—');
+    expect(screen.getByTestId('ma-manage-drawer').querySelector('[data-state="healthy"]')).not.toBeNull();
+  });
+
+  it('preserves full description across slim list polls even when crashLogTail is empty', async () => {
+    const longDesc = 'A'.repeat(210);
+    const shortDesc = 'A'.repeat(120);
+    const slimRec = makeRecord('notes', 'Notes', 18401, 'healthy');
+    slimRec.manifest.description = shortDesc;
+    const fullRec = makeRecord('notes', 'Notes', 18401, 'healthy');
+    fullRec.manifest.description = longDesc;
+
+    mockListMiniApps
+      .mockResolvedValueOnce([slimRec])
+      .mockResolvedValueOnce([slimRec]);
+    mockGetMiniApp.mockResolvedValueOnce(fullRec);
+
+    let hook!: ReturnType<typeof useMiniApps>;
+    function Probe() {
+      hook = useMiniApps({
+        bookmarks: [makeBookmark('bm-1', 'Notes', 18401, 'notes', 'srv-1')],
+        servers: [{ id: 'srv-1', name: 'S1', online: true }],
+        enabled: true,
+      });
+      return null;
+    }
+    render(<Probe />);
+    await waitFor(() => expect(hook.appsByKey[miniAppRecordKey('srv-1', 'notes')]).toBeDefined());
+
+    await act(async () => {
+      await hook.loadDetail('srv-1', 'notes');
+    });
+    expect(hook.appsByKey[miniAppRecordKey('srv-1', 'notes')]?.manifest.description.length).toBe(210);
+
+    await act(async () => {
+      await hook.refresh('srv-1');
+    });
+    expect(hook.appsByKey[miniAppRecordKey('srv-1', 'notes')]?.manifest.description.length).toBe(210);
+    expect(hook.appsByPortKey[miniAppPortKey('srv-1', 18401)]?.manifest.description.length).toBe(210);
+  });
+
+  it('coalesces overlapping log follow, manual refresh, and visibilitychange fetches', async () => {
+    let resolveFirst!: (res: { appId: string; lines: string[]; truncated: boolean; totalLines: number }) => void;
+    let resolveSecond!: (res: { appId: string; lines: string[]; truncated: boolean; totalLines: number }) => void;
+    const onLoadLogs = vi.fn()
+      .mockImplementationOnce(() => new Promise((res) => { resolveFirst = res; }))
+      .mockImplementationOnce(() => new Promise((res) => { resolveSecond = res; }));
+
+    render(
+      <MiniAppManageDrawer
+        open
+        serverId="srv-1"
+        serverName="Host 1"
+        appId="logs-app"
+        record={makeRecord('logs-app', 'Logs App', 18404, 'healthy')}
+        serverStatus="ok"
+        busyAction={null}
+        error={null}
+        initialTab="logs"
+        onClose={() => {}}
+        onRefresh={async () => {}}
+        onStart={async () => null}
+        onStop={async () => null}
+        onRestart={async () => null}
+        onExportBackup={async () => ({ status: 'downloaded', filename: 'x.tar.gz', sizeBytes: 1 })}
+        onUninstall={async () => true}
+        onLoadLogs={onLoadLogs}
+        onLoadSchema={async () => ({ appId: 'logs-app', available: false, reason: 'app_not_running', statusCode: null, schema: null })}
+        onClearError={() => {}}
+      />,
+    );
+
+    expect(onLoadLogs).toHaveBeenCalledTimes(1);
+
+    // Trigger manual refresh & foreground visibilitychange while first request is still pending.
+    fireEvent.click(screen.getByTestId('ma-logs-refresh'));
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(onLoadLogs).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFirst({ appId: 'logs-app', lines: ['first'], truncated: false, totalLines: 1 });
+      await Promise.resolve();
+    });
+    // Exactly one coalesced follow-up fetch runs after the first settles.
+    expect(onLoadLogs).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveSecond({ appId: 'logs-app', lines: ['second'], truncated: false, totalLines: 1 });
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('ma-logs-viewer').textContent).toContain('second');
   });
 });

@@ -318,6 +318,7 @@ export interface LocalPreviewBookmarksViewProps {
   onDelete: (bookmark: LocalPreviewBookmark) => void;
   miniAppsByKey?: Record<string, MiniAppRecord>;
   miniAppsByPortKey?: Record<string, MiniAppRecord>;
+  miniAppHealthConfirmedByKey?: Record<string, boolean>;
   miniAppServerStatusById?: Record<string, MiniAppServerPollStatus>;
   onManageMiniApp?: (bookmark: LocalPreviewBookmark, appId: string, record: MiniAppRecord | null) => void;
 }
@@ -340,6 +341,7 @@ export function LocalPreviewBookmarksView({
   onDelete,
   miniAppsByKey,
   miniAppsByPortKey,
+  miniAppHealthConfirmedByKey,
   miniAppServerStatusById,
   onManageMiniApp,
 }: LocalPreviewBookmarksViewProps) {
@@ -438,7 +440,9 @@ export function LocalPreviewBookmarksView({
             const managedAppId = bm.managedAppId || matchedMiniApp?.manifest.id || null;
             const isManagedMiniApp = Boolean(managedAppId);
             const srvPollStatus = miniAppServerStatusById?.[bm.serverId];
-            // Never render a stale green Running badge or server-online dot on managed cards when unreachable/unknown.
+            const appConfirmed = srvPollStatus === 'ok'
+              || Boolean(managedAppId && miniAppHealthConfirmedByKey?.[miniAppRecordKey(bm.serverId, managedAppId)]);
+            // Never render a stale green Running badge or server-online dot on managed cards when unreachable/unconfirmed.
             const managedBadgeState: MiniAppDisplayState | null = !isManagedMiniApp
               ? null
               : (isMissing || isOffline || srvPollStatus === 'offline')
@@ -447,7 +451,7 @@ export function LocalPreviewBookmarksView({
                   ? 'unsupported'
                   : srvPollStatus === 'error'
                     ? 'error'
-                    : matchedMiniApp
+                    : (matchedMiniApp && appConfirmed)
                       ? matchedMiniApp.runtime.state
                       : 'unknown';
 

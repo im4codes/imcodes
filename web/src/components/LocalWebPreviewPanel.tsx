@@ -3,8 +3,10 @@ import { useTranslation } from 'react-i18next';
 import { isNative } from '../native.js';
 import {
   buildLocalTcpTunnelWsUrl,
+  getExpectedUserId,
   normalizeLocalWebPreviewPath,
   requestLocalTcpTunnelTicket,
+  subscribeAuthIdentityChange,
 } from '../api.js';
 import {
   derivePreferredLocalTunnelPorts,
@@ -357,8 +359,34 @@ export function LocalWebPreviewPanel({
   const [manageTarget, setManageTarget] = useState<{ serverId: string; appId: string } | null>(null);
   const manageTargetRef = useRef(manageTarget);
   manageTargetRef.current = manageTarget;
+  const authAccountIdRef = useRef<string>((() => {
+    try {
+      const id = getExpectedUserId?.();
+      return typeof id === 'string' ? id.trim() : '';
+    } catch {
+      return '';
+    }
+  })());
 
-  const isBookmarksListVisible = !tunnelSupported || !(inPreviewMode && preview !== null);
+  useEffect(() => {
+    return subscribeAuthIdentityChange(() => {
+      let nextAccount = '';
+      try {
+        const id = getExpectedUserId?.();
+        nextAccount = typeof id === 'string' ? id.trim() : '';
+      } catch {
+        nextAccount = '';
+      }
+      if (nextAccount !== authAccountIdRef.current) {
+        authAccountIdRef.current = nextAccount;
+        setManageTarget(null);
+      }
+    });
+  }, []);
+
+  // Single source of truth for hiding bookmarks and pausing bookmark-list polling.
+  const showPreviewChrome = Boolean(preview || inPreviewMode);
+  const isBookmarksListVisible = !tunnelSupported || !showPreviewChrome;
   const visibleBookmarksForPolling = useMemo(() => {
     if (!isBookmarksListVisible) return [];
     if (bookmarkFilter === 'current' && serverId) {
@@ -457,6 +485,7 @@ export function LocalWebPreviewPanel({
       serverName={managedServerName}
       appId={manageTarget?.appId ?? ''}
       record={managedRecord}
+      recordConfirmed={managedKey ? Boolean(miniAppsHook.healthConfirmedByKey[managedKey]) : false}
       serverStatus={managedServerStatus}
       busyAction={managedKey ? (miniAppsHook.busyByKey[managedKey] ?? null) : null}
       error={managedKey ? (miniAppsHook.errorByKey[managedKey] ?? null) : null}
@@ -982,6 +1011,7 @@ export function LocalWebPreviewPanel({
           onDelete={(bm) => void bookmarksHook.deleteBookmark({ id: bm.id })}
           miniAppsByKey={miniAppsHook.appsByKey}
           miniAppsByPortKey={miniAppsHook.appsByPortKey}
+          miniAppHealthConfirmedByKey={miniAppsHook.healthConfirmedByKey}
           miniAppServerStatusById={miniAppsHook.serverStatusById}
           onManageMiniApp={openMiniAppDrawer}
         />
@@ -1007,7 +1037,6 @@ export function LocalWebPreviewPanel({
     );
   }
 
-  const showPreviewChrome = Boolean(preview || inPreviewMode);
   const showManualConnectStrip = !showPreviewChrome && compactMobile && (
     manualConnectOpen || (!bookmarksHook.loading && bookmarksHook.bookmarks.length === 0)
   );
@@ -1388,6 +1417,7 @@ export function LocalWebPreviewPanel({
           onDelete={(bm) => void bookmarksHook.deleteBookmark({ id: bm.id })}
           miniAppsByKey={miniAppsHook.appsByKey}
           miniAppsByPortKey={miniAppsHook.appsByPortKey}
+          miniAppHealthConfirmedByKey={miniAppsHook.healthConfirmedByKey}
           miniAppServerStatusById={miniAppsHook.serverStatusById}
           onManageMiniApp={openMiniAppDrawer}
         />

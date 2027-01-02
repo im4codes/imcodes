@@ -40,6 +40,7 @@ export type MiniAppBackupExportResult =
   | { status: 'downloaded'; filename: string; sizeBytes: number }
   | { status: 'shared'; filename: string; sizeBytes: number }
   | { status: 'cancelled'; filename: string; sizeBytes: number }
+  | { status: 'stale'; filename: string; sizeBytes: number }
   | { status: 'ready'; filename: string; sizeBytes: number; blob: Blob };
 
 export interface UseMiniAppsOptions {
@@ -55,6 +56,7 @@ export interface UseMiniAppsOptions {
 export interface UseMiniAppsResult {
   appsByKey: Record<string, MiniAppRecord>;
   appsByPortKey: Record<string, MiniAppRecord>;
+  healthConfirmedByKey: Record<string, boolean>;
   serverStatusById: Record<string, MiniAppServerPollStatus>;
   busyByKey: Record<string, string | null>;
   errorByKey: Record<string, MiniAppUiErrorCode | null>;
@@ -125,30 +127,91 @@ export function useMiniApps({
 }: UseMiniAppsOptions): UseMiniAppsResult {
   const [appsByKey, setAppsByKey] = useState<Record<string, MiniAppRecord>>({});
   const [appsByPortKey, setAppsByPortKey] = useState<Record<string, MiniAppRecord>>({});
+  const [healthConfirmedByKey, setHealthConfirmedByKey] = useState<Record<string, boolean>>({});
   const [serverStatusById, setServerStatusById] = useState<Record<string, MiniAppServerPollStatus>>({});
   const [busyByKey, setBusyByKey] = useState<Record<string, string | null>>({});
   const [errorByKey, setErrorByKey] = useState<Record<string, MiniAppUiErrorCode | null>>({});
-  const [accountId, setAccountId] = useState(() => readAccountId());
 
   const mountedRef = useRef(true);
+  const accountIdRef = useRef(readAccountId());
   const inFlightRef = useRef<Set<string>>(new Set());
-  const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
-  const serverSeqRef = useRef<Map<string, number>>(new Map());
+  const listAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const detailAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const backupAbortControllersRef = useRef<Set<AbortController>>(new Set());
+  const listSeqRef = useRef<Map<string, number>>(new Map());
+  const invalidationSeqRef = useRef<Map<string, number>>(new Map());
+  const appDetailSeqRef = useRef<Map<string, number>>(new Map());
+  const prevTargetServerIdsRef = useRef<string[]>([]);
   const accountEpochRef = useRef(0);
   const unsupportedServersRef = useRef<Set<string>>(new Set());
   const onAfterUninstallRef = useRef(onAfterUninstall);
   onAfterUninstallRef.current = onAfterUninstall;
 
-  const bumpServerSeq = useCallback((serverId: string): number => {
-    const next = (serverSeqRef.current.get(serverId) ?? 0) + 1;
-    serverSeqRef.current.set(serverId, next);
-    const prevCtrl = abortControllersRef.current.get(serverId);
+  const clearHealthConfirmedForServer = useCallback((serverId: string) => {
+    const prefix = `${serverId}\0`;
+    setHealthConfirmedByKey((prev) => {
+      let changed = false;
+      const next: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (k.startsWith(prefix)) {
+          changed = true;
+        } else {
+          next[k] = v;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const bumpListSeq = useCallback((serverId: string): number => {
+    const next = (listSeqRef.current.get(serverId) ?? 0) + 1;
+    listSeqRef.current.set(serverId, next);
+    const prevCtrl = listAbortControllersRef.current.get(serverId);
     if (prevCtrl) {
       prevCtrl.abort();
-      abortControllersRef.current.delete(serverId);
+      listAbortControllersRef.current.delete(serverId);
     }
     inFlightRef.current.delete(serverId);
     return next;
+  }, []);
+
+  const bumpAppDetailSeq = useCallback((serverId: string, appId: string): number => {
+    const key = miniAppRecordKey(serverId, appId);
+    const next = (appDetailSeqRef.current.get(key) ?? 0) + 1;
+    appDetailSeqRef.current.set(key, next);
+    const prevCtrl = detailAbortControllersRef.current.get(key);
+    if (prevCtrl) {
+      prevCtrl.abort();
+      detailAbortControllersRef.current.delete(key);
+    }
+    return next;
+  }, []);
+
+  const invalidateServer = useCallback((serverId: string, clearFresh = true) => {
+    const nextInv = (invalidationSeqRef.current.get(serverId) ?? 0) + 1;
+    invalidationSeqRef.current.set(serverId, nextInv);
+    bumpListSeq(serverId);
+    const prefix = `${serverId}\0`;
+    for (const [k, ctrl] of [...detailAbortControllersRef.current.entries()]) {
+      if (k.startsWith(prefix)) {
+        ctrl.abort();
+        detailAbortControllersRef.current.delete(k);
+        appDetailSeqRef.current.set(k, (appDetailSeqRef.current.get(k) ?? 0) + 1);
+      }
+    }
+    if (clearFresh) {
+      clearHealthConfirmedForServer(serverId);
+    }
+  }, [bumpListSeq, clearHealthConfirmedForServer]);
+
+  const abortAllRequests = useCallback(() => {
+    for (const ctrl of listAbortControllersRef.current.values()) ctrl.abort();
+    listAbortControllersRef.current.clear();
+    for (const ctrl of detailAbortControllersRef.current.values()) ctrl.abort();
+    detailAbortControllersRef.current.clear();
+    for (const ctrl of backupAbortControllersRef.current) ctrl.abort();
+    backupAbortControllersRef.current.clear();
+    inFlightRef.current.clear();
   }, []);
 
   const serverOnlineById = useMemo(() => {
@@ -158,6 +221,8 @@ export function useMiniApps({
     }
     return map;
   }, [servers]);
+  const serverOnlineByIdRef = useRef(serverOnlineById);
+  serverOnlineByIdRef.current = serverOnlineById;
 
   // Collect all servers referenced by visible managed/port-range bookmarks or the open drawer.
   const referencedServerIds = useMemo(() => {
@@ -183,12 +248,12 @@ export function useMiniApps({
   const referencedServerIdsKey = referencedServerIds.join('\0');
   const targetServerIdsKey = targetServerIds.join('\0');
 
-  // Immediately mark offline servers & cancel any in-flight list requests when connectivity changes.
+  // Immediately mark offline servers & cancel any in-flight list/detail requests when connectivity changes.
   useEffect(() => {
     const offlineIds = referencedServerIds.filter((id) => serverOnlineById.get(id) === false);
     if (offlineIds.length === 0) return;
     for (const id of offlineIds) {
-      bumpServerSeq(id);
+      invalidateServer(id, true);
     }
     setServerStatusById((prev) => {
       let changed = false;
@@ -202,48 +267,56 @@ export function useMiniApps({
       return changed ? next : prev;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [referencedServerIdsKey, targetServerIdsKey, bumpServerSeq]);
+  }, [referencedServerIdsKey, targetServerIdsKey, invalidateServer]);
+
+  // Abort and invalidate servers that leave the active polling set (e.g. bookmarks hidden during tunnel connect/fail).
+  useEffect(() => {
+    const currentSet = new Set(targetServerIds);
+    const removed = prevTargetServerIdsRef.current.filter((id) => !currentSet.has(id));
+    prevTargetServerIdsRef.current = targetServerIds;
+    for (const id of removed) {
+      invalidateServer(id, true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetServerIdsKey, invalidateServer]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      for (const ctrl of abortControllersRef.current.values()) {
-        ctrl.abort();
-      }
-      abortControllersRef.current.clear();
-      inFlightRef.current.clear();
+      abortAllRequests();
     };
-  }, []);
+  }, [abortAllRequests]);
 
   useEffect(() => {
     const unsubscribe = subscribeAuthIdentityChange(() => {
       const nextAccount = readAccountId();
-      if (nextAccount !== accountId) {
+      if (nextAccount !== accountIdRef.current) {
+        accountIdRef.current = nextAccount;
         accountEpochRef.current += 1;
-        for (const ctrl of abortControllersRef.current.values()) {
-          ctrl.abort();
-        }
-        abortControllersRef.current.clear();
-        inFlightRef.current.clear();
-        serverSeqRef.current.clear();
+        abortAllRequests();
+        listSeqRef.current.clear();
+        invalidationSeqRef.current.clear();
+        appDetailSeqRef.current.clear();
         unsupportedServersRef.current.clear();
-        setAccountId(nextAccount);
         setAppsByKey({});
         setAppsByPortKey({});
+        setHealthConfirmedByKey({});
         setServerStatusById({});
         setBusyByKey({});
         setErrorByKey({});
       }
     });
     return unsubscribe;
-  }, [accountId]);
+  }, [abortAllRequests]);
 
   const applyServerList = useCallback((serverId: string, records: MiniAppRecord[]) => {
+    const prefix = `${serverId}\0`;
+    const mergedById = new Map<string, MiniAppRecord>();
+
     setAppsByKey((prev) => {
       let changed = false;
       const next: Record<string, MiniAppRecord> = {};
-      const prefix = `${serverId}\0`;
       for (const [k, v] of Object.entries(prev)) {
         if (!k.startsWith(prefix)) {
           next[k] = v;
@@ -252,27 +325,42 @@ export function useMiniApps({
       for (const rec of records) {
         const key = miniAppRecordKey(serverId, rec.manifest.id);
         const existing = prev[key];
-        // Preserve richer GET detail fields (crashLogTail / full description) when list projection omits them.
-        const merged: MiniAppRecord = existing
+        const sameManifest = Boolean(existing && existing.manifest.updatedAt === rec.manifest.updatedAt);
+        // Preserve full description independently of crash logs for the same manifest revision.
+        const keepDescription = Boolean(
+          sameManifest
+          && existing!.manifest.description.length > rec.manifest.description.length,
+        );
+        const keepCrashTail = Boolean(
+          existing
           && rec.runtime.crashLogTail.length === 0
           && existing.runtime.crashLogTail.length > 0
           && rec.runtime.state === existing.runtime.state
           && rec.runtime.lastExitCode === existing.runtime.lastExitCode
-          && rec.runtime.startedAt === existing.runtime.startedAt
+          && rec.runtime.startedAt === existing.runtime.startedAt,
+        );
+        const keepStorage = Boolean(
+          existing
+          && rec.runtime.storage == null
+          && existing.runtime.storage != null
+          && rec.runtime.state === existing.runtime.state
+          && rec.runtime.startedAt === existing.runtime.startedAt,
+        );
+        const merged: MiniAppRecord = (keepDescription || keepCrashTail || keepStorage)
           ? {
-              manifest: {
-                ...rec.manifest,
-                description: existing.manifest.description.length > rec.manifest.description.length
-                  ? existing.manifest.description
-                  : rec.manifest.description,
-              },
-              runtime: {
-                ...rec.runtime,
-                crashLogTail: existing.runtime.crashLogTail,
-                storage: rec.runtime.storage ?? existing.runtime.storage,
-              },
+              manifest: keepDescription
+                ? { ...rec.manifest, description: existing!.manifest.description }
+                : rec.manifest,
+              runtime: (keepCrashTail || keepStorage)
+                ? {
+                    ...rec.runtime,
+                    ...(keepCrashTail ? { crashLogTail: existing!.runtime.crashLogTail } : {}),
+                    ...(keepStorage ? { storage: existing!.runtime.storage } : {}),
+                  }
+                : rec.runtime,
             }
           : rec;
+        mergedById.set(rec.manifest.id, merged);
         if (isRecordEqual(existing, merged)) {
           next[key] = existing!;
         } else {
@@ -288,75 +376,115 @@ export function useMiniApps({
     setAppsByPortKey((prev) => {
       let changed = false;
       const next: Record<string, MiniAppRecord> = {};
-      const prefix = `${serverId}\0:`;
+      const portPrefix = `${serverId}\0:`;
       for (const [k, v] of Object.entries(prev)) {
-        if (!k.startsWith(prefix)) {
+        if (!k.startsWith(portPrefix)) {
           next[k] = v;
         }
       }
       let nextCount = 0;
       for (const rec of records) {
-        const port = rec.runtime.port ?? rec.manifest.port;
+        const merged = mergedById.get(rec.manifest.id) ?? rec;
+        const port = merged.runtime.port ?? merged.manifest.port;
         if (typeof port !== 'number') continue;
         const pKey = miniAppPortKey(serverId, port);
         const existing = prev[pKey];
-        if (isRecordEqual(existing, rec)) {
+        if (isRecordEqual(existing, merged)) {
           next[pKey] = existing!;
         } else {
-          next[pKey] = rec;
+          next[pKey] = merged;
           changed = true;
         }
         nextCount += 1;
       }
-      const prevServerCount = Object.keys(prev).filter((k) => k.startsWith(prefix)).length;
+      const prevServerCount = Object.keys(prev).filter((k) => k.startsWith(portPrefix)).length;
       if (nextCount !== prevServerCount) changed = true;
+      return changed ? next : prev;
+    });
+
+    setHealthConfirmedByKey((prev) => {
+      let changed = false;
+      const next: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (!k.startsWith(prefix)) {
+          next[k] = v;
+        } else if (!records.some((r) => miniAppRecordKey(serverId, r.manifest.id) === k)) {
+          changed = true;
+        }
+      }
+      for (const rec of records) {
+        const key = miniAppRecordKey(serverId, rec.manifest.id);
+        next[key] = true;
+        if (!prev[key]) changed = true;
+      }
       return changed ? next : prev;
     });
   }, []);
 
   const mergeSingleRecord = useCallback((serverId: string, record: MiniAppRecord) => {
     const key = miniAppRecordKey(serverId, record.manifest.id);
+    const portPrefix = `${serverId}\0:`;
     setAppsByKey((prev) => {
       const existing = prev[key];
       return isRecordEqual(existing, record) ? prev : { ...prev, [key]: record };
     });
     const port = record.runtime.port ?? record.manifest.port;
-    if (typeof port === 'number') {
-      const pKey = miniAppPortKey(serverId, port);
-      setAppsByPortKey((prev) => {
-        const existing = prev[pKey];
-        return isRecordEqual(existing, record) ? prev : { ...prev, [pKey]: record };
-      });
-    }
+    setAppsByPortKey((prev) => {
+      let changed = false;
+      const next: Record<string, MiniAppRecord> = {};
+      const targetPortKey = typeof port === 'number' ? miniAppPortKey(serverId, port) : null;
+      for (const [k, v] of Object.entries(prev)) {
+        if (k.startsWith(portPrefix) && v.manifest.id === record.manifest.id && k !== targetPortKey) {
+          changed = true;
+          continue;
+        }
+        next[k] = v;
+      }
+      if (targetPortKey) {
+        const existing = prev[targetPortKey];
+        if (!isRecordEqual(existing, record)) {
+          next[targetPortKey] = record;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setHealthConfirmedByKey((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
   }, []);
 
   const fetchOneServer = useCallback(async (serverId: string, force = false) => {
     if (!serverId) return;
-    if (serverOnlineById.get(serverId) === false) {
-      bumpServerSeq(serverId);
+    if (serverOnlineByIdRef.current.get(serverId) === false) {
+      invalidateServer(serverId, true);
       setServerStatusById((prev) => (prev[serverId] === 'offline' ? prev : { ...prev, [serverId]: 'offline' }));
       return;
     }
     if (!force && unsupportedServersRef.current.has(serverId)) return;
     if (!force && inFlightRef.current.has(serverId)) return;
 
-    const seq = bumpServerSeq(serverId);
+    const seq = bumpListSeq(serverId);
     const epoch = accountEpochRef.current;
     const ctrl = new AbortController();
     inFlightRef.current.add(serverId);
-    abortControllersRef.current.set(serverId, ctrl);
-    setServerStatusById((prev) => (
-      !prev[serverId] || prev[serverId] === 'idle' || prev[serverId] === 'offline'
-        ? { ...prev, [serverId]: 'loading' }
-        : prev
-    ));
+    listAbortControllersRef.current.set(serverId, ctrl);
+    let enteredLoading = false;
+    setServerStatusById((prev) => {
+      if (!prev[serverId] || prev[serverId] === 'idle' || prev[serverId] === 'offline') {
+        enteredLoading = true;
+        return { ...prev, [serverId]: 'loading' };
+      }
+      return prev;
+    });
+    if (enteredLoading) {
+      clearHealthConfirmedForServer(serverId);
+    }
 
     try {
       const records = await listMiniApps(serverId, ctrl.signal);
       if (
         !mountedRef.current
         || epoch !== accountEpochRef.current
-        || serverSeqRef.current.get(serverId) !== seq
+        || listSeqRef.current.get(serverId) !== seq
       ) {
         return;
       }
@@ -367,7 +495,7 @@ export function useMiniApps({
       if (
         !mountedRef.current
         || epoch !== accountEpochRef.current
-        || serverSeqRef.current.get(serverId) !== seq
+        || listSeqRef.current.get(serverId) !== seq
         || ctrl.signal.aborted
       ) {
         return;
@@ -380,16 +508,17 @@ export function useMiniApps({
       } else if (code === 'daemon_offline') {
         nextStatus = 'offline';
       }
+      clearHealthConfirmedForServer(serverId);
       setServerStatusById((prev) => (prev[serverId] === nextStatus ? prev : { ...prev, [serverId]: nextStatus }));
     } finally {
-      if (serverSeqRef.current.get(serverId) === seq) {
+      if (listSeqRef.current.get(serverId) === seq) {
         inFlightRef.current.delete(serverId);
-        if (abortControllersRef.current.get(serverId) === ctrl) {
-          abortControllersRef.current.delete(serverId);
+        if (listAbortControllersRef.current.get(serverId) === ctrl) {
+          listAbortControllersRef.current.delete(serverId);
         }
       }
     }
-  }, [applyServerList, bumpServerSeq, serverOnlineById]);
+  }, [applyServerList, bumpListSeq, clearHealthConfirmedForServer, invalidateServer]);
 
   const refresh = useCallback(async (serverId?: string) => {
     if (serverId) {
@@ -400,33 +529,47 @@ export function useMiniApps({
   }, [fetchOneServer, targetServerIds]);
 
   const loadDetail = useCallback(async (serverId: string, appId: string): Promise<MiniAppRecord | null> => {
-    if (!serverId || !appId || serverOnlineById.get(serverId) === false) return null;
+    if (!serverId || !appId || serverOnlineByIdRef.current.get(serverId) === false) return null;
+    const key = miniAppRecordKey(serverId, appId);
     const epoch = accountEpochRef.current;
-    const seqBefore = serverSeqRef.current.get(serverId) ?? 0;
+    const invSeq = invalidationSeqRef.current.get(serverId) ?? 0;
+    const appSeq = bumpAppDetailSeq(serverId, appId);
+    const ctrl = new AbortController();
+    detailAbortControllersRef.current.set(key, ctrl);
+
+    const isStillValid = () => (
+      mountedRef.current
+      && epoch === accountEpochRef.current
+      && (invalidationSeqRef.current.get(serverId) ?? 0) === invSeq
+      && appDetailSeqRef.current.get(key) === appSeq
+      && !ctrl.signal.aborted
+    );
+
     try {
-      const record = await getMiniApp(serverId, appId);
-      if (
-        !mountedRef.current
-        || epoch !== accountEpochRef.current
-        || (serverSeqRef.current.get(serverId) ?? 0) < seqBefore
-      ) {
-        return null;
-      }
+      const record = await getMiniApp(serverId, appId, ctrl.signal);
+      if (!isStillValid()) return null;
+      // Single-app detail confirms only this app; it never promotes the whole server to 'ok'.
       mergeSingleRecord(serverId, record);
-      setServerStatusById((prev) => (prev[serverId] === 'ok' ? prev : { ...prev, [serverId]: 'ok' }));
       return record;
     } catch (err) {
-      if (!mountedRef.current || epoch !== accountEpochRef.current) return null;
+      if (!isStillValid()) return null;
       const code = mapMiniAppErrorCode(err);
       if (code === 'daemon_offline' || code === 'unsupported') {
-        setServerStatusById((prev) => (prev[serverId] === code ? prev : {
+        if (code === 'unsupported') unsupportedServersRef.current.add(serverId);
+        clearHealthConfirmedForServer(serverId);
+        const nextStatus: MiniAppServerPollStatus = code === 'daemon_offline' ? 'offline' : 'unsupported';
+        setServerStatusById((prev) => (prev[serverId] === nextStatus ? prev : {
           ...prev,
-          [serverId]: code === 'daemon_offline' ? 'offline' : 'unsupported',
+          [serverId]: nextStatus,
         }));
       }
       return null;
+    } finally {
+      if (detailAbortControllersRef.current.get(key) === ctrl) {
+        detailAbortControllersRef.current.delete(key);
+      }
     }
-  }, [mergeSingleRecord, serverOnlineById]);
+  }, [bumpAppDetailSeq, clearHealthConfirmedForServer, mergeSingleRecord]);
 
   useEffect(() => {
     if (!enabled || targetServerIds.length === 0) return;
@@ -461,21 +604,43 @@ export function useMiniApps({
 
   const updateSingleRuntime = useCallback((serverId: string, runtime: MiniAppRuntimeStatus) => {
     const key = miniAppRecordKey(serverId, runtime.id);
+    const portPrefix = `${serverId}\0:`;
+    let updatedRecord: MiniAppRecord | null = null;
     setAppsByKey((prev) => {
       const existing = prev[key];
       if (!existing) return prev;
       const updated: MiniAppRecord = { ...existing, runtime };
+      updatedRecord = updated;
       return isRecordEqual(existing, updated) ? prev : { ...prev, [key]: updated };
     });
-    if (runtime.port !== null) {
-      const pKey = miniAppPortKey(serverId, runtime.port);
-      setAppsByPortKey((prev) => {
-        const existing = prev[pKey];
-        if (!existing || existing.manifest.id !== runtime.id) return prev;
-        const updated: MiniAppRecord = { ...existing, runtime };
-        return isRecordEqual(existing, updated) ? prev : { ...prev, [pKey]: updated };
-      });
-    }
+    setAppsByPortKey((prev) => {
+      let changed = false;
+      const next: Record<string, MiniAppRecord> = {};
+      const targetPortKey = runtime.port !== null ? miniAppPortKey(serverId, runtime.port) : null;
+      let existingForApp: MiniAppRecord | null = null;
+      for (const [k, v] of Object.entries(prev)) {
+        if (k.startsWith(portPrefix) && v.manifest.id === runtime.id) {
+          existingForApp = v;
+          if (k !== targetPortKey) {
+            changed = true;
+            continue;
+          }
+        }
+        next[k] = v;
+      }
+      if (targetPortKey) {
+        const base = updatedRecord ?? existingForApp;
+        if (base) {
+          const updated: MiniAppRecord = { ...base, runtime };
+          if (!isRecordEqual(prev[targetPortKey], updated)) {
+            next[targetPortKey] = updated;
+            changed = true;
+          }
+        }
+      }
+      return changed ? next : prev;
+    });
+    setHealthConfirmedByKey((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
   }, []);
 
   const clearError = useCallback((serverId: string, appId: string) => {
@@ -491,22 +656,25 @@ export function useMiniApps({
   ): Promise<MiniAppRuntimeStatus | null> => {
     const key = miniAppRecordKey(serverId, appId);
     const epoch = accountEpochRef.current;
-    // Invalidate any in-flight list polls on this server so late replies never overwrite this mutation.
-    bumpServerSeq(serverId);
+    // Invalidate any in-flight list polls on this server and detail requests for this app.
+    bumpListSeq(serverId);
+    bumpAppDetailSeq(serverId, appId);
     setBusyByKey((prev) => ({ ...prev, [key]: actionName }));
     setErrorByKey((prev) => ({ ...prev, [key]: null }));
     try {
       const runtime = await fn();
       if (!mountedRef.current || epoch !== accountEpochRef.current) return null;
-      bumpServerSeq(serverId);
+      bumpListSeq(serverId);
+      bumpAppDetailSeq(serverId, appId);
       updateSingleRuntime(serverId, runtime);
-      setServerStatusById((prev) => (prev[serverId] === 'ok' ? prev : { ...prev, [serverId]: 'ok' }));
       return runtime;
     } catch (err) {
       if (!mountedRef.current || epoch !== accountEpochRef.current) return null;
       const code = mapMiniAppErrorCode(err);
       setErrorByKey((prev) => ({ ...prev, [key]: code }));
       if (code === 'daemon_offline' || code === 'unsupported') {
+        if (code === 'unsupported') unsupportedServersRef.current.add(serverId);
+        clearHealthConfirmedForServer(serverId);
         setServerStatusById((prev) => ({
           ...prev,
           [serverId]: code === 'daemon_offline' ? 'offline' : 'unsupported',
@@ -518,7 +686,7 @@ export function useMiniApps({
         setBusyByKey((prev) => ({ ...prev, [key]: null }));
       }
     }
-  }, [bumpServerSeq, updateSingleRuntime]);
+  }, [bumpAppDetailSeq, bumpListSeq, clearHealthConfirmedForServer, updateSingleRuntime]);
 
   const start = useCallback((serverId: string, appId: string) => (
     runLifecycleAction(serverId, appId, 'start', () => startMiniApp(serverId, appId))
@@ -539,13 +707,15 @@ export function useMiniApps({
   ): Promise<boolean> => {
     const key = miniAppRecordKey(serverId, appId);
     const epoch = accountEpochRef.current;
-    bumpServerSeq(serverId);
+    bumpListSeq(serverId);
+    bumpAppDetailSeq(serverId, appId);
     setBusyByKey((prev) => ({ ...prev, [key]: 'uninstall' }));
     setErrorByKey((prev) => ({ ...prev, [key]: null }));
     try {
       await uninstallMiniApp(serverId, appId, keepBookmark);
       if (!mountedRef.current || epoch !== accountEpochRef.current) return false;
-      bumpServerSeq(serverId);
+      bumpListSeq(serverId);
+      bumpAppDetailSeq(serverId, appId);
       setAppsByKey((prev) => {
         if (!(key in prev)) return prev;
         const next = { ...prev };
@@ -563,6 +733,12 @@ export function useMiniApps({
         }
         return changed ? next : prev;
       });
+      setHealthConfirmedByKey((prev) => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
       onAfterUninstallRef.current?.();
       return true;
     } catch (err) {
@@ -574,7 +750,7 @@ export function useMiniApps({
         setBusyByKey((prev) => ({ ...prev, [key]: null }));
       }
     }
-  }, [bumpServerSeq]);
+  }, [bumpAppDetailSeq, bumpListSeq]);
 
   const loadLogs = useCallback((serverId: string, appId: string, lines?: number) => (
     fetchMiniAppLogs(serverId, appId, lines)
@@ -590,10 +766,24 @@ export function useMiniApps({
   ): Promise<MiniAppBackupExportResult> => {
     const key = miniAppRecordKey(serverId, appId);
     const epoch = accountEpochRef.current;
+    const startedAccount = readAccountId();
+    const ctrl = new AbortController();
+    backupAbortControllersRef.current.add(ctrl);
     setBusyByKey((prev) => ({ ...prev, [key]: 'backup' }));
     setErrorByKey((prev) => ({ ...prev, [key]: null }));
+
+    const isStillValid = () => (
+      mountedRef.current
+      && epoch === accountEpochRef.current
+      && !ctrl.signal.aborted
+      && readAccountId() === startedAccount
+    );
+
     try {
-      const result = await downloadMiniAppBackup(serverId, appId);
+      const result = await downloadMiniAppBackup(serverId, appId, ctrl.signal);
+      if (!isStillValid()) {
+        return { status: 'stale', filename: '', sizeBytes: 0 };
+      }
       if (needsFreshGestureWebShare()) {
         return {
           status: 'ready',
@@ -604,12 +794,18 @@ export function useMiniApps({
       }
       try {
         const delivery = await shareBlobOrDownload(result.blob, result.filename);
+        if (!isStillValid()) {
+          return { status: 'stale', filename: '', sizeBytes: 0 };
+        }
         return {
           status: delivery,
           filename: result.filename,
           sizeBytes: result.sizeBytes,
         };
       } catch (shareErr) {
+        if (!isStillValid()) {
+          return { status: 'stale', filename: '', sizeBytes: 0 };
+        }
         if (isAbortLikeError(shareErr)) {
           return {
             status: 'cancelled',
@@ -620,11 +816,13 @@ export function useMiniApps({
         throw shareErr;
       }
     } catch (err) {
-      if (mountedRef.current && epoch === accountEpochRef.current) {
-        setErrorByKey((prev) => ({ ...prev, [key]: mapMiniAppErrorCode(err) }));
+      if (!isStillValid()) {
+        return { status: 'stale', filename: '', sizeBytes: 0 };
       }
+      setErrorByKey((prev) => ({ ...prev, [key]: mapMiniAppErrorCode(err) }));
       throw err;
     } finally {
+      backupAbortControllersRef.current.delete(ctrl);
       if (mountedRef.current && epoch === accountEpochRef.current) {
         setBusyByKey((prev) => ({ ...prev, [key]: null }));
       }
@@ -634,6 +832,7 @@ export function useMiniApps({
   return {
     appsByKey,
     appsByPortKey,
+    healthConfirmedByKey,
     serverStatusById,
     busyByKey,
     errorByKey,

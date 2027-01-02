@@ -7,6 +7,7 @@ import {
   type MiniAppRuntimeStatus,
   type MiniAppSchemaResponse,
 } from '@shared/mini-apps.js';
+import { getExpectedUserId, subscribeAuthIdentityChange } from '../../api.js';
 import { mapMiniAppErrorCode, type MiniAppUiErrorCode } from '../../api/mini-apps.js';
 import { shareBlobOrDownload } from '../../browser-download.js';
 import type { MiniAppBackupExportResult, MiniAppServerPollStatus } from '../../hooks/useMiniApps.js';
@@ -20,6 +21,16 @@ interface PendingBackupState {
   filename: string;
   sizeBytes: number;
   blob: Blob;
+  accountId: string;
+}
+
+function readDrawerAccountId(): string {
+  try {
+    const id = getExpectedUserId?.();
+    return typeof id === 'string' ? id.trim() : '';
+  } catch {
+    return '';
+  }
 }
 
 export interface MiniAppManageDrawerProps {
@@ -28,6 +39,7 @@ export interface MiniAppManageDrawerProps {
   serverName: string;
   appId: string;
   record: MiniAppRecord | null;
+  recordConfirmed?: boolean;
   serverStatus?: MiniAppServerPollStatus;
   busyAction: string | null;
   error: MiniAppUiErrorCode | null;
@@ -116,11 +128,13 @@ function isLiveRunningRuntime(runtime: MiniAppRuntimeStatus | null | undefined, 
 function resolveDrawerBadgeState(
   record: MiniAppRecord | null,
   serverStatus: MiniAppServerPollStatus | undefined,
+  recordConfirmed: boolean,
 ): MiniAppDisplayState {
   if (serverStatus === 'offline') return 'offline';
   if (serverStatus === 'unsupported') return 'unsupported';
   if (serverStatus === 'error') return 'error';
   if (!record) return 'unknown';
+  if (serverStatus !== 'ok' && !recordConfirmed) return 'unknown';
   return record.runtime.state;
 }
 
@@ -174,6 +188,7 @@ export function MiniAppManageDrawer({
   serverName,
   appId,
   record,
+  recordConfirmed = false,
   serverStatus = 'idle',
   busyAction,
   error,
@@ -208,11 +223,14 @@ export function MiniAppManageDrawer({
   const mountedRef = useRef(true);
   const openRef = useRef(open);
   openRef.current = open;
+  const accountIdRef = useRef(readDrawerAccountId());
   const targetKey = `${serverId}\0${appId}`;
   const activeTargetKeyRef = useRef(targetKey);
   activeTargetKeyRef.current = targetKey;
   const contextGenRef = useRef(0);
   const logsSeqRef = useRef(0);
+  const logsInFlightRef = useRef<{ gen: number; key: string; promise: Promise<void> } | null>(null);
+  const logsQueuedRef = useRef<{ gen: number; key: string; showSpinner: boolean } | null>(null);
   const schemaSeqRef = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -232,18 +250,11 @@ export function MiniAppManageDrawer({
     && activeTargetKeyRef.current === key
   ), []);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      contextGenRef.current += 1;
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    };
-  }, []);
-
-  useEffect(() => {
+  const resetTransientState = useCallback(() => {
     contextGenRef.current += 1;
     logsSeqRef.current += 1;
+    logsInFlightRef.current = null;
+    logsQueuedRef.current = null;
     schemaSeqRef.current += 1;
     if (copyTimerRef.current) {
       clearTimeout(copyTimerRef.current);
@@ -261,12 +272,41 @@ export function MiniAppManageDrawer({
     setSchemaData(null);
     setSchemaLoading(false);
     setSchemaError(null);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      contextGenRef.current += 1;
+      logsInFlightRef.current = null;
+      logsQueuedRef.current = null;
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = subscribeAuthIdentityChange(() => {
+      const nextAccount = readDrawerAccountId();
+      if (nextAccount !== accountIdRef.current) {
+        accountIdRef.current = nextAccount;
+        resetTransientState();
+        if (openRef.current) {
+          onCloseRef.current();
+        }
+      }
+    });
+    return unsubscribe;
+  }, [resetTransientState]);
+
+  useEffect(() => {
+    resetTransientState();
     if (!open) return;
     setTab(initialTab);
     if (serverId && appId && onLoadDetailRef.current) {
       void onLoadDetailRef.current();
     }
-  }, [open, serverId, appId, initialTab]);
+  }, [open, serverId, appId, initialTab, resetTransientState]);
 
   useEffect(() => {
     if (!open) return;
@@ -280,24 +320,56 @@ export function MiniAppManageDrawer({
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [open]);
 
-  const fetchLogs = useCallback(async (showSpinner = true) => {
+  const fetchLogs = useCallback((showSpinner = true): Promise<void> => {
     const gen = contextGenRef.current;
     const key = activeTargetKeyRef.current;
-    const seq = ++logsSeqRef.current;
-    if (showSpinner) setLogsLoading(true);
-    setLogsError(null);
-    try {
-      const res = await onLoadLogsRef.current(150);
-      if (!isCurrentContext(gen, key) || seq !== logsSeqRef.current) return;
-      setLogs(res);
-    } catch (err) {
-      if (!isCurrentContext(gen, key) || seq !== logsSeqRef.current) return;
-      setLogsError(mapMiniAppErrorCode(err));
-    } finally {
-      if (isCurrentContext(gen, key) && seq === logsSeqRef.current) {
-        setLogsLoading(false);
-      }
+    const active = logsInFlightRef.current;
+    if (active && active.gen === gen && active.key === key) {
+      // Coalesce overlapping follow/manual/visibility triggers into one follow-up fetch after settlement.
+      logsQueuedRef.current = {
+        gen,
+        key,
+        showSpinner: Boolean(logsQueuedRef.current?.gen === gen && logsQueuedRef.current?.key === key && logsQueuedRef.current.showSpinner) || showSpinner,
+      };
+      return active.promise;
     }
+
+    const runOnce = async (spinner: boolean): Promise<void> => {
+      const seq = ++logsSeqRef.current;
+      if (spinner) setLogsLoading(true);
+      setLogsError(null);
+      try {
+        const res = await onLoadLogsRef.current(150);
+        if (!isCurrentContext(gen, key) || seq !== logsSeqRef.current) return;
+        setLogs(res);
+      } catch (err) {
+        if (!isCurrentContext(gen, key) || seq !== logsSeqRef.current) return;
+        setLogsError(mapMiniAppErrorCode(err));
+      } finally {
+        if (isCurrentContext(gen, key) && seq === logsSeqRef.current) {
+          setLogsLoading(false);
+        }
+      }
+    };
+
+    const promise = (async () => {
+      try {
+        await runOnce(showSpinner);
+        while (isCurrentContext(gen, key)) {
+          const queued = logsQueuedRef.current;
+          if (!queued || queued.gen !== gen || queued.key !== key) break;
+          logsQueuedRef.current = null;
+          await runOnce(queued.showSpinner);
+        }
+      } finally {
+        if (logsInFlightRef.current?.gen === gen && logsInFlightRef.current?.key === key) {
+          logsInFlightRef.current = null;
+        }
+      }
+    })();
+
+    logsInFlightRef.current = { gen, key, promise };
+    return promise;
   }, [isCurrentContext]);
 
   const fetchSchema = useCallback(async () => {
@@ -391,17 +463,25 @@ export function MiniAppManageDrawer({
   const handleExportBackup = async () => {
     const gen = contextGenRef.current;
     const key = activeTargetKeyRef.current;
+    const startedAccount = readDrawerAccountId();
     setBackupNotice(null);
     setPendingBackup(null);
     try {
       const result = await onExportBackup();
-      if (!isCurrentContext(gen, key)) return;
+      if (
+        result.status === 'stale'
+        || !isCurrentContext(gen, key)
+        || readDrawerAccountId() !== startedAccount
+      ) {
+        return;
+      }
       const formattedSize = formatLocalizedBytes(t, result.sizeBytes, i18n?.language);
       if (result.status === 'ready') {
         setPendingBackup({
           filename: result.filename,
           sizeBytes: result.sizeBytes,
           blob: result.blob,
+          accountId: startedAccount,
         });
         setBackupNotice({
           kind: 'warn',
@@ -434,10 +514,15 @@ export function MiniAppManageDrawer({
     const gen = contextGenRef.current;
     const key = activeTargetKeyRef.current;
     const staged = pendingBackup;
+    if (staged.accountId !== readDrawerAccountId()) {
+      setPendingBackup(null);
+      setBackupNotice(null);
+      return;
+    }
     setSavingPending(true);
     const promise = shareBlobOrDownload(staged.blob, staged.filename);
     void promise.then((delivery) => {
-      if (!isCurrentContext(gen, key)) return;
+      if (!isCurrentContext(gen, key) || staged.accountId !== readDrawerAccountId()) return;
       const formattedSize = formatLocalizedBytes(t, staged.sizeBytes, i18n?.language);
       setPendingBackup(null);
       setBackupNotice({
@@ -447,7 +532,7 @@ export function MiniAppManageDrawer({
           : t('miniApps.backupExported', { filename: staged.filename, size: formattedSize }),
       });
     }).catch((err) => {
-      if (!isCurrentContext(gen, key)) return;
+      if (!isCurrentContext(gen, key) || staged.accountId !== readDrawerAccountId()) return;
       if (isAbortLikeError(err)) {
         setBackupNotice({ kind: 'warn', text: t('miniApps.backupCancelled') });
       } else {
@@ -478,8 +563,9 @@ export function MiniAppManageDrawer({
     }
   };
 
-  const isStale = serverStatus === 'offline' || serverStatus === 'unsupported' || serverStatus === 'error';
-  const badgeState = resolveDrawerBadgeState(record, serverStatus);
+  const isUnreachable = serverStatus === 'offline' || serverStatus === 'unsupported' || serverStatus === 'error';
+  const isStale = isUnreachable || (serverStatus !== 'ok' && !recordConfirmed);
+  const badgeState = resolveDrawerBadgeState(record, serverStatus, recordConfirmed);
   const port = record?.runtime.port ?? record?.manifest.port ?? null;
   const isRunning = Boolean(
     record

@@ -716,4 +716,125 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
       expect(capClose).toHaveBeenCalledWith({ tunnelId: 'cap-fg-1' });
     });
   });
+
+  it('pauses hidden mini-app bookmark polling and aborts in-flight requests while tunnel is connecting, failed, or closed unexpectedly', async () => {
+    vi.useFakeTimers();
+    try {
+      const miniAppSignals: Array<AbortSignal | null | undefined> = [];
+      let rejectTicket!: (err: Error) => void;
+      const closedListeners = new Set<(ev: { tunnelId: string; reason?: string }) => void>();
+      let ticketCount = 0;
+
+      const fetchMock = vi.fn(async (url: unknown, init?: RequestInit) => {
+        const s = String(url);
+        if (s.includes('/api/local-preview-bookmarks')) {
+          return new Response(JSON.stringify({
+            ok: true,
+            bookmarks: [{
+              id: 'bm-ma-1',
+              title: 'Notes',
+              serverId: 'srv-1',
+              serverNameSnapshot: 'Host 1',
+              port: 18401,
+              path: '/',
+              pinned: false,
+              managedAppId: 'notes',
+              createdAt: 1,
+              updatedAt: 1,
+            }],
+            revision: 1,
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (s.includes('/api/mini-apps')) {
+          miniAppSignals.push(init?.signal ?? null);
+          return new Promise<Response>(() => {});
+        }
+        if (s.includes('/tcp-tunnel/ticket')) {
+          ticketCount += 1;
+          if (ticketCount === 1) {
+            return new Promise<Response>((_res, rej) => { rejectTicket = rej; });
+          }
+          return new Response(JSON.stringify({
+            ok: true,
+            ticket: 't-ma-2',
+            serverId: 'srv-1',
+            port: 18401,
+            wsPath: '/api/server/srv-1/tcp-tunnel',
+            expiresAt: Date.now() + 60_000,
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const openMock = vi.fn(async () => ({ tunnelId: 'tun-ma-2', localPort: 45201 }));
+      const closeMock = vi.fn(async () => true);
+      (window as unknown as { __IMCODES_PC_APP__: unknown }).__IMCODES_PC_APP__ = {
+        isElectron: true,
+        localTunnel: {
+          open: openMock,
+          close: closeMock,
+          closeAll: vi.fn(async () => true),
+          subscribeClosed: (fn: (ev: { tunnelId: string; reason?: string }) => void) => {
+            closedListeners.add(fn);
+            return () => closedListeners.delete(fn);
+          },
+        },
+      };
+
+      const { configure } = await import('../src/api.js');
+      configure('https://app.im.codes');
+      const { LocalWebPreviewPanel } = await import('../src/components/LocalWebPreviewPanel.js');
+      const { getByTestId, unmount } = render(
+        h(LocalWebPreviewPanel as never, {
+          serverId: 'srv-1',
+          servers: [{ id: 'srv-1', name: 'Host 1', online: true }],
+        }),
+      );
+
+      // Flush initial bookmarks + mini-apps poll.
+      for (let i = 0; i < 6; i += 1) {
+        await act(async () => { await Promise.resolve(); });
+      }
+      expect(miniAppSignals.length).toBe(1);
+      expect(miniAppSignals[0]?.aborted).toBe(false);
+
+      // 1. Launch managed bookmark -> tunnel connecting (inPreviewMode=true, preview=null).
+      fireEvent.click(getByTestId('lpb-launch-bm-ma-1'));
+      await act(async () => { await Promise.resolve(); });
+      expect(miniAppSignals[0]?.aborted).toBe(true);
+
+      // Advancing timers while connecting sends ZERO new /api/mini-apps requests.
+      await act(async () => { vi.advanceTimersByTime(15_000); });
+      expect(miniAppSignals.length).toBe(1);
+
+      // 2. Tunnel open fails (stays inPreviewMode=true, preview=null, error shown).
+      await act(async () => { rejectTicket(new Error('tunnel refused')); await Promise.resolve(); });
+      await act(async () => { vi.advanceTimersByTime(15_000); });
+      expect(miniAppSignals.length).toBe(1);
+
+      // 3. Return to bookmarks -> polling resumes immediately.
+      fireEvent.click(getByTestId('lpb-back-to-bookmarks-btn'));
+      for (let i = 0; i < 4; i += 1) {
+        await act(async () => { await Promise.resolve(); });
+      }
+      expect(miniAppSignals.length).toBe(2);
+
+      // 4. Open succeeds then tunnel drops unexpectedly (inPreviewMode=true, preview=null).
+      fireEvent.click(getByTestId('lpb-launch-bm-ma-1'));
+      for (let i = 0; i < 6; i += 1) {
+        await act(async () => { await Promise.resolve(); });
+      }
+      await act(async () => {
+        for (const fn of closedListeners) fn({ tunnelId: 'tun-ma-2', reason: 'ws_drop' });
+      });
+      const countAtDrop = miniAppSignals.length;
+      await act(async () => { vi.advanceTimersByTime(15_000); });
+      expect(miniAppSignals.length).toBe(countAtDrop);
+
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

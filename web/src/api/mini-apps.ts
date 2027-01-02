@@ -201,6 +201,7 @@ export interface MiniAppBackupDownloadResult {
 export async function downloadMiniAppBackup(
   serverId: string,
   appId: string,
+  signal?: AbortSignal,
 ): Promise<MiniAppBackupDownloadResult> {
   const relPath = buildMiniAppsUrl(`/${encodeURIComponent(appId)}/backup`, serverId);
   const baseUrl = getApiBaseUrl();
@@ -217,6 +218,7 @@ export async function downloadMiniAppBackup(
     method: 'POST',
     headers,
     credentials: apiKey ? 'omit' : 'include',
+    ...(signal ? { signal } : {}),
   });
   if (!response.ok) {
     const bodyText = await response.text().catch(() => '');
