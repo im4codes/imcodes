@@ -13,6 +13,13 @@ import {
 } from '../api/session-identity-history.js';
 import { computeIdentityLineDiff } from '../util/identity-line-diff.js';
 
+export interface SessionIdentityConflictSnapshot {
+  content: string;
+  contentHash: string | null;
+  revision: number;
+  deleted: boolean;
+}
+
 export interface SessionIdentityHistoryModalProps {
   scope: SessionIdentityHistoryScope;
   scopeKey: string;
@@ -25,7 +32,7 @@ export interface SessionIdentityHistoryModalProps {
   hasUnsavedChanges: boolean;
   onClose: () => void;
   onRestored: (result: SessionIdentityRestoreResult) => void | Promise<void>;
-  onConflictRefresh: (latestContentHash?: string | null) => void | Promise<void>;
+  onConflictRefresh: () => Promise<SessionIdentityConflictSnapshot | null>;
 }
 
 const KNOWN_ACTIONS = new Set([
@@ -35,6 +42,13 @@ const KNOWN_ACTIONS = new Set([
   'clear',
   'delete',
   'before_restore',
+  'before_update',
+  'before_delete',
+  'before_sync_apply',
+  'before_cloud_sync',
+  'before_cloud_delete',
+  'before_collab_topology',
+  'before_project_preferences',
   'restore',
 ]);
 
@@ -73,6 +87,8 @@ export function SessionIdentityHistoryModal({
   const [errorMsg, setErrorMsg] = useState('');
   const [conflictMsg, setConflictMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
+  const [conflictNeedsRefresh, setConflictNeedsRefresh] = useState(false);
+  const [remoteLatest, setRemoteLatest] = useState<SessionIdentityConflictSnapshot | null>(null);
   const [activeContentHash, setActiveContentHash] = useState<string | null | undefined>(() => (
     savedContentHash
       ? savedContentHash
@@ -209,18 +225,56 @@ export function SessionIdentityHistoryModal({
         : entryContents[selectedEntry.id]))
     : undefined;
 
+  const diffBaselineContent = remoteLatest ? remoteLatest.content : currentContent;
   const diffResult = useMemo(() => {
     if (viewMode !== 'diff' || !selectedEntry || selectedContent === undefined) return null;
-    return computeIdentityLineDiff(currentContent, selectedContent);
-  }, [currentContent, selectedContent, selectedEntry, viewMode]);
+    return computeIdentityLineDiff(diffBaselineContent, selectedContent);
+  }, [diffBaselineContent, selectedContent, selectedEntry, viewMode]);
 
   const actionLabel = (action: string): string => {
     const clean = action.trim().toLowerCase();
-    return KNOWN_ACTIONS.has(clean) ? t(`session.identityHistoryAction_${clean}`) : action;
+    return KNOWN_ACTIONS.has(clean)
+      ? t(`session.identityHistoryAction_${clean}`)
+      : t('session.identityHistoryAction_unknown');
+  };
+
+  const refreshConflictSnapshot = async (): Promise<boolean> => {
+    try {
+      const snapshot = await onConflictRefresh();
+      if (!mountedRef.current) return false;
+      if (!snapshot) {
+        setRemoteLatest(null);
+        setConflictNeedsRefresh(true);
+        setConflictMsg(t('session.identityHistoryConflictRefreshFailed'));
+        return false;
+      }
+      setRemoteLatest(snapshot);
+      setActiveContentHash(snapshot.deleted ? null : (snapshot.contentHash ?? null));
+      setConflictNeedsRefresh(false);
+      setConflictMsg(t('session.identityHistoryConflict'));
+      setViewMode('diff');
+      return true;
+    } catch {
+      if (!mountedRef.current) return false;
+      setRemoteLatest(null);
+      setConflictNeedsRefresh(true);
+      setConflictMsg(t('session.identityHistoryConflictRefreshFailed'));
+      return false;
+    }
+  };
+
+  const handleManualRefresh = async () => {
+    if (conflictNeedsRefresh || remoteLatest) {
+      await refreshConflictSnapshot();
+      if (mountedRef.current) await loadHistory({ preserveMessages: true });
+      return;
+    }
+    setConfirmUnsaved(false);
+    await loadHistory();
   };
 
   const executeRestore = async () => {
-    if (!selectedEntry || restoring) return;
+    if (!selectedEntry || restoring || conflictNeedsRefresh) return;
     setConfirmUnsaved(false);
     setRestoring(true);
     setErrorMsg('');
@@ -237,6 +291,8 @@ export function SessionIdentityHistoryModal({
         accountUserId,
       });
       if (!mountedRef.current) return;
+      setRemoteLatest(null);
+      setConflictNeedsRefresh(false);
       setActiveContentHash(result.deleted ? null : (result.profile?.contentHash ?? null));
       await onRestored(result);
       if (!mountedRef.current) return;
@@ -250,11 +306,11 @@ export function SessionIdentityHistoryModal({
       if (!mountedRef.current) return;
       const info = parseIdentityHistoryError(err);
       if (info.code === 'revision_conflict') {
+        // Never adopt info.currentContentHash until the corresponding remote content is loaded and shown.
+        setRemoteLatest(null);
+        setConflictNeedsRefresh(true);
         setConflictMsg(t('session.identityHistoryConflict'));
-        if (info.currentContentHash !== undefined) {
-          setActiveContentHash(info.currentContentHash);
-        }
-        await onConflictRefresh(info.currentContentHash);
+        await refreshConflictSnapshot();
         if (mountedRef.current) await loadHistory({ preserveMessages: true });
       } else if (info.code === 'not_found' || info.status === 404) {
         setErrorMsg(t('session.identityHistoryErrorNotFound'));
@@ -268,7 +324,7 @@ export function SessionIdentityHistoryModal({
   };
 
   const handleRestoreClick = () => {
-    if (!selectedEntry || restoring) return;
+    if (!selectedEntry || restoring || conflictNeedsRefresh) return;
     if (hasUnsavedChanges && !confirmUnsaved) {
       setConfirmUnsaved(true);
       return;
@@ -303,7 +359,7 @@ export function SessionIdentityHistoryModal({
               type="button"
               class="btn btn-secondary btn-sm"
               disabled={loadingList || restoring}
-              onClick={() => { void loadHistory(); }}
+              onClick={() => { void handleManualRefresh(); }}
             >
               {t('session.identityHistoryRefresh')}
             </button>
@@ -407,6 +463,18 @@ export function SessionIdentityHistoryModal({
                   </div>
                 </div>
                 <div class="id-hist-detail-content">
+                  {remoteLatest && (
+                    <div class="id-hist-remote-box" data-testid="identity-history-remote-latest">
+                      <div class="id-hist-remote-box-title">
+                        {t('session.identityHistoryConflictRemoteHeading', { revision: remoteLatest.revision })}
+                      </div>
+                      <pre class="id-hist-pre">
+                        {remoteLatest.deleted
+                          ? t('session.identityHistoryRemoteDeleted')
+                          : (remoteLatest.content || t('session.identityHistoryEmptyContent'))}
+                      </pre>
+                    </div>
+                  )}
                   {selectedEntry.changeSummary?.trim() && (
                     <div class="id-hist-detail-summary-box">{selectedEntry.changeSummary}</div>
                   )}
@@ -420,7 +488,11 @@ export function SessionIdentityHistoryModal({
                     </pre>
                   ) : diffResult ? (
                     <>
-                      <p class="id-hist-diff-legend">{t('session.identityHistoryDiffLegend')}</p>
+                      <p class="id-hist-diff-legend">
+                        {remoteLatest
+                          ? t('session.identityHistoryDiffLegendRemote')
+                          : t('session.identityHistoryDiffLegend')}
+                      </p>
                       {diffResult.unchanged ? (
                         <div class="id-hist-placeholder">{t('session.identityHistoryDiffUnchanged')}</div>
                       ) : (
@@ -491,7 +563,7 @@ export function SessionIdentityHistoryModal({
               <button
                 type="button"
                 class="btn btn-primary"
-                disabled={!selectedEntry || restoring}
+                disabled={!selectedEntry || restoring || conflictNeedsRefresh}
                 onClick={handleRestoreClick}
               >
                 {restoring

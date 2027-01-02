@@ -1397,7 +1397,19 @@
     "identityHistoryErrorForbidden": "Only the device owner can view or restore identity version history.",
     "identityHistoryErrorNotFound": "This history entry is no longer available. The list has been refreshed.",
     "identityHistoryErrorGeneric": "Failed to load identity history: {{error}}",
-    "identityHistoryRestoreErrorGeneric": "Failed to restore version: {{error}}"
+    "identityHistoryRestoreErrorGeneric": "Failed to restore version: {{error}}",
+    "identityHistoryAction_before_update": "Before update",
+    "identityHistoryAction_before_delete": "Before delete",
+    "identityHistoryAction_before_sync_apply": "Before sync",
+    "identityHistoryAction_before_cloud_sync": "Before cloud sync",
+    "identityHistoryAction_before_cloud_delete": "Before cloud delete",
+    "identityHistoryAction_before_collab_topology": "Before topology sync",
+    "identityHistoryAction_before_project_preferences": "Before preferences sync",
+    "identityHistoryAction_unknown": "Snapshot",
+    "identityHistoryConflictRefreshFailed": "Could not load the latest saved version after a conflict. Click Refresh before retrying restore.",
+    "identityHistoryConflictRemoteHeading": "Latest saved version on server (v{{revision}}) — will be replaced if you restore",
+    "identityHistoryRemoteDeleted": "(Deleted / empty on server)",
+    "identityHistoryDiffLegendRemote": "Comparing latest saved remote version (-) with selected version (+)"
   },
   "ccPreset": {
     "toolbarButton": "BYOK",

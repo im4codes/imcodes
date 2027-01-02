@@ -1397,7 +1397,19 @@
     "identityHistoryErrorForbidden": "Solo el propietario del dispositivo puede ver o restaurar el historial de identidad.",
     "identityHistoryErrorNotFound": "Esta entrada de historial ya no está disponible. La lista se ha actualizado.",
     "identityHistoryErrorGeneric": "No se pudo cargar el historial de identidad: {{error}}",
-    "identityHistoryRestoreErrorGeneric": "No se pudo restaurar la versión: {{error}}"
+    "identityHistoryRestoreErrorGeneric": "No se pudo restaurar la versión: {{error}}",
+    "identityHistoryAction_before_update": "Antes de actualizar",
+    "identityHistoryAction_before_delete": "Antes de eliminar",
+    "identityHistoryAction_before_sync_apply": "Antes de sincronizar",
+    "identityHistoryAction_before_cloud_sync": "Antes de sinc. en nube",
+    "identityHistoryAction_before_cloud_delete": "Antes de borrar en nube",
+    "identityHistoryAction_before_collab_topology": "Antes de sinc. topología",
+    "identityHistoryAction_before_project_preferences": "Antes de sinc. preferencias",
+    "identityHistoryAction_unknown": "Instantánea",
+    "identityHistoryConflictRefreshFailed": "No se pudo cargar la última versión guardada tras el conflicto. Pulsa Actualizar antes de reintentar.",
+    "identityHistoryConflictRemoteHeading": "Última versión guardada en el servidor (v{{revision}}) — se reemplazará al restaurar",
+    "identityHistoryRemoteDeleted": "(Eliminada / vacía en el servidor)",
+    "identityHistoryDiffLegendRemote": "Comparando la última versión guardada remota (-) con la versión seleccionada (+)"
   },
   "ccPreset": {
     "toolbarButton": "BYOK",

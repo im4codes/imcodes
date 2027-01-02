@@ -1397,7 +1397,19 @@
     "identityHistoryErrorForbidden": "僅裝置擁有者可檢視或還原身分歷史版本。",
     "identityHistoryErrorNotFound": "此歷史記錄已不存在，清單已重新整理。",
     "identityHistoryErrorGeneric": "載入身分歷史失敗：{{error}}",
-    "identityHistoryRestoreErrorGeneric": "還原版本失敗：{{error}}"
+    "identityHistoryRestoreErrorGeneric": "還原版本失敗：{{error}}",
+    "identityHistoryAction_before_update": "更新前備份",
+    "identityHistoryAction_before_delete": "刪除前備份",
+    "identityHistoryAction_before_sync_apply": "同步套用前備份",
+    "identityHistoryAction_before_cloud_sync": "雲端同步前備份",
+    "identityHistoryAction_before_cloud_delete": "雲端刪除前備份",
+    "identityHistoryAction_before_collab_topology": "拓撲同步前備份",
+    "identityHistoryAction_before_project_preferences": "偏好同步前備份",
+    "identityHistoryAction_unknown": "歷史快照",
+    "identityHistoryConflictRefreshFailed": "發生衝突後未能載入最新已儲存版本。請先點擊重新整理並確認最新內容後再重試還原。",
+    "identityHistoryConflictRemoteHeading": "伺服器最新已儲存版本（v{{revision}}）——確認還原後將被取代",
+    "identityHistoryRemoteDeleted": "（伺服器端已刪除 / 為空）",
+    "identityHistoryDiffLegendRemote": "比較伺服器最新已儲存版本 (-) 與所選版本 (+)"
   },
   "ccPreset": {
     "toolbarButton": "BYOK",

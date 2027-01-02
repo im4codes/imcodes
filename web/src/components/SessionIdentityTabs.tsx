@@ -976,8 +976,52 @@ export function SessionIdentityTabs({
             }
           }}
           onConflictRefresh={async () => {
+            const slotToRefresh = activeSlot;
+            const scopeToRefresh = activeScope;
+            const isLocalToRefresh = isLocalProjectMode;
             const dirty = draft.loaded && draft.content !== draft.initial;
-            await refreshSlot(activeSlot, !dirty);
+            const keyToRefresh = isLocalToRefresh
+              ? (resolvedScopeKeysRef.current.project || scopeKeyRef.current.project)
+              : (resolvedScopeKeysRef.current[scopeToRefresh] || scopeKeyRef.current[scopeToRefresh]);
+            const profile = await fetchSessionIdentityProfileDirectFirst(
+              scopeToRefresh,
+              keyToRefresh,
+              accessContext,
+              ws,
+              isLocalToRefresh ? true : undefined,
+            );
+            if (!mountedRef.current) return null;
+            const nextContent = profile?.content ?? '';
+            const nextHash = profile?.contentHash ? profile.contentHash : null;
+            const nextRevision = profile?.revision ?? 0;
+            const deleted = !profile || (!nextContent && !nextHash);
+            if (dirty) {
+              // Keep the user's unsaved editor draft untouched while flagging the external update.
+              setRemoteUpdatedSlots((prev) => (prev[slotToRefresh] ? prev : { ...prev, [slotToRefresh]: true }));
+            } else {
+              fetchSeqRef.current[slotToRefresh] += 1;
+              editGenRef.current[slotToRefresh] += 1;
+              const nextDraft: Draft = {
+                content: deleted ? '' : nextContent,
+                initial: deleted ? '' : nextContent,
+                contentHash: deleted ? '' : (nextHash ?? ''),
+                revision: deleted ? 0 : nextRevision,
+                sourceFile: deleted ? '' : (profile?.sourceFile ?? ''),
+                loaded: true,
+              };
+              if (isLocalToRefresh) {
+                setLocalProjectDraft(nextDraft);
+              } else {
+                setDrafts((current) => ({ ...current, [scopeToRefresh]: nextDraft }));
+              }
+              setRemoteUpdatedSlots((prev) => (prev[slotToRefresh] ? { ...prev, [slotToRefresh]: false } : prev));
+            }
+            return {
+              content: deleted ? '' : nextContent,
+              contentHash: deleted ? null : nextHash,
+              revision: nextRevision,
+              deleted,
+            };
           }}
         />
       )}

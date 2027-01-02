@@ -1397,7 +1397,19 @@
     "identityHistoryErrorForbidden": "仅设备所有者可查看或恢复身份历史版本。",
     "identityHistoryErrorNotFound": "该历史记录已不存在，列表已刷新。",
     "identityHistoryErrorGeneric": "加载身份历史失败：{{error}}",
-    "identityHistoryRestoreErrorGeneric": "恢复版本失败：{{error}}"
+    "identityHistoryRestoreErrorGeneric": "恢复版本失败：{{error}}",
+    "identityHistoryAction_before_update": "更新前备份",
+    "identityHistoryAction_before_delete": "删除前备份",
+    "identityHistoryAction_before_sync_apply": "同步应用前备份",
+    "identityHistoryAction_before_cloud_sync": "云端同步前备份",
+    "identityHistoryAction_before_cloud_delete": "云端删除前备份",
+    "identityHistoryAction_before_collab_topology": "拓扑同步前备份",
+    "identityHistoryAction_before_project_preferences": "偏好同步前备份",
+    "identityHistoryAction_unknown": "历史快照",
+    "identityHistoryConflictRefreshFailed": "发生冲突后未能加载最新已保存版本。请先点击刷新并确认最新内容后再重试恢复。",
+    "identityHistoryConflictRemoteHeading": "服务器最新已保存版本（v{{revision}}）——确认恢复后将被替换",
+    "identityHistoryRemoteDeleted": "（服务器端已删除 / 为空）",
+    "identityHistoryDiffLegendRemote": "对比服务器最新已保存版本 (-) 与所选版本 (+)"
   },
   "ccPreset": {
     "toolbarButton": "BYOK",

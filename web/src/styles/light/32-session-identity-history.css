@@ -138,6 +138,15 @@ html[data-theme="light"] .id-hist-detail-summary-box {
   color: #1e293b;
 }
 
+html[data-theme="light"] .id-hist-remote-box {
+  background: #fffbeb;
+  border-color: #fcd34d;
+}
+
+html[data-theme="light"] .id-hist-remote-box-title {
+  color: #92400e;
+}
+
 html[data-theme="light"] .id-hist-pre,
 html[data-theme="light"] .id-hist-diff-list {
   background: #f8fafc;

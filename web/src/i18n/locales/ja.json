@@ -1397,7 +1397,19 @@
     "identityHistoryErrorForbidden": "アイデンティティ履歴の表示・復元はデバイス所有者のみ可能です。",
     "identityHistoryErrorNotFound": "この履歴項目は見つかりませんでした。一覧を更新しました。",
     "identityHistoryErrorGeneric": "履歴の読み込みに失敗しました: {{error}}",
-    "identityHistoryRestoreErrorGeneric": "バージョンの復元に失敗しました: {{error}}"
+    "identityHistoryRestoreErrorGeneric": "バージョンの復元に失敗しました: {{error}}",
+    "identityHistoryAction_before_update": "更新前の控え",
+    "identityHistoryAction_before_delete": "削除前の控え",
+    "identityHistoryAction_before_sync_apply": "同期適用前の控え",
+    "identityHistoryAction_before_cloud_sync": "クラウド同期前の控え",
+    "identityHistoryAction_before_cloud_delete": "クラウド削除前の控え",
+    "identityHistoryAction_before_collab_topology": "トポロジー同期前の控え",
+    "identityHistoryAction_before_project_preferences": "設定同期前の控え",
+    "identityHistoryAction_unknown": "スナップショット",
+    "identityHistoryConflictRefreshFailed": "競合後に最新の保存済みバージョンを取得できませんでした。再試行する前に「更新」を押してください。",
+    "identityHistoryConflictRemoteHeading": "サーバーの最新保存済みバージョン (v{{revision}}) — 復元時に置き換えられます",
+    "identityHistoryRemoteDeleted": "（サーバー上で削除済み / 空）",
+    "identityHistoryDiffLegendRemote": "サーバーの最新保存済みバージョン (-) と選択バージョン (+) の比較"
   },
   "ccPreset": {
     "toolbarButton": "BYOK",

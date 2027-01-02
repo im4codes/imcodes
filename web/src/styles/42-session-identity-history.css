@@ -312,6 +312,23 @@
   word-break: break-word;
 }
 
+.id-hist-remote-box {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(251, 191, 36, 0.34);
+}
+
+.id-hist-remote-box-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #fde68a;
+}
+
 .id-hist-pre {
   flex-shrink: 0;
   margin: 0;

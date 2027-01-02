@@ -1397,7 +1397,19 @@
     "identityHistoryErrorForbidden": "장치 소유자만 아이덴티티 버전 기록을 보거나 복원할 수 있습니다.",
     "identityHistoryErrorNotFound": "이 기록 항목을 더 이상 찾을 수 없습니다. 목록이 새로고침되었습니다.",
     "identityHistoryErrorGeneric": "기록을 불러오지 못했습니다: {{error}}",
-    "identityHistoryRestoreErrorGeneric": "버전을 복원하지 못했습니다: {{error}}"
+    "identityHistoryRestoreErrorGeneric": "버전을 복원하지 못했습니다: {{error}}",
+    "identityHistoryAction_before_update": "업데이트 전 백업",
+    "identityHistoryAction_before_delete": "삭제 전 백업",
+    "identityHistoryAction_before_sync_apply": "동기화 적용 전 백업",
+    "identityHistoryAction_before_cloud_sync": "클라우드 동기화 전 백업",
+    "identityHistoryAction_before_cloud_delete": "클라우드 삭제 전 백업",
+    "identityHistoryAction_before_collab_topology": "토폴로지 동기화 전 백업",
+    "identityHistoryAction_before_project_preferences": "환경설정 동기화 전 백업",
+    "identityHistoryAction_unknown": "스냅샷",
+    "identityHistoryConflictRefreshFailed": "충돌 후 최신 저장 버전을 불러오지 못했습니다. 다시 복원하기 전에 새로고침을 눌러주세요.",
+    "identityHistoryConflictRemoteHeading": "서버의 최신 저장 버전 (v{{revision}}) — 복원 시 대체됩니다",
+    "identityHistoryRemoteDeleted": "(서버에서 삭제됨 / 비어 있음)",
+    "identityHistoryDiffLegendRemote": "서버 최신 저장 버전 (-)과 선택한 버전 (+) 비교"
   },
   "ccPreset": {
     "toolbarButton": "BYOK",

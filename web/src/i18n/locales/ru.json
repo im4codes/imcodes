@@ -1397,7 +1397,19 @@
     "identityHistoryErrorForbidden": "Просматривать и восстанавливать историю профиля может только владелец устройства.",
     "identityHistoryErrorNotFound": "Эта запись истории больше недоступна. Список обновлён.",
     "identityHistoryErrorGeneric": "Не удалось загрузить историю профиля: {{error}}",
-    "identityHistoryRestoreErrorGeneric": "Не удалось восстановить версию: {{error}}"
+    "identityHistoryRestoreErrorGeneric": "Не удалось восстановить версию: {{error}}",
+    "identityHistoryAction_before_update": "До обновления",
+    "identityHistoryAction_before_delete": "До удаления",
+    "identityHistoryAction_before_sync_apply": "До синхронизации",
+    "identityHistoryAction_before_cloud_sync": "До облачной синхр.",
+    "identityHistoryAction_before_cloud_delete": "До удаления в облаке",
+    "identityHistoryAction_before_collab_topology": "До синхр. топологии",
+    "identityHistoryAction_before_project_preferences": "До синхр. настроек",
+    "identityHistoryAction_unknown": "Снимок",
+    "identityHistoryConflictRefreshFailed": "Не удалось загрузить последнюю сохранённую версию после конфликта. Нажмите «Обновить» перед повтором.",
+    "identityHistoryConflictRemoteHeading": "Последняя версия на сервере (v{{revision}}) — будет заменена при восстановлении",
+    "identityHistoryRemoteDeleted": "(Удалено / пусто на сервере)",
+    "identityHistoryDiffLegendRemote": "Сравнение последней версии на сервере (-) с выбранной версией (+)"
   },
   "ccPreset": {
     "toolbarButton": "BYOK",

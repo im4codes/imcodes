@@ -115,7 +115,7 @@ describe('SessionIdentityHistoryModal', () => {
         hasUnsavedChanges={false}
         onClose={vi.fn()}
         onRestored={vi.fn()}
-        onConflictRefresh={vi.fn()}
+        onConflictRefresh={vi.fn(async () => null)}
       />,
     );
     await waitFor(() => {
@@ -190,7 +190,7 @@ describe('SessionIdentityHistoryModal', () => {
         hasUnsavedChanges={false}
         onClose={vi.fn()}
         onRestored={onRestored}
-        onConflictRefresh={vi.fn()}
+        onConflictRefresh={vi.fn(async () => null)}
       />,
     );
 
@@ -243,7 +243,7 @@ describe('SessionIdentityHistoryModal', () => {
         hasUnsavedChanges
         onClose={vi.fn()}
         onRestored={onRestored}
-        onConflictRefresh={vi.fn()}
+        onConflictRefresh={vi.fn(async () => null)}
       />,
     );
 
@@ -263,7 +263,12 @@ describe('SessionIdentityHistoryModal', () => {
   });
 
   it('handles revision_conflict cleanly by refreshing latest history without silently overwriting', async () => {
-    const onConflictRefresh = vi.fn();
+    const onConflictRefresh = vi.fn(async () => ({
+      content: 'Remote latest content',
+      contentHash: 'remote-hash-2',
+      revision: 3,
+      deleted: false,
+    }));
     const onRestored = vi.fn();
     apiFetchMock.mockImplementation(async (path: string) => {
       const url = String(path);
@@ -271,9 +276,9 @@ describe('SessionIdentityHistoryModal', () => {
         throw new ApiError(409, JSON.stringify({ error: 'revision_conflict', currentContentHash: 'remote-hash-2' }));
       }
       if (url.includes('historyId=1')) {
-        return { entry: makeEntry({ id: 1, content: 'Old content' }) };
+        return { entry: makeEntry({ id: 1, action: 'before_update', content: 'Old content' }) };
       }
-      return { scope: 'project', scopeKey: 'github.com/org/repo', entries: [makeEntry({ id: 1, scope: 'project', scopeKey: 'github.com/org/repo' })] };
+      return { scope: 'project', scopeKey: 'github.com/org/repo', entries: [makeEntry({ id: 1, scope: 'project', scopeKey: 'github.com/org/repo', action: 'before_update' })] };
     });
 
     const view = render(
@@ -295,9 +300,199 @@ describe('SessionIdentityHistoryModal', () => {
     fireEvent.click(view.getByRole('button', { name: 'session.identityHistoryRestoreAction' }));
     await waitFor(() => {
       expect(view.getByText('session.identityHistoryConflict')).toBeTruthy();
+      expect(view.getByTestId('identity-history-remote-latest').textContent).toContain('Remote latest content');
     });
     expect(onRestored).not.toHaveBeenCalled();
-    expect(onConflictRefresh).toHaveBeenCalledWith('remote-hash-2');
+    expect(onConflictRefresh).toHaveBeenCalledTimes(1);
+    expect(view.getByText('session.identityHistoryDiffLegendRemote')).toBeTruthy();
+  });
+
+  it('preserves unsaved draft in SessionIdentityTabs on conflict, shows loaded remote content before retry, and disables retry if refresh fails', async () => {
+    let remotePhase: 'initial' | 'fail' | 'remote_v2' = 'initial';
+    let restoreAttempt = 0;
+    const restorePayloads: Array<Record<string, unknown>> = [];
+
+    fetchProfileMock.mockImplementation(async (scope) => {
+      if (scope === SESSION_IDENTITY_SCOPES.USER) {
+        if (remotePhase === 'fail') throw new Error('network down');
+        if (remotePhase === 'remote_v2') {
+          return {
+            scope: 'user',
+            scopeKey: '',
+            content: 'Remote v2 authoritative rule',
+            contentHash: 'remote-hash',
+            revision: 2,
+            updatedAt: 2_000,
+            source: 'web',
+          };
+        }
+        return {
+          scope: 'user',
+          scopeKey: '',
+          content: 'Original v1 rule',
+          contentHash: 'original-hash',
+          revision: 1,
+          updatedAt: 1_000,
+          source: 'web',
+        };
+      }
+      return null;
+    });
+
+    apiFetchMock.mockImplementation(async (path: string, opts?: RequestInit) => {
+      const url = String(path);
+      if (url.includes('/restore')) {
+        restoreAttempt += 1;
+        const body = JSON.parse(String(opts?.body)) as Record<string, unknown>;
+        restorePayloads.push(body);
+        if (restoreAttempt === 1) {
+          throw new ApiError(409, JSON.stringify({ error: 'revision_conflict', currentContentHash: 'remote-hash' }));
+        }
+        return {
+          restored: true,
+          deleted: false,
+          profile: {
+            scope: 'user',
+            scopeKey: '',
+            content: 'History v1 rule',
+            contentHash: 'history-v1-hash',
+            revision: 3,
+            updatedAt: 3_000,
+            source: 'web',
+          },
+          previousHistoryId: 10,
+          revision: 3,
+          updatedAt: 3_000,
+        };
+      }
+      if (url.includes('historyId=1')) {
+        return { entry: makeEntry({ id: 1, action: 'before_update', content: 'History v1 rule' }) };
+      }
+      return {
+        scope: 'user',
+        scopeKey: '',
+        entries: [makeEntry({ id: 1, action: 'before_update', preview: 'History v1 rule', changeSummary: 'Saved before update' })],
+      };
+    });
+
+    const view = render(
+      <SessionIdentityTabs
+        serverId="srv-1"
+        scopes={[SESSION_IDENTITY_SCOPES.USER]}
+      />,
+    );
+
+    const textarea = await waitFor(() => view.getByLabelText('session-identity-content') as HTMLTextAreaElement);
+    await waitFor(() => expect(textarea.value).toBe('Original v1 rule'));
+
+    // User creates an unsaved local draft
+    fireEvent.input(textarea, { target: { value: 'My unsaved draft' } });
+    expect(textarea.value).toBe('My unsaved draft');
+
+    // Open history modal and attempt restore (first refresh fails -> Restore must stay disabled!)
+    fireEvent.click(view.getByTestId('identity-history-btn'));
+    await waitFor(() => expect(view.getAllByRole('option')).toHaveLength(1));
+
+    remotePhase = 'fail';
+    fireEvent.click(view.getByRole('button', { name: 'session.identityHistoryRestoreAction' }));
+    await waitFor(() => expect(view.getByText('session.identityHistoryUnsavedWarning')).toBeTruthy());
+    fireEvent.click(view.getByRole('button', { name: 'session.identityHistoryConfirmRestore' }));
+
+    await waitFor(() => {
+      expect(view.getByText('session.identityHistoryConflictRefreshFailed')).toBeTruthy();
+      expect(view.getByRole('button', { name: 'session.identityHistoryRestoreAction' })).toBeTruthy();
+    });
+    expect(restorePayloads[0]).toMatchObject({ expectedContentHash: 'original-hash' });
+    const restoreBtn = view.getByRole('button', { name: 'session.identityHistoryRestoreAction' }) as HTMLButtonElement;
+    expect(restoreBtn.disabled).toBe(true);
+    expect(textarea.value).toBe('My unsaved draft');
+
+    // User refreshes; remote v2 loads and is shown clearly before retry
+    remotePhase = 'remote_v2';
+    fireEvent.click(view.getByRole('button', { name: 'session.identityHistoryRefresh' }));
+    await waitFor(() => {
+      expect(view.getByTestId('identity-history-remote-latest').textContent).toContain('Remote v2 authoritative rule');
+      expect(view.getByText('session.identityHistoryDiffLegendRemote')).toBeTruthy();
+      expect((view.getByRole('button', { name: 'session.identityHistoryRestoreAction' }) as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(textarea.value).toBe('My unsaved draft');
+
+    // Closing modal preserves the unsaved draft and shows the external-update banner
+    fireEvent.click(view.getAllByRole('button', { name: 'session.identityHistoryClose' })[0]!);
+    await waitFor(() => expect(view.queryByRole('dialog')).toBeNull());
+    expect(textarea.value).toBe('My unsaved draft');
+    expect(view.getByText('session.identityRemoteUpdatedNotice')).toBeTruthy();
+
+    // Reopen history and execute the conflict -> view remote v2 -> retry with remote-hash flow
+    fireEvent.click(view.getByTestId('identity-history-btn'));
+    await waitFor(() => expect(view.getAllByRole('option')).toHaveLength(1));
+    remotePhase = 'remote_v2';
+    restoreAttempt = 0;
+    fireEvent.click(view.getByRole('button', { name: 'session.identityHistoryRestoreAction' }));
+    await waitFor(() => expect(view.getByText('session.identityHistoryUnsavedWarning')).toBeTruthy());
+    fireEvent.click(view.getByRole('button', { name: 'session.identityHistoryConfirmRestore' }));
+    await waitFor(() => {
+      expect(view.getByTestId('identity-history-remote-latest').textContent).toContain('Remote v2 authoritative rule');
+      expect(view.getByRole('button', { name: 'session.identityHistoryRestoreAction' })).toBeTruthy();
+    });
+    expect(textarea.value).toBe('My unsaved draft');
+
+    // Now retry inside the same modal after viewing remote v2 -> sends remote-hash
+    fireEvent.click(view.getByRole('button', { name: 'session.identityHistoryRestoreAction' }));
+    await waitFor(() => expect(view.getByText('session.identityHistoryUnsavedWarning')).toBeTruthy());
+    fireEvent.click(view.getByRole('button', { name: 'session.identityHistoryConfirmRestore' }));
+    await waitFor(() => {
+      expect(view.getByText(/session\.identityHistoryRestoreSuccess/)).toBeTruthy();
+    });
+    expect(restorePayloads[restorePayloads.length - 1]).toMatchObject({ expectedContentHash: 'remote-hash' });
+  });
+
+  it('localizes all producer history actions and falls back to generic label for unknown actions', async () => {
+    const actions = [
+      'before_update',
+      'before_delete',
+      'before_restore',
+      'before_sync_apply',
+      'before_cloud_sync',
+      'before_cloud_delete',
+      'before_collab_topology',
+      'before_project_preferences',
+      'future_custom_action',
+    ];
+    const entries = actions.map((action, idx) => makeEntry({
+      id: idx + 1,
+      revision: idx + 1,
+      action,
+      preview: `Preview ${idx + 1}`,
+      changeSummary: `Summary ${idx + 1}`,
+    }));
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (String(path).includes('historyId=')) {
+        return { entry: { ...entries[0]!, content: 'Content' } };
+      }
+      return { scope: 'user', scopeKey: '', entries };
+    });
+
+    const view = render(
+      <SessionIdentityHistoryModal
+        scope="user"
+        scopeKey=""
+        currentContent=""
+        savedContent=""
+        savedContentHash={null}
+        hasUnsavedChanges={false}
+        onClose={vi.fn()}
+        onRestored={vi.fn()}
+        onConflictRefresh={vi.fn(async () => null)}
+      />,
+    );
+
+    await waitFor(() => expect(view.getAllByRole('option')).toHaveLength(actions.length));
+    for (const action of actions.slice(0, -1)) {
+      expect(view.getByText(`session.identityHistoryAction_${action}`)).toBeTruthy();
+    }
+    expect(view.getByText('session.identityHistoryAction_unknown')).toBeTruthy();
+    expect(view.queryByText('future_custom_action')).toBeNull();
   });
 
   it('shows clear offline daemon error when session history fails with daemon_offline', async () => {
@@ -313,7 +508,7 @@ describe('SessionIdentityHistoryModal', () => {
         hasUnsavedChanges={false}
         onClose={vi.fn()}
         onRestored={vi.fn()}
-        onConflictRefresh={vi.fn()}
+        onConflictRefresh={vi.fn(async () => null)}
       />,
     );
     await waitFor(() => {
