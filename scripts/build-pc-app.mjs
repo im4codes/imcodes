@@ -1542,6 +1542,7 @@ export function verifyPackagedMacosApp(
   {
     execFn = execFileSync,
     requireNotarized = false,
+    requireAppUpdateYml = requireNotarized,
     requireMlx = false,
     requireLocalAutomation = false,
     requireUniversalLocalAutomation = false,
@@ -1611,6 +1612,25 @@ export function verifyPackagedMacosApp(
   );
   if (hasLocalAutomation) {
     accessSync(bundledLocalAutomation, fsConstants.X_OK);
+  }
+
+  if (requireAppUpdateYml) {
+    const bundledAppUpdateYml = join(resourcesDir, 'app-update.yml');
+    const appUpdateInfo = inspectRegularFile(bundledAppUpdateYml);
+    if (!appUpdateInfo.exists) {
+      throw new Error(`Bundled app-update.yml missing at ${bundledAppUpdateYml}`);
+    }
+    if (!appUpdateInfo.isFile) {
+      throw new Error(`Bundled app-update.yml is not a regular file at ${bundledAppUpdateYml}`);
+    }
+    if (appUpdateInfo.size === 0) {
+      throw new Error(`Bundled app-update.yml is empty at ${bundledAppUpdateYml}`);
+    }
+    const appUpdateContent = readFileSync(bundledAppUpdateYml, 'utf8');
+    const appUpdateUrlMatch = /^\s*url:\s*(.+?)\s*$/mu.exec(appUpdateContent);
+    if (!appUpdateUrlMatch?.[1]?.replace(/^['"]|['"]$/gu, '').trim()) {
+      throw new Error(`Bundled app-update.yml missing valid url entry at ${bundledAppUpdateYml}`);
+    }
   }
 
   const tmuxReport = verifyBundledTmux(resourcesDir, { execFn });

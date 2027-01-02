@@ -10,6 +10,7 @@ import {
   DEFAULT_INSTALL_TIMEOUT_MS,
   DEFAULT_PC_APP_UPDATE_URL,
   DEFAULT_STARTUP_CHECK_DELAY_MS,
+  hasBundledAutoUpdateConfig,
   PC_APP_AUTO_UPDATE_STATE,
   PC_APP_INSTALLING_RENDER_DELAY_MS,
   PC_APP_PROGRESS_BAR_CLEAR,
@@ -286,6 +287,109 @@ describe('PC App shell-only auto-updater', () => {
       overrideController.dispose();
     } finally {
       rmSync(resourcesDir, { recursive: true, force: true });
+    }
+  });
+
+  it('disables auto-update gracefully when packaged resourcesPath lacks a valid bundled app-update.yml', async () => {
+    vi.useFakeTimers();
+    const emptyDir = mkdtempSync(join(tmpdir(), 'imcodes-pc-app-missing-yml-'));
+    const zeroByteDir = mkdtempSync(join(tmpdir(), 'imcodes-pc-app-zero-yml-'));
+    const whitespaceDir = mkdtempSync(join(tmpdir(), 'imcodes-pc-app-ws-yml-'));
+    const dirCollisionDir = mkdtempSync(join(tmpdir(), 'imcodes-pc-app-dir-yml-'));
+    try {
+      writeFileSync(join(zeroByteDir, 'app-update.yml'), '', 'utf8');
+      writeFileSync(join(whitespaceDir, 'app-update.yml'), '   \n\t  \n', 'utf8');
+      mkdirSync(join(dirCollisionDir, 'app-update.yml'));
+
+      expect(hasBundledAutoUpdateConfig(undefined)).toBe(false);
+      expect(hasBundledAutoUpdateConfig('')).toBe(false);
+      expect(hasBundledAutoUpdateConfig('   ')).toBe(false);
+      expect(hasBundledAutoUpdateConfig(emptyDir)).toBe(false);
+      expect(hasBundledAutoUpdateConfig(zeroByteDir)).toBe(false);
+      expect(hasBundledAutoUpdateConfig(whitespaceDir)).toBe(false);
+      expect(hasBundledAutoUpdateConfig(dirCollisionDir)).toBe(false);
+
+      // Missing, zero-byte, whitespace-only, and directory app-update.yml all fail closed
+      // even when IMCODES_PC_APP_UPDATE_URL is explicitly set.
+      for (const dir of [emptyDir, zeroByteDir, whitespaceDir, dirCollisionDir]) {
+        const updater = new MockUpdater();
+        const warn = vi.fn();
+        const error = vi.fn();
+        const dialogs: AutoUpdateMessageBoxOptions[] = [];
+        const controller = createPcAppAutoUpdater({
+          isPackaged: true,
+          env: { IMCODES_PC_APP_UPDATE_URL: 'https://dl.im.codes/pc-app' },
+          resourcesPath: dir,
+          updater,
+          logger: { warn, error },
+          getLocale: () => 'en',
+          showMessageBox: async (opts) => {
+            dialogs.push(opts);
+            return { response: 0 };
+          },
+        });
+        expect(controller.enabled).toBe(false);
+        expect(controller.feedUrl).toBeNull();
+        expect(controller.getStatus().state).toBe(PC_APP_AUTO_UPDATE_STATE.UNAVAILABLE);
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(warn.mock.calls[0]?.[0]).toContain('Missing bundled app-update.yml');
+
+        controller.start();
+        await vi.advanceTimersByTimeAsync(DEFAULT_STARTUP_CHECK_DELAY_MS + DEFAULT_CHECK_INTERVAL_MS);
+        expect(updater.feedConfigs).toHaveLength(0);
+        expect(updater.checkCalls).toBe(0);
+        expect(dialogs).toHaveLength(0);
+
+        await controller.checkForUpdatesManual();
+        expect(updater.checkCalls).toBe(0);
+        expect(dialogs).toHaveLength(1);
+        expect(dialogs[0]?.type).toBe('info');
+        expect(dialogs[0]?.title).toBe(tPcApp('en', 'updater.unavailable.title'));
+        expect(dialogs[0]?.message).toBe(tPcApp('en', 'updater.unavailable.message'));
+        expect(error).not.toHaveBeenCalled();
+        controller.dispose();
+      }
+
+      // Unpackaged and opted-out builds must not emit a misleading missing app-update.yml warning.
+      const warnUnpackaged = vi.fn();
+      const unpackaged = createPcAppAutoUpdater({
+        isPackaged: false,
+        resourcesPath: emptyDir,
+        updater: new MockUpdater(),
+        logger: { warn: warnUnpackaged },
+        getLocale: () => 'en',
+        showMessageBox: async () => ({ response: 0 }),
+      });
+      expect(unpackaged.enabled).toBe(false);
+      expect(warnUnpackaged).not.toHaveBeenCalled();
+      unpackaged.dispose();
+
+      const warnOptOut = vi.fn();
+      const optedOut = createPcAppAutoUpdater({
+        isPackaged: true,
+        env: { IMCODES_PC_APP_DISABLE_AUTO_UPDATE: '1' },
+        resourcesPath: emptyDir,
+        updater: new MockUpdater(),
+        logger: { warn: warnOptOut },
+        getLocale: () => 'en',
+        showMessageBox: async () => ({ response: 0 }),
+      });
+      expect(optedOut.enabled).toBe(false);
+      expect(warnOptOut).not.toHaveBeenCalled();
+      optedOut.dispose();
+
+      // main.ts passes resourcesPath explicitly to createPcAppAutoUpdater.
+      const mainSrc = readFileSync(join(import.meta.dirname, '..', 'src', 'main.ts'), 'utf8');
+      const updaterCall = mainSrc.slice(
+        mainSrc.indexOf('const autoUpdaterController = createPcAppAutoUpdater('),
+        mainSrc.indexOf('const attachGlobalVoicePopoverKeyInput'),
+      );
+      expect(updaterCall).toContain('resourcesPath: process.resourcesPath');
+    } finally {
+      rmSync(emptyDir, { recursive: true, force: true });
+      rmSync(zeroByteDir, { recursive: true, force: true });
+      rmSync(whitespaceDir, { recursive: true, force: true });
+      rmSync(dirCollisionDir, { recursive: true, force: true });
     }
   });
 

@@ -734,6 +734,12 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
     writeFileSync(bundledImcodes, '#!/bin/sh\necho 0.1.0\n', { mode: 0o755 });
     const bundledSpeech = join(resDir, 'imcodes-speech');
     writeFileSync(bundledSpeech, '#!/bin/sh\necho "{}"\n', { mode: 0o755 });
+    const bundledAppUpdateYml = join(resDir, 'app-update.yml');
+    writeFileSync(
+      bundledAppUpdateYml,
+      'provider: generic\nurl: https://dl.im.codes/pc-app\nupdaterCacheDirName: imcodes-pc-app-updater\n',
+      'utf8',
+    );
 
     const calls: Array<{ cmd: string; args: string[] }> = [];
     const mockExec = vi.fn((cmd: string, args: string[]) => {
@@ -781,6 +787,41 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
     writeFileSync(bundledImcodes, '#!/bin/sh\necho 0.1.0\n', { mode: 0o644 });
     chmodSync(bundledImcodes, 0o644);
     expect(() => verifyPackagedMacosApp(appPath, { execFn: mockExec })).toThrow();
+
+    // Restore executable imcodes for app-update.yml checks
+    writeFileSync(bundledImcodes, '#!/bin/sh\necho 0.1.0\n', { mode: 0o755 });
+    chmodSync(bundledImcodes, 0o755);
+
+    // Negative: missing, empty, whitespace-only, missing-url, and directory app-update.yml fail closed when required
+    rmSync(bundledAppUpdateYml);
+    expect(() => verifyPackagedMacosApp(appPath, { execFn: mockExec, requireNotarized: true })).toThrow(
+      /Bundled app-update\.yml missing/,
+    );
+    expect(() => verifyPackagedMacosApp(appPath, { execFn: mockExec, requireAppUpdateYml: true })).toThrow(
+      /Bundled app-update\.yml missing/,
+    );
+    // Default requireNotarized: false does not require app-update.yml
+    expect(verifyPackagedMacosApp(appPath, { execFn: mockExec }).codesignVerified).toBe(true);
+    // Explicit requireAppUpdateYml: false allows skipping even when requireNotarized: true
+    expect(verifyPackagedMacosApp(appPath, { execFn: mockExec, requireNotarized: true, requireAppUpdateYml: false }).stapleValidated).toBe(true);
+
+    writeFileSync(bundledAppUpdateYml, '', 'utf8');
+    expect(() => verifyPackagedMacosApp(appPath, { execFn: mockExec, requireNotarized: true })).toThrow(
+      /Bundled app-update\.yml is empty/,
+    );
+    writeFileSync(bundledAppUpdateYml, 'provider: generic\n', 'utf8');
+    expect(() => verifyPackagedMacosApp(appPath, { execFn: mockExec, requireNotarized: true })).toThrow(
+      /missing valid url entry/,
+    );
+    writeFileSync(bundledAppUpdateYml, 'provider: generic\nurl: ""\n', 'utf8');
+    expect(() => verifyPackagedMacosApp(appPath, { execFn: mockExec, requireNotarized: true })).toThrow(
+      /missing valid url entry/,
+    );
+    rmSync(bundledAppUpdateYml);
+    mkdirSync(bundledAppUpdateYml);
+    expect(() => verifyPackagedMacosApp(appPath, { execFn: mockExec, requireNotarized: true })).toThrow(
+      /not a regular file/,
+    );
   });
 
   it('verifyPackagedWindowsDir validates bundled imcodes.exe, installer exe, and Authenticode verification', () => {

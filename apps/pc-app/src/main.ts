@@ -216,6 +216,7 @@ export async function startPcApp(): Promise<void> {
     isPackaged: app.isPackaged,
     platform: process.platform,
     currentVersion: appVersion,
+    resourcesPath: process.resourcesPath,
     updater: app.isPackaged ? electronUpdater.autoUpdater : undefined,
     onBeforeQuitForUpdate: teardownAuxiliaryWindowsForQuit,
     getLocale: () => shellInstance?.getLocale() ?? app.getLocale(),

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { tPcApp, type PcAppLocale } from './i18n.js';
 import {
@@ -243,6 +243,24 @@ export function resolveAutoUpdateFeedUrl(rawUrl?: string | null): string | null 
   return raw.replace(/\/+$/u, '');
 }
 
+/**
+ * Return true when `resourcesPath/app-update.yml` exists as a non-empty regular file
+ * containing non-whitespace content. `electron-updater` always reads this file on disk
+ * during download even when `setFeedURL` was called explicitly.
+ */
+export function hasBundledAutoUpdateConfig(resourcesPath?: string): boolean {
+  const dir = typeof resourcesPath === 'string' ? resourcesPath.trim() : '';
+  if (!dir) return false;
+  const appUpdateYml = join(dir, 'app-update.yml');
+  try {
+    const stat = statSync(appUpdateYml);
+    if (!stat.isFile() || stat.size <= 0) return false;
+    return readFileSync(appUpdateYml, 'utf8').trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
 export function readBundledAutoUpdateFeedUrl(resourcesPath?: string): string | undefined {
   const dir = typeof resourcesPath === 'string' ? resourcesPath.trim() : '';
   if (!dir) return undefined;
@@ -285,14 +303,19 @@ export function createPcAppAutoUpdater(deps: PcAppAutoUpdaterDeps): PcAppAutoUpd
   const winSilentInstall = deps.winSilentInstall ?? false;
 
   const optedOut = env.IMCODES_PC_APP_DISABLE_AUTO_UPDATE === '1';
+  const rawResourcesPath = deps.resourcesPath ?? (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const resourcesDir = typeof rawResourcesPath === 'string' ? rawResourcesPath.trim() : '';
+  const missingBundledConfig = deps.isPackaged && !optedOut && Boolean(resourcesDir) && !hasBundledAutoUpdateConfig(resourcesDir);
   const envOverride = env.IMCODES_PC_APP_UPDATE_URL?.trim();
-  const bundledUrl = envOverride ? undefined : readBundledAutoUpdateFeedUrl(deps.resourcesPath ?? process.resourcesPath);
-  const resolvedUrl = resolveAutoUpdateFeedUrl(envOverride || bundledUrl);
-  if (deps.isPackaged && !optedOut && !resolvedUrl) {
+  const bundledUrl = missingBundledConfig || envOverride ? undefined : readBundledAutoUpdateFeedUrl(resourcesDir || undefined);
+  const resolvedUrl = missingBundledConfig ? null : resolveAutoUpdateFeedUrl(envOverride || bundledUrl);
+  if (missingBundledConfig) {
+    logger.warn?.('[pc-app auto-updater] Missing bundled app-update.yml in resourcesPath; auto-update disabled');
+  } else if (deps.isPackaged && !optedOut && !resolvedUrl) {
     logger.warn?.('[pc-app auto-updater] Invalid IMCODES_PC_APP_UPDATE_URL; auto-update disabled');
   }
 
-  const updater = deps.isPackaged && !optedOut && resolvedUrl ? (deps.updater ?? null) : null;
+  const updater = deps.isPackaged && !optedOut && !missingBundledConfig && resolvedUrl ? (deps.updater ?? null) : null;
   const enabled = Boolean(updater);
   const feedUrl = enabled ? resolvedUrl : null;
 
