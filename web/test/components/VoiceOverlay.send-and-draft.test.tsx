@@ -44,7 +44,9 @@ import { VoiceOverlay } from '../../src/components/VoiceOverlay.js';
 import {
   readVoiceDictationDraft,
   readVoiceDictationRecoveryDraft,
+  voiceDictationDraftKey,
   writeVoiceDictationDraft,
+  writeVoiceDictationRecoveryDraft,
 } from '../../src/voice-dictation-draft.js';
 import { readVoiceNotepadDraft, writeVoiceNotepadDraft } from '../../src/voice-notepad.js';
 
@@ -451,7 +453,7 @@ describe('VoiceOverlay send feedback, stop-drain resilience, and crash-safe dict
     expect(readVoiceDictationRecoveryDraft(scope)?.text).toBe('old draft appended words');
     handoffView.unmount();
 
-    // Reopening and clicking Restore recovers the saved dictation into active and clears recovery.
+    // Reopening and clicking Restore swaps the two drafts atomically so neither is lost.
     render(
       <VoiceOverlay
         open
@@ -465,9 +467,66 @@ describe('VoiceOverlay send feedback, stop-drain resilience, and crash-safe dict
     await vi.advanceTimersByTimeAsync(150);
     fireEvent.click(screen.getByTestId('voice-dictation-restore-btn'));
     expect(getTextarea().value).toBe('old draft appended words');
+    expect(readVoiceDictationDraft(scope)?.text).toBe('old draft appended words');
+    expect(readVoiceDictationRecoveryDraft(scope)?.text).toBe('another draft');
+    expect(screen.getByTestId('voice-dictation-recovery')).toBeTruthy();
+
+    // Clicking Discard removes only the swapped-out draft from recovery.
+    fireEvent.click(screen.getByTestId('voice-dictation-discard-btn'));
     expect(screen.queryByTestId('voice-dictation-recovery')).toBeNull();
     expect(readVoiceDictationDraft(scope)?.text).toBe('old draft appended words');
     expect(readVoiceDictationRecoveryDraft(scope)).toBeNull();
+  });
+
+  it('keeps the sole recovery backup intact when active slot writes fail with QuotaExceededError', async () => {
+    const scope = 'srv-1:quota-restore';
+    writeVoiceDictationRecoveryDraft({
+      scope,
+      text: 'preserved backup',
+      baseText: 'old',
+      source: 'overlay',
+    });
+    const activeKey = voiceDictationDraftKey(scope);
+    const origSetItem = localStorage.setItem.bind(localStorage);
+    const setItemSpy = vi.spyOn(localStorage, 'setItem').mockImplementation((k: string, v: string) => {
+      if (k === activeKey) {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      origSetItem(k, v);
+    });
+    try {
+      const { unmount } = render(
+        <VoiceOverlay
+          open
+          initialText="unsent current"
+          draftScope={scope}
+          onSend={() => 'accepted'}
+          onClose={vi.fn()}
+        />,
+      );
+      await vi.advanceTimersByTimeAsync(150);
+      fireEvent.click(screen.getByTestId('voice-dictation-restore-btn'));
+      expect(getTextarea().value).toBe('unsent current');
+      expect(readVoiceDictationRecoveryDraft(scope)?.text).toBe('preserved backup');
+      expect(screen.getByTestId('voice-dictation-recovery')).toBeTruthy();
+      unmount();
+    } finally {
+      setItemSpy.mockRestore();
+    }
+
+    // Reopening after reload still finds the intact recovery backup.
+    render(
+      <VoiceOverlay
+        open
+        initialText="unsent current"
+        draftScope={scope}
+        onSend={() => 'accepted'}
+        onClose={vi.fn()}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    expect(screen.getByTestId('voice-dictation-recovery')).toBeTruthy();
+    expect(readVoiceDictationRecoveryDraft(scope)?.text).toBe('preserved backup');
   });
 
   it('persists hold-to-talk handoff dictation immediately and hands it back on close when initialDraftBaseText differs', async () => {

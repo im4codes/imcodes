@@ -8,6 +8,7 @@ import {
   pruneExpiredVoiceDictationDrafts,
   readVoiceDictationDraft,
   readVoiceDictationRecoveryDraft,
+  swapVoiceDictationDraftWithRecovery,
   voiceDictationDraftKey,
   voiceDictationRecoveryDraftKey,
   writeVoiceDictationDraft,
@@ -212,6 +213,65 @@ describe('voice-dictation-draft', () => {
     writeVoiceDictationRecoveryDraft({ scope, text: 'to discard', source: 'overlay' }, storage, now);
     deleteVoiceDictationRecoveryDraft(scope, storage);
     expect(readVoiceDictationRecoveryDraft(scope, storage, now)).toBeNull();
+  });
+
+  it('swaps two distinct drafts atomically and preserves recovery when active or recovery writes fail', () => {
+    const scope = 'srv-1:swap';
+    const now = 1_700_000_000_000;
+    const storage = createMemoryStorage();
+
+    writeVoiceDictationDraft({ scope, text: 'current unsent draft', baseText: 'base-a', source: 'overlay' }, storage, now);
+    writeVoiceDictationRecoveryDraft({ scope, text: 'older unsent dictation', baseText: 'base-b', source: 'overlay' }, storage, now - 1000);
+
+    // Atomic swap retains both drafts.
+    const swapped = swapVoiceDictationDraftWithRecovery({
+      scope,
+      currentText: 'current unsent draft',
+      currentBaseText: 'base-a',
+      currentSource: 'overlay',
+    }, storage, now + 100);
+    expect(swapped.swapped).toBe(true);
+    expect(swapped.active?.text).toBe('older unsent dictation');
+    expect(swapped.recovery?.text).toBe('current unsent draft');
+    expect(readVoiceDictationDraft(scope, storage, now + 100)?.text).toBe('older unsent dictation');
+    expect(readVoiceDictationRecoveryDraft(scope, storage, now + 100)?.text).toBe('current unsent draft');
+
+    // If active slot write fails with QuotaExceededError, recovery backup MUST NOT be deleted.
+    const quotaActive = createMemoryStorage();
+    writeVoiceDictationRecoveryDraft({ scope, text: 'sole backup', source: 'overlay' }, quotaActive, now);
+    const origSetItem = quotaActive.setItem.bind(quotaActive);
+    quotaActive.setItem = (k, v) => {
+      if (k === voiceDictationDraftKey(scope)) {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      origSetItem(k, v);
+    };
+    const failedActive = swapVoiceDictationDraftWithRecovery({
+      scope,
+      currentText: 'current text',
+    }, quotaActive, now + 200);
+    expect(failedActive.swapped).toBe(false);
+    expect(readVoiceDictationRecoveryDraft(scope, quotaActive, now + 200)?.text).toBe('sole backup');
+
+    // If recovery slot write fails mid-swap, active slot rolls back and recovery stays intact.
+    const quotaRecovery = createMemoryStorage();
+    writeVoiceDictationDraft({ scope, text: 'draft-1', baseText: 'b1', source: 'overlay' }, quotaRecovery, now);
+    writeVoiceDictationRecoveryDraft({ scope, text: 'draft-2', baseText: 'b2', source: 'overlay' }, quotaRecovery, now);
+    const origSetRecovery = quotaRecovery.setItem.bind(quotaRecovery);
+    quotaRecovery.setItem = (k, v) => {
+      if (k === voiceDictationRecoveryDraftKey(scope)) {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      origSetRecovery(k, v);
+    };
+    const failedRecovery = swapVoiceDictationDraftWithRecovery({
+      scope,
+      currentText: 'draft-1',
+      currentBaseText: 'b1',
+    }, quotaRecovery, now + 300);
+    expect(failedRecovery.swapped).toBe(false);
+    expect(readVoiceDictationDraft(scope, quotaRecovery, now + 300)?.text).toBe('draft-1');
+    expect(readVoiceDictationRecoveryDraft(scope, quotaRecovery, now + 300)?.text).toBe('draft-2');
   });
 
   it('ignores malformed JSON or mismatched scope entries', () => {

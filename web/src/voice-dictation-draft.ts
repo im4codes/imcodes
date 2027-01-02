@@ -298,3 +298,96 @@ export function preserveConflictingVoiceDictationDraft(
   }
   return active;
 }
+
+export interface SwapVoiceDictationDraftResult {
+  swapped: boolean;
+  active: VoiceDictationDraft | null;
+  recovery: VoiceDictationDraft | null;
+}
+
+/**
+ * Atomically promotes the pending recovery draft into the active slot while
+ * preserving any distinct non-empty current text in the recovery slot.
+ * Never deletes or drops the sole persisted backup if storage refuses a write.
+ */
+export function swapVoiceDictationDraftWithRecovery(
+  input: {
+    scope: string | null | undefined;
+    currentText: string;
+    currentBaseText?: string;
+    currentSource?: VoiceDictationDraftSource;
+  },
+  storage: Storage | null = defaultStorage(),
+  now = Date.now(),
+): SwapVoiceDictationDraftResult {
+  if (!input.scope || !storage) {
+    return { swapped: false, active: null, recovery: null };
+  }
+  const activeKey = voiceDictationDraftKey(input.scope);
+  const recoveryKey = voiceDictationRecoveryDraftKey(input.scope);
+  const recovery = readVoiceDictationRecoveryDraft(input.scope, storage, now);
+  if (!recovery) {
+    return { swapped: false, active: readVoiceDictationDraft(input.scope, storage, now), recovery: null };
+  }
+  const previousActive = readVoiceDictationDraft(input.scope, storage, now);
+  let previousActiveRaw: string | null = null;
+  let previousRecoveryRaw: string | null = null;
+  try {
+    previousActiveRaw = storage.getItem(activeKey);
+    previousRecoveryRaw = storage.getItem(recoveryKey);
+  } catch {
+    return { swapped: false, active: previousActive, recovery };
+  }
+
+  const shouldParkCurrent = Boolean(
+    input.currentText.trim()
+    && input.currentText !== recovery.text,
+  );
+
+  // Step 1: persist the promoted recovery draft into the active slot first.
+  if (!writeVoiceDictationDraft({
+    scope: input.scope,
+    text: recovery.text,
+    ...(recovery.baseText !== undefined ? { baseText: recovery.baseText } : {}),
+    source: recovery.source,
+  }, storage, now)) {
+    return { swapped: false, active: previousActive, recovery };
+  }
+
+  // Step 2: park the displaced current text in recovery, or delete recovery only
+  // after active safely holds the promoted draft.
+  if (shouldParkCurrent) {
+    if (!writeVoiceDictationRecoveryDraft({
+      scope: input.scope,
+      text: input.currentText,
+      ...(input.currentBaseText !== undefined ? { baseText: input.currentBaseText } : {}),
+      source: input.currentSource ?? 'overlay',
+    }, storage, now)) {
+      try {
+        if (previousActiveRaw !== null) {
+          storage.setItem(activeKey, previousActiveRaw);
+        } else {
+          storage.removeItem(activeKey);
+        }
+        if (previousRecoveryRaw !== null) {
+          storage.setItem(recoveryKey, previousRecoveryRaw);
+        }
+      } catch {
+        /* best-effort rollback */
+      }
+      return { swapped: false, active: previousActive, recovery };
+    }
+    return {
+      swapped: true,
+      active: readVoiceDictationDraft(input.scope, storage, now),
+      recovery: readVoiceDictationRecoveryDraft(input.scope, storage, now),
+    };
+  }
+
+  deleteVoiceDictationRecoveryDraft(input.scope, storage);
+  return {
+    swapped: true,
+    active: readVoiceDictationDraft(input.scope, storage, now),
+    recovery: null,
+  };
+}

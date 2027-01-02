@@ -38,6 +38,7 @@ import {
   preserveConflictingVoiceDictationDraft,
   readVoiceDictationDraft,
   readVoiceDictationRecoveryDraft,
+  swapVoiceDictationDraftWithRecovery,
   writeVoiceDictationDraft,
   type VoiceDictationDraft,
 } from '../voice-dictation-draft.js';
@@ -1733,24 +1734,31 @@ export function VoiceOverlay({
   const handleRestoreDictationDraft = useCallback((draft: VoiceDictationDraft) => {
     const scope = dictationScopeRef.current ?? draft.scope;
     const ta = taRef.current;
-    if (ta) ta.value = draft.text;
-    dictationBaseTextRef.current = draft.baseText ?? '';
-    if (writeVoiceDictationDraft({
+    const currentText = ta?.value ?? '';
+    const result = swapVoiceDictationDraftWithRecovery({
       scope,
-      text: draft.text,
-      ...(draft.baseText !== undefined ? { baseText: draft.baseText } : {}),
-      source: draft.source,
-    })) {
-      lastSavedDictationRef.current = draft.text;
-      lastDictationSaveAtRef.current = Date.now();
+      currentText,
+      currentBaseText: dictationBaseTextRef.current,
+      currentSource: 'overlay',
+    });
+    if (!result.swapped || !result.active) {
+      // Persistence failed: leave both slots and current editor text untouched so no draft is lost.
+      if (result.recovery) {
+        recoverableDictationRef.current = result.recovery;
+        setRecoverableDictation(result.recovery);
+      }
+      return;
     }
-    deleteVoiceDictationRecoveryDraft(scope);
-    setHasText(!!draft.text.trim());
-    insertPosRef.current = draft.text.length;
+    if (ta) ta.value = result.active.text;
+    dictationBaseTextRef.current = result.active.baseText ?? '';
+    lastSavedDictationRef.current = result.active.text;
+    lastDictationSaveAtRef.current = result.active.updatedAt;
+    setHasText(!!result.active.text.trim());
+    insertPosRef.current = result.active.text.length;
     voiceLenRef.current = 0;
-    syncStreamMirror(draft.text.length, 0);
-    recoverableDictationRef.current = null;
-    setRecoverableDictation(null);
+    syncStreamMirror(result.active.text.length, 0);
+    recoverableDictationRef.current = result.recovery;
+    setRecoverableDictation(result.recovery);
   }, [syncStreamMirror]);
 
   const handleDiscardDictationDraft = useCallback((draft: VoiceDictationDraft) => {
