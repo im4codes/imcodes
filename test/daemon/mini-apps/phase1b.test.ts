@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   LOCAL_PREVIEW_BOOKMARKS_API_PATH,
   LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH,
+  LOCAL_PREVIEW_UI_ENTRY_HINT,
   deleteLocalPreviewBookmark,
   normalizeLocalPreviewBookmarkStore,
   updateLocalPreviewBookmarkMetadata,
@@ -459,6 +460,8 @@ describe('Mini-Apps Phase 1B', () => {
     expect(MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE).not.toContain(MINI_APPS_MCP_TOOL);
     const group = getMcpToolGroupById(MINI_APPS_MCP_GROUP);
     expect(group?.tools).toContain(MINI_APPS_MCP_TOOL);
+    expect(group?.summary).toContain('deploy_remote');
+    expect(group?.summary).toContain('top-right 🌐 Local Web Preview → Bookmarks');
     expect(MCP_TOOL_GROUPS.some((g) => g.id === MINI_APPS_MCP_GROUP)).toBe(true);
 
     // Discoverable via mcp_tool_search.
@@ -499,7 +502,24 @@ describe('Mini-Apps Phase 1B', () => {
 
     const okRes = await ownerHandler({ action: 'list' });
     expect(okRes.status).toBe('ok');
+    expect(okRes.uiEntry).toBe(LOCAL_PREVIEW_UI_ENTRY_HINT);
     expect(ownerRpc).toHaveBeenCalledWith({ action: 'list' });
+
+    for (const actionArgs of [
+      { action: 'get', appId: 'valid-app' },
+      { action: 'create', appId: 'valid-app' },
+      { action: 'deploy_remote', appId: 'valid-app', targetServerId: 'srv-target' },
+    ]) {
+      const actionRes = await ownerHandler(actionArgs);
+      expect(actionRes.status).toBe('ok');
+      expect(actionRes.uiEntry).toBe(LOCAL_PREVIEW_UI_ENTRY_HINT);
+      expect(actionRes.echoed).toEqual(actionArgs);
+    }
+
+    const stopRes = await ownerHandler({ action: 'stop', appId: 'valid-app' });
+    expect(stopRes.status).toBe('ok');
+    expect('uiEntry' in stopRes).toBe(false);
+    expect('uiEntry' in denied).toBe(false);
   });
 
   it('serves all 11 actions over authenticated loopback hook-server IPC and blocks unauthorized/participant callers', async () => {

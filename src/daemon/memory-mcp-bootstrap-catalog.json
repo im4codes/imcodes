@@ -9300,7 +9300,7 @@
     },
     {
       "name": "local_preview_bookmarks_manage",
-      "description": "Save/list/delete synced local web preview cards (action=\"save\" with title, port, path?).",
+      "description": "Save/list/delete synced Local Web Preview cards (opened via top-right 🌐 Local Web Preview → Bookmarks).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -9358,7 +9358,7 @@
     },
     {
       "name": "mini_apps_manage",
-      "description": "Manage local Mini-Apps (`imcodes apps`).",
+      "description": "Manage local Mini-Apps (`imcodes apps`); open pinned cards via top-right 🌐 Local Web Preview → Bookmarks.",
       "inputSchema": {
         "type": "object",
         "properties": {

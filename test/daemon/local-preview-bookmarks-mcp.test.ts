@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   LOCAL_PREVIEW_BOOKMARKS_API_PATH,
   LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL,
+  LOCAL_PREVIEW_UI_ENTRY_HINT,
 } from '../../shared/local-preview-bookmarks.js';
 import { MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE, MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
@@ -12,6 +13,7 @@ describe('local_preview_bookmarks_manage MCP tool', () => {
     const group = MCP_TOOL_GROUPS.find((g) => g.id === 'port-forwarding');
     expect(group?.tools).toContain(LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL);
     expect(group?.aliases).toEqual(expect.arrayContaining(['bookmark', 'bookmarks', 'local preview', '收藏夹', '本地预览']));
+    expect(group?.summary).toContain('top-right 🌐 Local Web Preview → Bookmarks');
     expect(MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE).not.toContain(LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL);
   });
 
@@ -44,25 +46,30 @@ describe('local_preview_bookmarks_manage MCP tool', () => {
     );
 
     const saveRes = await ownerHandler({ action: 'save', title: 'Storybook', port: 6006, pinned: true });
-    expect(saveRes).toMatchObject({ status: 'ok', revision: 3 });
+    expect(saveRes).toMatchObject({ status: 'ok', revision: 3, uiEntry: LOCAL_PREVIEW_UI_ENTRY_HINT });
     expect(calls[0]).toEqual({
       url: `https://app.im.codes${LOCAL_PREVIEW_BOOKMARKS_API_PATH}`,
       method: 'POST',
       body: { serverId: 'srv-main', title: 'Storybook', port: 6006, pinned: true },
     });
 
-    await ownerHandler({ action: 'list', serverId: 'srv-main' });
+    const listRes = await ownerHandler({ action: 'list', serverId: 'srv-main' });
+    expect(listRes).toMatchObject({ status: 'ok', revision: 3, uiEntry: LOCAL_PREVIEW_UI_ENTRY_HINT });
     expect(calls[1]).toEqual({
       url: `https://app.im.codes${LOCAL_PREVIEW_BOOKMARKS_API_PATH}?serverId=srv-main`,
       method: 'GET',
       body: undefined,
     });
 
-    await ownerHandler({ action: 'delete', id: 'lpb_1' });
+    const delByIdRes = await ownerHandler({ action: 'delete', id: 'lpb_1' });
+    expect(delByIdRes).toMatchObject({ status: 'ok', deleted: true, revision: 3 });
+    expect('uiEntry' in delByIdRes).toBe(false);
     expect(calls[2]?.url).toBe(`https://app.im.codes${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/lpb_1`);
     expect(calls[2]?.method).toBe('DELETE');
 
-    await ownerHandler({ action: 'delete', port: 6006, path: '/docs' });
+    const delByPortRes = await ownerHandler({ action: 'delete', port: 6006, path: '/docs' });
+    expect(delByPortRes).toMatchObject({ status: 'ok', deleted: true, revision: 3 });
+    expect('uiEntry' in delByPortRes).toBe(false);
     expect(calls[3]).toEqual({
       url: `https://app.im.codes${LOCAL_PREVIEW_BOOKMARKS_API_PATH}`,
       method: 'DELETE',
@@ -81,6 +88,7 @@ describe('local_preview_bookmarks_manage MCP tool', () => {
     );
     const denied = await participantHandler({ action: 'list' });
     expect(denied).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN });
+    expect('uiEntry' in denied).toBe(false);
     expect(calls).toHaveLength(4);
   });
 });

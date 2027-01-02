@@ -10,6 +10,7 @@ import {
   LOCAL_PREVIEW_BOOKMARKS_API_PATH,
   LOCAL_PREVIEW_BOOKMARKS_LIMITS,
   LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL,
+  LOCAL_PREVIEW_UI_ENTRY_HINT,
   type LocalPreviewBookmark,
 } from '../../shared/local-preview-bookmarks.js';
 import { parseTcpTunnelPort } from '../../shared/local-tcp-tunnel.js';
@@ -50,7 +51,7 @@ type ToolResult = Record<string, unknown>;
 type ToolHandler = (input?: unknown) => Promise<ToolResult>;
 
 const TOOL_DESCRIPTION =
-  'Save/list/delete synced local web preview cards (action="save" with title, port, path?).';
+  'Save/list/delete synced Local Web Preview cards (opened via top-right 🌐 Local Web Preview → Bookmarks).';
 
 export const localPreviewBookmarksMcpInputSchema = z.strictObject({
   action: z.enum(['list', 'save', 'delete']),
@@ -154,6 +155,7 @@ async function requestBookmarksApi(
   options: LocalPreviewBookmarksMcpClientOptions,
   pathSuffix: string,
   payload?: Record<string, unknown>,
+  includeUiEntry = false,
 ): Promise<ToolResult> {
   const endpoint = await getEndpoint(options);
   if (!isEndpoint(endpoint)) return endpoint;
@@ -201,6 +203,7 @@ async function requestBookmarksApi(
             ...(typeof rec.deleted === 'boolean' ? { deleted: rec.deleted } : {}),
             bookmarks: Array.isArray(rec.bookmarks) ? rec.bookmarks : [],
             revision: typeof rec.revision === 'number' ? rec.revision : 0,
+            ...(includeUiEntry ? { uiEntry: LOCAL_PREVIEW_UI_ENTRY_HINT } : {}),
           },
           authorityInvalidated: false,
         };
@@ -251,7 +254,7 @@ export function createLocalPreviewBookmarksMcpToolHandler(
 
       if (action === 'list') {
         const query = requestedServerId ? `?serverId=${encodeURIComponent(requestedServerId)}` : '';
-        return await requestBookmarksApi('GET', options, query);
+        return await requestBookmarksApi('GET', options, query, undefined, true);
       }
 
       if (action === 'save') {
@@ -268,7 +271,7 @@ export function createLocalPreviewBookmarksMcpToolHandler(
           ...(typeof args.path === 'string' ? { path: args.path } : {}),
           ...(typeof args.pinned === 'boolean' ? { pinned: args.pinned } : {}),
         };
-        return await requestBookmarksApi('POST', options, '', payload);
+        return await requestBookmarksApi('POST', options, '', payload, true);
       }
 
       // action === 'delete'

@@ -13,6 +13,8 @@ export const LOCAL_PREVIEW_BOOKMARKS_API_PATH = '/api/local-preview-bookmarks' a
 export const LOCAL_PREVIEW_BOOKMARKS_MANAGED_SUBPATH = '/managed' as const;
 export const LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH = `${LOCAL_PREVIEW_BOOKMARKS_API_PATH}${LOCAL_PREVIEW_BOOKMARKS_MANAGED_SUBPATH}` as const;
 export const LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL = 'local_preview_bookmarks_manage' as const;
+export const LOCAL_PREVIEW_UI_ENTRY_HINT =
+  'Open in IM.codes via the top-right 🌐 (Local Web Preview) button → Bookmarks.' as const;
 
 export const LOCAL_PREVIEW_BOOKMARKS_LIMITS = Object.freeze({
   MAX_ITEMS: 60,

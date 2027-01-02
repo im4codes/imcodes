@@ -14,6 +14,7 @@ import {
   MINI_APPS_PORT_RANGE,
   isValidMiniAppId,
 } from '../../../shared/mini-apps.js';
+import { LOCAL_PREVIEW_UI_ENTRY_HINT } from '../../../shared/local-preview-bookmarks.js';
 import { HOOK_SESSION_CREDENTIAL_ERROR } from '../../../shared/hook-session-credential.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../../shared/mcp-error-sanitize.js';
@@ -40,7 +41,8 @@ export interface MiniAppsMcpToolDeps {
 type ToolResult = Record<string, unknown>;
 type ToolHandler = (input?: unknown) => Promise<ToolResult>;
 
-const TOOL_DESCRIPTION = 'Manage local Mini-Apps (`imcodes apps`).';
+const TOOL_DESCRIPTION =
+  'Manage local Mini-Apps (`imcodes apps`); open pinned cards via top-right 🌐 Local Web Preview → Bookmarks.';
 
 export const miniAppsMcpInputSchema = z.strictObject({
   action: z.enum(MINI_APPS_MCP_ACTIONS),
@@ -73,6 +75,12 @@ const ALLOWED_KEYS: ReadonlySet<string> = new Set(Object.keys(miniAppsMcpInputSc
 const ACTIONS_REQUIRING_APP_ID: ReadonlySet<string> = new Set(
   MINI_APPS_MCP_ACTIONS.filter((action) => action !== 'list'),
 );
+const ACTIONS_WITH_UI_ENTRY_HINT: ReadonlySet<string> = new Set([
+  'create',
+  'deploy_remote',
+  'get',
+  'list',
+]);
 
 function errorResult(reason: MCPErrorReason, message: string, code?: string): ToolResult {
   return {
@@ -194,7 +202,11 @@ export function createMiniAppsMcpToolHandler(
       }
       const rest: Record<string, unknown> = { ...response };
       delete rest.ok;
-      return { status: 'ok', ...rest };
+      return {
+        status: 'ok',
+        ...rest,
+        ...(ACTIONS_WITH_UI_ENTRY_HINT.has(args.action) ? { uiEntry: LOCAL_PREVIEW_UI_ENTRY_HINT } : {}),
+      };
     } catch (err) {
       return errorResult(
         MCP_ERROR_REASONS.INTERNAL_ERROR,

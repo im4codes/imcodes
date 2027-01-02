@@ -140,10 +140,14 @@ describe('memory MCP bootstrap catalog', () => {
     expect(brief?.description).toContain('verified Proven files/logs, step-by-step Plan');
     expect(brief?.description).toContain('"- [ ][ ]"');
     expect(brief?.description).toContain('required when audited');
-    // Measured after adding Phase 3 `deploy_remote` fields to lazy `mini_apps_manage` in `group:mini-apps`:
-    // 110,629 raw / 96,569 authored (bootstrap dynamic remains 34,264 <= 35,000).
+    // Measured after adding top-right 🌐 Local Web Preview → Bookmarks entry hints to lazy tools:
+    // 110,717 raw / 96,657 authored (bootstrap dynamic remains 34,260 <= 35,000).
     expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(110_800);
     expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(96_800);
+    const localPreviewTool = catalog.static_full.find((entry) => entry.name === 'local_preview_bookmarks_manage') as { description?: string } | undefined;
+    const miniAppsTool = catalog.static_full.find((entry) => entry.name === 'mini_apps_manage') as { description?: string } | undefined;
+    expect(localPreviewTool?.description).toContain('top-right 🌐 Local Web Preview → Bookmarks');
+    expect(miniAppsTool?.description).toContain('top-right 🌐 Local Web Preview → Bookmarks');
     const cronCreateSelfCatalog = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF) as {
       description?: string;
       inputSchema?: { properties?: { preCheck?: { description?: string; properties?: Record<string, { description?: string }> } } };
