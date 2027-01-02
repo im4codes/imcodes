@@ -609,69 +609,119 @@ struct ForwardSmsAppIntentTests {
             }
         }
 
-        // 20. Resolve raw attachment inputs with ignoreEmptyFiles boundary matrix.
-        let readCalls = LockedBox(0)
-        let emptyUrlRes = ImcodesSmsForwarder.resolveAttachmentInputs(
-            [(filename: "placeholder.txt", mimeType: "text/plain", fileSize: 0, loadData: {
-                readCalls.set(readCalls.get() + 1)
-                return Data()
-            })],
-            ignoreEmptyFiles: true
-        )
-        expect(emptyUrlRes.error == nil && emptyUrlRes.payloads.isEmpty && readCalls.get() == 0, "hasText=true skips 0-byte fileSize placeholder without reading")
-
-        let emptyMemRes = ImcodesSmsForwarder.resolveAttachmentInputs(
-            [(filename: "placeholder.bin", mimeType: nil, fileSize: nil, loadData: { Data() })],
-            ignoreEmptyFiles: true
-        )
-        expect(emptyMemRes.error == nil && emptyMemRes.payloads.isEmpty, "hasText=true skips 0-byte in-memory placeholder")
-
+        // 20. Action-level policy + raw input limits + mock-transport forwarding matrix.
+        let okSmsJson = Data(#"{"ok":true,"accepted":1,"attachmentsAccepted":0,"duplicates":0,"filteredOtp":0,"filteredByFilter":0}"#.utf8)
+        let okSmsAttJson = Data(#"{"ok":true,"accepted":1,"attachmentsAccepted":1,"duplicates":0,"filteredOtp":0,"filteredByFilter":0}"#.utf8)
         let validBytes = Data("hello".utf8)
-        let mixedRes = ImcodesSmsForwarder.resolveAttachmentInputs(
-            [
-                (filename: "doc.pdf", mimeType: "application/pdf", fileSize: validBytes.count, loadData: { validBytes }),
-                (filename: "empty.txt", mimeType: "text/plain", fileSize: 0, loadData: { Data() }),
-                (filename: "empty-mem.bin", mimeType: nil, fileSize: nil, loadData: { Data() }),
-            ],
-            ignoreEmptyFiles: true
-        )
-        expect(mixedRes.error == nil && mixedRes.payloads.count == 1 && mixedRes.payloads[0].filename == "doc.pdf", "hasText=true keeps valid attachment and skips empty placeholders")
-
-        let sixValidInputs = (0..<6).map { idx in
-            (filename: "f\(idx).txt", mimeType: "text/plain", fileSize: validBytes.count, loadData: { validBytes })
+        func makeInput(
+            _ filename: String,
+            mimeType: String? = "text/plain",
+            outcome: ImcodesSmsAttachmentReadOutcome,
+            counter: LockedBox<Int>? = nil
+        ) -> ImcodesSmsRawAttachmentInput {
+            ImcodesSmsRawAttachmentInput(filename: filename, mimeType: mimeType) { _, _ in
+                counter?.update { $0 += 1 }
+                return outcome
+            }
         }
-        let sixValidRes = ImcodesSmsForwarder.resolveAttachmentInputs(sixValidInputs, ignoreEmptyFiles: true)
-        expect(sixValidRes.error?.outcome == .tooManyAttachments, "hasText=true with 6 valid files still rejects tooManyAttachments")
 
-        let tooLargeRes = ImcodesSmsForwarder.resolveAttachmentInputs(
-            [(filename: "big.bin", mimeType: "application/octet-stream", fileSize: 16 * 1024 * 1024, loadData: { Data() })],
-            ignoreEmptyFiles: true
+        // 20a. ForwardSms with valid text + [empty] -> skips placeholder and sends text over transport.
+        let smsEmptyHits = LockedBox(0)
+        let smsResolvedEmpty = ImcodesSmsForwarder.resolveAttachmentInputs(
+            [makeInput("placeholder.txt", outcome: .empty)],
+            for: .forwardSms(body: "Hello SMS")
         )
-        expect(tooLargeRes.error?.outcome == .attachmentTooLarge, "hasText=true with 16MB file still rejects attachmentTooLarge")
+        expect(smsResolvedEmpty.error == nil && smsResolvedEmpty.payloads.isEmpty, "forwardSms(valid body, [empty]) resolves to []")
+        let smsSendEmpty = await ImcodesSmsForwarder.forward(
+            sender: "10086",
+            body: "Hello SMS",
+            attachments: smsResolvedEmpty.payloads,
+            deviceName: nil,
+            loadCredentials: { creds },
+            transport: { _ in smsEmptyHits.update { $0 += 1 }; return (okSmsJson, 200) },
+            defaults: defaults
+        )
+        expect(smsSendEmpty.ok && smsEmptyHits.get() == 1, "forwardSms(valid body, [empty]) forwards text once")
+
+        // 20b. ForwardSms with valid text + [valid, empty, empty-data] -> keeps only valid attachment.
+        let smsMixedHits = LockedBox(0)
+        let smsMixed = ImcodesSmsForwarder.resolveAttachmentInputs(
+            [
+                makeInput("doc.pdf", mimeType: "application/pdf", outcome: .data(validBytes)),
+                makeInput("empty.txt", outcome: .empty),
+                makeInput("empty-mem.bin", mimeType: nil, outcome: .data(Data())),
+            ],
+            for: .forwardSms(body: "With PDF")
+        )
+        expect(smsMixed.error == nil && smsMixed.payloads.count == 1 && smsMixed.payloads[0].filename == "doc.pdf", "forwardSms(valid body, mixed) keeps only valid attachment")
+        let smsSendMixed = await ImcodesSmsForwarder.forward(
+            sender: "10086",
+            body: "With PDF",
+            attachments: smsMixed.payloads,
+            deviceName: nil,
+            loadCredentials: { creds },
+            transport: { _ in smsMixedHits.update { $0 += 1 }; return (okSmsAttJson, 200) },
+            defaults: defaults
+        )
+        expect(smsSendMixed.ok && smsMixedHits.get() == 1, "forwardSms(valid body, mixed) forwards valid attachment once")
+
+        // 20c. ForwardSms with blank/nil body + [empty] -> rejects attachmentEmpty with 0 HTTP calls.
+        let smsBlankResolved = ImcodesSmsForwarder.resolveAttachmentInputs(
+            [makeInput("empty.txt", outcome: .empty)],
+            for: .forwardSms(body: "   \n ")
+        )
+        expect(smsBlankResolved.error?.outcome == .attachmentEmpty, "forwardSms(blank body, [empty]) rejects attachmentEmpty")
+
+        // 20d. Within 20 raw items: 15 empty + 5 valid succeeds; 14 empty + 6 valid rejects tooManyAttachments.
+        let twentyMixedOk = (0..<15).map { makeInput("e\($0).txt", outcome: .empty) }
+            + (0..<5).map { makeInput("v\($0).txt", outcome: .data(validBytes)) }
+        let twentyMixedOkRes = ImcodesSmsForwarder.resolveAttachmentInputs(twentyMixedOk, for: .forwardSms(body: "ok"))
+        expect(twentyMixedOkRes.error == nil && twentyMixedOkRes.payloads.count == 5, "20 raw items (15 empty + 5 valid) accepted")
+
+        let twentySixValid = (0..<14).map { makeInput("e\($0).txt", outcome: .empty) }
+            + (0..<6).map { makeInput("v\($0).txt", outcome: .data(validBytes)) }
+        let twentySixValidRes = ImcodesSmsForwarder.resolveAttachmentInputs(twentySixValid, for: .forwardSms(body: "ok"))
+        expect(twentySixValidRes.error?.outcome == .tooManyAttachments, "20 raw items (14 empty + 6 valid) rejects tooManyAttachments")
+
+        // 20e. >20 raw items MUST reject tooManyAttachments with ZERO load calls (no silent truncation).
+        let loadCalls21Valid = LockedBox(0)
+        let trailingValid21 = (0..<20).map { makeInput("e\($0).txt", outcome: .empty, counter: loadCalls21Valid) }
+            + [makeInput("trailing.pdf", mimeType: "application/pdf", outcome: .data(validBytes), counter: loadCalls21Valid)]
+        let res21Valid = ImcodesSmsForwarder.resolveAttachmentInputs(trailingValid21, for: .forwardSms(body: "hello"))
+        expect(res21Valid.error?.outcome == .tooManyAttachments && loadCalls21Valid.get() == 0, "21 items (20 empty + trailing valid) rejects tooManyAttachments with 0 loads")
+
+        let loadCalls21Sixth = LockedBox(0)
+        let trailingSixth21 = (0..<5).map { makeInput("v\($0).txt", outcome: .data(validBytes), counter: loadCalls21Sixth) }
+            + (0..<15).map { makeInput("e\($0).txt", outcome: .empty, counter: loadCalls21Sixth) }
+            + [makeInput("sixth.txt", outcome: .data(validBytes), counter: loadCalls21Sixth)]
+        let res21Sixth = ImcodesSmsForwarder.resolveAttachmentInputs(trailingSixth21, for: .forwardSms(body: "hello"))
+        expect(res21Sixth.error?.outcome == .tooManyAttachments && loadCalls21Sixth.get() == 0, "21 items (5 valid + 15 empty + 6th valid) rejects tooManyAttachments with 0 loads")
+
+        let loadCallsNoText6 = LockedBox(0)
+        let noText6 = (0..<6).map { makeInput("x\($0).txt", outcome: .empty, counter: loadCallsNoText6) }
+        let resNoText6 = ImcodesSmsForwarder.resolveAttachmentInputs(noText6, for: .forwardSms(body: nil))
+        expect(resNoText6.error?.outcome == .tooManyAttachments && loadCallsNoText6.get() == 0, "6 items with nil body short-circuits with 0 loads")
+
+        // 20f. Size limit & I/O read failure remain strictly enforced when ignoring empty placeholders.
+        let tooLargeRes = ImcodesSmsForwarder.resolveAttachmentInputs(
+            [makeInput("big.bin", mimeType: "application/octet-stream", outcome: .tooLarge)],
+            for: .forwardSms(body: "hello")
+        )
+        expect(tooLargeRes.error?.outcome == .attachmentTooLarge, "hasText=true with oversized file rejects attachmentTooLarge")
 
         let unreadableRes = ImcodesSmsForwarder.resolveAttachmentInputs(
-            [(filename: "bad.pdf", mimeType: "application/pdf", fileSize: 128, loadData: {
-                throw NSError(domain: NSCocoaErrorDomain, code: 260)
-            })],
-            ignoreEmptyFiles: true
+            [makeInput("bad.pdf", mimeType: "application/pdf", outcome: .readFailed)],
+            for: .forwardSms(body: "hello")
         )
-        expect(unreadableRes.error?.outcome == .attachmentReadFailed, "hasText=true with unreadable non-empty file still rejects attachmentReadFailed")
+        expect(unreadableRes.error?.outcome == .attachmentReadFailed, "hasText=true with unreadable file rejects attachmentReadFailed")
 
-        let noTextEmptyRes = ImcodesSmsForwarder.resolveAttachmentInputs(
-            [(filename: "empty.txt", mimeType: "text/plain", fileSize: 0, loadData: { Data() })],
-            ignoreEmptyFiles: false
+        // 20g. Policy check for SendMedia(prompt: "hi") must NEVER ignore empty files.
+        expect(!ImcodesSmsForwarder.shouldIgnoreEmptyAttachments(for: .sendMedia(prompt: "hi")), "sendMedia with prompt never ignores empty files")
+        let mediaRes = ImcodesSmsForwarder.resolveAttachmentInputs(
+            [makeInput("empty.jpg", mimeType: "image/jpeg", outcome: .empty)],
+            for: .sendMedia(prompt: "hi")
         )
-        expect(noTextEmptyRes.error?.outcome == .attachmentEmpty, "hasText=false / required files with 0-byte placeholder still rejects attachmentEmpty")
-
-        let manyEmptyCount = LockedBox(0)
-        let manyEmptyInputs = (0..<25).map { idx in
-            (filename: "p\(idx).txt", mimeType: "text/plain", fileSize: nil as Int?, loadData: {
-                manyEmptyCount.set(manyEmptyCount.get() + 1)
-                return Data()
-            })
-        }
-        let manyEmptyRes = ImcodesSmsForwarder.resolveAttachmentInputs(manyEmptyInputs, ignoreEmptyFiles: true)
-        expect(manyEmptyRes.error == nil && manyEmptyRes.payloads.isEmpty && manyEmptyCount.get() == ImcodesSmsForwarder.maxRawAttachmentInputs, "25 empty placeholders short-circuit at maxRawAttachmentInputs (20)")
+        expect(mediaRes.error?.outcome == .attachmentEmpty, "sendMedia([empty], prompt: 'hi') rejects attachmentEmpty")
 
         let passedCount = passed.get()
         let failureCount = failures.get()

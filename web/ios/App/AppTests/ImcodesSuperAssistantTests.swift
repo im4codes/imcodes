@@ -983,6 +983,93 @@ struct ImcodesSuperAssistantTests {
             "active wakeup arriving during failing GET retries A once without extra flush"
         )
 
+        // Action-level attachment policy + mock-transport causal tests for SendMessage, ForwardEvent, and SendMedia.
+        let attCreds = ImcodesSmsCredentials(serverUrl: "https://im.example.test", apiKey: "imk_test_key_12345678", userId: "u1")
+        let validAttData = Data("receipt-data".utf8)
+        let okSendJson = Data(#"{"ok":true,"dispatched":true,"targetServerId":"srv-1","targetSessionName":"deck_app_brain","attachmentsAccepted":0}"#.utf8)
+        let okSendAttJson = Data(#"{"ok":true,"dispatched":true,"targetServerId":"srv-1","targetSessionName":"deck_app_brain","attachmentsAccepted":1}"#.utf8)
+        let okEventJson = Data(#"{"ok":true,"accepted":1,"attachmentsAccepted":0,"duplicates":0}"#.utf8)
+
+        func rawAtt(_ name: String, _ outcome: ImcodesSmsAttachmentReadOutcome) -> ImcodesSmsRawAttachmentInput {
+            ImcodesSmsRawAttachmentInput(filename: name, mimeType: "application/octet-stream") { _, _ in outcome }
+        }
+
+        // SendMessage: text + [empty] -> skips empty and sends message via transport.
+        let sendEmptyHits = TestLockedBox(0)
+        let sendMsgEmpty = ImcodesSmsForwarder.resolveAttachmentInputs(
+            [rawAtt("empty.txt", .empty)],
+            for: .sendMessage(message: "Hello Brain")
+        )
+        expect(sendMsgEmpty.error == nil && sendMsgEmpty.payloads.isEmpty, "SendMessage(text, [empty]) skips empty placeholder")
+        let sendMsgEmptyRes = await ImcodesShortcutClient.sendMessage(
+            text: "Hello Brain",
+            serverId: "srv-1",
+            sessionName: "deck_app_brain",
+            attachments: sendMsgEmpty.payloads,
+            loadCredentials: { attCreds },
+            transport: { _ in sendEmptyHits.append { $0 += 1 }; return (okSendJson, 200) }
+        )
+        expect(sendMsgEmptyRes.ok && sendEmptyHits.get() == 1, "SendMessage(text, [empty]) sends once")
+
+        // SendMessage: text + [valid, empty] -> sends only valid attachment.
+        let sendMixedHits = TestLockedBox(0)
+        let sendMsgMixed = ImcodesSmsForwarder.resolveAttachmentInputs(
+            [rawAtt("doc.pdf", .data(validAttData)), rawAtt("empty.bin", .empty)],
+            for: .sendMessage(message: "Check PDF")
+        )
+        expect(sendMsgMixed.error == nil && sendMsgMixed.payloads.count == 1 && sendMsgMixed.payloads[0].filename == "doc.pdf", "SendMessage(text, mixed) keeps only valid attachment")
+        let sendMsgMixedRes = await ImcodesShortcutClient.sendMessage(
+            text: "Check PDF",
+            serverId: "srv-1",
+            sessionName: "deck_app_brain",
+            attachments: sendMsgMixed.payloads,
+            loadCredentials: { attCreds },
+            transport: { _ in sendMixedHits.append { $0 += 1 }; return (okSendAttJson, 200) }
+        )
+        expect(sendMsgMixedRes.ok && sendMixedHits.get() == 1, "SendMessage(text, mixed) sends valid attachment once")
+
+        // SendMessage: whitespace-only message + [empty] -> rejects attachmentEmpty with 0 HTTP calls.
+        let sendBlankRes = ImcodesSmsForwarder.resolveAttachmentInputs(
+            [rawAtt("empty.txt", .empty)],
+            for: .sendMessage(message: "  \t\n ")
+        )
+        expect(sendBlankRes.error?.outcome == .attachmentEmpty, "SendMessage(blank, [empty]) rejects attachmentEmpty")
+
+        // ForwardEvent: title-only (nil body) + [empty] -> skips empty and forwards event via transport.
+        let eventHits = TestLockedBox(0)
+        let eventTitleOnly = ImcodesSmsForwarder.resolveAttachmentInputs(
+            [rawAtt("empty.txt", .empty)],
+            for: .forwardEvent(title: "Payment Received", body: nil)
+        )
+        expect(eventTitleOnly.error == nil && eventTitleOnly.payloads.isEmpty, "ForwardEvent(title-only, [empty]) skips empty placeholder")
+        let eventRes = await ImcodesShortcutClient.forwardEvent(
+            category: .transaction,
+            sender: "Bank",
+            title: "Payment Received",
+            body: nil,
+            tag: nil,
+            attachments: eventTitleOnly.payloads,
+            fallbackDeviceName: "iPhone",
+            loadCredentials: { attCreds },
+            transport: { _ in eventHits.append { $0 += 1 }; return (okEventJson, 200) }
+        )
+        expect(eventRes.ok && eventHits.get() == 1, "ForwardEvent(title-only, [empty]) forwards once")
+
+        // ForwardEvent: blank title and blank body + [empty] -> rejects attachmentEmpty.
+        let eventBlankRes = ImcodesSmsForwarder.resolveAttachmentInputs(
+            [rawAtt("empty.txt", .empty)],
+            for: .forwardEvent(title: "   ", body: "  ")
+        )
+        expect(eventBlankRes.error?.outcome == .attachmentEmpty, "ForwardEvent(blank title & body, [empty]) rejects attachmentEmpty")
+
+        // SendMedia: prompt "hi" + [empty] -> MUST reject attachmentEmpty with 0 HTTP calls.
+        let mediaHits = TestLockedBox(0)
+        let mediaEmptyRes = ImcodesSmsForwarder.resolveAttachmentInputs(
+            [rawAtt("empty.jpg", .empty)],
+            for: .sendMedia(prompt: "hi")
+        )
+        expect(mediaEmptyRes.error?.outcome == .attachmentEmpty && mediaHits.get() == 0, "SendMedia([empty], prompt: 'hi') rejects attachmentEmpty with 0 HTTP calls")
+
         let p = passed.get()
         let f = failed.get()
         print("ImcodesSuperAssistantTests: \(p) passed, \(f) failed")

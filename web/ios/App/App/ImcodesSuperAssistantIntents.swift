@@ -42,10 +42,9 @@ struct SendMessageToImcodesIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
-        let hasText = !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let attachmentPayloads = try loadIntentAttachmentPayloads(
             from: attachments,
-            ignoreEmptyFiles: hasText
+            for: .sendMessage(message: message)
         )
         let result = await ImcodesShortcutClient.sendMessage(
             text: message,
@@ -102,7 +101,7 @@ struct SendMediaToImcodesIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
-        let attachmentPayloads = try loadIntentAttachmentPayloads(from: files, ignoreEmptyFiles: false)
+        let attachmentPayloads = try loadIntentAttachmentPayloads(from: files, for: .sendMedia(prompt: prompt))
         let result = await ImcodesShortcutClient.sendMessage(
             text: prompt,
             serverId: targetSession?.serverId,
@@ -211,11 +210,9 @@ struct ForwardEventToImcodesIntent: AppIntent {
         #else
         let fallbackDeviceName = "iPhone"
         #endif
-        let hasText = ImcodesSmsForwarder.normalizeBody(body) != nil
-            || ImcodesShortcutClient.sanitizeTitle(title) != nil
         let attachmentPayloads = try loadIntentAttachmentPayloads(
             from: attachments,
-            ignoreEmptyFiles: hasText
+            for: .forwardEvent(title: title, body: body)
         )
         let result = await ImcodesShortcutClient.forwardEvent(
             category: category.clientCategory,
