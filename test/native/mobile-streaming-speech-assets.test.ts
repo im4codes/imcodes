@@ -342,7 +342,7 @@ describe('Qwen3-ASR mobile assets', () => {
     expect(ios).not.toContain('OfflinePunctuation'); expect(ios).not.toContain('OnlineStream');
     expect(ios).toContain('#if targetEnvironment(simulator)');
     expect(ios).toContain('MTLCreateSystemDefaultDevice() != nil');
-    expect(ios).toContain('Qwen3ASRModel.loadLocal(from: root)');
+    expect(ios).toMatch(/Qwen3ASRModel\.loadLocal\(\s*from:\s*root,\s*canClearMetalCache:/);
     expect(ios).toContain('Qwen3DecodingOptions(maxTokens: 192');
     expect(ios).toContain('transcribeSegmentWithCancellation(');
     expect(ios).toContain('prefixTokens: prefixTokens');
@@ -2532,13 +2532,16 @@ var loadedRoots: [URL] = []
 var seenOptions: [Qwen3DecodingOptions] = []
 var seenPrefixTokens: [[Int32]] = []
 var cancelAfterCheck = false
+enum MLXCacheLimitPolicy {
+    static let isRunningOnIOS = true
+}
 final class Qwen3ASRModel {
     let root: URL
     init(root: URL) { self.root = root }
     static func clearMetalCache() {}
     static func synchronizeMetalStream() {}
     func clearInferenceCaches() {}
-    static func loadLocal(from root: URL) throws -> Qwen3ASRModel {
+    static func loadLocal(from root: URL, canClearMetalCache: (() -> Bool)? = nil) throws -> Qwen3ASRModel {
         loadedRoots.append(root)
         return Qwen3ASRModel(root: root)
     }
@@ -4214,13 +4217,16 @@ struct Qwen3DecodingOptions {
     var language: String? = nil
     var context: String? = nil
 }
+enum MLXCacheLimitPolicy {
+    static let isRunningOnIOS = true
+}
 final class Qwen3ASRModel {
     let root: URL
     init(root: URL) { self.root = root }
     static func clearMetalCache() {}
     static func synchronizeMetalStream() {}
     func clearInferenceCaches() {}
-    static func loadLocal(from root: URL) throws -> Qwen3ASRModel { Qwen3ASRModel(root: root) }
+    static func loadLocal(from root: URL, canClearMetalCache: (() -> Bool)? = nil) throws -> Qwen3ASRModel { Qwen3ASRModel(root: root) }
     func transcribeSegmentWithCancellation(
         audio: [Float],
         sampleRate: Int,
