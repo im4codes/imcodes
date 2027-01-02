@@ -3235,7 +3235,9 @@ describe('SessionControls (attachments & uploads)', () => {
     const {
       writeVoiceDictationDraft,
       readVoiceDictationDraft,
+      readVoiceDictationRecoveryDraft,
       deleteVoiceDictationDraft,
+      deleteVoiceDictationRecoveryDraft,
     } = await import('../../src/voice-dictation-draft.js');
     localStorage.clear();
     sessionStorage.clear();
@@ -3263,7 +3265,7 @@ describe('SessionControls (attachments & uploads)', () => {
     expect(sessionStorage.getItem(`rcc_draft_${baseScope}`)).toBe('existing draft appended speech');
     view1.unmount();
 
-    // Case 2: sessionStorage has a newer unrelated draft -> keep it and preserve backup for manual recovery.
+    // Case 2: sessionStorage has a newer unrelated draft -> keep it and park backup in recovery slot.
     const conflictScope = 'srv-conf:session:sess-conf';
     sessionStorage.setItem(`rcc_draft_${conflictScope}`, 'newer manual draft');
     writeVoiceDictationDraft({
@@ -3283,11 +3285,13 @@ describe('SessionControls (attachments & uploads)', () => {
     await waitFor(() => {
       expect(screen.getByRole('textbox').textContent).toBe('newer manual draft');
     });
-    expect(readVoiceDictationDraft(conflictScope)?.text).toBe('old draft appended speech');
+    expect(readVoiceDictationDraft(conflictScope)).toBeNull();
+    expect(readVoiceDictationRecoveryDraft(conflictScope)?.text).toBe('old draft appended speech');
     view2.unmount();
 
     deleteVoiceDictationDraft(baseScope);
     deleteVoiceDictationDraft(conflictScope);
+    deleteVoiceDictationRecoveryDraft(conflictScope);
   });
 
   it('surfaces specific disconnected and terminal send errors in VoiceOverlay and clears stale sendWarning on ordinary reopen', async () => {

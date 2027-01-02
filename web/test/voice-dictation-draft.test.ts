@@ -3,10 +3,15 @@ import {
   DICTATION_DRAFT_MAX_CHARS,
   DICTATION_DRAFT_TTL_MS,
   deleteVoiceDictationDraft,
+  deleteVoiceDictationRecoveryDraft,
+  preserveConflictingVoiceDictationDraft,
   pruneExpiredVoiceDictationDrafts,
   readVoiceDictationDraft,
+  readVoiceDictationRecoveryDraft,
   voiceDictationDraftKey,
+  voiceDictationRecoveryDraftKey,
   writeVoiceDictationDraft,
+  writeVoiceDictationRecoveryDraft,
 } from '../src/voice-dictation-draft.js';
 import { voiceNotepadDraftKey, writeVoiceNotepadDraft, readVoiceNotepadDraft } from '../src/voice-notepad.js';
 
@@ -162,6 +167,51 @@ describe('voice-dictation-draft', () => {
       source: 'inline',
     }, storage, now)).toBe(true);
     expect(readVoiceDictationDraft('srv-1:big-base', storage, now)?.baseText?.length).toBe(DICTATION_DRAFT_MAX_CHARS);
+  });
+
+  it('parks conflicting drafts into a separate bounded recovery slot and prunes both slots on TTL', () => {
+    const storage = createMemoryStorage();
+    const scope = 'srv-1:two-slot';
+    const now = 1_700_000_000_000;
+
+    expect(voiceDictationRecoveryDraftKey(scope)).not.toBe(voiceDictationDraftKey(scope));
+    expect(voiceDictationRecoveryDraftKey(scope)).not.toBe(voiceNotepadDraftKey(scope));
+
+    writeVoiceDictationDraft({
+      scope,
+      text: 'old draft appended',
+      baseText: 'old draft',
+      source: 'overlay',
+    }, storage, now);
+
+    // Matching baseline does not move active into recovery.
+    expect(preserveConflictingVoiceDictationDraft(scope, 'old draft', undefined, storage, now)).toBeNull();
+    expect(readVoiceDictationDraft(scope, storage, now)?.text).toBe('old draft appended');
+    expect(readVoiceDictationRecoveryDraft(scope, storage, now)).toBeNull();
+
+    // Conflicting incoming draft parks active into recovery and frees active slot.
+    const parked = preserveConflictingVoiceDictationDraft(scope, 'new unrelated draft', undefined, storage, now);
+    expect(parked?.text).toBe('old draft appended');
+    expect(readVoiceDictationDraft(scope, storage, now)).toBeNull();
+    expect(readVoiceDictationRecoveryDraft(scope, storage, now)?.text).toBe('old draft appended');
+
+    // Deleting active draft never removes unresolved recovery draft.
+    writeVoiceDictationDraft({ scope, text: 'new active', baseText: 'new unrelated draft', source: 'overlay' }, storage, now);
+    deleteVoiceDictationDraft(scope, storage);
+    expect(readVoiceDictationRecoveryDraft(scope, storage, now)?.text).toBe('old draft appended');
+
+    // Incognito null scope is a strict no-op on recovery slot too.
+    expect(writeVoiceDictationRecoveryDraft({ scope: null, text: 'secret', source: 'overlay' }, storage, now)).toBe(false);
+    expect(readVoiceDictationRecoveryDraft(null, storage, now)).toBeNull();
+
+    // Expired recovery draft is pruned cleanly.
+    expect(pruneExpiredVoiceDictationDrafts(storage, now + DICTATION_DRAFT_TTL_MS + 10)).toBe(1);
+    expect(readVoiceDictationRecoveryDraft(scope, storage, now + DICTATION_DRAFT_TTL_MS + 10)).toBeNull();
+
+    // Explicit delete clears recovery slot.
+    writeVoiceDictationRecoveryDraft({ scope, text: 'to discard', source: 'overlay' }, storage, now);
+    deleteVoiceDictationRecoveryDraft(scope, storage);
+    expect(readVoiceDictationRecoveryDraft(scope, storage, now)).toBeNull();
   });
 
   it('ignores malformed JSON or mismatched scope entries', () => {

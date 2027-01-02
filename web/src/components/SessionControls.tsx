@@ -95,6 +95,7 @@ import { isMacPlatform } from '../keyboard-shortcuts.js';
 import {
   DICTATION_DRAFT_SAVE_INTERVAL_MS,
   deleteVoiceDictationDraft,
+  preserveConflictingVoiceDictationDraft,
   readVoiceDictationDraft,
   writeVoiceDictationDraft,
 } from '../voice-dictation-draft.js';
@@ -6519,6 +6520,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       draftRef.current = restored;
       if (shouldAutoRecoverDictation) {
         safeSessionStorageSetItem(draftKey, restored);
+      } else if (voiceNotepadDraftScope && dictationDraft && saved) {
+        // Park any conflicting draft out of the active slot so subsequent edits/sends never overwrite it.
+        preserveConflictingVoiceDictationDraft(voiceNotepadDraftScope, saved);
       }
     } else {
       setInlineVoiceExpanded(false);
@@ -12346,6 +12350,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     const fullText = readComposerElementText(el, { preserveEditingLines: true });
     inlineDictationBaseTextRef.current = fullText;
+    if (voiceNotepadDraftScopeRef.current) {
+      preserveConflictingVoiceDictationDraft(voiceNotepadDraftScopeRef.current, fullText);
+    }
     const start = existingSel ? Math.min(existingSel.start, fullText.length) : fullText.length;
     const end = existingSel ? Math.min(existingSel.end, fullText.length) : fullText.length;
     const prefix = fullText.slice(0, start);
@@ -13688,6 +13695,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           clearSendWarning();
           const handoffScope = voiceNotepadDraftScopeRef.current;
           if (handoffScope && combined.trim() && combined !== tx.baseText) {
+            preserveConflictingVoiceDictationDraft(handoffScope, combined, tx.baseText);
             writeVoiceDictationDraft({
               scope: handoffScope,
               text: combined,

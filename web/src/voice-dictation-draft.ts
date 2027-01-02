@@ -11,6 +11,7 @@ export const DICTATION_DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
 export const DICTATION_DRAFT_MAX_CHARS = 50_000;
 
 const DICTATION_DRAFT_KEY_PREFIX = 'imcodes_voice_dictation_draft_v1:';
+const DICTATION_RECOVERY_KEY_PREFIX = 'imcodes_voice_dictation_recovery_v1:';
 
 export type VoiceDictationDraftSource = 'overlay' | 'inline';
 
@@ -26,6 +27,14 @@ export interface VoiceDictationDraft {
 
 export function voiceDictationDraftKey(scope: string): string {
   return `${DICTATION_DRAFT_KEY_PREFIX}${scope}`;
+}
+
+export function voiceDictationRecoveryDraftKey(scope: string): string {
+  return `${DICTATION_RECOVERY_KEY_PREFIX}${scope}`;
+}
+
+function isAnyDictationKey(key: string): boolean {
+  return key.startsWith(DICTATION_DRAFT_KEY_PREFIX) || key.startsWith(DICTATION_RECOVERY_KEY_PREFIX);
 }
 
 function defaultStorage(): Storage | null {
@@ -88,7 +97,7 @@ export function pruneExpiredVoiceDictationDrafts(
   try {
     for (let i = 0; i < storage.length; i++) {
       const key = storage.key(i);
-      if (!key || !key.startsWith(DICTATION_DRAFT_KEY_PREFIX)) continue;
+      if (!key || !isAnyDictationKey(key)) continue;
       const raw = storage.getItem(key);
       if (!raw) {
         toRemove.push(key);
@@ -108,13 +117,14 @@ export function pruneExpiredVoiceDictationDrafts(
   return toRemove.length;
 }
 
-export function readVoiceDictationDraft(
+function readSlot(
+  keyFn: (scope: string) => string,
   scope: string | null | undefined,
   storage: Storage | null = defaultStorage(),
   now = Date.now(),
 ): VoiceDictationDraft | null {
   if (!scope || !storage) return null;
-  const key = voiceDictationDraftKey(scope);
+  const key = keyFn(scope);
   let raw: string | null = null;
   try {
     raw = storage.getItem(key);
@@ -134,7 +144,8 @@ export function readVoiceDictationDraft(
   return parsed;
 }
 
-export function writeVoiceDictationDraft(
+function writeSlot(
+  keyFn: (scope: string) => string,
   input: {
     scope: string | null | undefined;
     text: string;
@@ -145,7 +156,7 @@ export function writeVoiceDictationDraft(
   now = Date.now(),
 ): boolean {
   if (!input.scope || !storage) return false;
-  const key = voiceDictationDraftKey(input.scope);
+  const key = keyFn(input.scope);
   if (!input.text.trim()) {
     try {
       storage.removeItem(key);
@@ -185,14 +196,105 @@ export function writeVoiceDictationDraft(
   }
 }
 
-export function deleteVoiceDictationDraft(
+function deleteSlot(
+  keyFn: (scope: string) => string,
   scope: string | null | undefined,
   storage: Storage | null = defaultStorage(),
 ): void {
   if (!scope || !storage) return;
   try {
-    storage.removeItem(voiceDictationDraftKey(scope));
+    storage.removeItem(keyFn(scope));
   } catch {
     /* ignore cleanup errors */
   }
+}
+
+export function readVoiceDictationDraft(
+  scope: string | null | undefined,
+  storage: Storage | null = defaultStorage(),
+  now = Date.now(),
+): VoiceDictationDraft | null {
+  return readSlot(voiceDictationDraftKey, scope, storage, now);
+}
+
+export function writeVoiceDictationDraft(
+  input: {
+    scope: string | null | undefined;
+    text: string;
+    baseText?: string;
+    source: VoiceDictationDraftSource;
+  },
+  storage: Storage | null = defaultStorage(),
+  now = Date.now(),
+): boolean {
+  return writeSlot(voiceDictationDraftKey, input, storage, now);
+}
+
+export function deleteVoiceDictationDraft(
+  scope: string | null | undefined,
+  storage: Storage | null = defaultStorage(),
+): void {
+  deleteSlot(voiceDictationDraftKey, scope, storage);
+}
+
+export function readVoiceDictationRecoveryDraft(
+  scope: string | null | undefined,
+  storage: Storage | null = defaultStorage(),
+  now = Date.now(),
+): VoiceDictationDraft | null {
+  return readSlot(voiceDictationRecoveryDraftKey, scope, storage, now);
+}
+
+export function writeVoiceDictationRecoveryDraft(
+  input: {
+    scope: string | null | undefined;
+    text: string;
+    baseText?: string;
+    source: VoiceDictationDraftSource;
+  },
+  storage: Storage | null = defaultStorage(),
+  now = Date.now(),
+): boolean {
+  return writeSlot(voiceDictationRecoveryDraftKey, input, storage, now);
+}
+
+export function deleteVoiceDictationRecoveryDraft(
+  scope: string | null | undefined,
+  storage: Storage | null = defaultStorage(),
+): void {
+  deleteSlot(voiceDictationRecoveryDraftKey, scope, storage);
+}
+
+/**
+ * When the active draft slot holds unsent dictation from a different baseline
+ * than the incoming composer/handoff text, park it in the separate recovery slot
+ * so ordinary edits, new dictations, and sends never overwrite or erase it.
+ */
+export function preserveConflictingVoiceDictationDraft(
+  scope: string | null | undefined,
+  incomingText: string,
+  incomingBaseText?: string,
+  storage: Storage | null = defaultStorage(),
+  now = Date.now(),
+): VoiceDictationDraft | null {
+  if (!scope || !storage) return null;
+  const existingRecovery = readVoiceDictationRecoveryDraft(scope, storage, now);
+  const active = readVoiceDictationDraft(scope, storage, now);
+  if (!active) return existingRecovery;
+  const matchesIncoming = active.text === incomingText
+    || (incomingBaseText !== undefined && active.text === incomingBaseText)
+    || (active.baseText !== undefined && active.baseText === incomingText)
+    || (incomingBaseText !== undefined && active.baseText !== undefined && active.baseText === incomingBaseText);
+  if (matchesIncoming) return existingRecovery;
+  if (existingRecovery) return existingRecovery;
+  if (writeVoiceDictationRecoveryDraft({
+    scope: active.scope,
+    text: active.text,
+    ...(active.baseText !== undefined ? { baseText: active.baseText } : {}),
+    source: active.source,
+  }, storage, active.updatedAt)) {
+    deleteVoiceDictationDraft(scope, storage);
+    return active;
+  }
+  return active;
 }

@@ -34,7 +34,10 @@ import { hasNativeProPlugin, polishTranscriptViaNativePro } from '../pro-extensi
 import {
   DICTATION_DRAFT_SAVE_INTERVAL_MS,
   deleteVoiceDictationDraft,
+  deleteVoiceDictationRecoveryDraft,
+  preserveConflictingVoiceDictationDraft,
   readVoiceDictationDraft,
+  readVoiceDictationRecoveryDraft,
   writeVoiceDictationDraft,
   type VoiceDictationDraft,
 } from '../voice-dictation-draft.js';
@@ -441,7 +444,7 @@ export function VoiceOverlay({
     if (scope) deleteVoiceNotepadDraft(scope);
   }, []);
 
-  /** Persist standard (non-notepad) dictation text so WKWebView reloads do not lose speech. */
+  /** Persist standard (non-notepad) dictation text in the active slot without touching recovery. */
   const saveDictationDraft = useCallback((force = false) => {
     const scope = dictationScopeRef.current;
     if (!openRef.current || !scope || notepadRef.current || reviewRef.current || dictationSettledRef.current) {
@@ -450,15 +453,13 @@ export function VoiceOverlay({
     const text = taRef.current?.value ?? '';
     const baseText = dictationBaseTextRef.current;
     if (!text.trim() || text === baseText) {
-      if (lastSavedDictationRef.current && recoverableDictationRef.current === null) {
+      if (lastSavedDictationRef.current) {
         deleteVoiceDictationDraft(scope);
         lastSavedDictationRef.current = '';
         lastDictationSaveAtRef.current = 0;
       }
       return;
     }
-    // Keep a conflicting unrecovered draft intact until the user restores or discards it.
-    if (recoverableDictationRef.current !== null && text === initialTextRef.current) return;
     if (text === lastSavedDictationRef.current) return;
     const nowMs = Date.now();
     if (!force && nowMs - lastDictationSaveAtRef.current < DICTATION_DRAFT_SAVE_INTERVAL_MS) {
@@ -467,10 +468,6 @@ export function VoiceOverlay({
     if (writeVoiceDictationDraft({ scope, text, baseText, source: 'overlay' }, undefined, nowMs)) {
       lastSavedDictationRef.current = text;
       lastDictationSaveAtRef.current = nowMs;
-      if (recoverableDictationRef.current !== null) {
-        recoverableDictationRef.current = null;
-        setRecoverableDictation(null);
-      }
     }
   }, []);
 
@@ -478,8 +475,6 @@ export function VoiceOverlay({
     dictationSettledRef.current = true;
     lastSavedDictationRef.current = '';
     lastDictationSaveAtRef.current = 0;
-    recoverableDictationRef.current = null;
-    setRecoverableDictation(null);
     const scope = dictationScopeRef.current;
     if (scope) deleteVoiceDictationDraft(scope);
   }, []);
@@ -639,39 +634,56 @@ export function VoiceOverlay({
     const hasExplicitBase = initialDraftBaseText !== null && initialDraftBaseText !== undefined;
     const baseText = hasExplicitBase ? initialDraftBaseText : rawInit;
     dictationBaseTextRef.current = baseText;
-    const existingDictation = (!recoverable && !hasExplicitBase && scope)
-      ? readVoiceDictationDraft(scope)
-      : null;
-    const canAutoRecoverDictation = Boolean(
-      existingDictation
-      && existingDictation.text !== rawInit
-      && (
-        !rawInit.trim()
-        || (existingDictation.baseText !== undefined && existingDictation.baseText === rawInit)
-      ),
-    );
-    const conflictingDictation = (
-      existingDictation
-      && !canAutoRecoverDictation
-      && existingDictation.text !== rawInit
-    )
-      ? existingDictation
-      : null;
-    const init = canAutoRecoverDictation ? existingDictation!.text : rawInit;
-    if (canAutoRecoverDictation && existingDictation?.baseText !== undefined) {
-      dictationBaseTextRef.current = existingDictation.baseText;
+    let conflictingDictation: VoiceDictationDraft | null = null;
+    let init = rawInit;
+    if (!recoverable && scope) {
+      if (hasExplicitBase) {
+        // Park any unrelated active draft before saving a hold-to-talk handoff into the active slot.
+        const existingRecovery = preserveConflictingVoiceDictationDraft(scope, rawInit, baseText);
+        conflictingDictation = existingRecovery && existingRecovery.text !== rawInit
+          ? existingRecovery
+          : null;
+        if (rawInit.trim() && rawInit !== baseText) {
+          if (writeVoiceDictationDraft({ scope, text: rawInit, baseText, source: 'overlay' })) {
+            lastSavedDictationRef.current = rawInit;
+            lastDictationSaveAtRef.current = Date.now();
+          }
+        }
+      } else {
+        const storedRecovery = readVoiceDictationRecoveryDraft(scope);
+        const storedActive = readVoiceDictationDraft(scope);
+        if (storedRecovery) {
+          if (storedRecovery.text === rawInit) {
+            deleteVoiceDictationRecoveryDraft(scope);
+          } else {
+            conflictingDictation = storedRecovery;
+          }
+        }
+        const canAutoRecoverActive = Boolean(
+          storedActive
+          && storedActive.text !== rawInit
+          && (
+            !rawInit.trim()
+            || (storedActive.baseText !== undefined && storedActive.baseText === rawInit)
+          ),
+        );
+        if (canAutoRecoverActive && storedActive) {
+          init = storedActive.text;
+          if (storedActive.baseText !== undefined) {
+            dictationBaseTextRef.current = storedActive.baseText;
+          }
+        } else if (storedActive && storedActive.text !== rawInit) {
+          // Move the conflicting draft out of the active slot so edits/dictation/sends never overwrite it.
+          const parked = preserveConflictingVoiceDictationDraft(scope, rawInit);
+          if (!conflictingDictation && parked && parked.text !== rawInit) {
+            conflictingDictation = parked;
+          }
+        }
+      }
     }
     initialTextRef.current = rawInit;
     recoverableDictationRef.current = conflictingDictation;
     setRecoverableDictation(conflictingDictation);
-    // Persist handoff dictation (e.g. hold-to-talk sliding into edit mode) immediately
-    // so a reload before the user edits or sends never loses the dictated speech.
-    if (hasExplicitBase && scope && rawInit.trim() && rawInit !== baseText) {
-      if (writeVoiceDictationDraft({ scope, text: rawInit, baseText, source: 'overlay' })) {
-        lastSavedDictationRef.current = rawInit;
-        lastDictationSaveAtRef.current = Date.now();
-      }
-    }
     // Never auto-focus the textarea on open: popping up the mobile soft keyboard
     // occludes the Send button. The keyboard only opens when the user manually taps the textarea.
     if (taRef.current) { taRef.current.value = init; }
@@ -1719,11 +1731,20 @@ export function VoiceOverlay({
   }, [startSession]);
 
   const handleRestoreDictationDraft = useCallback((draft: VoiceDictationDraft) => {
+    const scope = dictationScopeRef.current ?? draft.scope;
     const ta = taRef.current;
     if (ta) ta.value = draft.text;
     dictationBaseTextRef.current = draft.baseText ?? '';
-    lastSavedDictationRef.current = draft.text;
-    lastDictationSaveAtRef.current = Date.now();
+    if (writeVoiceDictationDraft({
+      scope,
+      text: draft.text,
+      ...(draft.baseText !== undefined ? { baseText: draft.baseText } : {}),
+      source: draft.source,
+    })) {
+      lastSavedDictationRef.current = draft.text;
+      lastDictationSaveAtRef.current = Date.now();
+    }
+    deleteVoiceDictationRecoveryDraft(scope);
     setHasText(!!draft.text.trim());
     insertPosRef.current = draft.text.length;
     voiceLenRef.current = 0;
@@ -1733,9 +1754,8 @@ export function VoiceOverlay({
   }, [syncStreamMirror]);
 
   const handleDiscardDictationDraft = useCallback((draft: VoiceDictationDraft) => {
-    deleteVoiceDictationDraft(draft.scope);
-    lastSavedDictationRef.current = '';
-    lastDictationSaveAtRef.current = 0;
+    const scope = dictationScopeRef.current ?? draft.scope;
+    deleteVoiceDictationRecoveryDraft(scope);
     recoverableDictationRef.current = null;
     setRecoverableDictation(null);
   }, []);
@@ -1750,16 +1770,14 @@ export function VoiceOverlay({
       if (unsentText.trim() && unsentText !== baseText) {
         if (onDismissWithDraft) {
           if (onDismissWithDraft(unsentText)) {
-            if (recoverableDictationRef.current === null) {
-              clearDictationDraft();
-            }
+            clearDictationDraft();
           } else {
             saveDictationDraft(true);
           }
         } else {
           saveDictationDraft(true);
         }
-      } else if (lastSavedDictationRef.current && recoverableDictationRef.current === null) {
+      } else if (lastSavedDictationRef.current) {
         clearDictationDraft();
       }
     }

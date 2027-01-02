@@ -43,6 +43,7 @@ vi.mock('../../src/screen-awake.js', () => ({
 import { VoiceOverlay } from '../../src/components/VoiceOverlay.js';
 import {
   readVoiceDictationDraft,
+  readVoiceDictationRecoveryDraft,
   writeVoiceDictationDraft,
 } from '../../src/voice-dictation-draft.js';
 import { readVoiceNotepadDraft, writeVoiceNotepadDraft } from '../../src/voice-notepad.js';
@@ -389,7 +390,7 @@ describe('VoiceOverlay send feedback, stop-drain resilience, and crash-safe dict
     expect(readVoiceDictationDraft(scope)).toBeNull();
   });
 
-  it('offers recovery without deleting a conflicting draft when composer changed to different text', async () => {
+  it('offers recovery without losing the saved dictation across editing, sending, or hold-to-talk handoff', async () => {
     const scope = 'srv-1:conflict-base';
     writeVoiceDictationDraft({
       scope,
@@ -398,12 +399,13 @@ describe('VoiceOverlay send feedback, stop-drain resilience, and crash-safe dict
       source: 'overlay',
     });
     const onDismissWithDraft = vi.fn(() => true);
+    const onSend = vi.fn(() => 'accepted' as const);
     const { unmount } = render(
       <VoiceOverlay
         open
         initialText="newer unrelated draft"
         draftScope={scope}
-        onSend={() => 'accepted'}
+        onSend={onSend}
         onDismissWithDraft={onDismissWithDraft}
         onClose={vi.fn()}
       />,
@@ -412,18 +414,50 @@ describe('VoiceOverlay send feedback, stop-drain resilience, and crash-safe dict
     expect(getTextarea().value).toBe('newer unrelated draft');
     expect(screen.getByTestId('voice-dictation-recovery')).toBeTruthy();
 
-    // Closing unchanged must NOT wipe the conflicting draft backup.
-    fireEvent.click(screen.getByLabelText('common.close'));
-    expect(readVoiceDictationDraft(scope)?.text).toBe('old draft appended words');
+    // Editing the current independent draft must keep the recovery banner and saved dictation intact.
+    const ta = getTextarea();
+    ta.value = 'newer unrelated draft edited';
+    fireEvent.input(ta);
+    expect(screen.getByTestId('voice-dictation-recovery')).toBeTruthy();
+    expect(readVoiceDictationDraft(scope)?.text).toBe('newer unrelated draft edited');
+    expect(readVoiceDictationRecoveryDraft(scope)?.text).toBe('old draft appended words');
+
+    // Sending the current independent draft clears only the active slot and preserves the recovery draft.
+    await act(async () => {
+      fireEvent.click(getSendButton());
+      await Promise.resolve();
+    });
+    expect(onSend).toHaveBeenCalledWith('newer unrelated draft edited');
+    expect(readVoiceDictationDraft(scope)).toBeNull();
+    expect(readVoiceDictationRecoveryDraft(scope)?.text).toBe('old draft appended words');
     unmount();
 
-    // Reopening and clicking Restore recovers the saved dictation.
+    // Hold-to-talk handoff of another dictation also preserves the unresolved recovery draft.
+    const handoffView = render(
+      <VoiceOverlay
+        open
+        initialText="hold prefix new speech"
+        initialDraftBaseText="hold prefix"
+        autoStartListening={false}
+        draftScope={scope}
+        onSend={onSend}
+        onDismissWithDraft={onDismissWithDraft}
+        onClose={vi.fn()}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(screen.getByTestId('voice-dictation-recovery')).toBeTruthy();
+    expect(readVoiceDictationDraft(scope)?.text).toBe('hold prefix new speech');
+    expect(readVoiceDictationRecoveryDraft(scope)?.text).toBe('old draft appended words');
+    handoffView.unmount();
+
+    // Reopening and clicking Restore recovers the saved dictation into active and clears recovery.
     render(
       <VoiceOverlay
         open
-        initialText="newer unrelated draft"
+        initialText="another draft"
         draftScope={scope}
-        onSend={() => 'accepted'}
+        onSend={onSend}
         onDismissWithDraft={onDismissWithDraft}
         onClose={vi.fn()}
       />,
@@ -432,6 +466,8 @@ describe('VoiceOverlay send feedback, stop-drain resilience, and crash-safe dict
     fireEvent.click(screen.getByTestId('voice-dictation-restore-btn'));
     expect(getTextarea().value).toBe('old draft appended words');
     expect(screen.queryByTestId('voice-dictation-recovery')).toBeNull();
+    expect(readVoiceDictationDraft(scope)?.text).toBe('old draft appended words');
+    expect(readVoiceDictationRecoveryDraft(scope)).toBeNull();
   });
 
   it('persists hold-to-talk handoff dictation immediately and hands it back on close when initialDraftBaseText differs', async () => {
