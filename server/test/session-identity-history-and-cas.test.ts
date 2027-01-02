@@ -654,4 +654,50 @@ describe('server session identity CAS, soft-delete tombstones, and 15-version hi
       instances.delete('srv-peer');
     }
   });
+
+  it('pushes versioned tombstone on reconnect handshake when user identity was deleted offline', async () => {
+    const { db } = makeFakePgDb();
+    await mutateServerIdentityReportAtomic(db, {
+      userId: 'u-reconn',
+      scope: 'user',
+      scopeKey: '',
+      source: 'web',
+      content: 'Old online rule',
+      baseContentHash: null,
+    });
+    const del = await deleteServerIdentityReportAtomic(db, {
+      userId: 'u-reconn',
+      scope: 'user',
+      scopeKey: '',
+      source: 'web',
+    });
+    expect(del.revision).toBe(2);
+
+    const sent: Array<Record<string, unknown>> = [];
+    const fakeWs = {};
+    const fakeBridge = {
+      serverId: 'srv-reconn',
+      daemonWs: fakeWs,
+      daemonGeneration: 1,
+      authenticated: true,
+      daemonNodeRole: 'full',
+      db,
+      lastUserIdentityPublishAttemptPushed: 0,
+      sendToDaemon: (raw: string) => sent.push(JSON.parse(raw)),
+      sendSessionIdentityUserPush: (profile: Record<string, unknown>) => sent.push({ type: 'session_identity.push', scope: 'user', ...profile }),
+    };
+    const fn = (WsBridge.prototype as unknown as {
+      syncEffectiveUserIdentityOnConnect: (db: Database, userId: string, ws: unknown, gen: number) => Promise<void>;
+    }).syncEffectiveUserIdentityOnConnect;
+    await fn.call(fakeBridge, db, 'u-reconn', fakeWs, 1);
+
+    expect(sent).toEqual([
+      expect.objectContaining({
+        type: 'session_identity.push',
+        scope: 'user',
+        deleted: true,
+        revision: 2,
+      }),
+    ]);
+  });
 });

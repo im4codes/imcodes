@@ -673,4 +673,71 @@ describe('daemon session identity history, CAS healing, and MCP clear guards', (
       identityScope: 'project', localOverride: true,
     })).resolves.toMatchObject({ status: 'ok', deleted: true, localOverride: true });
   });
+
+  it('closes round 3 P0s: offline delete reconnect convergence with tombstone baseRevision, and unversioned conflict ACK preserves newer PUSH', async () => {
+    const { applyUserCloudSync } = await import('../../src/daemon/session-identity-local-store.js');
+    const { handleSessionIdentityPush } = await import('../../src/daemon/session-identity-server-sync.js');
+
+    // P0-1: Daemon holds rev 10, reconnects after server deleted at rev 11 -> tombstone PUSH removes rev 10
+    // and first addRules report carries baseRevision=11.
+    await applyUserCloudSync({ deleted: false, revision: 10, updatedAt: 10_000, content: 'Old user rule rev 10', contentHash: sha256('Old user rule rev 10') });
+    await handleSessionIdentityPush({ type: SESSION_IDENTITY_WS.PUSH, scope: 'user', deleted: true, revision: 11, updatedAt: 11_000 });
+    expect(await getLocalSessionIdentityProfile('user', '')).toBeNull();
+
+    const capturedReports: Array<Record<string, unknown>> = [];
+    setSessionIdentityReportSender(async (report) => {
+      capturedReports.push(report);
+      return {
+        type: SESSION_IDENTITY_WS.REPORT_ACK,
+        requestId: String(report.requestId ?? ''),
+        ok: true,
+        status: 'saved',
+        revision: 12,
+        updatedAt: 12_000,
+        deleted: false,
+        profile: {
+          scope: 'user', scopeKey: '', content: 'Recreated after tombstone.',
+          contentHash: sha256('Recreated after tombstone.'), revision: 12, updatedAt: 12_000, source: 'mcp',
+        },
+      };
+    });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: '', addRules: ['Recreated after tombstone.'], source: 'mcp' });
+    expect(capturedReports[0]).toMatchObject({ type: SESSION_IDENTITY_WS.USER_REPORT, baseRevision: 11 });
+    expect((await getLocalSessionIdentityProfile('user', ''))?.revision).toBe(12);
+
+    // P0-2a: Unversioned conflict ACK (profile: null, NO revision) arriving after rev 12 PUSH MUST NOT delete rev 12.
+    setSessionIdentityReportSender(async (report) => ({
+      type: SESSION_IDENTITY_WS.REPORT_ACK,
+      requestId: String(report.requestId ?? ''),
+      ok: false,
+      status: 'conflict',
+      profile: null,
+      code: SESSION_IDENTITY_GUARD_ERROR.REVISION_CONFLICT,
+      error: 'Superseded by legacy unversioned conflict',
+    }));
+    await expect(putLocalSessionIdentityProfile({
+      scope: 'user', scopeKey: '', content: 'Recreated after tombstone.\nStale attempt.', source: 'mcp',
+      expectedContentHash: sha256('Recreated after tombstone.'),
+    })).rejects.toMatchObject({ code: SESSION_IDENTITY_GUARD_ERROR.REVISION_CONFLICT });
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({ content: 'Recreated after tombstone.', revision: 12 });
+
+    // P0-2b: Versioned tombstone conflict ACK (deleted: true, revision: 13) DOES heal stale rev 12 locally.
+    setSessionIdentityReportSender(async (report) => ({
+      type: SESSION_IDENTITY_WS.REPORT_ACK,
+      requestId: String(report.requestId ?? ''),
+      ok: false,
+      status: 'conflict',
+      profile: null,
+      deleted: true,
+      revision: 13,
+      updatedAt: 13_000,
+      code: SESSION_IDENTITY_GUARD_ERROR.REVISION_CONFLICT,
+      error: 'Superseded by tombstone rev 13',
+    }));
+    await expect(putLocalSessionIdentityProfile({
+      scope: 'user', scopeKey: '', content: 'Recreated after tombstone.\nAnother stale attempt.', source: 'mcp',
+      expectedContentHash: sha256('Recreated after tombstone.'),
+    })).rejects.toMatchObject({ code: SESSION_IDENTITY_GUARD_ERROR.REVISION_CONFLICT });
+    expect(await getLocalSessionIdentityProfile('user', '')).toBeNull();
+  });
 });

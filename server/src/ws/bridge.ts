@@ -9438,10 +9438,18 @@ export class WsBridge {
           if (typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity !== 'function') {
             postAuthTasks.push((async () => {
               try {
-                const userProfile = await getServerSessionIdentityProfile(db, authUserId, 'user', '');
+                const userState = await getServerSessionIdentityProfileState(db, authUserId, 'user', '');
                 if (!isCurrentAuthConnection()) return;
-                if (userProfile && userProfile.content) {
-                  this.sendSessionIdentityUserPush(userProfile);
+                if (userState && !userState.isDeleted && userState.hasContent) {
+                  this.sendSessionIdentityUserPush(userState.profile);
+                } else if (userState?.isDeleted) {
+                  this.sendToDaemon(JSON.stringify({
+                    type: SESSION_IDENTITY_WS.PUSH,
+                    scope: 'user',
+                    deleted: true,
+                    revision: userState.profile.revision,
+                    updatedAt: userState.profile.updatedAt,
+                  }));
                 }
               } catch (err) {
                 logger.warn({ err, serverId: this.serverId }, 'failed to push user identity on daemon auth');
@@ -26310,7 +26318,9 @@ export class WsBridge {
         }
         const startCommittedSeq = state.committedStateSeq;
         const startSucceededPublishSeq = state.latestSucceededPublishAttemptSeq;
-        const effective = await WsBridge.resolveEffectiveUserIdentity(db, userId);
+        const userState = await getServerSessionIdentityProfileState(db, userId, 'user', '');
+        const personalProfile = userState && !userState.isDeleted && userState.hasContent ? userState.profile : null;
+        const effective = await WsBridge.resolveEffectiveUserIdentity(db, userId, personalProfile);
         if (!isStillActive()) return;
 
         // End waiting only when THIS connection actually received a live broadcast push.
@@ -26328,6 +26338,14 @@ export class WsBridge {
 
         if (effective && effective.content) {
           this.sendSessionIdentityUserPush(effective);
+        } else if (userState?.isDeleted) {
+          this.sendToDaemon(JSON.stringify({
+            type: SESSION_IDENTITY_WS.PUSH,
+            scope: 'user',
+            deleted: true,
+            revision: userState.profile.revision,
+            updatedAt: userState.profile.updatedAt,
+          }));
         } else if (typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function') {
           this.sendToDaemon(JSON.stringify({
             type: SESSION_IDENTITY_WS.PUSH,
@@ -26542,11 +26560,17 @@ export class WsBridge {
         ? await plugin!.normalizeReportedUserIdentity!(this.db, userId, rawContent)
         : rawContent;
       if (WsBridge.isUserIdentityOpSuperseded(userId, myOpSeq)) {
-        const latest = await getServerSessionIdentityProfile(this.db, userId, 'user', '');
+        const latestState = await getServerSessionIdentityProfileState(this.db, userId, 'user', '');
+        const latestLive = latestState && !latestState.isDeleted && latestState.hasContent ? latestState.profile : null;
         this.sendIdentityReportAck(meta.requestId, {
           ok: false,
           status: 'conflict',
-          profile: latest,
+          profile: latestLive,
+          ...(latestState ? {
+            revision: latestState.profile.revision,
+            updatedAt: latestState.profile.updatedAt,
+            deleted: latestState.isDeleted,
+          } : { deleted: false }),
           code: 'revision_conflict',
           error: 'Identity update superseded by a newer write. Refresh with session_identity_get and retry.',
         });

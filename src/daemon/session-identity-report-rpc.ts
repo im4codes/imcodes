@@ -228,7 +228,13 @@ export async function settleSessionIdentityReportAck(params: {
 
   if (ack.profile) {
     await params.applyAuthoritative(ack.profile, false);
-  } else if (ack.status === 'conflict' && (ack.profile === null || ack.deleted === true)) {
+  } else if (
+    ack.status === 'conflict'
+    && (ack.profile === null || ack.deleted === true)
+    && typeof ack.revision === 'number'
+    && Number.isFinite(ack.revision)
+    && ack.revision > 0
+  ) {
     await params.removeAuthoritative(ack.revision, ack.updatedAt);
   }
 
@@ -442,7 +448,13 @@ export async function dispatchLocalIdentityDeleteReport(params: {
     if (!ack.ok) {
       if (ack.profile) {
         await params.applyAuthoritative(ack.profile);
-      } else if (ack.status === 'conflict' && (ack.profile === null || ack.deleted === true)) {
+      } else if (
+        ack.status === 'conflict'
+        && (ack.profile === null || ack.deleted === true)
+        && typeof ack.revision === 'number'
+        && Number.isFinite(ack.revision)
+        && ack.revision > 0
+      ) {
         await params.removeAuthoritative?.(ack.revision, ack.updatedAt);
       }
       throw new SessionIdentityGuardError(
@@ -472,7 +484,13 @@ export async function dispatchLocalIdentityDeleteReport(params: {
     if (!ack.ok) {
       if (ack.profile) {
         await params.applyAuthoritative(ack.profile);
-      } else if (ack.status === 'conflict' && (ack.profile === null || ack.deleted === true)) {
+      } else if (
+        ack.status === 'conflict'
+        && (ack.profile === null || ack.deleted === true)
+        && typeof ack.revision === 'number'
+        && Number.isFinite(ack.revision)
+        && ack.revision > 0
+      ) {
         await params.removeAuthoritative?.(ack.revision, ack.updatedAt);
       }
       throw new SessionIdentityGuardError(
