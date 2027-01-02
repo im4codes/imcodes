@@ -155,6 +155,7 @@ export function OpcCompanyDashboard({
     selectedServerId,
     fallbackWs: ws,
     resolveServerWs,
+    acquireServerWs,
     accountUserId,
     relayOrigin: null,
   });

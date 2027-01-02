@@ -58,6 +58,7 @@ import {
 } from '../src/components/opc/OpcDepartmentCouncilSummary.js';
 import {
   __resetAdvisoryCouncilStoreForTests,
+  getAdvisoryCouncilConfig,
   resetAdvisoryCouncilStore,
   setAdvisoryCouncilConfig,
 } from '../src/stores/advisory-council-store.js';
@@ -303,6 +304,174 @@ describe('OpcDepartmentCouncilSummary & OpcCouncilSeatChips', () => {
       expect(view.queryByTestId('opc-dept-council-u_dept_b')).toBeNull();
     });
     expect(view.getByTestId('opc-dept-council-u_hq').getAttribute('data-seat-count')).toBe('3');
+  });
+
+  it('keeps surviving card requests alive on [A] -> [A,B] and aborts removed cards on [A,B] -> [B]', async () => {
+    const deferredByServer = new Map<string, { resolve: (v: unknown) => void; signal?: AbortSignal }>();
+    mockFetchCouncil.mockImplementation((srv: string, sessionName: string, _relay: string | null, opts?: { signal?: AbortSignal }) => (
+      new Promise((resolve) => {
+        deferredByServer.set(srv, { resolve, signal: opts?.signal });
+        void sessionName;
+      })
+    ));
+
+    function MultiServerHarness({ serverIds }: { serverIds: string[] }) {
+      useAdvisoryCouncilServerSync({
+        serverIds,
+        selectedServerId: serverIds[0] ?? null,
+        accountUserId: 'u1',
+      });
+      return (
+        <div>
+          {serverIds.includes('srv-A') && (
+            <OpcDepartmentCouncilSummary unitId="u_a" serverId="srv-A" sessionName="deck_a_brain" accountUserId="u1" isOnline />
+          )}
+          {serverIds.includes('srv-B') && (
+            <OpcDepartmentCouncilSummary unitId="u_b" serverId="srv-B" sessionName="deck_b_brain" accountUserId="u1" isOnline />
+          )}
+        </div>
+      );
+    }
+
+    const view = render(<MultiServerHarness serverIds={['srv-A']} />);
+    expect(deferredByServer.has('srv-A')).toBe(true);
+    expect(deferredByServer.get('srv-A')?.signal?.aborted).toBe(false);
+
+    // [A] -> [A, B]: A's request MUST stay alive (NOT aborted) and render once resolved.
+    view.rerender(<MultiServerHarness serverIds={['srv-A', 'srv-B']} />);
+    expect(deferredByServer.get('srv-A')?.signal?.aborted).toBe(false);
+    expect(deferredByServer.has('srv-B')).toBe(true);
+
+    // [A, B] -> [B]: A unmounts so A's request aborts; B stays alive and renders.
+    await act(async () => {
+      deferredByServer.get('srv-A')!.resolve({ serverId: 'srv-A', sessionName: 'deck_a_brain', maxAdvisors: 5, config: makeConfig('blind') });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(view.getByTestId('opc-dept-council-u_a').getAttribute('data-visibility')).toBe('blind');
+    });
+
+    // Now test [A, B] -> [B] while both are still pending.
+    view.unmount();
+    __resetAdvisoryCouncilStoreForTests();
+    __resetOpcCouncilHydrationCacheForTests();
+    deferredByServer.clear();
+    const view2 = render(<MultiServerHarness serverIds={['srv-A', 'srv-B']} />);
+    expect(deferredByServer.get('srv-A')?.signal?.aborted).toBe(false);
+    expect(deferredByServer.get('srv-B')?.signal?.aborted).toBe(false);
+
+    view2.rerender(<MultiServerHarness serverIds={['srv-B']} />);
+    expect(deferredByServer.get('srv-A')?.signal?.aborted).toBe(true);
+    expect(deferredByServer.get('srv-B')?.signal?.aborted).toBe(false);
+
+    await act(async () => {
+      deferredByServer.get('srv-A')!.resolve({ serverId: 'srv-A', sessionName: 'deck_a_brain', maxAdvisors: 5, config: makeConfig('public') });
+      deferredByServer.get('srv-B')!.resolve({ serverId: 'srv-B', sessionName: 'deck_b_brain', maxAdvisors: 5, config: makeConfig('public') });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(view2.getByTestId('opc-dept-council-u_b').getAttribute('data-visibility')).toBe('public');
+    });
+    expect(view2.queryByTestId('opc-dept-council-u_a')).toBeNull();
+    expect(getAdvisoryCouncilConfig('deck_a_brain', { serverId: 'srv-A', accountUserId: 'u1' })).toBeNull();
+  });
+
+  it('acquires a lazy WS for unconnected cross-server dept B, receives CONFIG_UPDATED for B only, and releases on removal/unmount', async () => {
+    const listenersA = new Set<(msg: unknown) => void>();
+    const listenersB = new Set<(msg: unknown) => void>();
+    const releaseB = vi.fn();
+    const wsA = {
+      connected: true,
+      onMessage: (cb: (msg: unknown) => void) => {
+        listenersA.add(cb);
+        return () => listenersA.delete(cb);
+      },
+    };
+    const wsB = {
+      connected: true,
+      onMessage: (cb: (msg: unknown) => void) => {
+        listenersB.add(cb);
+        return () => listenersB.delete(cb);
+      },
+    };
+    const acquireServerWs = vi.fn(async (srvId: string) => {
+      if (srvId === 'srv-B') return { ws: wsB, release: releaseB };
+      return { ws: null, release: () => {} };
+    });
+
+    mockFetchCouncil.mockImplementation(async (srv: string, sessionName: string) => ({
+      serverId: srv,
+      sessionName,
+      maxAdvisors: 5,
+      config: srv === 'srv-A' ? makeConfig('blind') : { slots: [], updatedAt: 500 },
+    }));
+
+    function CrossServerHarness({ servers }: { servers: string[] }) {
+      useAdvisoryCouncilServerSync({
+        serverIds: servers,
+        selectedServerId: 'srv-A',
+        fallbackWs: wsA,
+        resolveServerWs: (srvId) => (srvId === 'srv-A' ? wsA : null),
+        acquireServerWs,
+        accountUserId: 'u1',
+      });
+      return (
+        <div>
+          <OpcDepartmentCouncilSummary unitId="u_a" serverId="srv-A" sessionName="deck_a_brain" accountUserId="u1" isOnline />
+          {servers.includes('srv-B') && (
+            <OpcDepartmentCouncilSummary unitId="u_b" serverId="srv-B" sessionName="deck_b_brain" accountUserId="u1" isOnline />
+          )}
+        </div>
+      );
+    }
+
+    const view = render(<CrossServerHarness servers={['srv-A', 'srv-B']} />);
+    await waitFor(() => {
+      expect(view.getByTestId('opc-dept-council-u_a').getAttribute('data-visibility')).toBe('blind');
+      expect(acquireServerWs).toHaveBeenCalledWith('srv-B');
+      expect(listenersB.size).toBe(1);
+    });
+    expect(view.queryByTestId('opc-dept-council-u_b')).toBeNull();
+
+    // Broadcast on B adding 3 seats -> ONLY B updates, A untouched.
+    act(() => {
+      for (const cb of listenersB) {
+        cb({
+          type: ADVISORY_COUNCIL_WIRE_MSG.CONFIG_UPDATED,
+          serverId: 'srv-B',
+          sessionName: 'deck_b_brain',
+          config: { ...makeConfig('public'), updatedAt: 1500 },
+        });
+      }
+    });
+    await waitFor(() => {
+      expect(view.getByTestId('opc-dept-council-u_b').getAttribute('data-visibility')).toBe('public');
+      expect(view.getByTestId('opc-dept-council-u_b').getAttribute('data-seat-count')).toBe('3');
+    });
+    expect(view.getByTestId('opc-dept-council-u_a').getAttribute('data-visibility')).toBe('blind');
+
+    // Broadcast on B clearing seats -> ONLY B disappears.
+    act(() => {
+      for (const cb of listenersB) {
+        cb({
+          type: ADVISORY_COUNCIL_WIRE_MSG.CONFIG_UPDATED,
+          serverId: 'srv-B',
+          sessionName: 'deck_b_brain',
+          config: { slots: [], updatedAt: 2000 },
+        });
+      }
+    });
+    await waitFor(() => {
+      expect(view.queryByTestId('opc-dept-council-u_b')).toBeNull();
+    });
+    expect(view.getByTestId('opc-dept-council-u_a').getAttribute('data-seat-count')).toBe('3');
+
+    // Removing srv-B releases the lazily acquired WS connection cleanly.
+    view.rerender(<CrossServerHarness servers={['srv-A']} />);
+    await waitFor(() => {
+      expect(releaseB).toHaveBeenCalledTimes(1);
+      expect(listenersB.size).toBe(0);
+    });
   });
 
   it('localizes built-in English role labels in Japanese while keeping custom labels verbatim and skips offline hydration', () => {

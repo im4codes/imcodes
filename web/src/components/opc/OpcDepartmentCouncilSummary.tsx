@@ -6,17 +6,19 @@
  * Design invariants:
  * - Hydrates `fetchAdvisoryCouncilConfig` once per `(authScope, serverId,
  *   sessionName)` while online with ref-counted in-flight deduplication:
- *   leaving the last subscriber aborts/invalidates the request so late
- *   responses never write stale data; auth resets clear `hydratedKeys` and
- *   abort all in-flight fetches so `A -> B -> A` re-hydrates cleanly.
+ *   ONLY the last leaf subscriber leaving or an auth reset aborts in-flight
+ *   requests (server-list additions/removals never cancel surviving cards).
  * - Subscribes per card via `useAdvisoryCouncilConfig` and provides
  *   `useAdvisoryCouncilServerSync` so external `CONFIG_UPDATED` WS frames
- *   update ANY department or HQ card immediately (not just the active chat).
+ *   update ANY department or HQ card immediately across BOTH pre-connected
+ *   and lazily acquired cross-server WS connections (re-calibrating once
+ *   after a lazy connection attaches, and releasing acquired connections on
+ *   server removal, auth switch, or unmount).
  * - Built-in advisor role labels localize via `isDefaultAdvisorRoleLabel` +
  *   `t('advisoryCouncil.roles.<roleKey>')`, preserving custom labels verbatim.
  * - Wraps cleanly at 375px mobile width with zero horizontal overflow.
  */
-import { useEffect, useMemo } from 'preact/hooks';
+import { useEffect, useMemo, useRef } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   ADVISORY_COUNCIL_DEFAULT_VISIBILITY,
@@ -43,6 +45,7 @@ interface InFlightHydration {
 
 const inFlightHydrations = new Map<string, InFlightHydration>();
 const hydratedKeys = new Set<string>();
+const recalibrationListenersByServer = new Map<string, Set<() => void>>();
 let hydrationCacheEpoch = 0;
 let hydrationGenSeq = 0;
 let resetListenerRegistered = false;
@@ -62,33 +65,122 @@ function ensureResetListener(): void {
   registerAdvisoryCouncilResetListener(clearAllHydrationState);
 }
 
+function serverScopeKey(
+  serverId: string,
+  scope?: { accountUserId?: string | null; relayOrigin?: string | null },
+): string {
+  const authKey = getCurrentAuthScopeKey(scope?.relayOrigin, scope?.accountUserId);
+  return `${authKey}\0${serverId.trim()}`;
+}
+
 function buildHydrationKey(params: {
   serverId: string;
   sessionName: string;
   accountUserId?: string | null;
   relayOrigin?: string | null;
 }): string {
-  const authKey = getCurrentAuthScopeKey(params.relayOrigin, params.accountUserId);
-  return `${authKey}\0${params.serverId.trim()}\0${params.sessionName.trim()}`;
+  return `${serverScopeKey(params.serverId, params)}\0${params.sessionName.trim()}`;
 }
 
+/**
+ * Clear completed hydration cache entries for a server WITHOUT aborting any
+ * active in-flight requests owned by still-mounted leaf cards.
+ */
+export function clearOpcCouncilHydratedKeysForServer(
+  serverId: string,
+  scope?: { accountUserId?: string | null; relayOrigin?: string | null },
+): void {
+  const cleanServer = serverId.trim();
+  if (!cleanServer) return;
+  const prefix = `${serverScopeKey(cleanServer, scope)}\0`;
+  for (const key of [...hydratedKeys]) {
+    if (key.startsWith(prefix)) hydratedKeys.delete(key);
+  }
+}
+
+/**
+ * Full invalidation (completed cache + abort in-flight) for explicit teardown
+ * or auth-scoped reset. Never call this for surviving servers when a server
+ * list merely adds or removes another server.
+ */
 export function invalidateOpcCouncilHydrationForServer(
   serverId: string,
   scope?: { accountUserId?: string | null; relayOrigin?: string | null },
 ): void {
   const cleanServer = serverId.trim();
   if (!cleanServer) return;
-  const authKey = getCurrentAuthScopeKey(scope?.relayOrigin, scope?.accountUserId);
-  const prefix = `${authKey}\0${cleanServer}\0`;
-  for (const key of [...hydratedKeys]) {
-    if (key.startsWith(prefix)) hydratedKeys.delete(key);
-  }
+  clearOpcCouncilHydratedKeysForServer(cleanServer, scope);
+  const prefix = `${serverScopeKey(cleanServer, scope)}\0`;
   for (const [key, entry] of [...inFlightHydrations.entries()]) {
     if (key.startsWith(prefix)) {
       entry.controller.abort();
       inFlightHydrations.delete(key);
     }
   }
+}
+
+function notifyServerRecalibration(
+  serverId: string,
+  scope?: { accountUserId?: string | null; relayOrigin?: string | null },
+): void {
+  const key = serverScopeKey(serverId, scope);
+  const subs = recalibrationListenersByServer.get(key);
+  if (!subs || subs.size === 0) return;
+  for (const cb of [...subs]) cb();
+}
+
+function startOrJoinHydration(
+  params: {
+    serverId: string;
+    sessionName: string;
+    accountUserId?: string | null;
+    relayOrigin?: string | null;
+  },
+  options?: { attachSubscriber?: boolean },
+): InFlightHydration | null {
+  const key = buildHydrationKey(params);
+  if (hydratedKeys.has(key)) return null;
+
+  let entry = inFlightHydrations.get(key);
+  if (!entry) {
+    const epoch = hydrationCacheEpoch;
+    const gen = ++hydrationGenSeq;
+    const controller = new AbortController();
+    const promise = fetchAdvisoryCouncilConfig(params.serverId, params.sessionName, params.relayOrigin, {
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (epoch !== hydrationCacheEpoch) return;
+        if (inFlightHydrations.get(key)?.gen !== gen) return;
+        if (controller.signal.aborted) return;
+        if (res && 'config' in res) {
+          hydratedKeys.add(key);
+          setAdvisoryCouncilConfig(params.sessionName, res.config ?? null, {
+            serverId: params.serverId,
+            accountUserId: params.accountUserId,
+            relayOrigin: params.relayOrigin,
+          });
+        }
+      })
+      .catch(() => {
+        // Ignore transient or aborted hydration failures; retry on next mount/reconnect.
+      })
+      .finally(() => {
+        if (epoch === hydrationCacheEpoch && inFlightHydrations.get(key)?.gen === gen) {
+          inFlightHydrations.delete(key);
+        }
+      });
+    entry = {
+      promise,
+      controller,
+      gen,
+      subscribers: options?.attachSubscriber ? 1 : 0,
+    };
+    inFlightHydrations.set(key, entry);
+  } else if (options?.attachSubscriber) {
+    entry.subscribers += 1;
+  }
+  return entry;
 }
 
 function getValidSlots(config: AdvisoryCouncilConfig | null | undefined): AdvisoryCouncilSlotConfig[] {
@@ -113,25 +205,67 @@ export interface CouncilSyncWsLike {
   onMessage?: (cb: (msg: unknown) => void) => () => void;
 }
 
+function isUsableSyncSocket(sock: CouncilSyncWsLike | null | undefined): sock is CouncilSyncWsLike & {
+  onMessage: (cb: (msg: unknown) => void) => () => void;
+} {
+  return Boolean(sock && sock.connected !== false && typeof sock.onMessage === 'function');
+}
+
+interface ServerSubHandle {
+  serverId: string;
+  accountUserId: string | null;
+  relayOrigin: string | null;
+  ws?: CouncilSyncWsLike;
+  unsub?: () => void;
+  release?: () => void;
+  acquired: boolean;
+  cancelled: boolean;
+}
+
+function disposeServerSubHandle(handle: ServerSubHandle): void {
+  handle.cancelled = true;
+  if (handle.unsub) {
+    const fn = handle.unsub;
+    handle.unsub = undefined;
+    try {
+      fn();
+    } catch {
+      // Ignore listener cleanup errors.
+    }
+  }
+  if (handle.release) {
+    const fn = handle.release;
+    handle.release = undefined;
+    try {
+      fn();
+    } catch {
+      // Ignore connection release errors.
+    }
+  }
+}
+
 export interface UseAdvisoryCouncilServerSyncOptions {
   serverIds: readonly string[];
   selectedServerId?: string | null;
   fallbackWs?: CouncilSyncWsLike | null;
   resolveServerWs?: (serverId: string) => CouncilSyncWsLike | null;
+  acquireServerWs?: (serverId: string) => Promise<{ ws: CouncilSyncWsLike | null; release: () => void }>;
   accountUserId?: string | null;
   relayOrigin?: string | null;
 }
 
 /**
- * Subscribe once per bound server WS to `advisory_council.config_updated` so
- * ALL HQ & department dashboard cards update reactively even when they are
- * not the currently open chat session.
+ * Subscribe once per bound server (reusing pre-connected sockets or acquiring
+ * lazy cross-server sockets via `acquireServerWs`) to `advisory_council.config_updated`
+ * so ALL HQ & department dashboard cards update reactively without polling or
+ * aborting surviving cards when the server list changes.
  */
 export function useAdvisoryCouncilServerSync({
   serverIds,
   selectedServerId,
   fallbackWs,
   resolveServerWs,
+  acquireServerWs,
   accountUserId = null,
   relayOrigin = null,
 }: UseAdvisoryCouncilServerSyncOptions): void {
@@ -139,76 +273,148 @@ export function useAdvisoryCouncilServerSync({
     () => [...new Set(serverIds.map((id) => id.trim()).filter(Boolean))].sort().join('\0'),
     [serverIds],
   );
+  const subsRef = useRef<Map<string, ServerSubHandle>>(new Map());
 
-  // Clear cached hydration state on unmount so reopening the dashboard
-  // recalibrates any updates missed while closed (without aborting fresh mount fetches).
-  useEffect(() => {
-    ensureResetListener();
-    if (!serverIdsKey) return undefined;
-    const ids = serverIdsKey.split('\0');
-    return () => {
-      for (const srvId of ids) {
-        invalidateOpcCouncilHydrationForServer(srvId, { accountUserId, relayOrigin });
-      }
+  const attachListener = (
+    sock: CouncilSyncWsLike & { onMessage: (cb: (msg: unknown) => void) => () => void },
+    serverId: string,
+    acctId: string | null,
+    origin: string | null,
+  ) => sock.onMessage((msg: unknown) => {
+    if (!msg || typeof msg !== 'object') return;
+    const raw = msg as {
+      type?: string;
+      serverId?: string;
+      sessionName?: string;
+      config?: AdvisoryCouncilConfig | null;
     };
-  }, [accountUserId, relayOrigin, serverIdsKey]);
+    if (raw.type !== ADVISORY_COUNCIL_WIRE_MSG.CONFIG_UPDATED) return;
+    const targetSession = typeof raw.sessionName === 'string' ? raw.sessionName.trim() : '';
+    if (!targetSession) return;
+    const targetServer = typeof raw.serverId === 'string' && raw.serverId.trim()
+      ? raw.serverId.trim()
+      : serverId;
+    if (targetServer !== serverId) return;
+
+    const key = buildHydrationKey({
+      serverId: targetServer,
+      sessionName: targetSession,
+      accountUserId: acctId,
+      relayOrigin: origin,
+    });
+    hydratedKeys.add(key);
+    setAdvisoryCouncilConfig(targetSession, raw.config ?? null, {
+      serverId: targetServer,
+      accountUserId: acctId,
+      relayOrigin: origin,
+    });
+  });
 
   useEffect(() => {
     ensureResetListener();
-    if (!serverIdsKey) return undefined;
-    const unsubs: Array<() => void> = [];
-    const boundSockets = new Map<CouncilSyncWsLike, Set<string>>();
+    const activeSubs = subsRef.current;
+    const desiredKeys = new Map<string, string>();
+    if (serverIdsKey) {
+      for (const srvId of serverIdsKey.split('\0')) {
+        desiredKeys.set(serverScopeKey(srvId, { accountUserId, relayOrigin }), srvId);
+      }
+    }
 
-    for (const srvId of serverIdsKey.split('\0')) {
+    // Remove subscriptions only for servers that actually exited (or auth scope changed).
+    // Clear only completed cache keys — never abort in-flight requests of surviving cards.
+    for (const [subKey, handle] of [...activeSubs.entries()]) {
+      if (!desiredKeys.has(subKey)) {
+        disposeServerSubHandle(handle);
+        activeSubs.delete(subKey);
+        clearOpcCouncilHydratedKeysForServer(handle.serverId, {
+          accountUserId: handle.accountUserId,
+          relayOrigin: handle.relayOrigin,
+        });
+      }
+    }
+
+    for (const [subKey, srvId] of desiredKeys.entries()) {
       const candidate = resolveServerWs?.(srvId)
         ?? (selectedServerId?.trim() === srvId ? fallbackWs : null);
-      if (!candidate || typeof candidate.onMessage !== 'function') continue;
-      let ids = boundSockets.get(candidate);
-      if (!ids) {
-        ids = new Set();
-        boundSockets.set(candidate, ids);
+      const directSocket = isUsableSyncSocket(candidate) ? candidate : null;
+      const existing = activeSubs.get(subKey);
+
+      if (existing) {
+        if (directSocket && existing.ws !== directSocket) {
+          disposeServerSubHandle(existing);
+          activeSubs.delete(subKey);
+        } else {
+          continue;
+        }
       }
-      ids.add(srvId);
-    }
 
-    for (const [sock, srvSet] of boundSockets.entries()) {
-      if (typeof sock.onMessage !== 'function') continue;
-      const unsub = sock.onMessage((msg: unknown) => {
-        if (!msg || typeof msg !== 'object') return;
-        const raw = msg as {
-          type?: string;
-          serverId?: string;
-          sessionName?: string;
-          config?: AdvisoryCouncilConfig | null;
+      if (directSocket) {
+        const handle: ServerSubHandle = {
+          serverId: srvId,
+          accountUserId,
+          relayOrigin,
+          ws: directSocket,
+          unsub: attachListener(directSocket, srvId, accountUserId, relayOrigin),
+          acquired: false,
+          cancelled: false,
         };
-        if (raw.type !== ADVISORY_COUNCIL_WIRE_MSG.CONFIG_UPDATED) return;
-        const targetSession = typeof raw.sessionName === 'string' ? raw.sessionName.trim() : '';
-        if (!targetSession) return;
-        const targetServer = typeof raw.serverId === 'string' && raw.serverId.trim()
-          ? raw.serverId.trim()
-          : (srvSet.size === 1 ? [...srvSet][0]! : '');
-        if (!targetServer || !srvSet.has(targetServer)) return;
+        activeSubs.set(subKey, handle);
+        continue;
+      }
 
-        const key = buildHydrationKey({
-          serverId: targetServer,
-          sessionName: targetSession,
+      if (acquireServerWs) {
+        const handle: ServerSubHandle = {
+          serverId: srvId,
           accountUserId,
           relayOrigin,
-        });
-        hydratedKeys.add(key);
-        setAdvisoryCouncilConfig(targetSession, raw.config ?? null, {
-          serverId: targetServer,
-          accountUserId,
-          relayOrigin,
-        });
-      });
-      if (typeof unsub === 'function') unsubs.push(unsub);
+          acquired: true,
+          cancelled: false,
+        };
+        activeSubs.set(subKey, handle);
+        void acquireServerWs(srvId)
+          .then(({ ws: acquiredWs, release }) => {
+            if (handle.cancelled || activeSubs.get(subKey) !== handle) {
+              try {
+                release();
+              } catch {
+                // Ignore release errors for stale acquisitions.
+              }
+              return;
+            }
+            handle.release = release;
+            if (isUsableSyncSocket(acquiredWs)) {
+              handle.ws = acquiredWs;
+              handle.unsub = attachListener(acquiredWs, srvId, accountUserId, relayOrigin);
+              // Recalibrate once after lazy WS attach to close any gap between HTTP GET and subscribe.
+              clearOpcCouncilHydratedKeysForServer(srvId, { accountUserId, relayOrigin });
+              notifyServerRecalibration(srvId, { accountUserId, relayOrigin });
+            } else {
+              disposeServerSubHandle(handle);
+              activeSubs.delete(subKey);
+            }
+          })
+          .catch(() => {
+            if (activeSubs.get(subKey) === handle) {
+              activeSubs.delete(subKey);
+            }
+          });
+      }
     }
+  }, [accountUserId, acquireServerWs, fallbackWs, relayOrigin, resolveServerWs, selectedServerId, serverIdsKey]);
 
-    return () => {
-      for (const unsub of unsubs) unsub();
-    };
-  }, [accountUserId, fallbackWs, relayOrigin, resolveServerWs, selectedServerId, serverIdsKey]);
+  // True unmount cleanup: release all active/acquired subscriptions and clear
+  // completed cache keys so reopening the dashboard recalibrates cleanly.
+  useEffect(() => () => {
+    const activeSubs = subsRef.current;
+    for (const handle of activeSubs.values()) {
+      disposeServerSubHandle(handle);
+      clearOpcCouncilHydratedKeysForServer(handle.serverId, {
+        accountUserId: handle.accountUserId,
+        relayOrigin: handle.relayOrigin,
+      });
+    }
+    activeSubs.clear();
+  }, []);
 }
 
 export interface OpcCouncilSeatChipsProps {
@@ -317,55 +523,40 @@ export function OpcDepartmentCouncilSummary({
   useEffect(() => {
     ensureResetListener();
     if (!isOnline || !cleanServer || !cleanSession) return undefined;
-    const key = buildHydrationKey({
+    const params = {
       serverId: cleanServer,
       sessionName: cleanSession,
       accountUserId,
       relayOrigin,
-    });
-    if (hydratedKeys.has(key)) return undefined;
+    };
+    const key = buildHydrationKey(params);
+    const activeEntry = startOrJoinHydration(params, { attachSubscriber: true });
 
-    let entry = inFlightHydrations.get(key);
-    if (!entry) {
-      const epoch = hydrationCacheEpoch;
-      const gen = ++hydrationGenSeq;
-      const controller = new AbortController();
-      const promise = fetchAdvisoryCouncilConfig(cleanServer, cleanSession, relayOrigin, {
-        signal: controller.signal,
-      })
-        .then((res) => {
-          if (epoch !== hydrationCacheEpoch) return;
-          if (inFlightHydrations.get(key)?.gen !== gen) return;
-          if (controller.signal.aborted) return;
-          if (res && 'config' in res) {
-            hydratedKeys.add(key);
-            setAdvisoryCouncilConfig(cleanSession, res.config ?? null, {
-              serverId: cleanServer,
-              accountUserId,
-              relayOrigin,
-            });
-          }
-        })
-        .catch(() => {
-          // Ignore transient or aborted hydration failures; retry on next mount/reconnect.
-        })
-        .finally(() => {
-          if (epoch === hydrationCacheEpoch && inFlightHydrations.get(key)?.gen === gen) {
-            inFlightHydrations.delete(key);
-          }
-        });
-      entry = { promise, controller, gen, subscribers: 1 };
-      inFlightHydrations.set(key, entry);
-    } else {
-      entry.subscribers += 1;
+    const srvKey = serverScopeKey(cleanServer, params);
+    let srvListeners = recalibrationListenersByServer.get(srvKey);
+    if (!srvListeners) {
+      srvListeners = new Set();
+      recalibrationListenersByServer.set(srvKey, srvListeners);
     }
+    const onRecalibrate = () => {
+      // Never abort an in-flight request; only kick off a fresh calibration GET when idle.
+      if (!hydratedKeys.has(key) && !inFlightHydrations.has(key)) {
+        startOrJoinHydration(params, { attachSubscriber: false });
+      }
+    };
+    srvListeners.add(onRecalibrate);
 
-    const activeEntry = entry;
     return () => {
-      activeEntry.subscribers -= 1;
-      if (activeEntry.subscribers <= 0 && inFlightHydrations.get(key)?.gen === activeEntry.gen) {
-        activeEntry.controller.abort();
-        inFlightHydrations.delete(key);
+      srvListeners?.delete(onRecalibrate);
+      if (srvListeners && srvListeners.size === 0) {
+        recalibrationListenersByServer.delete(srvKey);
+      }
+      if (activeEntry) {
+        activeEntry.subscribers -= 1;
+        if (activeEntry.subscribers <= 0 && inFlightHydrations.get(key)?.gen === activeEntry.gen) {
+          activeEntry.controller.abort();
+          inFlightHydrations.delete(key);
+        }
       }
     };
   }, [accountUserId, cleanServer, cleanSession, isOnline, relayOrigin]);
@@ -382,4 +573,5 @@ export function OpcDepartmentCouncilSummary({
 
 export function __resetOpcCouncilHydrationCacheForTests(): void {
   clearAllHydrationState();
+  recalibrationListenersByServer.clear();
 }
