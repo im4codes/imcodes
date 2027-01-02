@@ -10,6 +10,8 @@ import { isValidMiniAppId } from './mini-apps.js';
 
 export const LOCAL_PREVIEW_BOOKMARKS_PREF_KEY = 'local_preview_bookmarks_v1' as const;
 export const LOCAL_PREVIEW_BOOKMARKS_API_PATH = '/api/local-preview-bookmarks' as const;
+export const LOCAL_PREVIEW_BOOKMARKS_MANAGED_SUBPATH = '/managed' as const;
+export const LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH = `${LOCAL_PREVIEW_BOOKMARKS_API_PATH}${LOCAL_PREVIEW_BOOKMARKS_MANAGED_SUBPATH}` as const;
 export const LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL = 'local_preview_bookmarks_manage' as const;
 
 export const LOCAL_PREVIEW_BOOKMARKS_LIMITS = Object.freeze({
@@ -78,6 +80,8 @@ export interface LocalPreviewBookmarkDeleteSelector {
   path?: string;
   /** When set, delete only if the matched bookmark is still linked to this managed app id. */
   expectedManagedAppId?: string;
+  /** When set, delete only if the matched bookmark is still bound to this server id. */
+  expectedServerId?: string;
 }
 
 export interface LocalPreviewBookmarkMetadataPatch {
@@ -419,9 +423,16 @@ export function deleteLocalPreviewBookmark(
   if (selector.expectedManagedAppId !== undefined && !expectedManagedAppId) {
     return { ok: false, error: 'invalid_selector' };
   }
+  const expectedServerId = selector.expectedServerId !== undefined
+    ? normalizeLocalPreviewBookmarkServerId(selector.expectedServerId)
+    : undefined;
+  if (selector.expectedServerId !== undefined && !expectedServerId) {
+    return { ok: false, error: 'invalid_selector' };
+  }
 
   const matchesExpectedOwner = (item: LocalPreviewBookmark): boolean => (
-    expectedManagedAppId === undefined || item.managedAppId === expectedManagedAppId
+    (expectedManagedAppId === undefined || item.managedAppId === expectedManagedAppId)
+    && (expectedServerId === undefined || item.serverId === expectedServerId)
   );
 
   const id = selector.id !== undefined ? normalizeLocalPreviewBookmarkId(selector.id) : null;

@@ -7,6 +7,7 @@ import { signJwt } from '../src/security/crypto.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import {
   LOCAL_PREVIEW_BOOKMARKS_API_PATH,
+  LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH,
   LOCAL_PREVIEW_BOOKMARKS_PREF_KEY,
 } from '../../shared/local-preview-bookmarks.js';
 import {
@@ -836,5 +837,103 @@ describe('local preview bookmarks routes', () => {
       pinned: false,
     });
     expect(listAfter.bookmarks[0]?.managedAppId).toBeUndefined();
+  });
+
+  it('enforces dedicated /managed routes and binds managed deletes to source serverId across cross-server moves', async () => {
+    const { db } = makeMemDb([
+      { id: 'srv-1', user_id: 'user-1', name: 'Origin Mac', node_role: 'full', revoked_at: null },
+      { id: 'srv-2', user_id: 'user-1', name: 'Target Mac', node_role: 'full', revoked_at: null },
+    ]);
+    const env = makeEnv(db);
+    const app = buildApp(env);
+    const hHeaders = humanHeaders('user-1');
+    const srv1Headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${DAEMON_TOKEN}`,
+      [SERVER_ID_HEADER]: 'srv-1',
+    };
+    const srv2Headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${DAEMON_TOKEN}`,
+      [SERVER_ID_HEADER]: 'srv-2',
+    };
+
+    // POST /managed requires valid non-null managedAppId.
+    expect((await app.request(LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH, {
+      method: 'POST',
+      headers: srv1Headers,
+      body: JSON.stringify({ port: 18610, title: 'Missing AppId' }),
+    }, env)).status).toBe(400);
+    expect((await app.request(LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH, {
+      method: 'POST',
+      headers: srv1Headers,
+      body: JSON.stringify({ port: 18610, title: 'Null AppId', managedAppId: null }),
+    }, env)).status).toBe(400);
+
+    // Create linked card on srv-1 via /managed.
+    const createRes = await app.request(LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH, {
+      method: 'POST',
+      headers: srv1Headers,
+      body: JSON.stringify({ port: 18610, path: '/app', title: 'App A', pinned: true, managedAppId: 'app-a' }),
+    }, env);
+    expect(createRes.status).toBe(200);
+    const cardId = ((await createRes.json()) as { bookmark: { id: string; serverId: string; managedAppId?: string } }).bookmark.id;
+
+    // Human manually moves card to srv-2 while omitting managedAppId (link stays app-a).
+    const moveRes = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers: hHeaders,
+      body: JSON.stringify({ id: cardId, serverId: 'srv-2', port: 18610, path: '/app', title: 'Moved' }),
+    }, env);
+    expect(moveRes.status).toBe(200);
+
+    // Origin daemon srv-1 cannot spoof expectedServerId=srv-2 on DELETE /managed/:id.
+    expect((await app.request(
+      `${LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH}/${cardId}?expectedManagedAppId=app-a&expectedServerId=srv-2`,
+      { method: 'DELETE', headers: srv1Headers },
+      env,
+    )).status).toBe(403);
+
+    // Origin daemon srv-1 uninstalling WITHOUT re-sync (both with and without explicit expectedServerId)
+    // must preserve the moved srv-2 card.
+    const delOrigin = await app.request(
+      `${LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH}/${cardId}?expectedManagedAppId=app-a&expectedServerId=srv-1`,
+      { method: 'DELETE', headers: srv1Headers },
+      env,
+    );
+    expect(delOrigin.status).toBe(200);
+    expect(((await delOrigin.json()) as { deleted: boolean }).deleted).toBe(false);
+
+    const delOriginLegacy = await app.request(
+      `${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/${cardId}?expectedManagedAppId=app-a`,
+      { method: 'DELETE', headers: srv1Headers },
+      env,
+    );
+    expect(delOriginLegacy.status).toBe(200);
+    expect(((await delOriginLegacy.json()) as { deleted: boolean }).deleted).toBe(false);
+
+    const listAfterOrigin = await (await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, { headers: hHeaders }, env)).json() as {
+      bookmarks: Array<{ id: string; serverId: string; title: string; managedAppId?: string }>;
+    };
+    expect(listAfterOrigin.bookmarks).toHaveLength(1);
+    expect(listAfterOrigin.bookmarks[0]).toMatchObject({
+      id: cardId,
+      serverId: 'srv-2',
+      title: 'Moved',
+      managedAppId: 'app-a',
+    });
+
+    // Control: DELETE /managed/:id from owning server srv-2 with matching appId succeeds.
+    const delOwner = await app.request(
+      `${LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH}/${cardId}?expectedManagedAppId=app-a&expectedServerId=srv-2`,
+      { method: 'DELETE', headers: srv2Headers },
+      env,
+    );
+    expect(delOwner.status).toBe(200);
+    expect(((await delOwner.json()) as { deleted: boolean }).deleted).toBe(true);
+    const listFinal = await (await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, { headers: hHeaders }, env)).json() as {
+      bookmarks: unknown[];
+    };
+    expect(listFinal.bookmarks).toHaveLength(0);
   });
 });

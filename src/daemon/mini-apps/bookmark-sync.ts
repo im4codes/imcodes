@@ -9,18 +9,21 @@
  * - Tracks `linkGeneration` across every server-link `open` (including the first)
  *   so an `open` arriving while an old HTTP POST is in flight triggers one
  *   bounded retry after the old attempt settles.
+ * - Uses dedicated `/api/local-preview-bookmarks/managed` routes so older
+ *   servers reject unsupported requests instead of mutating manual cards.
  * - Only deletes a bookmark on uninstall when a reliable owned `bookmarkId`
  *   exists (after settling any in-flight sync for that app), passing
- *   `?expectedManagedAppId=<appId>` so newer servers verify ownership inside
- *   the DB transaction. Never blind-deletes by `(serverId, port, path)`.
+ *   `?expectedManagedAppId=<appId>&expectedServerId=<serverId>` so the server
+ *   verifies ownership inside the DB transaction. Never blind-deletes by `(serverId, port, path)`.
  */
 import {
-  LOCAL_PREVIEW_BOOKMARKS_API_PATH,
+  LOCAL_PREVIEW_BOOKMARK_ERRORS,
   LOCAL_PREVIEW_BOOKMARKS_LIMITS,
+  LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH,
   type LocalPreviewBookmark,
 } from '../../../shared/local-preview-bookmarks.js';
 import { daemonServerAuthHeaders } from '../../../shared/daemon-server-auth.js';
-import { daemonApiUrl } from '../../../shared/daemon-token-routes.js';
+import { DAEMON_TOKEN_ROUTE_NOT_ALLOWED, daemonApiUrl } from '../../../shared/daemon-token-routes.js';
 import { isValidMiniAppPort, MiniAppError, type MiniAppRuntimeStatus } from '../../../shared/mini-apps.js';
 import logger from '../../util/logger.js';
 import {
@@ -191,7 +194,7 @@ export class MiniAppBookmarkSync {
             { serverId: endpoint.serverId, token: endpoint.token, sharedMachineAuthority: authority },
             { 'Content-Type': 'application/json' },
           );
-          const url = daemonApiUrl(cleanBaseUrl(endpoint.workerUrl), 'POST', LOCAL_PREVIEW_BOOKMARKS_API_PATH);
+          const url = daemonApiUrl(cleanBaseUrl(endpoint.workerUrl), 'POST', LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH);
           const res = await this.fetchImpl(url, {
             method: 'POST',
             headers,
@@ -326,11 +329,11 @@ export class MiniAppBookmarkSync {
       let knownIdInvalidated = false;
 
       if (!res.ok && knownId) {
-        if (res.status === 404) {
+        if (res.status === 404 && res.error === LOCAL_PREVIEW_BOOKMARK_ERRORS.NOT_FOUND) {
           knownIdInvalidated = true;
-          // If the previously linked bookmark was deleted out-of-band, retry once without `id`
-          // so the server matches only by `managedAppId` or creates a replacement card
-          // (never re-claiming an unlinked manual card at the same address).
+          // Only treat structured `bookmark_not_found` (never a generic route-missing 404
+          // from an older server) as an out-of-band deletion. Retry once without `id`
+          // so the server matches only by `managedAppId` or creates a replacement card.
           res = await this.postUpsert(endpoint, basePayload);
         } else if (
           res.status === 409
@@ -368,13 +371,14 @@ export class MiniAppBookmarkSync {
         return { synced: false, queued: true, error: res.error };
       }
 
-      // Confirm ownership before caching/persisting the returned bookmarkId.
+      // Confirm exact ownership (`serverId` + `managedAppId`) before caching/persisting the returned bookmarkId.
+      // Older servers that omit `managedAppId` or return an unexpected card must never be treated as confirmed.
       const returnedBookmark = res.bookmark;
       const returnedId = typeof returnedBookmark?.id === 'string' && returnedBookmark.id.trim()
         ? returnedBookmark.id.trim()
         : undefined;
-      const returnedOwnerMatches = returnedBookmark?.managedAppId === undefined
-        || returnedBookmark.managedAppId === appId;
+      const returnedOwnerMatches = returnedBookmark?.managedAppId === appId
+        && returnedBookmark?.serverId === endpoint.serverId;
 
       if (returnedId && returnedOwnerMatches) {
         this.confirmedBookmarkIds.set(appId, returnedId);
@@ -385,14 +389,24 @@ export class MiniAppBookmarkSync {
             logger.warn({ appId, bookmarkId: returnedId, err }, 'Failed to persist bookmarkId to mini-app manifest');
           }
         }
-      } else if (knownIdInvalidated) {
-        this.confirmedBookmarkIds.delete(appId);
-        if (this.currentLifecycleGen(appId) === lifecycleAtSchedule && manifest.bookmarkId === knownId) {
-          try {
-            await this.store.updateApp(appId, { bookmarkId: null });
-          } catch (err) {
-            logger.warn({ appId, bookmarkId: knownId, err }, 'Failed to clear stale bookmarkId from mini-app manifest');
+      } else {
+        if (knownIdInvalidated) {
+          this.confirmedBookmarkIds.delete(appId);
+          if (this.currentLifecycleGen(appId) === lifecycleAtSchedule && manifest.bookmarkId === knownId) {
+            try {
+              await this.store.updateApp(appId, { bookmarkId: null });
+            } catch (err) {
+              logger.warn({ appId, bookmarkId: knownId, err }, 'Failed to clear stale bookmarkId from mini-app manifest');
+            }
           }
+        }
+        if (!returnedOwnerMatches) {
+          const currentIntent = this.pendingSyncIntent.get(appId);
+          if (currentIntent === undefined) {
+            this.pendingSyncIntent.set(appId, intentSeq);
+          }
+          logger.warn({ appId, returnedId, serverId: endpoint.serverId }, 'Mini-app bookmark sync response lacked confirmed ownership; deferred');
+          return { synced: false, queued: true, error: 'bookmark_ownership_unconfirmed' };
         }
       }
 
@@ -448,7 +462,9 @@ export class MiniAppBookmarkSync {
             const headers = daemonServerAuthHeaders(
               { serverId: endpoint.serverId, token: endpoint.token, sharedMachineAuthority: authority },
             );
-            const path = `${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/${encodeURIComponent(reliableBookmarkId)}?expectedManagedAppId=${encodeURIComponent(appId)}`;
+            const path = `${LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH}/${encodeURIComponent(reliableBookmarkId)}`
+              + `?expectedManagedAppId=${encodeURIComponent(appId)}`
+              + `&expectedServerId=${encodeURIComponent(endpoint.serverId)}`;
             const url = daemonApiUrl(cleanBaseUrl(endpoint.workerUrl), 'DELETE', path);
             const res = await this.fetchImpl(url, {
               method: 'DELETE',
@@ -459,9 +475,11 @@ export class MiniAppBookmarkSync {
             if (!res.ok) {
               const rec = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
               const errMsg = typeof rec.error === 'string' ? rec.error : `HTTP ${res.status}`;
-              logger.warn({ appId, status: res.status, error: errMsg }, 'Mini-app bookmark delete failed');
+              const unsupportedServer = res.status === 404
+                || (res.status === 403 && rec.error === DAEMON_TOKEN_ROUTE_NOT_ALLOWED);
+              logger.warn({ appId, status: res.status, error: errMsg, unsupportedServer }, 'Mini-app bookmark delete failed');
               return {
-                result: { deleted: false, error: errMsg },
+                result: { deleted: false, ...(unsupportedServer ? { skipped: true } : {}), error: errMsg },
                 authorityInvalidated: isSharedMachineAuthorityInvalidationResponse(res, body),
               };
             }

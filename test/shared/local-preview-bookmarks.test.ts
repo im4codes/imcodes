@@ -301,4 +301,53 @@ describe('shared/local-preview-bookmarks', () => {
     });
     expect(manual.store.items[0]?.managedAppId).toBeUndefined();
   });
+
+  it('guards id deletes with expectedServerId so cross-server moves cannot be deleted by the origin app', () => {
+    const seeded = upsertLocalPreviewBookmark(emptyLocalPreviewBookmarkStore(), {
+      id: 'bm-move-1',
+      title: 'App A',
+      serverId: 'srv-1',
+      port: 18410,
+      path: '/app',
+      pinned: true,
+      managedAppId: 'app-a',
+    }, 100);
+    expect(seeded.ok).toBe(true);
+    if (!seeded.ok) return;
+
+    // Move card to srv-2 while preserving managedAppId (omitted field).
+    const moved = upsertLocalPreviewBookmark(seeded.store, {
+      id: 'bm-move-1',
+      title: 'Moved',
+      serverId: 'srv-2',
+      port: 18410,
+      path: '/app',
+    }, 200);
+    expect(moved.ok).toBe(true);
+    if (!moved.ok) return;
+
+    // Deleting with origin serverId srv-1 preserves the moved srv-2 card.
+    expect(deleteLocalPreviewBookmark(moved.store, {
+      id: 'bm-move-1',
+      expectedManagedAppId: 'app-a',
+      expectedServerId: 'srv-1',
+    })).toEqual({ ok: true, deleted: false, store: moved.store });
+
+    // Invalid expectedServerId fails closed.
+    expect(deleteLocalPreviewBookmark(moved.store, {
+      id: 'bm-move-1',
+      expectedServerId: '   ',
+    })).toEqual({ ok: false, error: 'invalid_selector' });
+
+    // Matching serverId + managedAppId deletes normally.
+    const removed = deleteLocalPreviewBookmark(moved.store, {
+      id: 'bm-move-1',
+      expectedManagedAppId: 'app-a',
+      expectedServerId: 'srv-2',
+    });
+    expect(removed.ok).toBe(true);
+    if (!removed.ok) return;
+    expect(removed.deleted).toBe(true);
+    expect(removed.store.items).toHaveLength(0);
+  });
 });

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   LOCAL_PREVIEW_BOOKMARKS_API_PATH,
+  LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH,
   deleteLocalPreviewBookmark,
   normalizeLocalPreviewBookmarkStore,
   updateLocalPreviewBookmarkMetadata,
@@ -81,7 +82,7 @@ function makeFakeBookmarkServer() {
       throw new Error('network offline');
     }
 
-    if (method === 'POST' && url.pathname === LOCAL_PREVIEW_BOOKMARKS_API_PATH) {
+    if (method === 'POST' && url.pathname === LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH) {
       const rec = body as Record<string, unknown>;
       if (return404OnceForId && rec?.id === return404OnceForId) {
         return404OnceForId = null;
@@ -123,12 +124,59 @@ function makeFakeBookmarkServer() {
       );
     }
 
+    if (method === 'POST' && url.pathname === LOCAL_PREVIEW_BOOKMARKS_API_PATH) {
+      const rec = body as Record<string, unknown>;
+      const res = upsertLocalPreviewBookmark(store, {
+        ...(typeof rec.id === 'string' ? { id: rec.id } : {}),
+        serverId: String(rec.serverId),
+        ...(typeof rec.title === 'string' ? { title: rec.title } : {}),
+        port: rec.port as number,
+        ...(typeof rec.path === 'string' ? { path: rec.path } : {}),
+        ...(typeof rec.pinned === 'boolean' ? { pinned: rec.pinned } : {}),
+        ...(rec.managedAppId !== undefined ? { managedAppId: rec.managedAppId as string | null } : {}),
+      });
+      if (!res.ok) {
+        const status = res.error === 'bookmark_not_found' ? 404 : (res.error === 'bookmark_conflict' ? 409 : 400);
+        return new Response(JSON.stringify({ error: res.error }), { status, headers: { 'Content-Type': 'application/json' } });
+      }
+      store = res.store;
+      rev = store.revision;
+      return new Response(
+        JSON.stringify({ ok: true, bookmark: res.bookmark, bookmarks: store.items, revision: rev }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+
+    if (method === 'DELETE' && url.pathname.startsWith(`${LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH}/`)) {
+      const id = decodeURIComponent(url.pathname.slice(LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH.length + 1));
+      const expectedManagedAppId = url.searchParams.get('expectedManagedAppId') ?? undefined;
+      const expectedServerId = url.searchParams.get('expectedServerId') ?? undefined;
+      if (!expectedManagedAppId || !expectedServerId) {
+        return new Response(JSON.stringify({ error: 'invalid_selector' }), { status: 400 });
+      }
+      const del = deleteLocalPreviewBookmark(store, {
+        id,
+        expectedManagedAppId,
+        expectedServerId,
+      });
+      if (!del.ok) {
+        return new Response(JSON.stringify({ error: del.error }), { status: 400 });
+      }
+      store = del.store;
+      return new Response(
+        JSON.stringify({ ok: true, deleted: del.deleted, bookmarks: store.items, revision: store.revision }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+
     if (method === 'DELETE' && url.pathname.startsWith(`${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/`)) {
       const id = decodeURIComponent(url.pathname.slice(LOCAL_PREVIEW_BOOKMARKS_API_PATH.length + 1));
       const expectedManagedAppId = url.searchParams.get('expectedManagedAppId') ?? undefined;
+      const expectedServerId = url.searchParams.get('expectedServerId') ?? undefined;
       const del = deleteLocalPreviewBookmark(store, {
         id,
         ...(expectedManagedAppId ? { expectedManagedAppId } : {}),
+        ...(expectedServerId ? { expectedServerId } : {}),
       });
       if (!del.ok) {
         return new Response(JSON.stringify({ error: del.error }), { status: 400 });
@@ -742,11 +790,11 @@ describe('Mini-Apps Phase 1B', () => {
             await aBlockedPromise;
             throw new Error('timed out');
           }
-          return new Response(JSON.stringify({ ok: true, bookmark: { id: 'bm_race_a', managedAppId: 'race-a', port: body.port } }), { status: 200 });
+          return new Response(JSON.stringify({ ok: true, bookmark: { id: 'bm_race_a', serverId: 'srv_local', managedAppId: 'race-a', port: body.port } }), { status: 200 });
         }
         if (body.managedAppId === 'race-b') {
           gate.bPorts.push(body.port as number);
-          return new Response(JSON.stringify({ ok: true, bookmark: { id: 'bm_race_b', managedAppId: 'race-b', port: body.port } }), { status: 200 });
+          return new Response(JSON.stringify({ ok: true, bookmark: { id: 'bm_race_b', serverId: 'srv_local', managedAppId: 'race-b', port: body.port } }), { status: 200 });
         }
         return new Response(JSON.stringify({ ok: true, deleted: true }), { status: 200 });
       },
@@ -1062,5 +1110,189 @@ describe('Mini-Apps Phase 1B', () => {
     await manager.uninstallApp('control-linked');
     expect(fakeServer.getStore().items.some((i) => i.managedAppId === 'control-linked')).toBe(false);
     expect(fakeServer.getStore().items).toHaveLength(2);
+  });
+
+  it('defers safely against older servers without /managed routes and preserves cards moved to another server on uninstall', async () => {
+    const [portOld, portMove] = await reserveMiniAppPortPair();
+    const endpoint: MiniAppBookmarkEndpoint = {
+      serverId: 'srv_local',
+      workerUrl: 'https://example.test',
+      token: 'tok_test',
+    };
+
+    // Part 1: Version skew — older server only exposes legacy routes and ignores managedAppId.
+    let legacyStore = emptyLocalPreviewBookmarkStore();
+    const seededManual = upsertLocalPreviewBookmark(legacyStore, {
+      id: 'bm-old-manual',
+      title: 'Manual Legacy',
+      serverId: 'srv_local',
+      port: portOld,
+      path: '/ui',
+      pinned: false,
+    });
+    expect(seededManual.ok).toBe(true);
+    if (!seededManual.ok) return;
+    legacyStore = seededManual.store;
+
+    let upgraded = false;
+    let legacyRouteHits = 0;
+    let unconfirmedResponseOnce = false;
+    const skewFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+
+      if (url.pathname === LOCAL_PREVIEW_BOOKMARKS_API_PATH || url.pathname.startsWith(`${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/`)) {
+        const isManaged = url.pathname === LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH
+          || url.pathname.startsWith(`${LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH}/`);
+        if (!isManaged) {
+          legacyRouteHits += 1;
+          return new Response(JSON.stringify({ error: 'unexpected_legacy_hit' }), { status: 500 });
+        }
+        if (!upgraded) {
+          return new Response(
+            JSON.stringify({ error: 'daemon_token_route_not_allowed' }),
+            { status: 403, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (method === 'POST') {
+          if (unconfirmedResponseOnce) {
+            unconfirmedResponseOnce = false;
+            return new Response(
+              JSON.stringify({ ok: true, bookmark: { id: 'bm-old-manual', serverId: 'srv_local', port: body.port } }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          const res = upsertLocalPreviewBookmark(legacyStore, {
+            ...(typeof body.id === 'string' ? { id: body.id } : {}),
+            serverId: String(body.serverId),
+            ...(typeof body.title === 'string' ? { title: body.title } : {}),
+            port: body.port as number,
+            ...(typeof body.path === 'string' ? { path: body.path } : {}),
+            ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
+            ...(body.managedAppId !== undefined ? { managedAppId: body.managedAppId as string } : {}),
+            ...(typeof body.expectedManagedAppId === 'string' ? { expectedManagedAppId: body.expectedManagedAppId } : {}),
+          });
+          if (!res.ok) {
+            const status = res.error === 'bookmark_not_found' ? 404 : (res.error === 'bookmark_conflict' ? 409 : 400);
+            return new Response(JSON.stringify({ error: res.error }), { status, headers: { 'Content-Type': 'application/json' } });
+          }
+          legacyStore = res.store;
+          return new Response(JSON.stringify({ ok: true, bookmark: res.bookmark }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (method === 'DELETE') {
+          const id = decodeURIComponent(url.pathname.slice(LOCAL_PREVIEW_BOOKMARKS_MANAGED_API_PATH.length + 1));
+          const del = deleteLocalPreviewBookmark(legacyStore, {
+            id,
+            expectedManagedAppId: url.searchParams.get('expectedManagedAppId') ?? undefined,
+            expectedServerId: url.searchParams.get('expectedServerId') ?? undefined,
+          });
+          if (!del.ok) return new Response(JSON.stringify({ error: del.error }), { status: 400 });
+          legacyStore = del.store;
+          return new Response(JSON.stringify({ ok: true, deleted: del.deleted }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+      }
+      return new Response('404 Not Found', { status: 404 });
+    });
+
+    manager = new MiniAppsRuntimeManager({
+      minPort: portOld,
+      maxPort: portMove,
+      startupTimeoutMs: 10_000,
+      bookmarkSync: {
+        getEndpoint: () => endpoint,
+        fetchImpl: skewFetch,
+      },
+    });
+    const appFiles = {
+      'server.mjs': `
+        import http from 'node:http';
+        const srv = http.createServer((req, res) => {
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ ok: true }));
+        });
+        srv.listen(Number(process.env.PORT), '127.0.0.1');
+      `,
+    };
+
+    // First healthy sync at same address as manual card against older server -> safely deferred, manual untouched.
+    await manager.createApp({
+      id: 'skew-app',
+      name: 'Skew App',
+      port: portOld,
+      bookmark: { path: '/ui', pinned: true },
+      files: appFiles,
+      startImmediately: true,
+    });
+    await vi.waitFor(() => {
+      expect(manager!.bookmarkSync!.getPendingAppIds()).toContain('skew-app');
+    });
+    expect(legacyRouteHits).toBe(0);
+    expect(legacyStore.items[0]).toMatchObject({ id: 'bm-old-manual', title: 'Manual Legacy', pinned: false });
+    expect((await manager.getApp('skew-app')).manifest.bookmarkId).toBeUndefined();
+
+    // Even if an app already held a historical bookmarkId, older-server 403/404 never hits legacy routes or clears it.
+    await manager.store.updateApp('skew-app', { bookmarkId: 'bm-old-manual' });
+    const skewResync = await manager.bookmarkSync!.syncApp('skew-app', portOld);
+    expect(skewResync.synced).toBe(false);
+    expect(skewResync.queued).toBe(true);
+    expect((await manager.getApp('skew-app')).manifest.bookmarkId).toBe('bm-old-manual');
+    await manager.stopApp('skew-app');
+
+    // Uninstall against older server also never falls back to legacy DELETE.
+    const oldDel = await manager.bookmarkSync!.settleAndDeleteForApp('skew-app', {
+      bookmarkId: 'bm-old-manual',
+      serverId: 'srv_local',
+      port: portOld,
+      path: '/ui',
+    });
+    expect(oldDel.deleted).toBe(false);
+    expect(oldDel.skipped).toBe(true);
+    expect(legacyRouteHits).toBe(0);
+    expect(legacyStore.items[0]).toMatchObject({ id: 'bm-old-manual', title: 'Manual Legacy', pinned: false });
+
+    // After server upgrade, missing managedAppId in a 200 response is still rejected as unconfirmed.
+    await manager.store.updateApp('skew-app', { bookmarkId: null, port: portMove });
+    await manager.startApp('skew-app');
+    // Wait for the healthy event's pre-upgrade sync attempt to finish before toggling `upgraded`.
+    await vi.waitFor(() => {
+      expect(manager!.bookmarkSync!.getPendingAppIds()).toContain('skew-app');
+    });
+    await manager.flushPendingBookmarkSyncs();
+    upgraded = true;
+    unconfirmedResponseOnce = true;
+    const unconfirmed = await manager.bookmarkSync!.syncApp('skew-app', portMove);
+    expect(unconfirmed.synced).toBe(false);
+    expect(unconfirmed.error).toBe('bookmark_ownership_unconfirmed');
+    expect((await manager.getApp('skew-app')).manifest.bookmarkId).toBeUndefined();
+
+    // Reconnect flush after upgrade succeeds cleanly on /managed with a distinct card for skew-app.
+    await manager.flushPendingBookmarkSyncs();
+    expect(legacyStore.items.some((i) => i.managedAppId === 'skew-app' && i.serverId === 'srv_local')).toBe(true);
+    expect(legacyStore.items.find((i) => i.id === 'bm-old-manual')).toMatchObject({
+      title: 'Manual Legacy',
+      pinned: false,
+    });
+
+    // Part 2: Cross-server move without re-sync -> uninstall on origin srv_local preserves srv_other card.
+    const movedCardId = (await manager.getApp('skew-app')).manifest.bookmarkId!;
+    const movedRes = upsertLocalPreviewBookmark(legacyStore, {
+      id: movedCardId,
+      title: 'Moved',
+      serverId: 'srv_other',
+      port: portMove,
+      path: '/ui',
+    });
+    expect(movedRes.ok).toBe(true);
+    if (!movedRes.ok) return;
+    legacyStore = movedRes.store;
+
+    await manager.uninstallApp('skew-app');
+    expect(legacyStore.items.find((i) => i.id === movedCardId)).toMatchObject({
+      id: movedCardId,
+      title: 'Moved',
+      serverId: 'srv_other',
+      managedAppId: 'skew-app',
+    });
   });
 });

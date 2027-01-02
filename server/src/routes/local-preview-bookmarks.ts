@@ -7,7 +7,7 @@
  * backfill, and instant `user_pref.changed` browser broadcasts across pods.
  */
 
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
 import { getUserPref, setUserPref } from '../db/queries.js';
@@ -21,6 +21,7 @@ import { SHARED_HOST_SCOPE_FORBIDDEN_REASON } from '../../../shared/shared-machi
 import {
   LOCAL_PREVIEW_BOOKMARK_ERRORS,
   LOCAL_PREVIEW_BOOKMARKS_LIMITS,
+  LOCAL_PREVIEW_BOOKMARKS_MANAGED_SUBPATH,
   LOCAL_PREVIEW_BOOKMARKS_PREF_KEY,
   deleteLocalPreviewBookmark,
   emptyLocalPreviewBookmarkStore,
@@ -40,13 +41,15 @@ import { resolveStandardServerTunnelAccess } from './share-http-auth.js';
 import { broadcastUserPrefChangedToBrowsers } from '../util/supervision-defaults-sync.js';
 import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
 
-export const localPreviewBookmarksRoutes = new Hono<{
+type BookmarksAppEnv = {
   Bindings: Env;
   Variables: {
     userId: string;
     daemonCallerAuthority?: Extract<DaemonCallerAuthority, { ok: true }>;
   };
-}>();
+};
+
+export const localPreviewBookmarksRoutes = new Hono<BookmarksAppEnv>();
 
 localPreviewBookmarksRoutes.use('/*', requireAuth());
 localPreviewBookmarksRoutes.use('/*', async (c, next) => {
@@ -179,8 +182,10 @@ localPreviewBookmarksRoutes.get('/', async (c) => {
   return c.json({ ok: true, bookmarks, revision: store.revision });
 });
 
-/** POST /api/local-preview-bookmarks */
-localPreviewBookmarksRoutes.post('/', async (c) => {
+async function handleUpsert(
+  c: Context<BookmarksAppEnv>,
+  options: { requireManagedContract: boolean },
+): Promise<Response> {
   const userId = c.get('userId' as never) as string;
   const authority = c.get('daemonCallerAuthority');
 
@@ -233,6 +238,9 @@ localPreviewBookmarksRoutes.post('/', async (c) => {
   }
   let managedAppId: string | null | undefined;
   if (body.managedAppId === null) {
+    if (options.requireManagedContract) {
+      return c.json({ error: LOCAL_PREVIEW_BOOKMARK_ERRORS.INVALID_MANAGED_APP_ID }, 400);
+    }
     managedAppId = null;
   } else if (body.managedAppId !== undefined) {
     const cleanManagedAppId = normalizeLocalPreviewBookmarkManagedAppId(body.managedAppId);
@@ -240,6 +248,8 @@ localPreviewBookmarksRoutes.post('/', async (c) => {
       return c.json({ error: LOCAL_PREVIEW_BOOKMARK_ERRORS.INVALID_MANAGED_APP_ID }, 400);
     }
     managedAppId = cleanManagedAppId;
+  } else if (options.requireManagedContract) {
+    return c.json({ error: LOCAL_PREVIEW_BOOKMARK_ERRORS.INVALID_MANAGED_APP_ID }, 400);
   }
   let expectedManagedAppId: string | undefined;
   if (body.expectedManagedAppId !== undefined) {
@@ -248,6 +258,8 @@ localPreviewBookmarksRoutes.post('/', async (c) => {
       return c.json({ error: LOCAL_PREVIEW_BOOKMARK_ERRORS.INVALID_MANAGED_APP_ID }, 400);
     }
     expectedManagedAppId = cleanExpectedManagedAppId;
+  } else if (options.requireManagedContract && typeof managedAppId === 'string') {
+    expectedManagedAppId = managedAppId;
   }
   const hasExpectedUpdatedAt = body.expectedUpdatedAt !== undefined;
   const expectedUpdatedAt = hasExpectedUpdatedAt
@@ -407,7 +419,20 @@ localPreviewBookmarksRoutes.post('/', async (c) => {
     bookmarks: scopeBookmarksForCaller(txOutcome.store.items, authority),
     revision: txOutcome.store.revision,
   });
-});
+}
+
+/** POST /api/local-preview-bookmarks */
+localPreviewBookmarksRoutes.post('/', (c) => handleUpsert(c, { requireManagedContract: false }));
+
+/**
+ * POST /api/local-preview-bookmarks/managed
+ * Dedicated route for daemon-managed Mini-Apps bookmark sync so older servers
+ * reject the request instead of mutating unlinked manual bookmarks.
+ */
+localPreviewBookmarksRoutes.post(
+  LOCAL_PREVIEW_BOOKMARKS_MANAGED_SUBPATH,
+  (c) => handleUpsert(c, { requireManagedContract: true }),
+);
 
 /** PATCH /api/local-preview-bookmarks/:id — atomic metadata update (`pinned` and/or `managedAppId`). */
 localPreviewBookmarksRoutes.patch('/:id', async (c) => {
@@ -505,7 +530,15 @@ async function handleDelete(
     env: Env;
     json: (data: unknown, status?: number) => Response;
   },
-  selector: { id?: unknown; serverId?: unknown; port?: unknown; path?: unknown; expectedManagedAppId?: unknown },
+  selector: {
+    id?: unknown;
+    serverId?: unknown;
+    port?: unknown;
+    path?: unknown;
+    expectedManagedAppId?: unknown;
+    expectedServerId?: unknown;
+  },
+  options: { requireManagedOwner?: boolean } = {},
 ): Promise<Response> {
   const userId = c.get('userId') as string;
   const authority = c.get('daemonCallerAuthority') as Extract<DaemonCallerAuthority, { ok: true }> | undefined;
@@ -519,6 +552,28 @@ async function handleDelete(
     : undefined;
   if (selector.expectedManagedAppId !== undefined && !expectedManagedAppId) {
     return c.json({ error: LOCAL_PREVIEW_BOOKMARK_ERRORS.INVALID_MANAGED_APP_ID }, 400);
+  }
+  if (options.requireManagedOwner && !expectedManagedAppId) {
+    return c.json({ error: LOCAL_PREVIEW_BOOKMARK_ERRORS.INVALID_MANAGED_APP_ID }, 400);
+  }
+
+  let expectedServerId: string | undefined;
+  if (selector.expectedServerId !== undefined) {
+    const cleanExpectedServerId = normalizeLocalPreviewBookmarkServerId(selector.expectedServerId);
+    if (!cleanExpectedServerId) {
+      return c.json({ error: LOCAL_PREVIEW_BOOKMARK_ERRORS.INVALID_SERVER_ID }, 400);
+    }
+    expectedServerId = cleanExpectedServerId;
+  }
+  // Bind managed deletes to the authenticated owner daemon's source serverId so
+  // uninstalling an app on srv-1 can never delete a bookmark already moved to srv-2.
+  if (authority?.kind === 'owner_daemon' && (options.requireManagedOwner || expectedManagedAppId)) {
+    if (expectedServerId && expectedServerId !== authority.sourceServerId) {
+      return c.json({ error: LOCAL_PREVIEW_BOOKMARK_ERRORS.FORBIDDEN, reason: SHARED_HOST_SCOPE_FORBIDDEN_REASON }, 403);
+    }
+    expectedServerId = authority.sourceServerId;
+  } else if (options.requireManagedOwner && !expectedServerId) {
+    return c.json({ error: LOCAL_PREVIEW_BOOKMARK_ERRORS.INVALID_SERVER_ID }, 400);
   }
 
   const rawServerId = selector.serverId !== undefined
@@ -549,6 +604,7 @@ async function handleDelete(
       ...(port !== null && port !== undefined ? { port } : {}),
       ...(typeof selector.path === 'string' ? { path: selector.path } : {}),
       ...(expectedManagedAppId ? { expectedManagedAppId } : {}),
+      ...(expectedServerId ? { expectedServerId } : {}),
     });
     if (!res.ok) {
       return { ok: false as const, status: 400, body: { error: res.error } };
@@ -575,12 +631,33 @@ async function handleDelete(
   });
 }
 
+/**
+ * DELETE /api/local-preview-bookmarks/managed/:id
+ * Dedicated managed-app delete route enforcing `(id, serverId, expectedManagedAppId)`
+ * atomically so older servers reject rather than performing an unguarded delete.
+ */
+localPreviewBookmarksRoutes.delete(`${LOCAL_PREVIEW_BOOKMARKS_MANAGED_SUBPATH}/:id`, async (c) => {
+  const queryExpectedApp = c.req.query('expectedManagedAppId');
+  const queryExpectedServer = c.req.query('expectedServerId');
+  return handleDelete(
+    c as never,
+    {
+      id: c.req.param('id'),
+      ...(queryExpectedApp !== undefined ? { expectedManagedAppId: queryExpectedApp } : {}),
+      ...(queryExpectedServer !== undefined ? { expectedServerId: queryExpectedServer } : {}),
+    },
+    { requireManagedOwner: true },
+  );
+});
+
 /** DELETE /api/local-preview-bookmarks/:id */
 localPreviewBookmarksRoutes.delete('/:id', async (c) => {
   const queryExpectedApp = c.req.query('expectedManagedAppId');
+  const queryExpectedServer = c.req.query('expectedServerId');
   return handleDelete(c as never, {
     id: c.req.param('id'),
     ...(queryExpectedApp !== undefined ? { expectedManagedAppId: queryExpectedApp } : {}),
+    ...(queryExpectedServer !== undefined ? { expectedServerId: queryExpectedServer } : {}),
   });
 });
 
@@ -591,6 +668,7 @@ localPreviewBookmarksRoutes.delete('/', async (c) => {
   const queryPort = c.req.query('port');
   const queryPath = c.req.query('path');
   const queryExpectedApp = c.req.query('expectedManagedAppId');
+  const queryExpectedServer = c.req.query('expectedServerId');
   if (queryId !== undefined || queryServerId !== undefined || queryPort !== undefined) {
     return handleDelete(c as never, {
       ...(queryId !== undefined ? { id: queryId } : {}),
@@ -598,6 +676,7 @@ localPreviewBookmarksRoutes.delete('/', async (c) => {
       ...(queryPort !== undefined ? { port: queryPort } : {}),
       ...(queryPath !== undefined ? { path: queryPath } : {}),
       ...(queryExpectedApp !== undefined ? { expectedManagedAppId: queryExpectedApp } : {}),
+      ...(queryExpectedServer !== undefined ? { expectedServerId: queryExpectedServer } : {}),
     });
   }
   const body = await c.req.json().catch(() => null);
