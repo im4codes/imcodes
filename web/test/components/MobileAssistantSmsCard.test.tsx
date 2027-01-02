@@ -257,7 +257,10 @@ describe('MobileAssistantSmsCard', () => {
     };
 
     const { getByTestId, queryByTestId } = render(<MobileAssistantSmsCard />);
-    await waitFor(() => expect(getByTestId('mas-filter-section')).toBeTruthy());
+    await waitFor(() => expect(getByTestId('mas-tab-filter')).toBeTruthy());
+    fireEvent.click(getByTestId('mas-tab-filter'));
+    expect(getByTestId('mas-panel-filter').hidden).toBe(false);
+    expect(getByTestId('mas-filter-section')).toBeTruthy();
 
     // Switch to whitelist -> empty whitelist warning must appear immediately.
     fireEvent.click(getByTestId('mas-mode-whitelist'));
@@ -278,11 +281,15 @@ describe('MobileAssistantSmsCard', () => {
     expect(allowChips.textContent).toContain('Bank of China');
     expect(allowChips.textContent).not.toContain('9555595588');
 
+    // Expand secondary/other-side lists disclosure for deny presets & deny senders in whitelist mode.
+    fireEvent.click(getByTestId('mas-filter-advanced-toggle'));
+
     // Preset chips append editable tokens.
     fireEvent.click(getByTestId('mas-preset-ads'));
     expect(getByTestId('mas-deny-keywords-chips')).toBeTruthy();
 
-    // Live tester evaluates OTP block vs allowed bank alert vs whitelist miss.
+    // Expand local filter tester disclosure and evaluate OTP block vs allowed bank alert.
+    fireEvent.click(getByTestId('mas-filter-tester-toggle'));
     fireEvent.input(getByTestId('mas-test-sender-input'), { target: { value: '95555' } });
     fireEvent.input(getByTestId('mas-test-body-input'), { target: { value: '您的登录验证码为 123456，请勿泄露' } });
     expect(getByTestId('mas-test-result').className).toContain('is-block');
@@ -310,7 +317,14 @@ describe('MobileAssistantSmsCard', () => {
 
   it('renders pure iPhone Option A guide and supports Option B webhook create, one-time secret reveal, copy, test send, rotate, and delete with custom filter phrase round-trip', async () => {
     const { getByTestId, queryByTestId } = render(<MobileAssistantSmsCard />);
-    await waitFor(() => expect(getByTestId('mas-iphone-option-a')).toBeTruthy());
+    await waitFor(() => expect(getByTestId('mas-tab-setup')).toBeTruthy());
+    fireEvent.click(getByTestId('mas-tab-setup'));
+    expect(getByTestId('mas-panel-setup').hidden).toBe(false);
+
+    // Tutorial blocks are collapsed by default; expand both Option A and Option B tutorials.
+    fireEvent.click(getByTestId('mas-iphone-option-a-toggle'));
+    expect(getByTestId('mas-iphone-option-a')).toBeTruthy();
+    fireEvent.click(getByTestId('mas-webhook-tutorial-toggle'));
     expect(getByTestId('mas-iphone-option-b')).toBeTruthy();
 
     // JSON template keeps protocol keys sender/body with localized sample values.
@@ -390,6 +404,9 @@ describe('MobileAssistantSmsCard', () => {
     ]);
 
     const { getByTestId } = render(<MobileAssistantSmsCard />);
+    await waitFor(() => expect(getByTestId('mas-tab-setup')).toBeTruthy());
+    fireEvent.click(getByTestId('mas-tab-setup'));
+    expect(getByTestId('mas-panel-setup').hidden).toBe(false);
     await waitFor(() => expect(getByTestId('mas-webhook-row-wh_1')).toBeTruthy());
 
     const row = getByTestId('mas-webhook-row-wh_1');
@@ -416,6 +433,8 @@ describe('MobileAssistantSmsCard', () => {
 
     fireEvent.click(getByTestId('mas-rule-add-btn'));
     const modal = getByTestId('mas-rule-modal');
+    // Optional match conditions are collapsed by default; expand to inspect source selector & condition inputs.
+    fireEvent.click(getByTestId('mas-rule-conditions-toggle'));
     // Only the optional source scope selector may be a <select> — target session uses AgentSessionPicker.
     expect(modal.querySelectorAll('select')).toHaveLength(1);
     expect(modal.querySelector('#mas-rule-source')).toBeTruthy();
@@ -502,6 +521,9 @@ describe('MobileAssistantSmsCard', () => {
 
   it('supports inbox search, refresh, single delete, and confirmed clear-all', async () => {
     const { getByTestId, queryByTestId } = render(<MobileAssistantSmsCard />);
+    await waitFor(() => expect(getByTestId('mas-tab-inbox')).toBeTruthy());
+    fireEvent.click(getByTestId('mas-tab-inbox'));
+    expect(getByTestId('mas-panel-inbox').hidden).toBe(false);
     await waitFor(() => expect(getByTestId('mas-inbox-list')).toBeTruthy());
     expect(getByTestId('mas-inbox-row-msg_2')).toBeTruthy();
     expect(getByTestId('mas-inbox-row-msg_1')).toBeTruthy();
