@@ -69,7 +69,7 @@ IM.codes 是一座**自托管、源码公开、个人使用完全免费**的 **A
 
 ## 近期重大更新（v1.2 · 2027-01）
 
-- **微应用运行时与同步收藏夹（入口：右上角 `🌐` 本地网页预览 → 收藏夹）：** 所有跨端同步的本地预览书签（`local_preview_bookmarks_manage`）与微应用卡片均位于界面**右上角 `🌐`（本地网页预览）浏览器按钮 → 「收藏夹」**内（无独立顶层菜单）。支持守护进程托管 `127.0.0.1:18400–18999` 本地 Node.js 应用、实时健康绿/黄/红圆点、管理抽屉（概览 / 日志 / AI Schema / 启停重启 / 导出备份上限 4 MB / 卸载）、一键**部署到常驻服务器**（保留数据 + 失败自动回滚，受控节点除外）、`imcodes apps` CLI 与 `mini_apps_manage` MCP 工具。 **默认自带 AI 接入（无需单独要求）：** 每个由 AI 构建的微应用默认自动暴露本机回环 HTTP/JSON 接口与 `GET /api/schema` 给 IM.codes 自己的 AI（直接在聊天里读写操控），严禁在微应用 UI 内自建重复的嵌入式 AI 对话框或直连大模型 API 客户端。
+- **微应用运行时与同步收藏夹（入口：右上角 `🌐` 本地网页预览 → 收藏夹）：** 所有跨端同步的本地预览书签（`local_preview_bookmarks_manage`）与微应用卡片均位于界面**右上角 `🌐`（本地网页预览）浏览器按钮 → 「收藏夹」**内（无独立顶层菜单）。支持守护进程托管 `127.0.0.1:18400–18999` 本地 Node.js 应用、实时健康绿/黄/红圆点、管理抽屉（概览 / 日志 / AI Schema / 启停重启 / 导出备份上限 4 MB / 卸载）、一键**部署到常驻服务器**（保留数据 + 失败自动回滚，受控节点除外）、`imcodes apps` CLI 与 `mini_apps_manage` MCP 工具。 **默认自带 AI 接入（无需单独要求）：** 每个由 AI 构建的微应用默认自动暴露本机回环 HTTP/JSON 接口与 `GET /api/schema` 给 IM.codes 自己的 AI（直接在聊天里读写操控），严禁在微应用 UI 内自建重复的嵌入式 AI 对话框或直连大模型 API 客户端。已安装微应用会**自动纳入大模型索引**——例如建好「**AI 记账**」后，以后任意新对话发一句 *「午饭 35 元记一笔」*，AI 就能自动读取 `/api/schema` 并通过本机 HTTP 接口记账。
 - **一人集团（OPC 2.0）与参谋团：** 顶层**董事长办公室**、30 秒一键建集团向导、6 套行业蓝图与能力包、部门目录与负责人直达派单（`org_units_manage`）、**参谋团**（`advisory_council_manage`，`general_3` / `lightweight_1` 模板与盲投决策）以及工作流级视觉验收门禁。
 - **记忆中心（4 页签）、三层重要记忆与知识挂载：** 统一 `memory_manage` 管理全局/组织/项目三层重要记忆（身份 + 重要记忆合并总预算 25,000 Tokens、常驻下限 4,000 Tokens）、异步四合一压缩治理、**四级身份防覆盖保护与 15 版历史差异对比/一键恢复**，以及**云文档三层知识挂载**（L0/L1 零 LLM 大纲 + L2 作用域混合 RAG）。
 - **个人手机超级助理与实时音视频控机（Live Control）：** 多源收件箱（Android 只读增量短信/通知 + OTP 护盾、iOS 快捷指令 AppIntents 转发与附件）、反向手机动作引擎（**iOS < 26** 无 AlarmKit 时闹钟自动回退为高优先级提醒/日历），以及对话内实时音视频 **Live Control**（打断 barge-in、摄像头/屏幕共享、WebRTC P2P 直连 DataChannel、PC 桌面端本地采集）。
@@ -318,7 +318,7 @@ while True:
 
 - **WebRTC P2P/TURN 与最高 60Hz 采集：** 声明 `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1`，视频与键鼠零 HTTP/WS 中转，支持 MJPEG 自动回退与恢复。采集卡原生最高支持 **60Hz**（`1080p`/`720p`）：P2P 直连不设人为帧率上限，TURN 中继按 `relayBitrateCapBps` 带宽自适应。
 - **USB OTG HID、虚拟介质（MSD）与 ATX：** USB OTG HID / CH9329 键鼠模拟，支持本地上传或远程 URL 拉取挂载 ISO 实现 BIOS 级重装系统；原生 `/dev/gpiochipN` ATX 开关机控制并自动兼容 One-KVM SQLite 配置；支持 **7 级硬件序列号自动命名**以区分多台 `AIKVMbox`。
-- **免驱 AI 桥接与跨系统键位映射：** `crates/imcodes-aikvm-bridge/` 走 Windows CDC-ACM 串口，暴露 UI 树读取与绕过输入法的 `OP_TYPE_TEXT`（自动回退 USB HID），支持目标系统自动识别与按机记忆 `macOS ↔ Windows/macOS/Linux` 键位映射。同时支持 **USB 串口剪贴板粘贴**（默认关闭 `allowClipboard`）与**纯 HID Unicode / 中文输入**及自动回退。
+- **免驱 AI 桥接与跨系统键位映射：** `crates/imcodes-aikvm-bridge/` 走 Windows CDC-ACM 串口，暴露 UI 树读取与绕过输入法的 `OP_TYPE_TEXT`（自动回退 USB HID），支持目标系统自动识别与按机记忆 `macOS ↔ Windows/macOS/Linux` 键位映射。在支持 USB 串口桥接的 Windows 目标机上，单段文本粘贴会自动写入目标剪贴板并发送 `Ctrl+V`（多段文本或旧版省略该字段的请求不走剪贴板）；不支持时自动回退串口文本输入或**纯 HID Unicode / 中文输入**。
 - **运维与控制台体验：** 终端自动跳过首次开机改密向导直达 root shell，固定单行状态栏完整保留画面高度，兼容 One-KVM v2、PiKVM `kvmd`、NanoKVM、JetKVM 等多后端，提供 `scripts/aikvm-lan-provision.mjs` 局域网一键配网脚本。
 
 ### 核心规格一览（`AIKVMbox`）

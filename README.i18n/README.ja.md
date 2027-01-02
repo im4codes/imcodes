@@ -59,7 +59,7 @@ IM.codes は、**セルフホスト・ソース公開・個人利用は完全無
 
 ## 最新アップデート（v1.2 · 2027-01）
 
-- **Mini-Apps ランタイム＆同期ブックマーク（入口：右上 `🌐` ローカルWebプレビュー → ブックマーク）：** 同期ブックマーク（`local_preview_bookmarks_manage`）と Mini-App カードは画面**右上の `🌐`（ローカルWebプレビュー）ブラウザボタン → 「ブックマーク」**内にあります。`127.0.0.1:18400–18999` の Daemon 管理 Node.js アプリ、ライブヘルスドット、管理ドロワー（概要・ログ・AI Schema・起動/停止/再起動・バックアップ出力上限 4 MB・削除）、**常時稼働サーバーへの一括配備**（データ保持＋自動ロールバック、制御ノード除外）、`imcodes apps` CLI、`mini_apps_manage` MCP を提供。 **既定で AI 連携対応（個別指定不要）：** AI が作成するすべての Mini-App はデフォルトでローカルループバック HTTP/JSON API と `GET /api/schema` を IM.codes 自身の AI に自動公開します（チャットから直接操作）。UI 内に重複する埋め込み AI チャット欄や直接 LLM API クライアントは実装しません。
+- **Mini-Apps ランタイム＆同期ブックマーク（入口：右上 `🌐` ローカルWebプレビュー → ブックマーク）：** 同期ブックマーク（`local_preview_bookmarks_manage`）と Mini-App カードは画面**右上の `🌐`（ローカルWebプレビュー）ブラウザボタン → 「ブックマーク」**内にあります。`127.0.0.1:18400–18999` の Daemon 管理 Node.js アプリ、ライブヘルスドット、管理ドロワー（概要・ログ・AI Schema・起動/停止/再起動・バックアップ出力上限 4 MB・削除）、**常時稼働サーバーへの一括配備**（データ保持＋自動ロールバック、制御ノード除外）、`imcodes apps` CLI、`mini_apps_manage` MCP を提供。 **既定で AI 連携対応（個別指定不要）：** AI が作成するすべての Mini-App はデフォルトでローカルループバック HTTP/JSON API と `GET /api/schema` を IM.codes 自身の AI に自動公開します（チャットから直接操作）。UI 内に重複する埋め込み AI チャット欄や直接 LLM API クライアントは実装しません。導入済み Mini-App は **LLM に自動インデックス**されるため、「**AI 家計簿**」を作っておけば別チャットで *「ランチ 1,200 円を記録して」* と送るだけで `/api/schema` を読みローカル HTTP API で記帳できます。
 - **OPC 2.0（一人グループ）＆参謀団：** 最上位**会長室**、30 秒セットアップ、6 業界ブループリント、`org_units_manage`、**参謀団**（`advisory_council_manage`、`general_3` / `lightweight_1`、ブラインド投票）、ビジュアル受入ゲート。
 - **メモリセンター（4 タブ）＆ 3 層ナレッジマウント：** `memory_manage` による 3 層重要メモリ（合計予算 25,000 Tokens／常駐下限 4,000 Tokens）、非同期 4-in-1 圧縮ガバナンス、**15 世代アイデンティティ履歴**とワンクリック復元、**クラウド文書 3 層ナレッジマウント**（LLM 不要 L0/L1＋L2 ハイブリッド RAG）。
 - **個人モバイルスーパーアシスタント＆ Live Control：** Android 増分 SMS/通知＋OTP シールド、iOS ショートカット AppIntents、逆方向操作（**iOS < 26** アラーム自動フォールバック）、リアルタイム音声/映像 **Live Control**（barge-in、カメラ/画面共有、WebRTC P2P DataChannel、PC ローカル画面キャプチャ）。
@@ -288,7 +288,7 @@ English、简体中文、繁體中文、Español、Русский、日本語、
 
 - **WebRTC P2P/TURN & 最大 60Hz キャプチャ:** `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1` を採用し、映像・入力の HTTP/WS 中継ゼロ＆MJPEG 自動フォールバック。キャプチャカードは最大 **60Hz**（`1080p`/`720p`）：直結 P2P は FPS 上限なし、TURN 中継は `relayBitrateCapBps` で自動制御。
 - **USB OTG HID・Virtual Media (MSD)・ATX:** USB OTG HID / CH9329 キーボード＆マウス、ISO のアップロード/URL 取得マウントによる BIOS レベル導入、`/dev/gpiochipN` ATX 電源制御（One-KVM SQLite 互換）、**7 階層ハードウェアシリアル自動命名**。
-- **ドライバレス AI ブリッジ & クロス OS キーマップ:** `crates/imcodes-aikvm-bridge/` が CDC-ACM シリアルで UI ツリー取得と IME 回避 `OP_TYPE_TEXT`（HID フォールバック付き）を提供し、OS 自動判別・マシン別キーマップ記憶（`macOS ↔ Windows/macOS/Linux`）に対応。 **USB シリアルクリップボード貼付**（既定 `allowClipboard: false`）と**純 HID Unicode／中国語入力**にも対応。
+- **ドライバレス AI ブリッジ & クロス OS キーマップ:** `crates/imcodes-aikvm-bridge/` が CDC-ACM シリアルで UI ツリー取得と IME 回避 `OP_TYPE_TEXT`（HID フォールバック付き）を提供し、OS 自動判別・マシン別キーマップ記憶（`macOS ↔ Windows/macOS/Linux`）に対応。USB シリアルブリッジ対応の Windows ターゲットでは単一チャンク貼付が自動でクリップボードへ書き込み `Ctrl+V` を送信（複数チャンクや同フィールド省略の旧リクエストは不使用）。非対応時はシリアル入力や**純 HID Unicode／中国語入力**へ自動フォールバック。
 - **運用 polish:** 初回パスワード変更ウィザードをスキップして root shell へ直行、1 行固定ステータスバー、One-KVM v2 / PiKVM `kvmd` / NanoKVM / JetKVM マルチバックエンド対応、`scripts/aikvm-lan-provision.mjs` による高速 LAN セットアップ。
 
 ### 概要スペック（`AIKVMbox`）

@@ -69,7 +69,7 @@ IM.codes는 여러 머신에서 5–10개 프로젝트를 병렬로 운영하기
 
 ## 최신 업데이트 (v1.2 · 2027-01)
 
-- **Mini-Apps 런타임 및 동기화 즐겨찾기 (진입: 우측 상단 `🌐` 로컬 웹 미리보기 → 즐겨찾기):** 동기화 북마크(`local_preview_bookmarks_manage`)와 Mini-App 카드는 화면 **우측 상단 `🌐`(로컬 웹 미리보기) 브라우저 버튼 → 「즐겨찾기」** 안에 있습니다. `127.0.0.1:18400–18999` Daemon 관리 Node.js 앱, 실시간 상태 점, 관리 드로어(개요/로그/AI Schema/시작·중지·재시작/백업 최대 4 MB/삭제), **상시 서버 원클릭 배포**(데이터 보존 + 자동 롤백, 제어 노드 제외), `imcodes apps` CLI, `mini_apps_manage` MCP 제공. **기본 AI 연동 지원 (별도 요청 불필요):** AI가 만드는 모든 Mini-App은 기본적으로 로컬 루프백 HTTP/JSON API와 `GET /api/schema`를 IM.codes 자체 AI에 자동 공개합니다(채팅에서 직접 제어). UI 내부에 중복된 임베디드 AI 채팅창이나 직접 LLM API 클라이언트를 넣지 않습니다.
+- **Mini-Apps 런타임 및 동기화 즐겨찾기 (진입: 우측 상단 `🌐` 로컬 웹 미리보기 → 즐겨찾기):** 동기화 북마크(`local_preview_bookmarks_manage`)와 Mini-App 카드는 화면 **우측 상단 `🌐`(로컬 웹 미리보기) 브라우저 버튼 → 「즐겨찾기」** 안에 있습니다. `127.0.0.1:18400–18999` Daemon 관리 Node.js 앱, 실시간 상태 점, 관리 드로어(개요/로그/AI Schema/시작·중지·재시작/백업 최대 4 MB/삭제), **상시 서버 원클릭 배포**(데이터 보존 + 자동 롤백, 제어 노드 제외), `imcodes apps` CLI, `mini_apps_manage` MCP 제공. **기본 AI 연동 지원 (별도 요청 불필요):** AI가 만드는 모든 Mini-App은 기본적으로 로컬 루프백 HTTP/JSON API와 `GET /api/schema`를 IM.codes 자체 AI에 자동 공개합니다(채팅에서 직접 제어). UI 내부에 중복된 임베디드 AI 채팅창이나 직접 LLM API 클라이언트를 넣지 않습니다. 설치된 Mini-App은 **LLM에 자동 인덱싱**되어 「**AI 가계부**」를 만들어 두면 이후 어떤 채팅에서든 *「점심 12,000원 기록해 줘」*라고 말해 `/api/schema` 기반으로 바로 기록할 수 있습니다.
 - **OPC 2.0(1인 그룹) 및 자문단:** 최상위 **회장실**, 30초 마법사, 6개 업종 블루프린트, `org_units_manage`, **자문단**(`advisory_council_manage`, `general_3` / `lightweight_1`, 블라인드 투표), 시각 검수 게이트.
 - **메모리 센터(4탭) 및 3계층 지식 마운트:** `memory_manage` 3계층 중요 메모리(합산 예산 25,000 Tokens / 상시 하한 4,000 Tokens), 비동기 4-in-1 압축 거버넌스, **15개 버전 신원 기록** 및 원클릭 복원, **클라우드 문서 3계층 지식 마운트**(무 LLM L0/L1 + L2 하이브리드 RAG).
 - **개인 모바일 슈퍼 어시스턴트 및 Live Control:** Android 증분 SMS/알림 + OTP 보호, iOS 단축어 AppIntents, 역방향 동작(**iOS < 26** 알람 자동 폴백), 실시간 음성/영상 **Live Control**(barge-in, 카메라/화면 공유, WebRTC P2P DataChannel, PC 로컬 캡처).
@@ -298,7 +298,7 @@ English, 简体中文, 繁體中文, Español, Русский, 日本語, 한국
 
 - **WebRTC P2P/TURN & 최대 60Hz 캡처:** `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1` 지원, 영상·입력 HTTP/WS 중계 제로 및 MJPEG 자동 폴백/복구. 캡처 카드는 최대 **60Hz**(`1080p`/`720p`): P2P 직결 FPS 제한 없음, TURN 릴레이는 `relayBitrateCapBps`로 적응 제어.
 - **USB OTG HID, Virtual Media (MSD) & ATX:** USB OTG HID / CH9329 키보드·마우스, ISO 업로드/URL 마운트, `/dev/gpiochipN` ATX 전원 제어(One-KVM SQLite 호환), **7단계 하드웨어 시리얼 자동 명명**.
-- **무드라이버 AI 브리지 & 크로스 OS 키맵:** `crates/imcodes-aikvm-bridge/`가 CDC-ACM 시리얼로 UI 트리 조회 및 IME 우회 `OP_TYPE_TEXT`(HID 폴백)를 제공하며 대상 OS 자동 감지·기기별 키맵 기억(`macOS ↔ Windows/macOS/Linux`) 지원. **USB 시리얼 클립보드 붙여넣기**(기본 `allowClipboard: false`) 및 **순수 HID 유니코드/중국어 입력**도 지원합니다.
+- **무드라이버 AI 브리지 & 크로스 OS 키맵:** `crates/imcodes-aikvm-bridge/`가 CDC-ACM 시리얼로 UI 트리 조회 및 IME 우회 `OP_TYPE_TEXT`(HID 폴백)를 제공하며 대상 OS 자동 감지·기기별 키맵 기억(`macOS ↔ Windows/macOS/Linux`) 지원. USB 시리얼 브리지 지원 Windows 대상에서는 단일 청크 붙여넣기가 대상 클립보드에 자동 기록 후 `Ctrl+V`를 전송합니다(다중 청크·필드 생략 구버전 요청 제외). 미지원 시 시리얼 입력 또는 **순수 HID 유니코드/중국어 입력**으로 자동 폴백됩니다.
 - **운영 편의:** 첫 부팅 비밀번호 마법사 스킵 후 root shell 직행, 1줄 고정 상태 바, One-KVM v2 / PiKVM `kvmd` / NanoKVM / JetKVM 호환, `scripts/aikvm-lan-provision.mjs` 지원.
 
 ### 한눈에 보기 (`AIKVMbox`)

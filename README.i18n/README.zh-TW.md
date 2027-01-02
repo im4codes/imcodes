@@ -59,7 +59,7 @@ IM.codes 是一座**自託管、源碼公開、個人完全免費**、零廠商�
 
 ## 近期重大更新（v1.2 · 2027-01）
 
-- **微應用執行期與同步收藏夾（入口：右上角 `🌐` 本機網頁預覽 → 收藏夾）：** 所有跨裝置同步的預覽書籤（`local_preview_bookmarks_manage`）與微應用卡片皆位於介面**右上角 `🌐`（本機網頁預覽）瀏覽器按鈕 → 「收藏夾」**內。支援 Daemon 託管 `127.0.0.1:18400–18999` Node.js 應用、即時健康圓點、管理抽屜（概覽／日誌／AI Schema／啟停重啟／匯出備份上限 4 MB／解除安裝）、一鍵**部署到常駐伺服器**（保留資料 + 自動回滾，受控節點除外）、`imcodes apps` CLI 與 `mini_apps_manage` MCP 工具。 **預設內建 AI 接入（無需額外要求）：** 每個由 AI 建立的微應用預設自動暴露本機回環 HTTP/JSON 介面與 `GET /api/schema` 給 IM.codes 自己的 AI（直接在聊天讀寫操控），嚴禁在微應用 UI 內自建重複的嵌入式 AI 對話框或直連 LLM API 用戶端。
+- **微應用執行期與同步收藏夾（入口：右上角 `🌐` 本機網頁預覽 → 收藏夾）：** 所有跨裝置同步的預覽書籤（`local_preview_bookmarks_manage`）與微應用卡片皆位於介面**右上角 `🌐`（本機網頁預覽）瀏覽器按鈕 → 「收藏夾」**內。支援 Daemon 託管 `127.0.0.1:18400–18999` Node.js 應用、即時健康圓點、管理抽屜（概覽／日誌／AI Schema／啟停重啟／匯出備份上限 4 MB／解除安裝）、一鍵**部署到常駐伺服器**（保留資料 + 自動回滾，受控節點除外）、`imcodes apps` CLI 與 `mini_apps_manage` MCP 工具。 **預設內建 AI 接入（無需額外要求）：** 每個由 AI 建立的微應用預設自動暴露本機回環 HTTP/JSON 介面與 `GET /api/schema` 給 IM.codes 自己的 AI（直接在聊天讀寫操控），嚴禁在微應用 UI 內自建重複的嵌入式 AI 對話框或直連 LLM API 用戶端。已安裝微應用會**自動納入模型索引**——例如建好「**AI 記帳**」後，之後任意新對話傳一句 *「午餐 120 元記一筆」*，AI 即自動讀取 `/api/schema` 並透過本機 HTTP 介面記帳。
 - **一人集團（OPC 2.0）與參謀團：** 頂層**董事長辦公室**、30 秒建集團精靈、6 套產業藍圖、部門目錄與負責人直達派單（`org_units_manage`）、**參謀團**（`advisory_council_manage`，`general_3` / `lightweight_1` 範本與盲投）以及工作流視覺驗收門檻。
 - **記憶中心（4 分頁）、三層重要記憶與知識掛載：** 統一 `memory_manage`（合併預算 25,000 Tokens／常駐下限 4,000 Tokens）、非同步四合一壓縮治理、**15 版身分歷史差異預覽與一鍵還原**，以及**雲端文件三層知識掛載**（L0/L1 零 LLM 大綱 + L2 作用域混合 RAG）。
 - **個人手機超級助理與即時音視訊控機（Live Control）：** 多源收件匣（Android 唯讀增量簡訊／通知 + OTP 護盾、iOS 捷徑 AppIntents 轉發與附件）、反向動作引擎（**iOS < 26** 自動回退提醒／行事曆）與即時音視訊 **Live Control**（barge-in、相機／螢幕分享、WebRTC P2P DataChannel、PC 本機擷取）。
@@ -307,7 +307,7 @@ while True:
 
 - **WebRTC P2P/TURN 與最高 60Hz 擷取：** 宣告 `remote.desktop.session.v3` / `capture.kvm.v1` / `encoder.h264.v1` / `input.v1`，視訊與鍵鼠零 HTTP/WS 中繼，支援 MJPEG 自動回退與恢復。擷取卡原生最高支援 **60Hz**（`1080p`/`720p`）：P2P 直連不設人為幀率上限，TURN 中繼依 `relayBitrateCapBps` 頻寬自適應。
 - **USB OTG HID、虛擬介質（MSD）與 ATX：** USB OTG HID / CH9329 鍵鼠模擬，支援本地上傳或遠端 URL 拉取掛載 ISO 實現 BIOS 級重灌系統；原生 `/dev/gpiochipN` ATX 開關機控制並自動相容 One-KVM SQLite 設定；支援 **7 級硬體序號自動命名**以區分多台 `AIKVMbox`。
-- **免驅 AI 橋接與跨系統鍵位對應：** `crates/imcodes-aikvm-bridge/` 走 Windows CDC-ACM 序列埠，暴露 UI 樹讀取與繞過輸入法的 `OP_TYPE_TEXT`（自動回退 USB HID），支援目標系統自動識別與依機記憶 `macOS ↔ Windows/macOS/Linux` 鍵位對應。 亦支援 **USB 序列埠剪貼簿貼上**（預設關閉 `allowClipboard`）與**純 HID Unicode／中文輸入**。
+- **免驅 AI 橋接與跨系統鍵位對應：** `crates/imcodes-aikvm-bridge/` 走 Windows CDC-ACM 序列埠，暴露 UI 樹讀取與繞過輸入法的 `OP_TYPE_TEXT`（自動回退 USB HID），支援目標系統自動識別與依機記憶 `macOS ↔ Windows/macOS/Linux` 鍵位對應。在支援 USB 序列埠橋接的 Windows 目標機上，單段文字貼上會自動寫入目標剪貼簿並發送 `Ctrl+V`（多段文字或舊版省略該欄位的請求不走剪貼簿）；不支援時自動回退序列埠文字輸入或**純 HID Unicode／中文輸入**。
 - **維運與控制台體驗：** 終端自動跳過首次開機改密精靈直達 root shell，固定單行狀態列完整保留畫面高度，相容 One-KVM v2、PiKVM `kvmd`、NanoKVM、JetKVM 等多後端，提供 `scripts/aikvm-lan-provision.mjs` 區域網路一鍵配網腳本。
 
 ### 核心規格一覽（`AIKVMbox`）
