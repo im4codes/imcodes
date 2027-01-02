@@ -10121,7 +10121,7 @@
       "name_label": "規則名稱",
       "name_placeholder": "如 銀行通知分析",
       "source_label": "來源範圍",
-      "source_any": "任何 Android 裝置或 Webhook",
+      "source_any": "任意裝置或 Webhook",
       "sender_filter": "寄件人包含（選填）",
       "sender_placeholder": "如 95588, 95555 或空格分隔",
       "body_filter": "內容包含（選填）",

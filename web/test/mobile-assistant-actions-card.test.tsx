@@ -162,6 +162,29 @@ describe('MobileAssistantActionsCard', () => {
     expect(setActionOpts).toHaveBeenCalledWith(lastSaved);
   });
 
+  it('aborts save without calling PUT if refreshing latest server settings fails', async () => {
+    let getCount = 0;
+    const putMock = vi.fn();
+    apiFetchMock.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === MOBILE_ASSISTANT_ACTION_API_PATH.SETTINGS && (!init?.method || init.method === 'GET')) {
+        getCount += 1;
+        if (getCount >= 2) throw new Error('offline');
+        return { settings: defaultMobileAssistantActionSettings() };
+      }
+      if (path === MOBILE_ASSISTANT_ACTION_API_PATH.SETTINGS && init?.method === 'PUT') {
+        putMock(init.body);
+        return { settings: defaultMobileAssistantActionSettings() };
+      }
+      return { actions: [] };
+    });
+
+    const { getByTestId } = render(<MobileAssistantActionsCard />);
+    await waitFor(() => expect((getByTestId('maa-save-btn') as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(getByTestId('maa-save-btn'));
+    await waitFor(() => expect(getByTestId('maa-save-notice').textContent).toBe('offline'));
+    expect(putMock).not.toHaveBeenCalled();
+  });
+
   it('isolates iOS actions UI, hides Android controls/button, and preserves Android settings on save', async () => {
     (globalThis as Record<string, unknown>).Capacitor = {
       isNativePlatform: () => true,
@@ -169,7 +192,7 @@ describe('MobileAssistantActionsCard', () => {
       Plugins: {},
     };
 
-    const initialSettings: MobileAssistantActionSettings = {
+    let serverSettings: MobileAssistantActionSettings = {
       ...defaultMobileAssistantActionSettings(),
       enabled: true,
       allowedShortcuts: ['Evening Brief'],
@@ -178,10 +201,11 @@ describe('MobileAssistantActionsCard', () => {
     let lastSaved: MobileAssistantActionSettings | null = null;
     apiFetchMock.mockImplementation(async (path: string, init?: RequestInit) => {
       if (path === MOBILE_ASSISTANT_ACTION_API_PATH.SETTINGS && (!init?.method || init.method === 'GET')) {
-        return { settings: initialSettings };
+        return { settings: serverSettings };
       }
       if (path === MOBILE_ASSISTANT_ACTION_API_PATH.SETTINGS && init?.method === 'PUT') {
         lastSaved = JSON.parse(String(init.body)) as MobileAssistantActionSettings;
+        serverSettings = lastSaved;
         return { settings: lastSaved };
       }
       return { actions: [] };
@@ -200,6 +224,16 @@ describe('MobileAssistantActionsCard', () => {
     expect(optionValues).toContain(MOBILE_ASSISTANT_ACTION_TYPE.RUN_SHORTCUT);
     expect(optionValues).toHaveLength(7);
 
+    // Simulate Android updating its broadcast allowlist & disabling android_broadcast on the server
+    // AFTER iPhone already loaded the page.
+    serverSettings = {
+      ...serverSettings,
+      allowedBroadcastActions: ['com.example.NEW_FROM_ANDROID'],
+      allowedActionTypes: serverSettings.allowedActionTypes.filter(
+        (t) => t !== MOBILE_ASSISTANT_ACTION_TYPE.ANDROID_BROADCAST,
+      ),
+    };
+
     // Edit shortcut allowlist & toggle run_shortcut, then save.
     fireEvent.input(getByTestId('maa-shortcut-input'), { target: { value: 'Home, Lights' } });
     fireEvent.click(getByTestId('maa-shortcut-add-btn'));
@@ -211,9 +245,9 @@ describe('MobileAssistantActionsCard', () => {
     expect(lastSaved!.allowedShortcuts).toEqual(['Evening Brief', 'Home, Lights']);
     expect(lastSaved!.allowUnlistedShortcuts).toBe(true);
     expect(lastSaved!.allowedActionTypes).not.toContain(MOBILE_ASSISTANT_ACTION_TYPE.RUN_SHORTCUT);
-    // Android-only fields MUST be preserved untouched.
-    expect(lastSaved!.allowedBroadcastActions).toEqual(['com.example.TASKER_EVENT']);
-    expect(lastSaved!.allowedActionTypes).toContain(MOBILE_ASSISTANT_ACTION_TYPE.ANDROID_BROADCAST);
+    // Latest Android-only fields updated concurrently MUST be preserved (not overwritten by stale snapshot).
+    expect(lastSaved!.allowedBroadcastActions).toEqual(['com.example.NEW_FROM_ANDROID']);
+    expect(lastSaved!.allowedActionTypes).not.toContain(MOBILE_ASSISTANT_ACTION_TYPE.ANDROID_BROADCAST);
   });
 
   it('shows cross-device controls and all 8 action types on web and unknown platforms while hiding native Android button', async () => {
@@ -533,14 +567,16 @@ describe('MobileAssistantActionsCard', () => {
   });
 
   it('preserves multiline LF/CRLF broadcast actions as distinct case-sensitive entries via Add and direct Save', async () => {
+    let currentSettings: MobileAssistantActionSettings = defaultMobileAssistantActionSettings();
     const savedBodies: MobileAssistantActionSettings[] = [];
     apiFetchMock.mockImplementation(async (path: string, init?: RequestInit) => {
       if (path === MOBILE_ASSISTANT_ACTION_API_PATH.SETTINGS && (!init?.method || init.method === 'GET')) {
-        return { settings: defaultMobileAssistantActionSettings() };
+        return { settings: currentSettings };
       }
       if (path === MOBILE_ASSISTANT_ACTION_API_PATH.SETTINGS && init?.method === 'PUT') {
         const body = JSON.parse(String(init.body)) as MobileAssistantActionSettings;
         savedBodies.push(body);
+        currentSettings = body;
         return { settings: body };
       }
       return { actions: [] };

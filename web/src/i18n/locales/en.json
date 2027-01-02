@@ -10121,7 +10121,7 @@
       "name_label": "Rule name",
       "name_placeholder": "e.g. Bank alert review",
       "source_label": "Source filter",
-      "source_any": "Any Android device or webhook",
+      "source_any": "Any device or webhook",
       "sender_filter": "Sender contains (optional)",
       "sender_placeholder": "e.g. 95588, 95555 or space-separated",
       "body_filter": "Body contains (optional)",

@@ -10121,7 +10121,7 @@
       "name_label": "规则名称",
       "name_placeholder": "如 银行动账提醒分析",
       "source_label": "来源范围",
-      "source_any": "任意 Android 设备或 Webhook",
+      "source_any": "任意设备或 Webhook",
       "sender_filter": "发件人包含（可选）",
       "sender_placeholder": "如 95588, 95555 或空格分隔",
       "body_filter": "正文包含（可选）",

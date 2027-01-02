@@ -544,13 +544,13 @@ describe('MobileAssistantSmsCard', () => {
     await waitFor(() => expect(getByTestId('mas-inbox-empty')).toBeTruthy());
   });
 
-  it('isolates Filter and Setup tabs on native iOS and preserves server-stored Android app filters on save', async () => {
+  it('isolates Filter and Setup tabs on native iOS, preserves concurrent Android app filters on save, and uses neutral rule source label', async () => {
     (globalThis as Record<string, unknown>).Capacitor = {
       isNativePlatform: () => true,
       getPlatform: () => 'ios',
       Plugins: {},
     };
-    const iosFilterWithAndroidApps: MobileAssistantSmsFilterConfig = {
+    let serverFilter: MobileAssistantSmsFilterConfig = {
       filterMode: MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST,
       blockOtp: true,
       allowSenders: [],
@@ -560,15 +560,27 @@ describe('MobileAssistantSmsCard', () => {
       allowApps: ['com.tencent.mm'],
       denyApps: ['com.spam.ads'],
     };
-    apiMock.getSmsFilter.mockResolvedValue({
-      defaultConfig: iosFilterWithAndroidApps,
+    apiMock.getSmsFilter.mockImplementation(async () => ({
+      defaultConfig: serverFilter,
       deviceConfig: null,
-      effectiveConfig: iosFilterWithAndroidApps,
+      effectiveConfig: serverFilter,
       deviceId: null,
-    });
+    }));
+    apiMock.listSmsRules.mockResolvedValue([
+      { ...SAMPLE_RULE, id: 'rule_any', deviceId: null, webhookId: null },
+    ]);
 
     const { getByTestId, queryByTestId } = render(<MobileAssistantSmsCard />);
     await waitFor(() => expect(getByTestId('mas-tab-filter')).toBeTruthy());
+
+    // Unrestricted rule summary uses neutral source_any key while bound Android device stays selectable in editor.
+    expect(getByTestId('mas-rule-row-rule_any').textContent).toContain('mobile_assistant_sms.rules.source_any');
+    fireEvent.click(getByTestId('mas-rule-add-btn'));
+    fireEvent.click(getByTestId('mas-rule-conditions-toggle'));
+    const sourceSelect = getByTestId('mas-rule-source-select') as HTMLSelectElement;
+    expect(sourceSelect.options[0]?.textContent).toBe('mobile_assistant_sms.rules.source_any');
+    expect([...sourceSelect.options].some((o) => o.textContent?.includes('Pixel 9 (android)'))).toBe(true);
+    fireEvent.click(within(getByTestId('mas-rule-modal')).getAllByRole('button', { name: 'common.cancel' })[0]!);
 
     // Tab count badge MUST exclude Android allowApps/denyApps on iOS.
     expect(queryByTestId('mas-tab-count-filter')).toBeNull();
@@ -586,12 +598,21 @@ describe('MobileAssistantSmsCard', () => {
     fireEvent.click(getByTestId('mas-filter-tester-toggle'));
     expect(queryByTestId('mas-test-app-input')).toBeNull();
 
-    // Save on iOS MUST preserve Android allowApps & denyApps untouched.
+    // Simulate Android updating app allow/deny lists on the server AFTER iPhone opened the page.
+    serverFilter = {
+      ...serverFilter,
+      allowApps: ['com.new.android'],
+      denyApps: ['com.block.android'],
+    };
+
+    // Save on iOS MUST preserve latest server-stored Android allowApps & denyApps untouched.
+    fireEvent.input(getByTestId('mas-allow-senders-input'), { target: { value: '95555' } });
     fireEvent.click(getByTestId('mas-filter-save-btn'));
     await waitFor(() => expect(apiMock.saveSmsFilter).toHaveBeenCalledWith({
       filterConfig: expect.objectContaining({
-        allowApps: ['com.tencent.mm'],
-        denyApps: ['com.spam.ads'],
+        allowSenders: ['95555'],
+        allowApps: ['com.new.android'],
+        denyApps: ['com.block.android'],
       }),
     }));
 
@@ -600,6 +621,18 @@ describe('MobileAssistantSmsCard', () => {
     expect(getByTestId('mas-iphone-option-a-toggle')).toBeTruthy();
     expect(getByTestId('mas-shortcuts-guide-toggle')).toBeTruthy();
     expect(queryByTestId('mas-android-native-setup-note')).toBeNull();
+  });
+
+  it('disables SMS filter save when initial GET /sms/filter fails so defaults never overwrite hidden server lists', async () => {
+    apiMock.getSmsFilter.mockRejectedValue(new Error('network error'));
+    const { getByTestId } = render(<MobileAssistantSmsCard />);
+    await waitFor(() => expect(getByTestId('mas-load-error')).toBeTruthy());
+    fireEvent.click(getByTestId('mas-tab-filter'));
+    const saveBtn = getByTestId('mas-filter-save-btn') as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(true);
+    expect((getByTestId('mas-deny-senders-input') as HTMLTextAreaElement).disabled).toBe(true);
+    fireEvent.click(saveBtn);
+    expect(apiMock.saveSmsFilter).not.toHaveBeenCalled();
   });
 
   it('isolates Setup and Filter tabs on native Android with no iPhone Shortcuts guides', async () => {

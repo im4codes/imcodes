@@ -326,18 +326,24 @@ export function MobileAssistantActionsCard() {
     setSaving(true);
     setNotice(null);
     try {
+      const latest = await getMobileAssistantActionSettings();
+      const visibleTypeSet = new Set<MobileAssistantActionType>(visibleActionTypes);
+      const mergedAllowedTypes: MobileAssistantActionType[] = [
+        ...latest.allowedActionTypes.filter((item) => !visibleTypeSet.has(item)),
+        ...settings.allowedActionTypes.filter((item) => visibleTypeSet.has(item)),
+      ];
       const mergedShortcuts = showIos && shortcutInput.trim()
         ? mergeAllowlistEntries(settings.allowedShortcuts, shortcutInput, {
             splitCommas: false,
             caseSensitive: false,
           })
-        : { items: settings.allowedShortcuts, droppedForLimit: 0 };
+        : { items: showIos ? settings.allowedShortcuts : latest.allowedShortcuts, droppedForLimit: 0 };
       const mergedBroadcasts = showAndroid && broadcastInput.trim()
         ? mergeAllowlistEntries(settings.allowedBroadcastActions, broadcastInput, {
             splitCommas: true,
             caseSensitive: true,
           })
-        : { items: settings.allowedBroadcastActions, droppedForLimit: 0 };
+        : { items: showAndroid ? settings.allowedBroadcastActions : latest.allowedBroadcastActions, droppedForLimit: 0 };
       if (showIos) {
         setShortcutNotice(
           mergedShortcuts.droppedForLimit > 0
@@ -357,12 +363,16 @@ export function MobileAssistantActionsCard() {
         );
       }
       const next: MobileAssistantActionSettings = {
-        ...settings,
-        allowedShortcuts: mergedShortcuts.items,
-        allowedBroadcastActions: mergedBroadcasts.items,
+        ...latest,
+        enabled: settings.enabled,
+        defaultTtlSeconds: settings.defaultTtlSeconds,
+        allowedActionTypes: mergedAllowedTypes,
+        allowedShortcuts: showIos ? mergedShortcuts.items : latest.allowedShortcuts,
+        allowUnlistedShortcuts: showIos ? settings.allowUnlistedShortcuts : latest.allowUnlistedShortcuts,
+        allowedBroadcastActions: showAndroid ? mergedBroadcasts.items : latest.allowedBroadcastActions,
       };
-      setShortcutInput('');
-      setBroadcastInput('');
+      if (showIos) setShortcutInput('');
+      if (showAndroid) setBroadcastInput('');
       const saved = await saveMobileAssistantActionSettings(next);
       setSettings(saved);
       if (hasNativePersonalAssistantActionOptions()) {

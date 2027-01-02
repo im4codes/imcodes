@@ -85,6 +85,7 @@ export function MobileAssistantSmsCard({
   const [devices, setDevices] = useState<MobileAssistantDeviceSummary[]>([]);
   const [availableSessions, setAvailableSessions] = useState<WorkPlanSessionOption[]>([]);
   const [loading, setLoading] = useState(true);
+  const [filterLoaded, setFilterLoaded] = useState(false);
   const [inboxLoading, setInboxLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<MobileAssistantEventCategory | 'all'>('all');
@@ -134,6 +135,7 @@ export function MobileAssistantSmsCard({
   const loadAll = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setLoadError(null);
+    setFilterLoaded(false);
     try {
       const [filterRes, webhooksRes, rulesRes, devicesRes, sessionsRes, msgsRes] = await Promise.allSettled([
         getSmsFilter(null, signal),
@@ -147,6 +149,7 @@ export function MobileAssistantSmsCard({
 
       if (filterRes.status === 'fulfilled') {
         setFilterConfig(filterRes.value.defaultConfig);
+        setFilterLoaded(true);
       } else if (isSmsNotFoundError(filterRes.reason)) {
         setLoadError(tRef.current('mobile_assistant_sms.error_server_upgrade_required'));
       } else {
@@ -175,11 +178,23 @@ export function MobileAssistantSmsCard({
   }, [loadAll]);
 
   const handleSaveFilter = async (next: MobileAssistantSmsFilterConfig) => {
+    if (!filterLoaded) return;
     setSavingFilter(true);
     setFilterNotice(null);
     setAndroidSynced(false);
     try {
-      const saved = await saveSmsFilter({ filterConfig: next });
+      // Re-fetch latest server config before PUT so hidden Android app lists updated
+      // on another device are never overwritten by a stale iOS snapshot.
+      const latestRes = await getSmsFilter(null);
+      const latest = latestRes.defaultConfig;
+      const merged: MobileAssistantSmsFilterConfig = platform === 'ios'
+        ? {
+            ...next,
+            allowApps: latest.allowApps,
+            denyApps: latest.denyApps,
+          }
+        : next;
+      const saved = await saveSmsFilter({ filterConfig: merged });
       setFilterConfig(saved.defaultConfig);
       let syncedToAndroid = false;
       if (hasNativePersonalAssistantSmsOptions()) {
@@ -393,6 +408,7 @@ export function MobileAssistantSmsCard({
             <MobileAssistantSmsFilterSection
               config={filterConfig}
               saving={savingFilter}
+              disabled={!filterLoaded}
               notice={filterNotice}
               androidSynced={androidSynced}
               platform={platform}
