@@ -6,14 +6,19 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { McpServer, RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
   MOBILE_ASSISTANT_ALARM_ACTION,
+  MOBILE_ASSISTANT_ALARM_FALLBACK_KIND,
   MOBILE_ASSISTANT_ALARM_KIND,
   MOBILE_ASSISTANT_API_PATH,
   MOBILE_ASSISTANT_CALENDAR_ACTION,
   MOBILE_ASSISTANT_COMMAND,
+  MOBILE_ASSISTANT_ERROR,
   MOBILE_ASSISTANT_LIMITS,
   MOBILE_ASSISTANT_MCP_TOOLS,
   MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST,
+  buildAlarmFallbackCalendarEventPayload,
+  buildAlarmFallbackReminderPayload,
   buildMobileAssistantSessionDeepLink,
+  isMobileAssistantAlarmFallbackError,
   normalizeMobileAssistantDeepLinkUrl,
   type MobileAssistantCommand,
   type MobileAssistantMcpToolName,
@@ -263,6 +268,8 @@ async function mobileAssistantHttpRequest(
                   ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
                   : MCP_ERROR_REASONS.INTERNAL_ERROR,
               ...(typeof parsed?.errorCode === 'string' ? { errorCode: parsed.errorCode } : {}),
+              ...(typeof parsed?.deviceId === 'string' ? { deviceId: parsed.deviceId } : {}),
+              ...(typeof parsed?.deviceName === 'string' ? { deviceName: parsed.deviceName } : {}),
               message: sanitizeMcpErrorMessage(
                 typeof parsed?.error === 'string' ? parsed.error : `HTTP ${res.status}`,
               ),
@@ -276,6 +283,8 @@ async function mobileAssistantHttpRequest(
               status: 'error',
               reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
               ...(typeof parsed.errorCode === 'string' ? { errorCode: parsed.errorCode } : {}),
+              ...(typeof parsed.deviceId === 'string' ? { deviceId: parsed.deviceId } : {}),
+              ...(typeof parsed.deviceName === 'string' ? { deviceName: parsed.deviceName } : {}),
               message: sanitizeMcpErrorMessage(
                 typeof parsed.error === 'string' ? parsed.error : 'mobile assistant request failed',
               ),
@@ -592,12 +601,112 @@ export function createMobileAssistantMcpToolHandlers(
           const payload = pickDefined(args, ['label', 'kind', 'hour', 'minute', 'weekdays', 'durationSeconds', 'fireAtMs', 'url']);
           const urlError = applyValidatedPayloadUrl(payload, { defaultUrl: defaultSessionUrl });
           if (urlError) return urlError;
-          return invokeCommand(
+          const alarmRes = await invokeCommand(
             MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
             payload,
             args,
             options,
           );
+          if (alarmRes.status === 'ok' || !isMobileAssistantAlarmFallbackError(alarmRes.errorCode)) {
+            return alarmRes;
+          }
+
+          const fallbackReason = String(alarmRes.errorCode);
+          const fallbackArgs: Record<string, unknown> = {
+            ...args,
+            ...(typeof args.deviceId !== 'string' && typeof alarmRes.deviceId === 'string'
+              ? { deviceId: alarmRes.deviceId }
+              : {}),
+          };
+          const fallbackAttempted: string[] = [];
+          const fallbackErrors: Array<{ kind: string; errorCode?: string; message: string }> = [];
+
+          const buildCombinedFailure = (): ToolResult => {
+            const parts = [
+              `alarm failed (${fallbackReason}: ${String(alarmRes.message ?? '')})`,
+              ...fallbackErrors.map((entry) => `${entry.kind} failed (${entry.errorCode ?? 'error'}: ${entry.message})`),
+            ];
+            return {
+              ...alarmRes,
+              fallbackApplied: false,
+              fallbackAttempted,
+              fallbackErrors,
+              message: sanitizeMcpErrorMessage(parts.join('; ')),
+            };
+          };
+
+          const fallbackNowMs = Date.now();
+          const reminderPayload = buildAlarmFallbackReminderPayload(payload, { nowMs: fallbackNowMs, fallbackReason });
+          if (!reminderPayload) {
+            fallbackErrors.push({
+              kind: MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.REMINDER,
+              errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST,
+              message: 'could not compute fallback schedule from alarm payload',
+            });
+            return buildCombinedFailure();
+          }
+
+          fallbackAttempted.push(MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.REMINDER);
+          const remRes = await invokeCommand(
+            MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE,
+            reminderPayload,
+            fallbackArgs,
+            options,
+          );
+          if (remRes.status === 'ok') {
+            return {
+              ...remRes,
+              fallbackApplied: true,
+              fallbackKind: MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.REMINDER,
+              fallbackFrom: 'alarm',
+              fallbackReason,
+              originalError: alarmRes.message,
+            };
+          }
+          fallbackErrors.push({
+            kind: MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.REMINDER,
+            ...(typeof remRes.errorCode === 'string' ? { errorCode: remRes.errorCode } : {}),
+            message: String(remRes.message ?? 'reminder creation failed'),
+          });
+
+          // Never cascade to calendar on timeout, validation, or other non-fallback errors.
+          if (!isMobileAssistantAlarmFallbackError(remRes.errorCode)) {
+            return buildCombinedFailure();
+          }
+
+          const calendarPayload = buildAlarmFallbackCalendarEventPayload(payload, { nowMs: fallbackNowMs, fallbackReason });
+          if (!calendarPayload) {
+            fallbackErrors.push({
+              kind: MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.CALENDAR_EVENT,
+              errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST,
+              message: 'could not compute fallback schedule from alarm payload',
+            });
+            return buildCombinedFailure();
+          }
+
+          fallbackAttempted.push(MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.CALENDAR_EVENT);
+          const calRes = await invokeCommand(
+            MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT,
+            calendarPayload,
+            fallbackArgs,
+            options,
+          );
+          if (calRes.status === 'ok') {
+            return {
+              ...calRes,
+              fallbackApplied: true,
+              fallbackKind: MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.CALENDAR_EVENT,
+              fallbackFrom: 'alarm',
+              fallbackReason,
+              originalError: alarmRes.message,
+            };
+          }
+          fallbackErrors.push({
+            kind: MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.CALENDAR_EVENT,
+            ...(typeof calRes.errorCode === 'string' ? { errorCode: calRes.errorCode } : {}),
+            message: String(calRes.message ?? 'calendar event creation failed'),
+          });
+          return buildCombinedFailure();
         }
         case MOBILE_ASSISTANT_ALARM_ACTION.CANCEL:
           return invokeCommand(MOBILE_ASSISTANT_COMMAND.ALARM_CANCEL, pickDefined(args, ['id']), args, options);

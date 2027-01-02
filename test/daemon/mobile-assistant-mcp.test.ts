@@ -5,8 +5,10 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  MOBILE_ASSISTANT_ALARM_FALLBACK_KIND,
   MOBILE_ASSISTANT_API_PATH,
   MOBILE_ASSISTANT_COMMAND,
+  MOBILE_ASSISTANT_ERROR,
   MOBILE_ASSISTANT_MCP_GROUP_ID,
   MOBILE_ASSISTANT_MCP_TOOLS,
   MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST,
@@ -465,5 +467,198 @@ describe('mobile-assistant MCP tools', () => {
       id: '../bad',
     });
     expect(badCancel.status).toBe('error');
+  });
+
+  it('auto-falls back from alarm.create to reminder then calendar event and respects non-fallback errors', async () => {
+    const makeHandlers = (
+      respond: (command: string, body: Record<string, unknown>, callIndex: number) => Response,
+    ) => {
+      const calls: Array<Record<string, unknown>> = [];
+      const fakeFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        const idx = calls.length;
+        calls.push(body);
+        return respond(String(body.command), body, idx);
+      });
+      const handlers = createMobileAssistantMcpToolHandlers(
+        { sessionName: 'deck_test_brain', serverId: 'srv-1', transport: 'stdio' },
+        {
+          mobileAssistantClientOptions: {
+            endpoint: { serverId: 'srv-1', workerUrl: 'https://example.invalid', token: 'tok-123' },
+            fetchImpl: fakeFetch as unknown as typeof fetch,
+          },
+        },
+      );
+      return { calls, handlers };
+    };
+
+    const jsonRes = (status: number, body: Record<string, unknown>) =>
+      new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+    // 1. Direct success -> no fallback calls.
+    {
+      const { calls, handlers } = makeHandlers(() => jsonRes(200, { ok: true, commandId: 'macmd_ok', data: { id: 'a1' } }));
+      const res = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+        action: 'create',
+        durationSeconds: 120,
+        label: 'Tea timer',
+      });
+      expect(res).toMatchObject({ status: 'ok', ok: true, commandId: 'macmd_ok' });
+      expect(res.fallbackApplied).toBeUndefined();
+      expect(calls).toHaveLength(1);
+    }
+
+    // 2. alarmkit_unavailable (422 with deviceId) -> reminder fallback pinned to same deviceId with deep link preserved.
+    {
+      const customUrl = 'https://app.im.codes/open?session=s1&serverId=srv-9';
+      const { calls, handlers } = makeHandlers((cmd) => {
+        if (cmd === MOBILE_ASSISTANT_COMMAND.ALARM_CREATE) {
+          return jsonRes(422, {
+            ok: false,
+            deviceId: 'ios-18-dev',
+            deviceName: 'iPhone 14 Pro Max',
+            errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
+            error: 'System alarm requires iOS 26+ (AlarmKit); target iOS device version (18.5) is below iOS 26',
+          });
+        }
+        return jsonRes(200, { ok: true, commandId: 'macmd_rem', deviceId: 'ios-18-dev', data: { id: 'r1' } });
+      });
+      const res = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+        action: 'create',
+        durationSeconds: 300,
+        label: 'Check release',
+        url: customUrl,
+      });
+      expect(res).toMatchObject({
+        status: 'ok',
+        ok: true,
+        fallbackApplied: true,
+        fallbackKind: MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.REMINDER,
+        fallbackFrom: 'alarm',
+        fallbackReason: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
+      });
+      expect(String(res.originalError)).toContain('iOS 26+');
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({
+        command: MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE,
+        deviceId: 'ios-18-dev',
+        payload: {
+          title: 'Check release',
+          priority: 1,
+          url: customUrl,
+        },
+      });
+    }
+
+    // 3. capability_disabled (older server w/o deviceId) + reminder capability_disabled -> calendar event (alarmOffsetMinutes: 0).
+    {
+      const { calls, handlers } = makeHandlers((cmd) => {
+        if (cmd === MOBILE_ASSISTANT_COMMAND.ALARM_CREATE || cmd === MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE) {
+          return jsonRes(403, {
+            ok: false,
+            errorCode: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED,
+            error: 'Capability disabled',
+          });
+        }
+        return jsonRes(200, { ok: true, commandId: 'macmd_cal', data: { id: 'ev1' } });
+      });
+      const res = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+        action: 'create',
+        durationSeconds: 600,
+        label: 'Call supplier',
+        deviceId: 'explicit-dev',
+      });
+      expect(res).toMatchObject({
+        status: 'ok',
+        ok: true,
+        fallbackApplied: true,
+        fallbackKind: MOBILE_ASSISTANT_ALARM_FALLBACK_KIND.CALENDAR_EVENT,
+        fallbackFrom: 'alarm',
+        fallbackReason: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED,
+      });
+      expect(calls).toHaveLength(3);
+      expect(calls[0]?.deviceId).toBe('explicit-dev');
+      expect(calls[1]?.deviceId).toBe('explicit-dev');
+      expect(calls[2]).toMatchObject({
+        command: MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT,
+        deviceId: 'explicit-dev',
+        payload: {
+          title: 'Call supplier',
+          alarmOffsetMinutes: 0,
+          url: 'imcodes://session/deck_test_brain?serverId=srv-1',
+        },
+      });
+      const calPayload = calls[2]?.payload as { startIso: string; endIso: string };
+      expect(Date.parse(calPayload.endIso) - Date.parse(calPayload.startIso)).toBe(15 * 60_000);
+    }
+
+    // 4. All three fail -> structured diagnostics with fallbackAttempted and fallbackErrors.
+    {
+      const { calls, handlers } = makeHandlers((cmd) => jsonRes(403, {
+        ok: false,
+        errorCode: cmd === MOBILE_ASSISTANT_COMMAND.ALARM_CREATE
+          ? MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE
+          : MOBILE_ASSISTANT_ERROR.PERMISSION_DENIED,
+        error: `${cmd} denied`,
+      }));
+      const res = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+        action: 'create',
+        durationSeconds: 90,
+        label: 'All fail test',
+      });
+      expect(calls).toHaveLength(3);
+      expect(res).toMatchObject({
+        status: 'error',
+        errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
+        fallbackApplied: false,
+        fallbackAttempted: ['reminder', 'calendar_event'],
+      });
+      expect(res.fallbackErrors).toHaveLength(2);
+      expect(String(res.message)).toContain('alarm failed');
+      expect(String(res.message)).toContain('reminder failed');
+      expect(String(res.message)).toContain('calendar_event failed');
+    }
+
+    // 5. Non-fallback alarm errors never trigger fallback (prevents duplicate alerts on timeout).
+    for (const errorCode of [
+      MOBILE_ASSISTANT_ERROR.DEVICE_TIMEOUT,
+      MOBILE_ASSISTANT_ERROR.INVALID_REQUEST,
+      MOBILE_ASSISTANT_ERROR.NO_DEVICE_REGISTERED,
+      MOBILE_ASSISTANT_ERROR.COMMAND_EXPIRED,
+    ]) {
+      const { calls, handlers } = makeHandlers(() => jsonRes(200, { ok: false, errorCode, error: `err ${errorCode}` }));
+      const res = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+        action: 'create',
+        durationSeconds: 60,
+        label: 'No fallback',
+      });
+      expect(calls).toHaveLength(1);
+      expect(res).toMatchObject({ status: 'error', errorCode });
+    }
+
+    // 6. Reminder timeout stops fallback immediately (never cascades to calendar).
+    {
+      const { calls, handlers } = makeHandlers((cmd) => {
+        if (cmd === MOBILE_ASSISTANT_COMMAND.ALARM_CREATE) {
+          return jsonRes(422, {
+            ok: false,
+            errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
+            error: 'iOS 18.5 below iOS 26',
+          });
+        }
+        return jsonRes(200, { ok: false, errorCode: MOBILE_ASSISTANT_ERROR.DEVICE_TIMEOUT, error: 'timed out' });
+      });
+      const res = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+        action: 'create',
+        durationSeconds: 60,
+        label: 'Stop on reminder timeout',
+      });
+      expect(calls).toHaveLength(2);
+      expect(res).toMatchObject({
+        status: 'error',
+        fallbackApplied: false,
+        fallbackAttempted: ['reminder'],
+      });
+    }
   });
 });

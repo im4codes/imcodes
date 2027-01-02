@@ -1039,4 +1039,162 @@ describe('mobile-assistant migration and routes', () => {
       data: { alarms: [{ id: 'a1' }] },
     });
   }, 15_000);
+
+  it('classifies iOS < 26 alarm unavailability as alarmkit_unavailable while preserving capability_disabled and mixed-device routing', async () => {
+    const { db, commands } = createFakeDb();
+    const { bus } = createFakePubSub();
+    await startMobileAssistantCluster(bus);
+    const app = makeApp(db);
+
+    // 1. Single iOS 18.5 device with alarm disabled -> 422 alarmkit_unavailable with device metadata and iOS 26+ note.
+    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
+      method: 'POST',
+      headers: userBearer('u-ios18'),
+      body: JSON.stringify({
+        deviceId: 'iphone-14pm',
+        platform: 'ios',
+        deviceName: 'iPhone 14 Pro Max',
+        osVersion: '18.5',
+        capabilities: { location: true, alarm: false, reminders: true, calendar: true },
+      }),
+    });
+    const ios18Res = await app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
+      method: 'POST',
+      headers: userBearer('u-ios18'),
+      body: JSON.stringify({
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+        payload: { durationSeconds: 120, label: 'Test' },
+      }),
+    });
+    expect(ios18Res.status).toBe(422);
+    const ios18Body = (await ios18Res.json()) as Record<string, unknown>;
+    expect(ios18Body).toMatchObject({
+      ok: false,
+      deviceId: 'iphone-14pm',
+      deviceName: 'iPhone 14 Pro Max',
+      errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
+    });
+    expect(String(ios18Body.error)).toContain('iOS 26+');
+    expect(String(ios18Body.error)).toContain('18.5');
+
+    // 2. iOS 26.0 device with alarm disabled -> still 403 capability_disabled.
+    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
+      method: 'POST',
+      headers: userBearer('u-ios26'),
+      body: JSON.stringify({
+        deviceId: 'iphone-26',
+        platform: 'ios',
+        deviceName: 'iPhone 26',
+        osVersion: '26.0',
+        capabilities: { alarm: false },
+      }),
+    });
+    const ios26Res = await app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
+      method: 'POST',
+      headers: userBearer('u-ios26'),
+      body: JSON.stringify({
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+        payload: { durationSeconds: 120 },
+      }),
+    });
+    expect(ios26Res.status).toBe(403);
+    expect(await ios26Res.json()).toMatchObject({
+      ok: false,
+      deviceId: 'iphone-26',
+      errorCode: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED,
+    });
+
+    // 3. Android device with alarm disabled -> still 403 capability_disabled.
+    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
+      method: 'POST',
+      headers: userBearer('u-android'),
+      body: JSON.stringify({
+        deviceId: 'pixel-9',
+        platform: 'android',
+        deviceName: 'Pixel 9',
+        osVersion: '15',
+        capabilities: { alarm: false },
+      }),
+    });
+    const androidRes = await app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
+      method: 'POST',
+      headers: userBearer('u-android'),
+      body: JSON.stringify({
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+        payload: { durationSeconds: 120 },
+      }),
+    });
+    expect(androidRes.status).toBe(403);
+    expect(await androidRes.json()).toMatchObject({
+      ok: false,
+      deviceId: 'pixel-9',
+      errorCode: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED,
+    });
+
+    // 4. Mixed account: iOS 18.5 (alarm: false) + Android (alarm: true).
+    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
+      method: 'POST',
+      headers: userBearer('u-mixed'),
+      body: JSON.stringify({
+        deviceId: 'ios18-mix',
+        platform: 'ios',
+        deviceName: 'iOS 18 Mix',
+        osVersion: '18.5',
+        capabilities: { alarm: false, reminders: true },
+      }),
+    });
+    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
+      method: 'POST',
+      headers: userBearer('u-mixed'),
+      body: JSON.stringify({
+        deviceId: 'android-mix',
+        platform: 'android',
+        deviceName: 'Android Mix',
+        osVersion: '15',
+        capabilities: { alarm: true },
+      }),
+    });
+
+    // Explicit iOS 18.5 target returns alarmkit_unavailable pinned to ios18-mix.
+    const explicitIosRes = await app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
+      method: 'POST',
+      headers: userBearer('u-mixed'),
+      body: JSON.stringify({
+        deviceId: 'ios18-mix',
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+        payload: { durationSeconds: 120 },
+      }),
+    });
+    expect(explicitIosRes.status).toBe(422);
+    expect(await explicitIosRes.json()).toMatchObject({
+      ok: false,
+      deviceId: 'ios18-mix',
+      errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
+    });
+
+    // Without explicit deviceId, alarm.create routes to Android Mix cleanly.
+    const autoRoutePromise = app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
+      method: 'POST',
+      headers: userBearer('u-mixed'),
+      body: JSON.stringify({
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+        payload: { durationSeconds: 120 },
+        timeoutMs: 2_000,
+      }),
+    });
+    await vi.waitFor(() => expect(commands.size).toBe(1));
+    const routedCmd = [...commands.values()][0]!;
+    expect(routedCmd.device_id).toBe('android-mix');
+    await app.request(MOBILE_ASSISTANT_API_PATH.commandResult(routedCmd.id), {
+      method: 'POST',
+      headers: userBearer('u-mixed'),
+      body: JSON.stringify({ ok: true, data: { alarmId: 'a-ok' } }),
+    });
+    const autoRouteBody = await (await autoRoutePromise).json() as Record<string, unknown>;
+    expect(autoRouteBody).toMatchObject({
+      ok: true,
+      deviceId: 'android-mix',
+      data: { alarmId: 'a-ok' },
+    });
+  }, 15_000);
 });

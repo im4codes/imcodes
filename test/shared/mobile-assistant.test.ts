@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  MOBILE_ASSISTANT_ALARM_FALLBACK_ERROR_CODES,
+  MOBILE_ASSISTANT_ALARM_FALLBACK_KIND,
   MOBILE_ASSISTANT_API_PATH,
   MOBILE_ASSISTANT_COMMAND,
   MOBILE_ASSISTANT_COMMAND_CAPABILITY,
   MOBILE_ASSISTANT_COMMAND_LIST,
+  MOBILE_ASSISTANT_ERROR,
+  MOBILE_ASSISTANT_IOS_ALARMKIT_MIN_MAJOR_VERSION,
   MOBILE_ASSISTANT_LIMITS,
   MOBILE_ASSISTANT_MCP_GROUP_ID,
   MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST,
@@ -12,10 +16,14 @@ import {
   MOBILE_ASSISTANT_WAKE_PUBSUB_CHANNEL,
   MOBILE_ASSISTANT_WAKE_PUSH_TYPE,
   MOBILE_ASSISTANT_WS_MSG,
+  buildAlarmFallbackCalendarEventPayload,
+  buildAlarmFallbackReminderPayload,
   buildMobileAssistantSessionDeepLink,
   clampMobileAssistantListLimit,
   clampMobileAssistantTimeoutMs,
   exceedsJsonByteLimit,
+  isIosVersionBelowAlarmKit,
+  isMobileAssistantAlarmFallbackError,
   isMobileAssistantCommand,
   isMobileAssistantCommandPendingWsMessage,
   mergeCachedLocationSameFix,
@@ -26,6 +34,7 @@ import {
   normalizeDeviceId,
   normalizeMobileAssistantDeepLinkUrl,
   normalizePlatform,
+  resolveMobileAssistantAlarmTargetMs,
   resolveMobileAssistantPlace,
   validateMobileAssistantCommandPayload,
 } from '../../shared/mobile-assistant.js';
@@ -491,5 +500,122 @@ describe('shared/mobile-assistant contract', () => {
     expect(formatGeofenceDistanceLabel(125_400)).toBe('125km');
     expect(formatGeofenceDistanceLabel(-1)).toBe('');
     expect(formatGeofenceDistanceLabel(Number.NaN)).toBe('');
+  });
+
+  it('detects iOS < 26 AlarmKit unavailability and builds validated reminder/calendar fallback payloads', () => {
+    expect(MOBILE_ASSISTANT_IOS_ALARMKIT_MIN_MAJOR_VERSION).toBe(26);
+    expect(MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE).toBe('alarmkit_unavailable');
+    expect(MOBILE_ASSISTANT_ERROR.PERMISSION_DENIED).toBe('permission_denied');
+    expect(MOBILE_ASSISTANT_ALARM_FALLBACK_KIND).toEqual({
+      REMINDER: 'reminder',
+      CALENDAR_EVENT: 'calendar_event',
+    });
+
+    // iOS version detection.
+    expect(isIosVersionBelowAlarmKit('ios', '18.5')).toBe(true);
+    expect(isIosVersionBelowAlarmKit('iOS', '17.4.1')).toBe(true);
+    expect(isIosVersionBelowAlarmKit('ios', '18')).toBe(true);
+    expect(isIosVersionBelowAlarmKit('ios', '25.9')).toBe(true);
+    expect(isIosVersionBelowAlarmKit('ios', '26.0')).toBe(false);
+    expect(isIosVersionBelowAlarmKit('ios', '26.1')).toBe(false);
+    expect(isIosVersionBelowAlarmKit('ios', '27')).toBe(false);
+    expect(isIosVersionBelowAlarmKit('ios', '0.9')).toBe(false);
+    expect(isIosVersionBelowAlarmKit('ios', '')).toBe(false);
+    expect(isIosVersionBelowAlarmKit('ios', null)).toBe(false);
+    expect(isIosVersionBelowAlarmKit('ios', 'abc')).toBe(false);
+    expect(isIosVersionBelowAlarmKit('ios', 'iOS 18.5')).toBe(false);
+    expect(isIosVersionBelowAlarmKit('android', '15')).toBe(false);
+    expect(isIosVersionBelowAlarmKit('other', '12.0')).toBe(false);
+
+    // Fallback error classification.
+    expect(MOBILE_ASSISTANT_ALARM_FALLBACK_ERROR_CODES).toEqual([
+      MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
+      MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED,
+      MOBILE_ASSISTANT_ERROR.UNSUPPORTED_PLATFORM,
+      MOBILE_ASSISTANT_ERROR.PERMISSION_DENIED,
+    ]);
+    for (const code of MOBILE_ASSISTANT_ALARM_FALLBACK_ERROR_CODES) {
+      expect(isMobileAssistantAlarmFallbackError(code)).toBe(true);
+    }
+    for (const code of [
+      MOBILE_ASSISTANT_ERROR.DEVICE_TIMEOUT,
+      MOBILE_ASSISTANT_ERROR.INVALID_REQUEST,
+      MOBILE_ASSISTANT_ERROR.NO_DEVICE_REGISTERED,
+      MOBILE_ASSISTANT_ERROR.COMMAND_EXPIRED,
+      MOBILE_ASSISTANT_ERROR.FORBIDDEN,
+      null,
+      undefined,
+    ]) {
+      expect(isMobileAssistantAlarmFallbackError(code)).toBe(false);
+    }
+
+    // Target timestamp resolution across fixed, countdown, and relative edge cases.
+    // 2027-01-06 10:30:00 local time (Wednesday, getDay() === 3).
+    const baseLocal = new Date(2027, 0, 6, 10, 30, 0, 0);
+    const nowMs = baseLocal.getTime();
+    expect(resolveMobileAssistantAlarmTargetMs({ fireAtMs: 1_800_000_000_123 }, nowMs)).toBe(1_800_000_000_123);
+    expect(resolveMobileAssistantAlarmTargetMs({ durationSeconds: 300 }, nowMs)).toBe(nowMs + 300_000);
+    expect(
+      resolveMobileAssistantAlarmTargetMs({ durationSeconds: MOBILE_ASSISTANT_LIMITS.MAX_COUNTDOWN_SECONDS }, nowMs),
+    ).toBe(nowMs + MOBILE_ASSISTANT_LIMITS.MAX_COUNTDOWN_SECONDS * 1_000);
+    expect(
+      resolveMobileAssistantAlarmTargetMs({ durationSeconds: MOBILE_ASSISTANT_LIMITS.MAX_COUNTDOWN_SECONDS + 1 }, nowMs),
+    ).toBeNull();
+
+    const sameDay = resolveMobileAssistantAlarmTargetMs({ hour: 23, minute: 59 }, nowMs)!;
+    const sameDayDate = new Date(sameDay);
+    expect([sameDayDate.getFullYear(), sameDayDate.getMonth(), sameDayDate.getDate(), sameDayDate.getHours(), sameDayDate.getMinutes()]).toEqual([
+      2027, 0, 6, 23, 59,
+    ]);
+
+    const nextDayMidnight = resolveMobileAssistantAlarmTargetMs({ hour: 0, minute: 0 }, nowMs)!;
+    const nextDayDate = new Date(nextDayMidnight);
+    expect([nextDayDate.getFullYear(), nextDayDate.getMonth(), nextDayDate.getDate(), nextDayDate.getHours(), nextDayDate.getMinutes()]).toEqual([
+      2027, 0, 7, 0, 0,
+    ]);
+
+    // Weekdays wrap across week boundary (Wed -> Sun/Mon => Sun Jan 10).
+    const wrapped = resolveMobileAssistantAlarmTargetMs({ hour: 7, minute: 15, weekdays: [0, 1] }, nowMs)!;
+    const wrappedDate = new Date(wrapped);
+    expect([wrappedDate.getFullYear(), wrappedDate.getMonth(), wrappedDate.getDate(), wrappedDate.getDay(), wrappedDate.getHours(), wrappedDate.getMinutes()]).toEqual([
+      2027, 0, 10, 0, 7, 15,
+    ]);
+
+    expect(resolveMobileAssistantAlarmTargetMs({ hour: 7, minute: 15, weekdays: [99] }, nowMs)).toBeNull();
+    expect(resolveMobileAssistantAlarmTargetMs({ label: 'No schedule' }, nowMs)).toBeNull();
+
+    // Validated reminder and calendar fallback payloads preserve deep links and stay bounded.
+    const url = 'imcodes://session/deck_proj_brain?serverId=srv-1';
+    const remPayload = buildAlarmFallbackReminderPayload(
+      { label: 'Morning Standup', hour: 9, minute: 0, weekdays: [1, 3, 5], url },
+      { nowMs, fallbackReason: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE },
+    );
+    expect(remPayload).not.toBeNull();
+    expect(remPayload).toMatchObject({
+      title: 'Morning Standup',
+      priority: 1,
+      url,
+    });
+    expect(String(remPayload?.notes)).toContain('alarmkit_unavailable');
+    expect(String(remPayload?.notes)).toContain('Mon, Wed, Fri');
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE, remPayload).ok).toBe(true);
+
+    const calPayload = buildAlarmFallbackCalendarEventPayload(
+      { durationSeconds: 600, url },
+      { nowMs, fallbackReason: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED },
+    );
+    expect(calPayload).not.toBeNull();
+    expect(calPayload).toMatchObject({
+      title: 'Alarm Reminder',
+      startIso: new Date(nowMs + 600_000).toISOString(),
+      endIso: new Date(nowMs + 600_000 + 15 * 60_000).toISOString(),
+      alarmOffsetMinutes: 0,
+      url,
+    });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT, calPayload).ok).toBe(true);
+
+    // Guidance notes AlarmKit fallback and avoids misleading iOS < 26 users.
+    expect(MOBILE_ASSISTANT_SYSTEM_GUIDANCE).toContain('AlarmKit');
+    expect(MOBILE_ASSISTANT_SYSTEM_GUIDANCE).toContain('iOS < 26');
   });
 });

@@ -1,11 +1,14 @@
 import crypto from 'node:crypto';
 import {
+  MOBILE_ASSISTANT_CAPABILITY,
   MOBILE_ASSISTANT_COMMAND,
   MOBILE_ASSISTANT_COMMAND_CAPABILITY,
   MOBILE_ASSISTANT_COMMAND_STATUS,
   MOBILE_ASSISTANT_ERROR,
+  MOBILE_ASSISTANT_IOS_ALARMKIT_MIN_MAJOR_VERSION,
   clampMobileAssistantTimeoutMs,
   emptyMobileAssistantCapabilities,
+  isIosVersionBelowAlarmKit,
   normalizeCachedLocation,
   normalizeCapabilities,
   normalizePlatform,
@@ -80,7 +83,7 @@ export interface InvokeDeviceCommandInput {
 }
 
 export interface InvokeDeviceCommandOutcome {
-  httpStatus: 200 | 403 | 404;
+  httpStatus: 200 | 403 | 404 | 422;
   body: {
     ok: boolean;
     commandId?: string;
@@ -173,10 +176,31 @@ export async function invokeMobileAssistantDeviceCommand(
     (row) => parseCapabilitiesJson(row.capabilities_json)[requiredCapability] === true,
   );
   if (!targetDevice) {
+    const singleDeviceMeta = devices.length === 1
+      ? { deviceId: devices[0]!.device_id, deviceName: devices[0]!.device_name }
+      : {};
+    if (
+      requiredCapability === MOBILE_ASSISTANT_CAPABILITY.ALARM
+      && devices.every((row) => isIosVersionBelowAlarmKit(row.platform, row.os_version))
+    ) {
+      const versionSummary = devices
+        .map((row) => row.os_version?.trim() || 'unknown')
+        .join(', ');
+      return {
+        httpStatus: 422,
+        body: {
+          ok: false,
+          ...singleDeviceMeta,
+          errorCode: MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
+          error: `System alarm requires iOS ${MOBILE_ASSISTANT_IOS_ALARMKIT_MIN_MAJOR_VERSION}+ (AlarmKit); target iOS device version (${versionSummary}) is below iOS ${MOBILE_ASSISTANT_IOS_ALARMKIT_MIN_MAJOR_VERSION}`,
+        },
+      };
+    }
     return {
       httpStatus: 403,
       body: {
         ok: false,
+        ...singleDeviceMeta,
         errorCode: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED,
         error: `Capability "${requiredCapability}" is disabled on the target mobile device`,
       },

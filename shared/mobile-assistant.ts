@@ -218,6 +218,8 @@ export type MobileAssistantAlarmKind =
 export const MOBILE_ASSISTANT_ERROR = Object.freeze({
   NO_DEVICE_REGISTERED: 'no_device_registered',
   CAPABILITY_DISABLED: 'capability_disabled',
+  ALARMKIT_UNAVAILABLE: 'alarmkit_unavailable',
+  PERMISSION_DENIED: 'permission_denied',
   DEVICE_TIMEOUT: 'device_timeout',
   INVALID_REQUEST: 'invalid_request',
   FORBIDDEN: 'forbidden',
@@ -232,6 +234,174 @@ export const MOBILE_ASSISTANT_ERROR = Object.freeze({
 
 export type MobileAssistantErrorCode =
   (typeof MOBILE_ASSISTANT_ERROR)[keyof typeof MOBILE_ASSISTANT_ERROR];
+
+export const MOBILE_ASSISTANT_IOS_ALARMKIT_MIN_MAJOR_VERSION = 26 as const;
+
+export const MOBILE_ASSISTANT_ALARM_FALLBACK_KIND = Object.freeze({
+  REMINDER: 'reminder',
+  CALENDAR_EVENT: 'calendar_event',
+} as const);
+
+export type MobileAssistantAlarmFallbackKind =
+  (typeof MOBILE_ASSISTANT_ALARM_FALLBACK_KIND)[keyof typeof MOBILE_ASSISTANT_ALARM_FALLBACK_KIND];
+
+export const MOBILE_ASSISTANT_ALARM_FALLBACK_ERROR_CODES: readonly MobileAssistantErrorCode[] = Object.freeze([
+  MOBILE_ASSISTANT_ERROR.ALARMKIT_UNAVAILABLE,
+  MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED,
+  MOBILE_ASSISTANT_ERROR.UNSUPPORTED_PLATFORM,
+  MOBILE_ASSISTANT_ERROR.PERMISSION_DENIED,
+]);
+
+const ALARM_FALLBACK_ERROR_CODE_SET: ReadonlySet<string> = new Set(MOBILE_ASSISTANT_ALARM_FALLBACK_ERROR_CODES);
+const IOS_MAJOR_VERSION_RE = /^(\d+)(?:[.\s_-]|$)/;
+const ALARM_FALLBACK_DEFAULT_TITLE = 'Alarm Reminder';
+const ALARM_FALLBACK_CALENDAR_DURATION_MS = 15 * 60_000;
+const WEEKDAY_LABELS: readonly string[] = Object.freeze(['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']);
+
+export function isMobileAssistantAlarmFallbackError(errorCode: unknown): boolean {
+  return typeof errorCode === 'string' && ALARM_FALLBACK_ERROR_CODE_SET.has(errorCode);
+}
+
+/**
+ * Check whether a registered device is running an iOS version older than iOS 26
+ * (the minimum OS version required for Apple AlarmKit).
+ */
+export function isIosVersionBelowAlarmKit(platform: unknown, osVersion: unknown): boolean {
+  if (normalizePlatform(platform) !== MOBILE_ASSISTANT_PLATFORM.IOS) return false;
+  if (typeof osVersion !== 'string') return false;
+  const match = IOS_MAJOR_VERSION_RE.exec(osVersion.trim());
+  if (!match?.[1]) return false;
+  const major = Number.parseInt(match[1], 10);
+  return Number.isInteger(major) && major > 0 && major < MOBILE_ASSISTANT_IOS_ALARMKIT_MIN_MAJOR_VERSION;
+}
+
+/**
+ * Resolve a concrete target timestamp (epoch ms) from an `alarm.create` payload
+ * so unavailable system alarms can fall back to a timed reminder or calendar event.
+ */
+export function resolveMobileAssistantAlarmTargetMs(
+  payload: Record<string, unknown>,
+  nowMs: number = Date.now(),
+): number | null {
+  if (typeof payload.fireAtMs === 'number' && Number.isFinite(payload.fireAtMs) && payload.fireAtMs >= 0) {
+    return Math.trunc(payload.fireAtMs);
+  }
+  if (
+    typeof payload.durationSeconds === 'number'
+    && Number.isFinite(payload.durationSeconds)
+    && payload.durationSeconds > 0
+    && payload.durationSeconds <= MOBILE_ASSISTANT_LIMITS.MAX_COUNTDOWN_SECONDS
+  ) {
+    return Math.trunc(nowMs + payload.durationSeconds * 1000);
+  }
+  if (
+    typeof payload.hour === 'number'
+    && Number.isInteger(payload.hour)
+    && payload.hour >= 0
+    && payload.hour <= 23
+    && typeof payload.minute === 'number'
+    && Number.isInteger(payload.minute)
+    && payload.minute >= 0
+    && payload.minute <= 59
+  ) {
+    const rawWeekdays = payload.weekdays;
+    if (Array.isArray(rawWeekdays) && rawWeekdays.length > 0) {
+      const allowedDays = new Set<number>();
+      for (const day of rawWeekdays) {
+        if (typeof day === 'number' && Number.isInteger(day) && day >= 0 && day <= 6) {
+          allowedDays.add(day);
+        }
+      }
+      if (allowedDays.size === 0) return null;
+      for (let offset = 0; offset <= 7; offset += 1) {
+        const candidate = new Date(nowMs);
+        candidate.setDate(candidate.getDate() + offset);
+        candidate.setHours(payload.hour, payload.minute, 0, 0);
+        if (allowedDays.has(candidate.getDay()) && candidate.getTime() > nowMs) {
+          return candidate.getTime();
+        }
+      }
+      return null;
+    }
+    const candidate = new Date(nowMs);
+    candidate.setHours(payload.hour, payload.minute, 0, 0);
+    if (candidate.getTime() <= nowMs) {
+      candidate.setDate(candidate.getDate() + 1);
+      candidate.setHours(payload.hour, payload.minute, 0, 0);
+    }
+    return candidate.getTime();
+  }
+  return null;
+}
+
+function buildAlarmFallbackTitle(payload: Record<string, unknown>): string {
+  const raw = typeof payload.label === 'string' ? payload.label.trim() : '';
+  return raw ? raw.slice(0, MOBILE_ASSISTANT_LIMITS.MAX_TITLE_CHARS) : ALARM_FALLBACK_DEFAULT_TITLE;
+}
+
+function buildAlarmFallbackNotes(payload: Record<string, unknown>, fallbackReason?: string): string {
+  const parts = [
+    fallbackReason
+      ? `Created automatically as a fallback because system alarm was unavailable (${fallbackReason}).`
+      : 'Created automatically as a fallback because system alarm was unavailable.',
+  ];
+  if (Array.isArray(payload.weekdays) && payload.weekdays.length > 0) {
+    const labels: string[] = [];
+    for (const day of payload.weekdays) {
+      if (typeof day === 'number' && Number.isInteger(day) && day >= 0 && day <= 6) {
+        const name = WEEKDAY_LABELS[day]!;
+        if (!labels.includes(name)) labels.push(name);
+      }
+    }
+    if (labels.length > 0) {
+      parts.push(`Requested repeat weekdays: ${labels.join(', ')}.`);
+    }
+  }
+  return parts.join(' ').slice(0, MOBILE_ASSISTANT_LIMITS.MAX_NOTES_CHARS);
+}
+
+/**
+ * Build a validated `reminders.create` payload from an `alarm.create` payload
+ * when the system alarm cannot be created.
+ */
+export function buildAlarmFallbackReminderPayload(
+  payload: Record<string, unknown>,
+  opts: { nowMs?: number; fallbackReason?: string } = {},
+): Record<string, unknown> | null {
+  const targetMs = resolveMobileAssistantAlarmTargetMs(payload, opts.nowMs ?? Date.now());
+  if (targetMs === null) return null;
+  const out: Record<string, unknown> = {
+    title: buildAlarmFallbackTitle(payload),
+    dueIso: new Date(targetMs).toISOString(),
+    priority: 1,
+    notes: buildAlarmFallbackNotes(payload, opts.fallbackReason),
+  };
+  const validUrl = normalizeMobileAssistantDeepLinkUrl(payload.url);
+  if (validUrl) out.url = validUrl;
+  return out;
+}
+
+/**
+ * Build a validated `calendar.create_event` payload with an on-time alert from an
+ * `alarm.create` payload when neither system alarm nor reminder can be created.
+ */
+export function buildAlarmFallbackCalendarEventPayload(
+  payload: Record<string, unknown>,
+  opts: { nowMs?: number; fallbackReason?: string } = {},
+): Record<string, unknown> | null {
+  const targetMs = resolveMobileAssistantAlarmTargetMs(payload, opts.nowMs ?? Date.now());
+  if (targetMs === null) return null;
+  const out: Record<string, unknown> = {
+    title: buildAlarmFallbackTitle(payload),
+    startIso: new Date(targetMs).toISOString(),
+    endIso: new Date(targetMs + ALARM_FALLBACK_CALENDAR_DURATION_MS).toISOString(),
+    alarmOffsetMinutes: 0,
+    notes: buildAlarmFallbackNotes(payload, opts.fallbackReason),
+  };
+  const validUrl = normalizeMobileAssistantDeepLinkUrl(payload.url);
+  if (validUrl) out.url = validUrl;
+  return out;
+}
 
 export const MOBILE_ASSISTANT_LIMITS = Object.freeze({
   MIN_TIMEOUT_MS: 2_000,
@@ -653,7 +823,7 @@ export function validateIsoTimestamp(value: unknown): string | null {
 
 /** Permanent personal mobile assistant guidance injected into managed session system prompts. */
 export const MOBILE_ASSISTANT_SYSTEM_GUIDANCE =
-  'Personal mobile assistant (discover via `mcp_tool_search` `group:mobile-assistant` if hidden): for timed reminders, schedules, or external coordination, distinguish and combine as needed: `cron_create`/`cron_create_self` for work the AI executes (checks, monitoring, summaries, reports); `mobile_calendar_manage` (events & reminders) for things the user personally attends, reviews, follows up on, or coordinates externally (meetings, calls, errands, deadlines); `mobile_alarm_manage` (loud alarm/countdown) for time-critical alerts the user must not miss (wake-ups, timers, urgent deadlines). Calendar/reminder/alarm creates auto-attach a deep link back to this session. Combine them when helpful (e.g. cron prepares a brief + calendar/alarm alerts the user). Use `mobile_assistant_status`/`mobile_location_get`/`mobile_sms_read` for connected phones, location, and multi-source inbox, and `mobile_action_trigger` for authorized push-tap or automation-queue phone actions.';
+  'Personal mobile assistant (discover via `mcp_tool_search` `group:mobile-assistant` if hidden): for timed reminders, schedules, or external coordination, distinguish and combine as needed: `cron_create`/`cron_create_self` for work the AI executes (checks, monitoring, summaries, reports); `mobile_calendar_manage` (events & reminders) for things the user personally attends, reviews, follows up on, or coordinates externally (meetings, calls, errands, deadlines); `mobile_alarm_manage` (loud alarm/countdown) for time-critical alerts the user must not miss (wake-ups, timers, urgent deadlines; if system alarm is unavailable—e.g. iOS < 26 lacks AlarmKit or alarm is disabled—create auto-falls back to a high-priority reminder and then a calendar event with an on-time alert; report clearly without telling iOS < 26 users to enable Alarm permission). Calendar/reminder/alarm creates auto-attach a deep link back to this session. Combine them when helpful (e.g. cron prepares a brief + calendar/alarm alerts the user). Use `mobile_assistant_status`/`mobile_location_get`/`mobile_sms_read` for connected phones, location, and multi-source inbox, and `mobile_action_trigger` for authorized push-tap or automation-queue phone actions.';
 
 export type ValidateCommandPayloadResult =
   | { ok: true; payload: Record<string, unknown> }
