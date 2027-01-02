@@ -875,8 +875,26 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             },
             onProcessTerminated: { [weak self] in
                 DispatchQueue.main.async {
-                    guard let self else { return }
+                    NotificationCenter.default.post(
+                        name: StreamingSpeechPlugin.webContentProcessDidTerminateNotification,
+                        object: nil
+                    )
                     let isBackgrounded = UIApplication.shared.applicationState == .background
+                    if let footprintMB = Self.currentPhysicalFootprintMB() {
+                        os_log(
+                            "WKWebContent terminated; app phys_footprint=%.1f MB backgrounded=%{public}@",
+                            type: .error,
+                            footprintMB,
+                            isBackgrounded ? "true" : "false"
+                        )
+                    } else {
+                        os_log(
+                            "WKWebContent terminated; app phys_footprint=unavailable backgrounded=%{public}@",
+                            type: .error,
+                            isBackgrounded ? "true" : "false"
+                        )
+                    }
+                    guard let self else { return }
                     if ResumeSnapshotBridgePolicy.shouldClearCoverOnProcessTermination(isBackgrounded: isBackgrounded) {
                         self.awaitingContentAfterTermination = false
                         self.clearResumeSnapshotCover(reason: .webProcessTerminated)
@@ -2041,6 +2059,18 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
                 webView.reload()
             }
         }
+    }
+
+    private static func currentPhysicalFootprintMB() -> Double? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<integer_t>.stride)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), rebound, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+        return Double(info.phys_footprint) / 1_048_576.0
     }
 
     private static let nativeBundledBuildIdKey = "imcodes_native_bundled_build_id"

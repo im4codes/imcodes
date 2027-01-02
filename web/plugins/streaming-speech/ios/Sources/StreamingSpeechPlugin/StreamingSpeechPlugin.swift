@@ -2370,15 +2370,19 @@ final class SpeechCoordinator {
     typealias DecodeResult = (text: String, tokens: [Int32])
     typealias DecodeFn = ([Float], [Int32], @escaping () -> Bool) -> DecodeResult?
     typealias RollbackPrefixFn = ([Int32], Int) -> [Int32]
+    typealias SegmentCommitFn = () -> Void
     struct Decoder {
         let decode: DecodeFn
         let rollbackPrefix: RollbackPrefixFn
+        let onSegmentCommit: SegmentCommitFn
         init(
             decode: @escaping DecodeFn,
-            rollbackPrefix: @escaping RollbackPrefixFn = SpeechWindow.defaultRollbackPrefix
+            rollbackPrefix: @escaping RollbackPrefixFn = SpeechWindow.defaultRollbackPrefix,
+            onSegmentCommit: @escaping SegmentCommitFn = {}
         ) {
             self.decode = decode
             self.rollbackPrefix = rollbackPrefix
+            self.onSegmentCommit = onSegmentCommit
         }
     }
 
@@ -2889,6 +2893,9 @@ final class SpeechCoordinator {
                     rollbackPrefix: decoder.rollbackPrefix,
                     decode: { [weak self] samples, prefixTokens in
                         decoder.decode(samples, prefixTokens) { self?.canRunMetal(owner) ?? false }
+                    },
+                    onSegmentCommit: {
+                        decoder.onSegmentCommit()
                     }
                 ) { [weak self] text in
                     guard let self = self else { return }
@@ -2927,6 +2934,10 @@ final class SpeechCoordinator {
 /// The same Capacitor event contract as the existing voice input. No cloud service.
 @objc(StreamingSpeechPlugin)
 public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
+    /// Posted by the host app delegate when WKWebView's WebContent process terminates
+    /// so any in-flight native capture/Metal work is torn down before the page reloads.
+    public static let webContentProcessDidTerminateNotification = Notification.Name("imcodes.webContentProcessDidTerminate")
+
     public let identifier = "StreamingSpeechPlugin"
     public let jsName = "StreamingSpeech"
     public let pluginMethods: [CAPPluginMethod] = [
@@ -3208,6 +3219,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         NotificationCenter.default.addObserver(self, selector: #selector(audioRouteChanged(_:)), name: AVAudioSession.routeChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(engineConfigurationChanged(_:)), name: .AVAudioEngineConfigurationChange, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(didReceiveMemoryWarning(_:)), name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleWebContentProcessDidTerminate(_:)), name: Self.webContentProcessDidTerminateNotification, object: nil)
         SharedSpeechRecognizerStore.shared.addStatusObserver { [weak self] payload in
             DispatchQueue.main.async {
                 self?.notifyListeners("offlineModelStatus", data: payload)
@@ -3271,6 +3283,42 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             )
             if captureActive || watchStreamActive {
                 self.recognizer?.model.clearInferenceCaches()
+            }
+        }
+    }
+
+    @objc private func handleWebContentProcessDidTerminate(_ notification: Notification) {
+        if Thread.isMainThread {
+            tearDownOrphanedCaptureOnWebContentTerminated()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.tearDownOrphanedCaptureOnWebContentTerminated()
+            }
+        }
+    }
+
+    /// Tear down any orphaned ASR or raw-PCM capture left running across a WKWebView reload
+    /// and schedule foreground-safe Metal cache cleanup.
+    private func tearDownOrphanedCaptureOnWebContentTerminated() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        let hasAsr = activeMainOwner != 0 || startingCall != nil || coordinator.hasActiveCapture
+        let hasRaw = isRawPcmCaptureActive || rawPcmStartController.hasPendingStart
+        logSpeechEvent("web_content_terminated_teardown asr=\(hasAsr) raw=\(hasRaw) owner=\(activeMainOwner)")
+        if hasAsr {
+            settleStartingCall(errorMessage: "WebContent process terminated")
+            endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false)
+        }
+        if hasRaw {
+            stopRawPcmCaptureOnMain(nil, deactivateSession: true, flush: false, forceTeardown: true, allowWarmHold: false)
+        }
+        if !hasAsr {
+            coordinator.worker.async { [weak self] in
+                self?.recognizer?.model.clearInferenceCaches()
+                let gate = self?.metalCacheClearGate ?? MetalCacheClearGate.shared
+                gate.clearOrDefer { [weak self] in
+                    guard let self = self else { return false }
+                    return !self.coordinator.isBackgroundedNow()
+                }
             }
         }
     }
@@ -3425,16 +3473,42 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
     }
     @objc public func prewarm(_ call: CAPPluginCall) {
+        let audioOnly = call.getBool("audioOnly") ?? false
         DispatchQueue.main.async {
             let backgrounded = UIApplication.shared.applicationState == .background
             self.coordinator.setBackgrounded(backgrounded)
-            if !backgrounded && self.modelAvailable {
+            if !audioOnly && !backgrounded && self.modelAvailable {
                 self.warmUpRecognizerOnWorkerIfIdle()
             }
             self.audioQueue.async { [weak self] in
                 self?.prewarmAudioOnAudioQueue()
                 call.resolve()
             }
+        }
+    }
+
+    /// Release any idle resident local Qwen3-ASR MLX model when remote voice raw PCM capture
+    /// begins so the app holds 0 MB local GPU model residency while recording remotely.
+    private func releaseIdleLocalRecognizerForRemoteVoice() {
+        coordinator.worker.async { [weak self] in
+            guard let self = self else { return }
+            let captureActive = self.coordinator.hasActiveCapture
+            let watchStreamActive = WatchAsrBridge.shared.hasActiveExternalStream
+            SharedSpeechRecognizerStore.shared.releaseIdleRecognizerIfPossible(
+                hasActiveCapture: captureActive,
+                hasActiveExternalStream: watchStreamActive,
+                clearPluginRecognizer: {
+                    let activeRecognizer = self.recognizer
+                    self.recognizer = nil
+                    activeRecognizer?.model.clearInferenceCaches()
+                },
+                canRunMetal: { [weak self] in
+                    guard let self = self else { return false }
+                    return !self.coordinator.isBackgroundedNow()
+                        && !self.coordinator.hasActiveCapture
+                        && !WatchAsrBridge.shared.hasActiveExternalStream
+                }
+            )
         }
     }
 
@@ -3929,6 +4003,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 code: "phone_mic_busy"
             )
             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(true)
+            self.releaseIdleLocalRecognizerForRemoteVoice()
             let metricsEpoch = self.advanceAudioOwnerEpoch()
             if preemptedTtsWithoutDeactivate {
                 self.markPendingTtsHandoff(epoch: metricsEpoch)
@@ -3961,6 +4036,17 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                         },
                         rollbackPrefix: { tokens, rollbackCount in
                             decoder.rollbackPrefix(tokens, rollbackCount: rollbackCount)
+                        },
+                        onSegmentCommit: { [weak self, weak recognizer] in
+                            recognizer?.model.clearAudioSegmentCache()
+                            guard let self = self else { return }
+                            guard SpeechRecognizer.shouldTrimMetalCacheOnSegmentCommit(
+                                cacheMemoryBytes: Qwen3ASRModel.currentMetalCacheBytes
+                            ) else { return }
+                            self.metalCacheClearGate.clearOrDefer { [weak self] in
+                                guard let self = self else { return false }
+                                return !self.coordinator.isBackgroundedNow()
+                            }
                         }
                     )
                 },
@@ -4409,6 +4495,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 code: "phone_mic_busy"
             )
             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(true)
+            self.releaseIdleLocalRecognizerForRemoteVoice()
             let metricsEpoch = self.advanceAudioOwnerEpoch()
             if preemptedTtsWithoutDeactivate {
                 self.markPendingTtsHandoff(epoch: metricsEpoch)
@@ -6356,6 +6443,19 @@ final class SharedSpeechRecognizerStore {
     }
 
     @discardableResult
+    func releaseIdleRecognizerIfPossible(
+        hasActiveCapture: Bool,
+        hasActiveExternalStream: Bool,
+        clearPluginRecognizer: () -> Void,
+        canRunMetal: @escaping () -> Bool = { true }
+    ) -> Bool {
+        guard !hasActiveCapture && !hasActiveExternalStream else { return false }
+        clearPluginRecognizer()
+        clearRecognizer(canRunMetal: canRunMetal)
+        return true
+    }
+
+    @discardableResult
     func handleMemoryWarning(
         hasActiveCapture: Bool,
         hasActiveExternalStream: Bool,
@@ -6574,6 +6674,15 @@ public final class WatchAsrBridge {
                     },
                     rollbackPrefix: { tokens, rollbackCount in
                         decoder.rollbackPrefix(tokens, rollbackCount: rollbackCount)
+                    },
+                    onSegmentCommit: { [weak recognizer, weak coordinator] in
+                        recognizer?.model.clearAudioSegmentCache()
+                        guard SpeechRecognizer.shouldTrimMetalCacheOnSegmentCommit(
+                            cacheMemoryBytes: Qwen3ASRModel.currentMetalCacheBytes
+                        ) else { return }
+                        MetalCacheClearGate.shared.clearOrDefer {
+                            !(coordinator?.isBackgroundedNow() ?? true)
+                        }
                     }
                 )
             },
@@ -6815,6 +6924,15 @@ public final class WatchAsrBridge {
                             decoder.decode(samples: segSamples, prefixTokens: prefixTokens) {
                                 !Self.isAppBackgroundedOnMain()
                             }
+                        },
+                        onSegmentCommit: { [weak recognizer] in
+                            recognizer?.model.clearAudioSegmentCache()
+                            guard SpeechRecognizer.shouldTrimMetalCacheOnSegmentCommit(
+                                cacheMemoryBytes: Qwen3ASRModel.currentMetalCacheBytes
+                            ) else { return }
+                            MetalCacheClearGate.shared.clearOrDefer {
+                                !Self.isAppBackgroundedOnMain()
+                            }
                         }
                     ) { _ in }
                     offset = end
@@ -6977,6 +7095,21 @@ final class SpeechRecognizer {
     let model: Qwen3ASRModel
     let hotwords: String?
     private var didWarmupMetal = false // Accessed strictly on coordinator.worker.
+    static let macosSegmentTrimThresholdBytes = 64 * 1024 * 1024 // 64 MB
+
+    /// On iOS, always trim dead segment scratch buffers via `MetalCacheClearGate` on
+    /// completed segment commit (never during mid-segment 2s strides). On macOS, trim
+    /// once spare cache reaches 64 MB.
+    static func shouldTrimMetalCacheOnSegmentCommit(
+        cacheMemoryBytes: Int,
+        isIos: Bool = MLXCacheLimitPolicy.isRunningOnIOS
+    ) -> Bool {
+        if isIos {
+            return true
+        }
+        return cacheMemoryBytes >= macosSegmentTrimThresholdBytes
+    }
+
     init?(root: URL) {
         guard Self.isMetalSupported else { return nil }
         let words = ((try? String(contentsOf: root.appendingPathComponent("hotwords.txt"), encoding: .utf8)) ?? "")
@@ -6984,7 +7117,16 @@ final class SpeechRecognizer {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         self.hotwords = words.isEmpty ? nil : words.joined(separator: ", ")
-        guard let loaded = try? Qwen3ASRModel.loadLocal(from: root) else { return nil }
+        guard let loaded = try? Qwen3ASRModel.loadLocal(
+            from: root,
+            canClearMetalCache: {
+                guard MetalCacheClearGate.isAppActiveOnMain() else {
+                    MetalCacheClearGate.shared.markPending()
+                    return false
+                }
+                return true
+            }
+        ) else { return nil }
         self.model = loaded
     }
 
@@ -7315,6 +7457,7 @@ struct SpeechWindow {
         shouldContinue: () -> Bool = { true },
         rollbackPrefix: RollbackFn = SpeechWindow.defaultRollbackPrefix,
         decode: DecodeFn,
+        onSegmentCommit: (() -> Void)? = nil,
         emit: (String) -> Void
     ) throws {
         latestNoiseFloorRMS = noiseFloorRMS
@@ -7377,8 +7520,14 @@ struct SpeechWindow {
             if silentSamples >= pause {
                 try evaluate(samples, allowPrefix: true, rollbackPrefix: rollbackPrefix, shouldContinue: shouldContinue, decode: decode)
                 commitSegment()
+                onSegmentCommit?()
             } else {
-                try splitAtLowestEnergy(rollbackPrefix: rollbackPrefix, shouldContinue: shouldContinue, decode: decode)
+                try splitAtLowestEnergy(
+                    rollbackPrefix: rollbackPrefix,
+                    shouldContinue: shouldContinue,
+                    decode: decode,
+                    onSegmentCommit: onSegmentCommit
+                )
             }
             if !final && shouldEmitNonFinal() && text != lastEmitted { lastEmitted = text; emit(text) }
         }
@@ -7404,9 +7553,15 @@ struct SpeechWindow {
         if endpoint {
             try evaluate(samples, allowPrefix: true, rollbackPrefix: rollbackPrefix, shouldContinue: shouldContinue, decode: decode)
             commitSegment()
+            onSegmentCommit?()
             if text != lastEmitted { lastEmitted = text; emit(text) }
         } else if samples.count >= Self.segmentCapacity {
-            try splitAtLowestEnergy(rollbackPrefix: rollbackPrefix, shouldContinue: shouldContinue, decode: decode)
+            try splitAtLowestEnergy(
+                rollbackPrefix: rollbackPrefix,
+                shouldContinue: shouldContinue,
+                decode: decode,
+                onSegmentCommit: onSegmentCommit
+            )
             if text != lastEmitted { lastEmitted = text; emit(text) }
         } else if newSamples >= Self.stride {
             try evaluate(samples, allowPrefix: true, rollbackPrefix: rollbackPrefix, shouldContinue: shouldContinue, decode: decode)
@@ -7444,7 +7599,8 @@ struct SpeechWindow {
     private mutating func splitAtLowestEnergy(
         rollbackPrefix: RollbackFn,
         shouldContinue: () -> Bool,
-        decode: DecodeFn
+        decode: DecodeFn,
+        onSegmentCommit: (() -> Void)? = nil
     ) throws {
         let cutIndex = Self.lowestEnergySplitIndex(in: samples)
         let segmentAudio = Array(samples[..<cutIndex])
@@ -7462,6 +7618,7 @@ struct SpeechWindow {
             )
         }
         commitSegment()
+        onSegmentCommit?()
         samples = carriedAudio
         newSamples = carriedAudio.count
         silentSamples = carriedAudio.isEmpty ? 0 : min(preCommitSilent, carriedAudio.count)

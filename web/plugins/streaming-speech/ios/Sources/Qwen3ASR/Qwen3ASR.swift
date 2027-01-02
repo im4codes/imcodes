@@ -568,11 +568,22 @@ public class Qwen3ASRModel {
         Memory.clearCache()
     }
 
+    /// Current MLX spare freed-buffer cache usage in bytes.
+    public static var currentMetalCacheBytes: Int {
+        Memory.cacheMemory
+    }
+
     /// Drop cached prefix KV states and leading encoder block buffers on session teardown
     /// or memory pressure so transient ~18 MB prefix state does not outlive a capture.
     public func clearInferenceCaches() {
         cachedPromptPrefixIds = nil
         cachedPromptKV = nil
+        clearAudioSegmentCache()
+    }
+
+    /// Drop stale audio-segment KV and encoder window buffers at live streaming segment
+    /// boundaries while keeping the reusable system/user prompt prefix KV cache warm.
+    public func clearAudioSegmentCache() {
         cachedAudioPrefixIds = nil
         cachedAudioBlockId = nil
         cachedAudioKV = nil
@@ -1581,22 +1592,46 @@ internal enum Qwen3ASRMemory {
     /// `internal` so unit tests can pin the threshold.
     static let largeModelRAMWarningThresholdGB: Double = 24.0
 
-    /// MLX cache ceiling applied when loading the 1.7B variant. mlx-swift's
-    /// default tracks `recommendedMaxWorkingSetSize` which on a 16 GB Mac
-    /// can grow to several GB under sustained decoding — pushing residency
-    /// past unified-memory headroom and triggering swap. We bound the
-    /// scratch pool to `min(4 GB, 25% of physical RAM)`: well above the
-    /// per-token decoder working set, but small enough to leave room for
-    /// the OS and other apps.
-    static func cacheLimitForLarge(physicalMemoryBytes: Int) -> Int {
+    /// Maximum spare Metal cache ceiling on iOS for the 1.7B variant (Jetsam-safe).
+    static let iosLargeCeilingMaxBytes = 128 * 1024 * 1024 // 128 MB
+    static let iosLargeMinCeilingBytes = 32 * 1024 * 1024 // 32 MB
+
+    /// MLX cache ceiling applied when loading the 1.7B variant. On macOS, mlx-swift's
+    /// default tracks `recommendedMaxWorkingSetSize` which can grow to several GB under
+    /// sustained decoding, so we bound it to `min(4 GB, 25% of physical RAM)`. On iOS,
+    /// bound freed scratch buffers tightly to `<= 128 MB` to avoid Jetsam kills alongside
+    /// the host app and WKWebView WebContent process.
+    static func cacheLimitForLarge(
+        physicalMemoryBytes: Int,
+        isIos: Bool = MLXCacheLimitPolicy.isRunningOnIOS
+    ) -> Int {
+        guard physicalMemoryBytes > 0 else { return 0 }
+        if isIos {
+            let bounded = min(iosLargeCeilingMaxBytes, physicalMemoryBytes / 32)
+            if physicalMemoryBytes >= MLXCacheLimitPolicy.iosMinFloorRAMBytes {
+                return max(iosLargeMinCeilingBytes, bounded)
+            }
+            return max(0, bounded)
+        }
         let fourGB = 4 * 1024 * 1024 * 1024
         let quarterRAM = physicalMemoryBytes / 4
         return max(0, min(fourGB, quarterRAM))
     }
 
-    /// The 0.6B variant needs a smaller scratch pool than 1.7B. Bound it
-    /// to `min(1 GB, 12.5% of physical RAM)` for repeated transcription.
-    static func cacheLimitForSmall(physicalMemoryBytes: Int) -> Int {
+    /// The 0.6B variant needs a smaller scratch pool than 1.7B. On macOS, bound it
+    /// to `min(1 GB, 12.5% of physical RAM)` for repeated transcription. On iOS,
+    /// use the tight Jetsam-safe `MLXCacheLimitPolicy` ceiling (`<= 64 MB`).
+    static func cacheLimitForSmall(
+        physicalMemoryBytes: Int,
+        isIos: Bool = MLXCacheLimitPolicy.isRunningOnIOS
+    ) -> Int {
+        if isIos {
+            return MLXCacheLimitPolicy.defaultCeiling(
+                physicalMemoryBytes: physicalMemoryBytes,
+                isIos: true
+            )
+        }
+        guard physicalMemoryBytes > 0 else { return 0 }
         let oneGB = 1 * 1024 * 1024 * 1024
         let eighthRAM = physicalMemoryBytes / 8
         return max(0, min(oneGB, eighthRAM))
@@ -1650,7 +1685,8 @@ public extension Qwen3ASRModel {
     /// Load bundled offline Qwen3-ASR MLX weights and tokenizer from a local directory.
     static func loadLocal(
         from directory: URL,
-        modelId: String = "aufklarer/Qwen3-ASR-0.6B-MLX-4bit"
+        modelId: String = "aufklarer/Qwen3-ASR-0.6B-MLX-4bit",
+        canClearMetalCache: () -> Bool = { true }
     ) throws -> Qwen3ASRModel {
         let modelSize = ASRModelSize.detect(from: modelId)
         let detectedBits = ASRModelSize.detectBits(from: modelId)
@@ -1662,6 +1698,15 @@ public extension Qwen3ASRModel {
                 textConfig: modelSize.textConfig(bits: detectedBits)
             )
         }
+
+        // Apply the model-specific cache ceiling before weight loading and dtype
+        // conversion so dead temporary buffers never pile up under a looser default cap.
+        let physical = Int(ProcessInfo.processInfo.physicalMemory)
+        let cacheCeiling = modelSize == .large
+            ? Qwen3ASRMemory.cacheLimitForLarge(physicalMemoryBytes: physical)
+            : Qwen3ASRMemory.cacheLimitForSmall(physicalMemoryBytes: physical)
+        model.mlxCacheLimitLease = Qwen3ASRCacheLimitCoordinator.shared.acquire(
+            ceiling: cacheCeiling)
 
         let vocabPath = directory.appendingPathComponent("vocab.json")
         guard FileManager.default.isReadableFile(atPath: vocabPath.path) else {
@@ -1691,14 +1736,13 @@ public extension Qwen3ASRModel {
             MLX.eval(textDecoder.parameters())
         }
 
-        MetalBudget.pinMemory()
+        // Release temporary bfloat16 -> float16 conversion buffers immediately when
+        // foreground Metal execution is permitted.
+        if canClearMetalCache() {
+            Memory.clearCache()
+        }
 
-        let physical = Int(ProcessInfo.processInfo.physicalMemory)
-        let cacheCeiling = modelSize == .large
-            ? Qwen3ASRMemory.cacheLimitForLarge(physicalMemoryBytes: physical)
-            : Qwen3ASRMemory.cacheLimitForSmall(physicalMemoryBytes: physical)
-        model.mlxCacheLimitLease = Qwen3ASRCacheLimitCoordinator.shared.acquire(
-            ceiling: cacheCeiling)
+        MetalBudget.pinMemory()
 
         let memAfterLoad = MLX.Memory.snapshot()
         AudioLog.modelLoading.info("\(Qwen3ASRMemory.formatSnapshot(memBeforeLoad, label: "pre-load"))")

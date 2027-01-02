@@ -3,8 +3,34 @@ import MLX
 
 /// Bounds spare buffers independently of model weights and live inference arrays.
 package enum MLXCacheLimitPolicy {
-    package static func defaultCeiling(physicalMemoryBytes: Int) -> Int {
-        max(0, min(2 * 1024 * 1024 * 1024, physicalMemoryBytes / 4))
+    /// Tight freed-buffer ceiling on iOS so MLX Metal scratch buffers cannot push
+    /// host app + WKWebView WebContent over Jetsam limits during long utterances.
+    package static let iosDefaultCeilingMaxBytes = 64 * 1024 * 1024 // 64 MB
+    package static let iosMinCeilingBytes = 16 * 1024 * 1024 // 16 MB
+    package static let iosMinFloorRAMBytes = 2 * 1024 * 1024 * 1024 // 2 GB
+
+    package static let isRunningOnIOS: Bool = {
+        #if os(iOS)
+        return true
+        #else
+        return false
+        #endif
+    }()
+
+    package static func defaultCeiling(
+        physicalMemoryBytes: Int,
+        isIos: Bool = isRunningOnIOS
+    ) -> Int {
+        guard physicalMemoryBytes > 0 else { return 0 }
+        if isIos {
+            let sixtyFourth = physicalMemoryBytes / 64
+            let bounded = min(iosDefaultCeilingMaxBytes, sixtyFourth)
+            if physicalMemoryBytes >= iosMinFloorRAMBytes {
+                return max(iosMinCeilingBytes, bounded)
+            }
+            return max(0, bounded)
+        }
+        return max(0, min(2 * 1024 * 1024 * 1024, physicalMemoryBytes / 4))
     }
 }
 
