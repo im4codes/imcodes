@@ -5,9 +5,12 @@ import {
   MOBILE_ASSISTANT_ACTION_LIMITS,
   MOBILE_ASSISTANT_ACTION_PUSH_TYPE,
   MOBILE_ASSISTANT_ACTION_TYPE,
+  MOBILE_ASSISTANT_ACTION_TYPE_LIST,
   checkMobileAssistantActionPolicy,
   clampMobileAssistantActionTtlSeconds,
   defaultMobileAssistantActionSettings,
+  getVisibleMobileAssistantActionTypes,
+  isMobileAssistantActionTypeVisibleOnPlatform,
   normalizeMobileAssistantActionId,
   normalizeMobileAssistantActionSettings,
   normalizeMobileAssistantActionTriggerInput,
@@ -359,5 +362,26 @@ describe('shared/mobile-assistant-actions contract', () => {
     });
     expect(txA).not.toBe(txB);
     expect(txA).toBe(txARetry);
+  });
+
+  it('filters visible reverse action types per client platform with cross-device fallback', () => {
+    expect(isMobileAssistantActionTypeVisibleOnPlatform(MOBILE_ASSISTANT_ACTION_TYPE.ANDROID_BROADCAST, 'ios')).toBe(false);
+    expect(isMobileAssistantActionTypeVisibleOnPlatform(MOBILE_ASSISTANT_ACTION_TYPE.RUN_SHORTCUT, 'ios')).toBe(true);
+    expect(isMobileAssistantActionTypeVisibleOnPlatform(MOBILE_ASSISTANT_ACTION_TYPE.RUN_SHORTCUT, 'android')).toBe(false);
+    expect(isMobileAssistantActionTypeVisibleOnPlatform(MOBILE_ASSISTANT_ACTION_TYPE.ANDROID_BROADCAST, 'android')).toBe(true);
+
+    const iosTypes = getVisibleMobileAssistantActionTypes('iOS');
+    expect(iosTypes).not.toContain(MOBILE_ASSISTANT_ACTION_TYPE.ANDROID_BROADCAST);
+    expect(iosTypes).toContain(MOBILE_ASSISTANT_ACTION_TYPE.RUN_SHORTCUT);
+    expect(iosTypes).toHaveLength(7);
+
+    const androidTypes = getVisibleMobileAssistantActionTypes('Android');
+    expect(androidTypes).not.toContain(MOBILE_ASSISTANT_ACTION_TYPE.RUN_SHORTCUT);
+    expect(androidTypes).toContain(MOBILE_ASSISTANT_ACTION_TYPE.ANDROID_BROADCAST);
+    expect(androidTypes).toHaveLength(7);
+
+    for (const fallbackPlatform of ['web', 'electron', '', null, undefined]) {
+      expect(getVisibleMobileAssistantActionTypes(fallbackPlatform)).toEqual(MOBILE_ASSISTANT_ACTION_TYPE_LIST);
+    }
   });
 });

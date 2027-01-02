@@ -10030,7 +10030,10 @@
       "deny_apps_placeholder": "如 某营销应用包名",
       "reason_deny_app": "命中应用黑名单，已拦截。",
       "tester_app_placeholder": "示例应用名或包名（可选）",
-      "advanced_toggle": "更多过滤条件（应用名单 / 另一侧名单）"
+      "advanced_toggle": "更多过滤条件（应用名单 / 另一侧名单）",
+      "desc_ios": "统一作用于 iPhone 快捷指令与备用机 Webhook。",
+      "desc_android": "统一作用于 Android 同步与备用机 Webhook。",
+      "advanced_toggle_ios": "更多过滤条件（另一侧名单）"
     },
     "iphone": {
       "title": "接入指南",
@@ -10098,7 +10101,16 @@
       "pull_step3": "每步完成后调用「IM.codes：回传动作结果」，让本页执行历史实时更新。",
       "pull_sms_tip": "iOS 实用技巧：在苹果自带「发送信息」动作中关闭「运行时显示」，快捷指令即可免人工确认静默发短信。",
       "guide_6_summary": "查看 6 个快捷指令动作、自动化拉取队列与发送短信提示。",
-      "webhook_tutorial_toggle": "配置步骤与 JSON 示例"
+      "webhook_tutorial_toggle": "配置步骤与 JSON 示例",
+      "desc_android": "本机通过系统短信与通知权限直接同步；仅未安装 App 的备用机需要配置 Webhook。",
+      "android_native_title": "已使用 Android 原生权限同步",
+      "android_native_desc": "请在上方设备设置中开启短信读取与通知访问权限，本机无需配置 Webhook。",
+      "option_b_title_neutral": "未装 App 的备用机 / 外部接入（Webhook）",
+      "option_b_desc_neutral": "生成专属 Webhook 地址，供备用机或任意 HTTP 工具上报消息与事件。",
+      "option_b_step2_neutral": "在备用机自动化工具或 HTTP 客户端中配置向该地址发送请求。",
+      "option_b_step3_neutral": "请求方法选择 POST，请求体选择 JSON（如需上传文件请选择 multipart 表单）。",
+      "option_b_step4_neutral": "传入 sender（发件人）与 body（内容）；表单模式可追加可选 file / attachments 文件字段（照片、PDF 等），完成后可点击下方测试。",
+      "webhook_name_placeholder_neutral": "如 备用收信机"
     },
     "rules": {
       "title": "转发到对话",

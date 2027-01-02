@@ -10030,7 +10030,10 @@
       "deny_apps_placeholder": "例: com.promo.app",
       "reason_deny_app": "拒否アプリリストによりブロックされました。",
       "tester_app_placeholder": "アプリ名またはパッケージ（任意）",
-      "advanced_toggle": "詳細フィルタ（アプリ / 反対側リスト）"
+      "advanced_toggle": "詳細フィルタ（アプリ / 反対側リスト）",
+      "desc_ios": "iPhone ショートカットと予備端末の Webhook に統一適用されます。",
+      "desc_android": "Android 同期と予備端末の Webhook に統一適用されます。",
+      "advanced_toggle_ios": "その他のフィルター（反対側のリスト）"
     },
     "iphone": {
       "title": "接続ガイド",
@@ -10098,7 +10101,16 @@
       "pull_step3": "各処理後に「IM.codes：実行結果を報告」を呼び出して履歴を更新。",
       "pull_sms_tip": "iOS のコツ：標準の「メッセージを送信」アクションで「実行時に表示」をオフにすると、手動確認なしで SMS を自動送信できます。",
       "guide_6_summary": "6 つのショートカット操作、プル取得テンプレート、SMS ヒント。",
-      "webhook_tutorial_toggle": "設定手順と JSON 例"
+      "webhook_tutorial_toggle": "設定手順と JSON 例",
+      "desc_android": "この端末はシステムの SMS・通知権限で直接同期します。Webhook はアプリ未導入の予備端末のみ必要です。",
+      "android_native_title": "Android ネイティブ同期を使用中",
+      "android_native_desc": "上の端末設定カードで SMS 読み取りと通知アクセス権限を管理してください。この端末でローカル Webhook は不要です。",
+      "option_b_title_neutral": "アプリ未導入の予備端末 / 外部連携（Webhook）",
+      "option_b_desc_neutral": "予備端末や任意の HTTP クライアントから送信するための専用 Webhook URL を発行します。",
+      "option_b_step2_neutral": "予備端末の自動化ツールまたは HTTP クライアントからこの URL へ送信するよう設定します。",
+      "option_b_step3_neutral": "メソッドは POST、ボディは JSON（ファイルを送る場合は multipart フォーム）を選択します。",
+      "option_b_step4_neutral": "sender（送信元）と body（本文）を指定し、フォームでは任意の file / attachments（写真・PDF 等）を追加して下でテストできます。",
+      "webhook_name_placeholder_neutral": "例：予備の受信端末"
     },
     "rules": {
       "title": "チャット転送",

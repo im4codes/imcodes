@@ -10030,7 +10030,10 @@
       "deny_apps_placeholder": "p. ej. com.promo.app",
       "reason_deny_app": "Bloqueado por la lista de apps bloqueadas.",
       "tester_app_placeholder": "App o paquete de ejemplo (opcional)",
-      "advanced_toggle": "Más filtros (apps y otra lista)"
+      "advanced_toggle": "Más filtros (apps y otra lista)",
+      "desc_ios": "Aplicado uniformemente a Atajos de iPhone y webhooks de dispositivos de repuesto.",
+      "desc_android": "Aplicado uniformemente a la sincronización de Android y webhooks de dispositivos de repuesto.",
+      "advanced_toggle_ios": "Más filtros (la otra lista)"
     },
     "iphone": {
       "title": "Guía de conexión",
@@ -10098,7 +10101,16 @@
       "pull_step3": "Llama a \"IM.codes: Informar resultado\" tras cada paso para actualizar el historial.",
       "pull_sms_tip": "Consejo iOS: desactiva \"Mostrar al ejecutar\" en la acción integrada Enviar mensaje para enviar SMS sin confirmación manual.",
       "guide_6_summary": "6 acciones rápidas, cola Pull-to-Run y consejo de envío de SMS.",
-      "webhook_tutorial_toggle": "Pasos y ejemplo JSON"
+      "webhook_tutorial_toggle": "Pasos y ejemplo JSON",
+      "desc_android": "Este dispositivo se sincroniza de forma nativa con los permisos del sistema para SMS y notificaciones. Usa un webhook solo para equipos de repuesto sin la app.",
+      "android_native_title": "Sincronización nativa de Android activa",
+      "android_native_desc": "Gestiona los permisos de SMS y acceso a notificaciones en la tarjeta de dispositivo superior. No se necesita un webhook local en este teléfono Android.",
+      "option_b_title_neutral": "Dispositivo de repuesto sin la app IM.codes (Webhook)",
+      "option_b_desc_neutral": "Genera una URL de webhook dedicada para cualquier dispositivo secundario o cliente HTTP externo.",
+      "option_b_step2_neutral": "Configura tu herramienta de automatización o cliente HTTP para enviar solicitudes a esa URL.",
+      "option_b_step3_neutral": "Usa el método POST con cuerpo JSON (o Form multipart para adjuntar archivos).",
+      "option_b_step4_neutral": "Incluye los campos \"sender\" y \"body\" (en modo Form, añade \"file\" / \"attachments\" opcionales para fotos o PDF) y prueba abajo.",
+      "webhook_name_placeholder_neutral": "p. ej. Teléfono secundario"
     },
     "rules": {
       "title": "Reenviar al chat",

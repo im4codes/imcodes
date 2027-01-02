@@ -71,6 +71,33 @@ export const MOBILE_ASSISTANT_ACTION_TYPE_LIST: readonly MobileAssistantActionTy
   MOBILE_ASSISTANT_ACTION_TYPE.ANDROID_BROADCAST,
 ]);
 
+/**
+ * Determine whether a reverse action type should be exposed in platform-specific
+ * settings and test UIs. Server and daemon validation always accept all types.
+ * Web and unknown platforms fall back to cross-device management (show all).
+ */
+export function isMobileAssistantActionTypeVisibleOnPlatform(
+  actionType: MobileAssistantActionType,
+  platform: string | null | undefined,
+): boolean {
+  const normalized = (platform ?? '').trim().toLowerCase();
+  if (normalized === 'android') {
+    return actionType !== MOBILE_ASSISTANT_ACTION_TYPE.RUN_SHORTCUT;
+  }
+  if (normalized === 'ios') {
+    return actionType !== MOBILE_ASSISTANT_ACTION_TYPE.ANDROID_BROADCAST;
+  }
+  return true;
+}
+
+export function getVisibleMobileAssistantActionTypes(
+  platform: string | null | undefined,
+): readonly MobileAssistantActionType[] {
+  return MOBILE_ASSISTANT_ACTION_TYPE_LIST.filter((actionType) =>
+    isMobileAssistantActionTypeVisibleOnPlatform(actionType, platform),
+  );
+}
+
 export const MOBILE_ASSISTANT_ACTION_DELIVERY = Object.freeze({
   PUSH_TAP: 'push_tap',
   QUEUE: 'queue',

@@ -10030,7 +10030,10 @@
       "deny_apps_placeholder": "e.g. com.promo.app",
       "reason_deny_app": "Blocked by blocked apps list.",
       "tester_app_placeholder": "Sample app or package (optional)",
-      "advanced_toggle": "More filters (apps & other list)"
+      "advanced_toggle": "More filters (apps & other list)",
+      "desc_ios": "Applied uniformly to iPhone Shortcuts and spare-device webhooks.",
+      "desc_android": "Applied uniformly to Android sync and spare-device webhooks.",
+      "advanced_toggle_ios": "More filters (other list)"
     },
     "iphone": {
       "title": "Setup Guide",
@@ -10098,7 +10101,16 @@
       "pull_step3": "Call \"IM.codes: Report Action Result\" after each step so IM.codes updates the history status cleanly.",
       "pull_sms_tip": "iOS Tip: On Apple's built-in \"Send Message\" action, turn OFF \"Show When Run\" so Shortcuts sends SMS automatically without manual confirmation.",
       "guide_6_summary": "Send text, files, voice, events, pull queue & deep-link templates.",
-      "webhook_tutorial_toggle": "Setup steps & JSON sample"
+      "webhook_tutorial_toggle": "Setup steps & JSON sample",
+      "desc_android": "This device syncs natively via system SMS and notification permissions. Use a webhook only for spare devices without the app.",
+      "android_native_title": "Native Android Sync Enabled",
+      "android_native_desc": "Manage SMS and App Notification permissions in the device settings card above. No local webhook is needed on this Android phone.",
+      "option_b_title_neutral": "Spare Device Without IM.codes App (Webhook)",
+      "option_b_desc_neutral": "Generate a dedicated webhook URL for any spare device or external HTTP sender.",
+      "option_b_step2_neutral": "Configure your spare device automation or HTTP client to send requests to that URL.",
+      "option_b_step3_neutral": "Use method POST with Request Body set to JSON (or multipart Form to attach files).",
+      "option_b_step4_neutral": "Include fields \"sender\" and \"body\" (in Form mode, add optional \"file\" / \"attachments\" parts for photos or PDFs), then test below.",
+      "webhook_name_placeholder_neutral": "e.g. Spare Phone"
     },
     "rules": {
       "title": "Forward to Chat",

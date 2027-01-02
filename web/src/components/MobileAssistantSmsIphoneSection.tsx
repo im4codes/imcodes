@@ -16,11 +16,13 @@ import {
   type SmsWebhookTestResult,
   type UpdateSmsWebhookInput,
 } from '../api/mobile-assistant-sms.js';
+import { getNativePersonalAssistantPlatform } from '../mobile-assistant-bridge.js';
 import { extractApiErrorMessage } from '../util/channel-plugins-ui.js';
 import { MasDisclosure } from './MasDisclosure.js';
 
 export interface MobileAssistantSmsIphoneSectionProps {
   webhooks: MobileAssistantSmsWebhook[];
+  platform?: string;
   onCreate: (input: CreateSmsWebhookInput) => Promise<SmsWebhookSecretResponse>;
   onUpdate: (id: string, input: UpdateSmsWebhookInput) => Promise<MobileAssistantSmsWebhook>;
   onRotate: (id: string) => Promise<SmsWebhookSecretResponse>;
@@ -39,6 +41,7 @@ function formatTime(ms: number | null): string {
 
 export function MobileAssistantSmsIphoneSection({
   webhooks,
+  platform,
   onCreate,
   onUpdate,
   onRotate,
@@ -46,6 +49,9 @@ export function MobileAssistantSmsIphoneSection({
   onMessageReceived,
 }: MobileAssistantSmsIphoneSectionProps) {
   const { t } = useTranslation();
+  const resolvedPlatform = platform ?? getNativePersonalAssistantPlatform();
+  const isAndroid = resolvedPlatform === 'android';
+  const showIosGuides = !isAndroid;
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<MobileAssistantSmsWebhook | null>(null);
   const [name, setName] = useState('');
@@ -251,11 +257,21 @@ export function MobileAssistantSmsIphoneSection({
       <div class="mas-section-head">
         <div>
           <h3 class="mas-section-title">{t('mobile_assistant_sms.iphone.title')}</h3>
-          <p class="mas-section-desc">{t('mobile_assistant_sms.iphone.desc')}</p>
+          <p class="mas-section-desc">
+            {t(isAndroid ? 'mobile_assistant_sms.iphone.desc_android' : 'mobile_assistant_sms.iphone.desc')}
+          </p>
         </div>
       </div>
 
-      {/* Option A: Recommended native AppIntent path (zero URL/JSON) — collapsed by default */}
+      {isAndroid && (
+        <div class="mas-path-card" data-testid="mas-android-native-setup-note">
+          <h4 class="mas-path-title">{t('mobile_assistant_sms.iphone.android_native_title')}</h4>
+          <p class="mas-help">{t('mobile_assistant_sms.iphone.android_native_desc')}</p>
+        </div>
+      )}
+
+      {/* Option A: Recommended native AppIntent path (iOS & cross-device Web only) — collapsed by default */}
+      {showIosGuides && (
       <MasDisclosure
         id="mas-iphone-option-a-disclosure"
         open={optionAOpen}
@@ -275,8 +291,10 @@ export function MobileAssistantSmsIphoneSection({
         </ol>
         <p class="mas-help is-emphasis">{t('mobile_assistant_sms.iphone.option_a_filter_note')}</p>
       </MasDisclosure>
+      )}
 
-      {/* All 6 iOS Super-Assistant actions & Pull-to-Run queue guide — collapsed by default */}
+      {/* All 6 iOS Super-Assistant actions & Pull-to-Run queue guide (iOS & cross-device Web only) — collapsed by default */}
+      {showIosGuides && (
       <MasDisclosure
         id="mas-shortcuts-guide-disclosure"
         open={shortcutsGuideOpen}
@@ -327,13 +345,18 @@ export function MobileAssistantSmsIphoneSection({
           </div>
         </div>
       </MasDisclosure>
+      )}
 
-      {/* Option B: Spare iPhone without IM.codes App / Generic Webhook */}
+      {/* Option B: Spare device without IM.codes App / Generic Webhook */}
       <div class="mas-path-card" data-testid="mas-iphone-option-b">
         <div class="mas-path-head">
           <div>
-            <h4 class="mas-path-title">{t('mobile_assistant_sms.iphone.option_b_title')}</h4>
-            <p class="mas-help">{t('mobile_assistant_sms.iphone.option_b_desc')}</p>
+            <h4 class="mas-path-title">
+              {t(isAndroid ? 'mobile_assistant_sms.iphone.option_b_title_neutral' : 'mobile_assistant_sms.iphone.option_b_title')}
+            </h4>
+            <p class="mas-help">
+              {t(isAndroid ? 'mobile_assistant_sms.iphone.option_b_desc_neutral' : 'mobile_assistant_sms.iphone.option_b_desc')}
+            </p>
           </div>
           <button
             type="button"
@@ -355,9 +378,9 @@ export function MobileAssistantSmsIphoneSection({
         >
           <ol class="mas-steps">
             <li>{t('mobile_assistant_sms.iphone.option_b_step1')}</li>
-            <li>{t('mobile_assistant_sms.iphone.option_b_step2')}</li>
-            <li>{t('mobile_assistant_sms.iphone.option_b_step3')}</li>
-            <li>{t('mobile_assistant_sms.iphone.option_b_step4')}</li>
+            <li>{t(isAndroid ? 'mobile_assistant_sms.iphone.option_b_step2_neutral' : 'mobile_assistant_sms.iphone.option_b_step2')}</li>
+            <li>{t(isAndroid ? 'mobile_assistant_sms.iphone.option_b_step3_neutral' : 'mobile_assistant_sms.iphone.option_b_step3')}</li>
+            <li>{t(isAndroid ? 'mobile_assistant_sms.iphone.option_b_step4_neutral' : 'mobile_assistant_sms.iphone.option_b_step4')}</li>
           </ol>
 
           <div class="mas-template-box">
@@ -447,7 +470,9 @@ export function MobileAssistantSmsIphoneSection({
                   class="mas-input"
                   data-testid="mas-webhook-name-input"
                   maxLength={MOBILE_ASSISTANT_SMS_LIMITS.MAX_WEBHOOK_NAME_CHARS}
-                  placeholder={t('mobile_assistant_sms.iphone.webhook_name_placeholder')}
+                  placeholder={t(isAndroid
+                    ? 'mobile_assistant_sms.iphone.webhook_name_placeholder_neutral'
+                    : 'mobile_assistant_sms.iphone.webhook_name_placeholder')}
                   value={name}
                   onInput={(e) => setName((e.currentTarget as HTMLInputElement).value)}
                 />

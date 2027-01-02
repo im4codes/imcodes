@@ -9,6 +9,7 @@ import {
   type MobileAssistantSmsFilterConfig,
   type MobileAssistantSmsFilterMode,
 } from '@shared/mobile-assistant-sms.js';
+import { getNativePersonalAssistantPlatform } from '../mobile-assistant-bridge.js';
 import { MasDisclosure } from './MasDisclosure.js';
 
 type ListFieldKey = 'allowSenders' | 'allowKeywords' | 'denySenders' | 'denyKeywords' | 'allowApps' | 'denyApps';
@@ -18,6 +19,7 @@ export interface MobileAssistantSmsFilterSectionProps {
   saving: boolean;
   notice: { kind: 'ok' | 'err'; text: string } | null;
   androidSynced: boolean;
+  platform?: string;
   onSave: (next: MobileAssistantSmsFilterConfig) => Promise<void>;
 }
 
@@ -39,6 +41,7 @@ function mergeTokens(existing: readonly string[], incoming: readonly string[]): 
 function filterDraftWithPending(
   base: MobileAssistantSmsFilterConfig,
   drafts: Record<ListFieldKey, string>,
+  showAppFilters: boolean,
 ): MobileAssistantSmsFilterConfig {
   return {
     ...base,
@@ -46,8 +49,13 @@ function filterDraftWithPending(
     allowKeywords: mergeTokens(base.allowKeywords, parseSmsMatchTokens(drafts.allowKeywords)),
     denySenders: mergeTokens(base.denySenders, parseSmsMatchTokens(drafts.denySenders)),
     denyKeywords: mergeTokens(base.denyKeywords, parseSmsMatchTokens(drafts.denyKeywords)),
-    allowApps: mergeTokens(base.allowApps ?? [], parseSmsMatchTokens(drafts.allowApps)),
-    denyApps: mergeTokens(base.denyApps ?? [], parseSmsMatchTokens(drafts.denyApps)),
+    // Preserve server-stored Android app filters untouched when editing on iOS.
+    allowApps: showAppFilters
+      ? mergeTokens(base.allowApps ?? [], parseSmsMatchTokens(drafts.allowApps))
+      : base.allowApps,
+    denyApps: showAppFilters
+      ? mergeTokens(base.denyApps ?? [], parseSmsMatchTokens(drafts.denyApps))
+      : base.denyApps,
   };
 }
 
@@ -65,9 +73,14 @@ export function MobileAssistantSmsFilterSection({
   saving,
   notice,
   androidSynced,
+  platform,
   onSave,
 }: MobileAssistantSmsFilterSectionProps) {
   const { t } = useTranslation();
+  const resolvedPlatform = platform ?? getNativePersonalAssistantPlatform();
+  const isIos = resolvedPlatform === 'ios';
+  const isAndroid = resolvedPlatform === 'android';
+  const showAppFilters = !isIos;
   const [draft, setDraft] = useState<MobileAssistantSmsFilterConfig>(config);
   const [tokenInputs, setTokenInputs] = useState<Record<ListFieldKey, string>>({
     allowSenders: '',
@@ -92,16 +105,16 @@ export function MobileAssistantSmsFilterSection({
   }
 
   const effectiveDraft = useMemo(
-    () => filterDraftWithPending(draft, tokenInputs),
-    [draft, tokenInputs],
+    () => filterDraftWithPending(draft, tokenInputs, showAppFilters),
+    [draft, tokenInputs, showAppFilters],
   );
 
   const isWhitelistEmpty = effectiveDraft.filterMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST
     && effectiveDraft.allowSenders.length === 0
     && effectiveDraft.allowKeywords.length === 0
-    && (effectiveDraft.allowApps?.length ?? 0) === 0;
+    && (!showAppFilters || (effectiveDraft.allowApps?.length ?? 0) === 0);
 
-  const hasTestInput = Boolean(testSender.trim() || testBody.trim() || testApp.trim());
+  const hasTestInput = Boolean(testSender.trim() || testBody.trim() || (showAppFilters && testApp.trim()));
   const testResult = useMemo(
     () => (hasTestInput
       ? evaluateSmsFilter(
@@ -109,10 +122,10 @@ export function MobileAssistantSmsFilterSection({
           testSender,
           testBody,
           undefined,
-          testApp.trim() ? { appName: testApp.trim(), packageName: testApp.trim() } : undefined,
+          showAppFilters && testApp.trim() ? { appName: testApp.trim(), packageName: testApp.trim() } : undefined,
         )
       : null),
-    [effectiveDraft, hasTestInput, testSender, testBody, testApp],
+    [effectiveDraft, hasTestInput, testSender, testBody, showAppFilters, testApp],
   );
 
   const commitTokens = (field: ListFieldKey) => {
@@ -149,7 +162,7 @@ export function MobileAssistantSmsFilterSection({
   };
 
   const handleSave = async () => {
-    const next = filterDraftWithPending(draft, tokenInputs);
+    const next = filterDraftWithPending(draft, tokenInputs, showAppFilters);
     setDraft(next);
     setTokenInputs({
       allowSenders: '',
@@ -231,15 +244,20 @@ export function MobileAssistantSmsFilterSection({
   const secondaryCount = (isBlacklist
     ? effectiveDraft.allowSenders.length + effectiveDraft.allowKeywords.length
     : effectiveDraft.denySenders.length + effectiveDraft.denyKeywords.length)
-    + (effectiveDraft.allowApps?.length ?? 0)
-    + (effectiveDraft.denyApps?.length ?? 0);
+    + (showAppFilters ? (effectiveDraft.allowApps?.length ?? 0) + (effectiveDraft.denyApps?.length ?? 0) : 0);
+
+  const filterDescKey = isIos
+    ? 'mobile_assistant_sms.filter.desc_ios'
+    : isAndroid
+      ? 'mobile_assistant_sms.filter.desc_android'
+      : 'mobile_assistant_sms.filter.desc';
 
   return (
     <section class="mas-section" data-testid="mas-filter-section">
       <div class="mas-section-head">
         <div>
           <h3 class="mas-section-title">{t('mobile_assistant_sms.filter.title')}</h3>
-          <p class="mas-section-desc">{t('mobile_assistant_sms.filter.desc')}</p>
+          <p class="mas-section-desc">{t(filterDescKey)}</p>
         </div>
         {androidSynced && (
           <span class="mas-badge is-ok" data-testid="mas-android-synced-badge">
@@ -386,7 +404,9 @@ export function MobileAssistantSmsFilterSection({
         id="mas-filter-advanced"
         open={advancedOpen}
         onToggle={() => setAdvancedOpen((prev) => !prev)}
-        title={t('mobile_assistant_sms.filter.advanced_toggle')}
+        title={t(showAppFilters
+          ? 'mobile_assistant_sms.filter.advanced_toggle'
+          : 'mobile_assistant_sms.filter.advanced_toggle_ios')}
         badge={secondaryCount > 0 ? String(secondaryCount) : undefined}
         testId="mas-filter-advanced-toggle"
         bodyTestId="mas-filter-advanced-body"
@@ -469,17 +489,21 @@ export function MobileAssistantSmsFilterSection({
               )}
             </>
           )}
-          {renderTokenEditor(
-            'allowApps',
-            'mobile_assistant_sms.filter.allow_apps',
-            'mobile_assistant_sms.filter.allow_apps_placeholder',
-            'allow-apps',
-          )}
-          {renderTokenEditor(
-            'denyApps',
-            'mobile_assistant_sms.filter.deny_apps',
-            'mobile_assistant_sms.filter.deny_apps_placeholder',
-            'deny-apps',
+          {showAppFilters && (
+            <>
+              {renderTokenEditor(
+                'allowApps',
+                'mobile_assistant_sms.filter.allow_apps',
+                'mobile_assistant_sms.filter.allow_apps_placeholder',
+                'allow-apps',
+              )}
+              {renderTokenEditor(
+                'denyApps',
+                'mobile_assistant_sms.filter.deny_apps',
+                'mobile_assistant_sms.filter.deny_apps_placeholder',
+                'deny-apps',
+              )}
+            </>
           )}
         </div>
       </MasDisclosure>
@@ -513,7 +537,26 @@ export function MobileAssistantSmsFilterSection({
         testId="mas-filter-tester-toggle"
         bodyTestId="mas-filter-tester"
       >
-        <div class="mas-grid-2">
+        {showAppFilters ? (
+          <div class="mas-grid-2">
+            <input
+              type="text"
+              class="mas-input"
+              data-testid="mas-test-sender-input"
+              placeholder={t('mobile_assistant_sms.filter.tester_sender_placeholder')}
+              value={testSender}
+              onInput={(e) => setTestSender((e.currentTarget as HTMLInputElement).value)}
+            />
+            <input
+              type="text"
+              class="mas-input"
+              data-testid="mas-test-app-input"
+              placeholder={t('mobile_assistant_sms.filter.tester_app_placeholder')}
+              value={testApp}
+              onInput={(e) => setTestApp((e.currentTarget as HTMLInputElement).value)}
+            />
+          </div>
+        ) : (
           <input
             type="text"
             class="mas-input"
@@ -522,15 +565,7 @@ export function MobileAssistantSmsFilterSection({
             value={testSender}
             onInput={(e) => setTestSender((e.currentTarget as HTMLInputElement).value)}
           />
-          <input
-            type="text"
-            class="mas-input"
-            data-testid="mas-test-app-input"
-            placeholder={t('mobile_assistant_sms.filter.tester_app_placeholder')}
-            value={testApp}
-            onInput={(e) => setTestApp((e.currentTarget as HTMLInputElement).value)}
-          />
-        </div>
+        )}
         <input
           type="text"
           class="mas-input"

@@ -80,7 +80,7 @@ describe('MobileAssistantActionsCard', () => {
     }
   });
 
-  it('loads default OFF settings, updates allowlists/types/TTL, saves to API, and syncs native bridge', async () => {
+  it('loads default OFF settings on Android, hides iOS controls, preserves iOS fields on save, and syncs native bridge', async () => {
     const setActionOpts = vi.fn(async () => ({ ok: true }));
     const openNotifAccess = vi.fn(async () => ({ ok: true }));
     (globalThis as Record<string, unknown>).Capacitor = {
@@ -94,7 +94,11 @@ describe('MobileAssistantActionsCard', () => {
       },
     };
 
-    const initialSettings = defaultMobileAssistantActionSettings();
+    const initialSettings: MobileAssistantActionSettings = {
+      ...defaultMobileAssistantActionSettings(),
+      allowedShortcuts: ['Morning Brief'],
+      allowUnlistedShortcuts: true,
+    };
     let lastSaved: MobileAssistantActionSettings | null = null;
     apiFetchMock.mockImplementation(async (path: string, init?: RequestInit) => {
       if (path === MOBILE_ASSISTANT_ACTION_API_PATH.SETTINGS && (!init?.method || init.method === 'GET')) {
@@ -110,24 +114,25 @@ describe('MobileAssistantActionsCard', () => {
       throw new Error(`Unexpected apiFetch: ${path}`);
     });
 
-    const { getByTestId } = render(<MobileAssistantActionsCard />);
+    const { getByTestId, queryByTestId } = render(<MobileAssistantActionsCard />);
     await waitFor(() => expect(getByTestId('maa-enabled-toggle')).toBeTruthy());
 
-    // Default master switch is OFF and allowUnlistedShortcuts is OFF.
+    // Default master switch is OFF.
     expect((getByTestId('maa-enabled-toggle') as HTMLInputElement).checked).toBe(false);
-    expect((getByTestId('maa-allow-unlisted-toggle') as HTMLInputElement).checked).toBe(false);
 
-    // Enable master switch, toggle run_shortcut, change TTL, add shortcut (with comma!) & broadcast allowlist entries.
+    // Android MUST hide Apple Shortcuts allowlist & run_shortcut from both checkboxes and test dropdown.
+    expect(queryByTestId('maa-shortcuts-allowlist-section')).toBeNull();
+    expect(queryByTestId(`maa-type-${MOBILE_ASSISTANT_ACTION_TYPE.RUN_SHORTCUT}`)).toBeNull();
+    const testSelect = getByTestId('maa-test-type-select') as HTMLSelectElement;
+    const optionValues = [...testSelect.options].map((o) => o.value);
+    expect(optionValues).not.toContain(MOBILE_ASSISTANT_ACTION_TYPE.RUN_SHORTCUT);
+    expect(optionValues).toContain(MOBILE_ASSISTANT_ACTION_TYPE.ANDROID_BROADCAST);
+    expect(optionValues).toHaveLength(7);
+
+    // Enable master switch, toggle android_broadcast, change TTL, add case-sensitive broadcast entries.
     fireEvent.click(getByTestId('maa-enabled-toggle'));
-    fireEvent.click(getByTestId(`maa-type-${MOBILE_ASSISTANT_ACTION_TYPE.RUN_SHORTCUT}`));
+    fireEvent.click(getByTestId(`maa-type-${MOBILE_ASSISTANT_ACTION_TYPE.ANDROID_BROADCAST}`));
     fireEvent.change(getByTestId('maa-ttl-select'), { target: { value: '3600' } });
-
-    fireEvent.input(getByTestId('maa-shortcut-input'), { target: { value: 'Home, Lights\nFocus Mode' } });
-    fireEvent.click(getByTestId('maa-shortcut-add-btn'));
-    expect(getByTestId('maa-shortcut-chips').textContent).toContain('Home, Lights');
-    expect(getByTestId('maa-shortcut-chips').textContent).toContain('Focus Mode');
-
-    fireEvent.click(getByTestId('maa-allow-unlisted-toggle'));
 
     // Broadcast actions preserve exact case during deduplication.
     fireEvent.input(getByTestId('maa-broadcast-input'), { target: { value: 'org.home.Run, org.home.RUN' } });
@@ -142,7 +147,7 @@ describe('MobileAssistantActionsCard', () => {
       'mobile_assistant_actions.android.notification_access_opened',
     ));
 
-    // Save commits to PUT /settings and pushes to native bridge.
+    // Save commits to PUT /settings, preserves hidden iOS settings, and pushes to native bridge.
     fireEvent.click(getByTestId('maa-save-btn'));
     await waitFor(() => expect(getByTestId('maa-save-notice').textContent).toBe('mobile_assistant_actions.saved'));
 
@@ -150,10 +155,93 @@ describe('MobileAssistantActionsCard', () => {
     expect(lastSaved!.enabled).toBe(true);
     expect(lastSaved!.defaultTtlSeconds).toBe(3600);
     expect(lastSaved!.allowUnlistedShortcuts).toBe(true);
-    expect(lastSaved!.allowedShortcuts).toEqual(['Home, Lights', 'Focus Mode']);
+    expect(lastSaved!.allowedShortcuts).toEqual(['Morning Brief']);
     expect(lastSaved!.allowedBroadcastActions).toEqual(['org.home.Run', 'org.home.RUN']);
-    expect(lastSaved!.allowedActionTypes).not.toContain(MOBILE_ASSISTANT_ACTION_TYPE.RUN_SHORTCUT);
+    expect(lastSaved!.allowedActionTypes).toContain(MOBILE_ASSISTANT_ACTION_TYPE.RUN_SHORTCUT);
+    expect(lastSaved!.allowedActionTypes).not.toContain(MOBILE_ASSISTANT_ACTION_TYPE.ANDROID_BROADCAST);
     expect(setActionOpts).toHaveBeenCalledWith(lastSaved);
+  });
+
+  it('isolates iOS actions UI, hides Android controls/button, and preserves Android settings on save', async () => {
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {},
+    };
+
+    const initialSettings: MobileAssistantActionSettings = {
+      ...defaultMobileAssistantActionSettings(),
+      enabled: true,
+      allowedShortcuts: ['Evening Brief'],
+      allowedBroadcastActions: ['com.example.TASKER_EVENT'],
+    };
+    let lastSaved: MobileAssistantActionSettings | null = null;
+    apiFetchMock.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === MOBILE_ASSISTANT_ACTION_API_PATH.SETTINGS && (!init?.method || init.method === 'GET')) {
+        return { settings: initialSettings };
+      }
+      if (path === MOBILE_ASSISTANT_ACTION_API_PATH.SETTINGS && init?.method === 'PUT') {
+        lastSaved = JSON.parse(String(init.body)) as MobileAssistantActionSettings;
+        return { settings: lastSaved };
+      }
+      return { actions: [] };
+    });
+
+    const { getByTestId, queryByTestId } = render(<MobileAssistantActionsCard />);
+    await waitFor(() => expect(getByTestId('maa-shortcuts-allowlist-section')).toBeTruthy());
+
+    // iOS MUST hide Android section, native button, and android_broadcast from both checkboxes and test dropdown.
+    expect(queryByTestId('maa-android-section')).toBeNull();
+    expect(queryByTestId('maa-open-notif-access-btn')).toBeNull();
+    expect(queryByTestId(`maa-type-${MOBILE_ASSISTANT_ACTION_TYPE.ANDROID_BROADCAST}`)).toBeNull();
+    const testSelect = getByTestId('maa-test-type-select') as HTMLSelectElement;
+    const optionValues = [...testSelect.options].map((o) => o.value);
+    expect(optionValues).not.toContain(MOBILE_ASSISTANT_ACTION_TYPE.ANDROID_BROADCAST);
+    expect(optionValues).toContain(MOBILE_ASSISTANT_ACTION_TYPE.RUN_SHORTCUT);
+    expect(optionValues).toHaveLength(7);
+
+    // Edit shortcut allowlist & toggle run_shortcut, then save.
+    fireEvent.input(getByTestId('maa-shortcut-input'), { target: { value: 'Home, Lights' } });
+    fireEvent.click(getByTestId('maa-shortcut-add-btn'));
+    fireEvent.click(getByTestId('maa-allow-unlisted-toggle'));
+    fireEvent.click(getByTestId(`maa-type-${MOBILE_ASSISTANT_ACTION_TYPE.RUN_SHORTCUT}`));
+    fireEvent.click(getByTestId('maa-save-btn'));
+
+    await waitFor(() => expect(lastSaved).not.toBeNull());
+    expect(lastSaved!.allowedShortcuts).toEqual(['Evening Brief', 'Home, Lights']);
+    expect(lastSaved!.allowUnlistedShortcuts).toBe(true);
+    expect(lastSaved!.allowedActionTypes).not.toContain(MOBILE_ASSISTANT_ACTION_TYPE.RUN_SHORTCUT);
+    // Android-only fields MUST be preserved untouched.
+    expect(lastSaved!.allowedBroadcastActions).toEqual(['com.example.TASKER_EVENT']);
+    expect(lastSaved!.allowedActionTypes).toContain(MOBILE_ASSISTANT_ACTION_TYPE.ANDROID_BROADCAST);
+  });
+
+  it('shows cross-device controls and all 8 action types on web and unknown platforms while hiding native Android button', async () => {
+    for (const platform of ['web', 'electron']) {
+      cleanup();
+      resetMobileAssistantBridgeForTests();
+      (globalThis as Record<string, unknown>).Capacitor = {
+        isNativePlatform: () => false,
+        getPlatform: () => platform,
+        Plugins: {},
+      };
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === MOBILE_ASSISTANT_ACTION_API_PATH.SETTINGS) {
+          return { settings: defaultMobileAssistantActionSettings() };
+        }
+        return { actions: [] };
+      });
+
+      const { getByTestId, queryByTestId } = render(<MobileAssistantActionsCard />);
+      await waitFor(() => expect(getByTestId('maa-shortcuts-allowlist-section')).toBeTruthy());
+      expect(getByTestId('maa-android-section')).toBeTruthy();
+      expect(queryByTestId('maa-open-notif-access-btn')).toBeNull();
+      expect(getByTestId('maa-android-section').textContent).toContain(
+        'mobile_assistant_actions.android.cross_device_hint',
+      );
+      const testSelect = getByTestId('maa-test-type-select') as HTMLSelectElement;
+      expect(testSelect.options).toHaveLength(8);
+    }
   });
 
   it('disables policy editing and saving when GET settings fails, then retries without overwriting real policy', async () => {

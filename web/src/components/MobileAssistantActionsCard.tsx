@@ -7,8 +7,8 @@ import {
   MOBILE_ASSISTANT_ACTION_NAV_MODE,
   MOBILE_ASSISTANT_ACTION_STATUS,
   MOBILE_ASSISTANT_ACTION_TYPE,
-  MOBILE_ASSISTANT_ACTION_TYPE_LIST,
   defaultMobileAssistantActionSettings,
+  getVisibleMobileAssistantActionTypes,
   type MobileAssistantAction,
   type MobileAssistantActionDelivery,
   type MobileAssistantActionSettings,
@@ -25,7 +25,6 @@ import {
 } from '../api/mobile-assistant-actions.js';
 import {
   getNativePersonalAssistantPlatform,
-  hasNativeNotificationListenerSettings,
   hasNativePersonalAssistantActionOptions,
   openNativeNotificationListenerSettings,
   setNativePersonalAssistantActionOptions,
@@ -183,7 +182,15 @@ export function MobileAssistantActionsCard() {
   tRef.current = t;
   const historySeqRef = useRef(0);
   const refreshRequestSeqRef = useRef(0);
-  const isAndroid = getNativePersonalAssistantPlatform() === 'android';
+  const platform = getNativePersonalAssistantPlatform();
+  const isIos = platform === 'ios';
+  const isAndroid = platform === 'android';
+  const showIos = !isAndroid;
+  const showAndroid = !isIos;
+  const visibleActionTypes = getVisibleMobileAssistantActionTypes(platform);
+  const effectiveTestType = visibleActionTypes.includes(testType)
+    ? testType
+    : MOBILE_ASSISTANT_ACTION_TYPE.COPY_CLIPBOARD;
   const policyDisabled = saving || serverUnsupported || !settingsLoaded;
 
   const loadAll = useCallback(async (signal?: AbortSignal) => {
@@ -319,32 +326,36 @@ export function MobileAssistantActionsCard() {
     setSaving(true);
     setNotice(null);
     try {
-      const mergedShortcuts = shortcutInput.trim()
+      const mergedShortcuts = showIos && shortcutInput.trim()
         ? mergeAllowlistEntries(settings.allowedShortcuts, shortcutInput, {
             splitCommas: false,
             caseSensitive: false,
           })
         : { items: settings.allowedShortcuts, droppedForLimit: 0 };
-      const mergedBroadcasts = broadcastInput.trim()
+      const mergedBroadcasts = showAndroid && broadcastInput.trim()
         ? mergeAllowlistEntries(settings.allowedBroadcastActions, broadcastInput, {
             splitCommas: true,
             caseSensitive: true,
           })
         : { items: settings.allowedBroadcastActions, droppedForLimit: 0 };
-      setShortcutNotice(
-        mergedShortcuts.droppedForLimit > 0
-          ? t('mobile_assistant_actions.allowlist_limit_reached', {
-              max: MOBILE_ASSISTANT_ACTION_LIMITS.MAX_ALLOWLIST_ENTRIES,
-            })
-          : null,
-      );
-      setBroadcastNotice(
-        mergedBroadcasts.droppedForLimit > 0
-          ? t('mobile_assistant_actions.allowlist_limit_reached', {
-              max: MOBILE_ASSISTANT_ACTION_LIMITS.MAX_ALLOWLIST_ENTRIES,
-            })
-          : null,
-      );
+      if (showIos) {
+        setShortcutNotice(
+          mergedShortcuts.droppedForLimit > 0
+            ? t('mobile_assistant_actions.allowlist_limit_reached', {
+                max: MOBILE_ASSISTANT_ACTION_LIMITS.MAX_ALLOWLIST_ENTRIES,
+              })
+            : null,
+        );
+      }
+      if (showAndroid) {
+        setBroadcastNotice(
+          mergedBroadcasts.droppedForLimit > 0
+            ? t('mobile_assistant_actions.allowlist_limit_reached', {
+                max: MOBILE_ASSISTANT_ACTION_LIMITS.MAX_ALLOWLIST_ENTRIES,
+              })
+            : null,
+        );
+      }
       const next: MobileAssistantActionSettings = {
         ...settings,
         allowedShortcuts: mergedShortcuts.items,
@@ -384,7 +395,7 @@ export function MobileAssistantActionsCard() {
     e.preventDefault();
     setTriggerNotice(null);
     const effectiveTitle = testTitle.trim() || t('mobile_assistant_actions.test.default_title');
-    const built = buildTestPayload(testType, testTarget, effectiveTitle);
+    const built = buildTestPayload(effectiveTestType, testTarget, effectiveTitle);
     if (!built.ok) {
       setTriggerNotice({
         kind: 'err',
@@ -395,7 +406,7 @@ export function MobileAssistantActionsCard() {
     setTriggering(true);
     try {
       const created = await triggerMobileAssistantAction({
-        actionType: testType,
+        actionType: effectiveTestType,
         delivery: testDelivery,
         title: effectiveTitle,
         body: t('mobile_assistant_actions.test.default_body'),
@@ -512,7 +523,7 @@ export function MobileAssistantActionsCard() {
             <div class="mas-field">
               <span class="mas-label">{t('mobile_assistant_actions.allowed_types_label')}</span>
               <div class="maa-type-grid" data-testid="maa-allowed-types-grid">
-                {MOBILE_ASSISTANT_ACTION_TYPE_LIST.map((actionType) => {
+                {visibleActionTypes.map((actionType) => {
                   const checked = settings.allowedActionTypes.includes(actionType);
                   return (
                     <label key={actionType} class={`maa-type-check${checked ? ' is-checked' : ''}`}>
@@ -550,7 +561,8 @@ export function MobileAssistantActionsCard() {
             </div>
           </section>
 
-          {/* 2. Apple Shortcuts Allowlist */}
+          {/* 2. Apple Shortcuts Allowlist (iOS and cross-device Web only) */}
+          {showIos && (
           <section class="mas-section" data-testid="maa-shortcuts-allowlist-section">
             <div class="mas-section-head">
               <div>
@@ -640,14 +652,17 @@ export function MobileAssistantActionsCard() {
               <span>{t('mobile_assistant_actions.shortcuts.allow_unlisted')}</span>
             </label>
           </section>
+          )}
 
-          {/* 3. Android Notification Listener & Broadcast Allowlist */}
+          {/* 3. Android Notification Listener & Broadcast Allowlist (Android and cross-device Web only) */}
+          {showAndroid && (
           <section class="mas-section" data-testid="maa-android-section">
             <div class="mas-section-head">
               <div>
                 <h3 class="mas-section-title">{t('mobile_assistant_actions.android.title')}</h3>
                 <p class="mas-section-desc">{t('mobile_assistant_actions.android.desc')}</p>
               </div>
+              {isAndroid && (
               <button
                 type="button"
                 class="settings-btn-secondary mas-btn-compact"
@@ -656,12 +671,13 @@ export function MobileAssistantActionsCard() {
               >
                 {t('mobile_assistant_actions.android.open_notification_access')}
               </button>
+              )}
             </div>
 
-            {!isAndroid && !hasNativeNotificationListenerSettings() && (
+            {!isAndroid && (
               <p class="mas-help">{t('mobile_assistant_actions.android.cross_device_hint')}</p>
             )}
-            {androidNotifNotice && (
+            {isAndroid && androidNotifNotice && (
               <p class="mas-help is-emphasis" data-testid="maa-notif-access-notice">{androidNotifNotice}</p>
             )}
 
@@ -720,6 +736,7 @@ export function MobileAssistantActionsCard() {
               )}
             </div>
           </section>
+          )}
 
           <div class="mas-save-bar">
             <button
@@ -775,13 +792,13 @@ export function MobileAssistantActionsCard() {
                   class="mas-input"
                   data-testid="maa-test-type-select"
                   disabled={triggering || serverUnsupported}
-                  value={testType}
+                  value={effectiveTestType}
                   onChange={(e) => {
                     setTestType((e.currentTarget as HTMLSelectElement).value as MobileAssistantActionType);
                     setTriggerNotice(null);
                   }}
                 >
-                  {MOBILE_ASSISTANT_ACTION_TYPE_LIST.map((actionType) => (
+                  {visibleActionTypes.map((actionType) => (
                     <option key={actionType} value={actionType}>
                       {t(`mobile_assistant_actions.types.${actionType}`)}
                     </option>
@@ -817,7 +834,7 @@ export function MobileAssistantActionsCard() {
                   class="mas-input"
                   data-testid="maa-test-target-input"
                   disabled={triggering || serverUnsupported}
-                  placeholder={t(`mobile_assistant_actions.test.target_placeholder_${testType}`, {
+                  placeholder={t(`mobile_assistant_actions.test.target_placeholder_${effectiveTestType}`, {
                     defaultValue: t('mobile_assistant_actions.test.target_placeholder'),
                   })}
                   value={testTarget}

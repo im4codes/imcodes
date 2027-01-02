@@ -10030,7 +10030,10 @@
       "deny_apps_placeholder": "예: com.promo.app",
       "reason_deny_app": "차단 앱 목록에 의해 차단되었습니다.",
       "tester_app_placeholder": "예시 앱 또는 패키지명 (선택)",
-      "advanced_toggle": "추가 필터 (앱 목록 / 반대 목록)"
+      "advanced_toggle": "추가 필터 (앱 목록 / 반대 목록)",
+      "desc_ios": "iPhone 단축어와 보조 기기 Webhook에 동일하게 적용됩니다.",
+      "desc_android": "Android 동기화와 보조 기기 Webhook에 동일하게 적용됩니다.",
+      "advanced_toggle_ios": "추가 필터(반대쪽 목록)"
     },
     "iphone": {
       "title": "연결 안내",
@@ -10098,7 +10101,16 @@
       "pull_step3": "각 단계 후 「IM.codes: 동작 결과 보고」를 호출해 기록을 갱신하세요.",
       "pull_sms_tip": "iOS 팁: 기본 「메시지 보내기」 동작에서 「실행 시 보기」를 끄면 수동 확인 없이 SMS를 자동 발송합니다.",
       "guide_6_summary": "6가지 단축어 동작, 풀 큐 템플릿 및 SMS 발송 팁.",
-      "webhook_tutorial_toggle": "설정 단계 및 JSON 예시"
+      "webhook_tutorial_toggle": "설정 단계 및 JSON 예시",
+      "desc_android": "이 기기는 시스템 SMS 및 알림 권한으로 직접 동기화합니다. 앱이 없는 보조 기기에서만 Webhook을 사용하세요.",
+      "android_native_title": "Android 기본 동기화 사용 중",
+      "android_native_desc": "위 기기 설정 카드에서 SMS 읽기 및 알림 접근 권한을 관리하세요. 이 Android 기기에서는 로컬 Webhook이 필요하지 않습니다.",
+      "option_b_title_neutral": "IM.codes 앱이 없는 보조 기기 / 외부 연동 (Webhook)",
+      "option_b_desc_neutral": "보조 기기나 외부 HTTP 클라이언트에서 전송할 전용 Webhook URL을 생성합니다.",
+      "option_b_step2_neutral": "보조 기기 자동화 도구 또는 HTTP 클라이언트에서 해당 URL로 요청을 보내도록 설정하세요.",
+      "option_b_step3_neutral": "메서드는 POST, 본문은 JSON(파일 첨부 시 multipart 폼)으로 설정하세요.",
+      "option_b_step4_neutral": "sender(발신자)와 body(내용)를 포함하고 폼 모드에서는 선택적 file / attachments(사진, PDF 등)를 추가한 뒤 아래에서 테스트할 수 있습니다.",
+      "webhook_name_placeholder_neutral": "예: 보조 수신 기기"
     },
     "rules": {
       "title": "채팅으로 전달",

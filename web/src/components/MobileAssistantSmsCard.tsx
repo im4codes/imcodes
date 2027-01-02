@@ -34,6 +34,7 @@ import {
 } from '../api/mobile-assistant-sms.js';
 import type { WorkPlanSessionOption } from '../api/work-plans.js';
 import {
+  getNativePersonalAssistantPlatform,
   hasNativePersonalAssistantSmsOptions,
   setNativePersonalAssistantSmsOptions,
 } from '../mobile-assistant-bridge.js';
@@ -53,13 +54,13 @@ export type MobileAssistantSmsTab = 'rules' | 'inbox' | 'filter' | 'setup';
 
 const SMS_TAB_ORDER: readonly MobileAssistantSmsTab[] = ['rules', 'inbox', 'filter', 'setup'];
 
-function countActiveFilterEntries(config: MobileAssistantSmsFilterConfig): number {
-  return config.allowSenders.length
+function countActiveFilterEntries(config: MobileAssistantSmsFilterConfig, platform: string): number {
+  const base = config.allowSenders.length
     + config.allowKeywords.length
     + config.denySenders.length
-    + config.denyKeywords.length
-    + (config.allowApps?.length ?? 0)
-    + (config.denyApps?.length ?? 0);
+    + config.denyKeywords.length;
+  if (platform === 'ios') return base;
+  return base + (config.allowApps?.length ?? 0) + (config.denyApps?.length ?? 0);
 }
 
 function isSmsNotFoundError(err: unknown): boolean {
@@ -260,7 +261,8 @@ export function MobileAssistantSmsCard({
     setMessages([]);
   };
 
-  const filterEntryCount = countActiveFilterEntries(filterConfig);
+  const platform = getNativePersonalAssistantPlatform();
+  const filterEntryCount = countActiveFilterEntries(filterConfig, platform);
 
   const handleTabKeyDown = (e: KeyboardEvent, current: MobileAssistantSmsTab) => {
     const idx = SMS_TAB_ORDER.indexOf(current);
@@ -393,6 +395,7 @@ export function MobileAssistantSmsCard({
               saving={savingFilter}
               notice={filterNotice}
               androidSynced={androidSynced}
+              platform={platform}
               onSave={handleSaveFilter}
             />
           </div>
@@ -407,6 +410,7 @@ export function MobileAssistantSmsCard({
           >
             <MobileAssistantSmsIphoneSection
               webhooks={webhooks}
+              platform={platform}
               onCreate={handleCreateWebhook}
               onUpdate={handleUpdateWebhook}
               onRotate={handleRotateWebhook}

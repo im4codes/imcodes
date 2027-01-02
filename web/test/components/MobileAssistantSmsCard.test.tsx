@@ -543,4 +543,95 @@ describe('MobileAssistantSmsCard', () => {
     await waitFor(() => expect(apiMock.clearSmsMessages).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(getByTestId('mas-inbox-empty')).toBeTruthy());
   });
+
+  it('isolates Filter and Setup tabs on native iOS and preserves server-stored Android app filters on save', async () => {
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {},
+    };
+    const iosFilterWithAndroidApps: MobileAssistantSmsFilterConfig = {
+      filterMode: MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST,
+      blockOtp: true,
+      allowSenders: [],
+      allowKeywords: [],
+      denySenders: [],
+      denyKeywords: [],
+      allowApps: ['com.tencent.mm'],
+      denyApps: ['com.spam.ads'],
+    };
+    apiMock.getSmsFilter.mockResolvedValue({
+      defaultConfig: iosFilterWithAndroidApps,
+      deviceConfig: null,
+      effectiveConfig: iosFilterWithAndroidApps,
+      deviceId: null,
+    });
+
+    const { getByTestId, queryByTestId } = render(<MobileAssistantSmsCard />);
+    await waitFor(() => expect(getByTestId('mas-tab-filter')).toBeTruthy());
+
+    // Tab count badge MUST exclude Android allowApps/denyApps on iOS.
+    expect(queryByTestId('mas-tab-count-filter')).toBeNull();
+
+    // Filter tab hides Android app lists and testApp, uses iOS copy, and still warns when SMS whitelist is empty.
+    fireEvent.click(getByTestId('mas-tab-filter'));
+    expect(getByTestId('mas-filter-section').textContent).toContain('mobile_assistant_sms.filter.desc_ios');
+    expect(getByTestId('mas-filter-advanced-toggle').textContent).toContain('mobile_assistant_sms.filter.advanced_toggle_ios');
+    expect(getByTestId('mas-whitelist-empty-warning')).toBeTruthy();
+
+    fireEvent.click(getByTestId('mas-filter-advanced-toggle'));
+    expect(queryByTestId('mas-allow-apps-input')).toBeNull();
+    expect(queryByTestId('mas-deny-apps-input')).toBeNull();
+
+    fireEvent.click(getByTestId('mas-filter-tester-toggle'));
+    expect(queryByTestId('mas-test-app-input')).toBeNull();
+
+    // Save on iOS MUST preserve Android allowApps & denyApps untouched.
+    fireEvent.click(getByTestId('mas-filter-save-btn'));
+    await waitFor(() => expect(apiMock.saveSmsFilter).toHaveBeenCalledWith({
+      filterConfig: expect.objectContaining({
+        allowApps: ['com.tencent.mm'],
+        denyApps: ['com.spam.ads'],
+      }),
+    }));
+
+    // Setup tab keeps iOS guides on iOS.
+    fireEvent.click(getByTestId('mas-tab-setup'));
+    expect(getByTestId('mas-iphone-option-a-toggle')).toBeTruthy();
+    expect(getByTestId('mas-shortcuts-guide-toggle')).toBeTruthy();
+    expect(queryByTestId('mas-android-native-setup-note')).toBeNull();
+  });
+
+  it('isolates Setup and Filter tabs on native Android with no iPhone Shortcuts guides', async () => {
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {},
+    };
+
+    const { getByTestId, queryByTestId } = render(<MobileAssistantSmsCard />);
+    await waitFor(() => expect(getByTestId('mas-tab-filter')).toBeTruthy());
+
+    // Filter tab uses Android-specific description and keeps app filter fields.
+    fireEvent.click(getByTestId('mas-tab-filter'));
+    expect(getByTestId('mas-filter-section').textContent).toContain('mobile_assistant_sms.filter.desc_android');
+    fireEvent.click(getByTestId('mas-filter-advanced-toggle'));
+    expect(getByTestId('mas-allow-apps-input')).toBeTruthy();
+    expect(getByTestId('mas-deny-apps-input')).toBeTruthy();
+
+    // Setup tab hides iPhone Option A and iOS 6-Shortcuts guide, shows native Android note + neutral webhook copy.
+    fireEvent.click(getByTestId('mas-tab-setup'));
+    expect(queryByTestId('mas-iphone-option-a-toggle')).toBeNull();
+    expect(queryByTestId('mas-shortcuts-guide-toggle')).toBeNull();
+    expect(getByTestId('mas-android-native-setup-note')).toBeTruthy();
+    const setupText = getByTestId('mas-panel-setup').textContent ?? '';
+    expect(setupText).toContain('mobile_assistant_sms.iphone.desc_android');
+    expect(setupText).toContain('mobile_assistant_sms.iphone.option_b_title_neutral');
+    expect(setupText).toContain('mobile_assistant_sms.iphone.option_b_desc_neutral');
+    fireEvent.click(getByTestId('mas-webhook-tutorial-toggle'));
+    const tutorialText = getByTestId('mas-webhook-tutorial-body').textContent ?? '';
+    expect(tutorialText).toContain('mobile_assistant_sms.iphone.option_b_step2_neutral');
+    expect(tutorialText).toContain('mobile_assistant_sms.iphone.option_b_step3_neutral');
+    expect(tutorialText).toContain('mobile_assistant_sms.iphone.option_b_step4_neutral');
+  });
 });

@@ -10030,7 +10030,10 @@
       "deny_apps_placeholder": "例如 廣告應用套件名稱",
       "reason_deny_app": "命中應用黑名單，已攔截。",
       "tester_app_placeholder": "範例應用名稱或套件名稱（選填）",
-      "advanced_toggle": "更多過濾條件（應用程式名單 / 另一側名單）"
+      "advanced_toggle": "更多過濾條件（應用程式名單 / 另一側名單）",
+      "desc_ios": "統一作用於 iPhone 捷徑與備用機 Webhook。",
+      "desc_android": "統一作用於 Android 同步與備用機 Webhook。",
+      "advanced_toggle_ios": "更多篩選條件（另一側名單）"
     },
     "iphone": {
       "title": "接入指南",
@@ -10098,7 +10101,16 @@
       "pull_step3": "每步完成後呼叫「IM.codes：回報動作結果」，即時更新執行歷史。",
       "pull_sms_tip": "iOS 小技巧：在蘋果內建「傳送訊息」動作關閉「執行時顯示」，即可免人工確認直接發送簡訊。",
       "guide_6_summary": "檢視 6 個捷徑動作、自動化拉取佇列與傳送簡訊提示。",
-      "webhook_tutorial_toggle": "設定步驟與 JSON 範例"
+      "webhook_tutorial_toggle": "設定步驟與 JSON 範例",
+      "desc_android": "本機透過系統簡訊與通知權限直接同步；僅未安裝 App 的備用機需要設定 Webhook。",
+      "android_native_title": "已使用 Android 原生權限同步",
+      "android_native_desc": "請在上方裝置設定中開啟簡訊讀取與通知存取權限，本機無需設定 Webhook。",
+      "option_b_title_neutral": "未裝 App 的備用機 / 外部接入（Webhook）",
+      "option_b_desc_neutral": "產生專屬 Webhook 網址，供備用機或任意 HTTP 工具回報訊息與事件。",
+      "option_b_step2_neutral": "在備用機自動化工具或 HTTP 用戶端中設定向該網址發送請求。",
+      "option_b_step3_neutral": "請求方法選擇 POST，請求內容選擇 JSON（如需上傳檔案請選擇 multipart 表單）。",
+      "option_b_step4_neutral": "傳入 sender（寄件者）與 body（內容）；表單模式可追加可選 file / attachments 檔案欄位（照片、PDF 等），完成後可點擊下方測試。",
+      "webhook_name_placeholder_neutral": "如 備用收訊機"
     },
     "rules": {
       "title": "轉發到對話",
