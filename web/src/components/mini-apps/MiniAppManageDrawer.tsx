@@ -128,13 +128,12 @@ function isLiveRunningRuntime(runtime: MiniAppRuntimeStatus | null | undefined, 
 function resolveDrawerBadgeState(
   record: MiniAppRecord | null,
   serverStatus: MiniAppServerPollStatus | undefined,
-  recordConfirmed: boolean,
+  effectiveConfirmed: boolean,
 ): MiniAppDisplayState {
   if (serverStatus === 'offline') return 'offline';
   if (serverStatus === 'unsupported') return 'unsupported';
   if (serverStatus === 'error') return 'error';
-  if (!record) return 'unknown';
-  if (serverStatus !== 'ok' && !recordConfirmed) return 'unknown';
+  if (!record || !effectiveConfirmed) return 'unknown';
   return record.runtime.state;
 }
 
@@ -188,7 +187,7 @@ export function MiniAppManageDrawer({
   serverName,
   appId,
   record,
-  recordConfirmed = false,
+  recordConfirmed,
   serverStatus = 'idle',
   busyAction,
   error,
@@ -564,8 +563,9 @@ export function MiniAppManageDrawer({
   };
 
   const isUnreachable = serverStatus === 'offline' || serverStatus === 'unsupported' || serverStatus === 'error';
-  const isStale = isUnreachable || (serverStatus !== 'ok' && !recordConfirmed);
-  const badgeState = resolveDrawerBadgeState(record, serverStatus, recordConfirmed);
+  const effectiveConfirmed = recordConfirmed !== undefined ? recordConfirmed : serverStatus === 'ok';
+  const isStale = isUnreachable || !effectiveConfirmed;
+  const badgeState = resolveDrawerBadgeState(record, serverStatus, effectiveConfirmed);
   const port = record?.runtime.port ?? record?.manifest.port ?? null;
   const isRunning = Boolean(
     record

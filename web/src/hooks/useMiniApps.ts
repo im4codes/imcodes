@@ -141,11 +141,20 @@ export function useMiniApps({
   const listSeqRef = useRef<Map<string, number>>(new Map());
   const invalidationSeqRef = useRef<Map<string, number>>(new Map());
   const appDetailSeqRef = useRef<Map<string, number>>(new Map());
+  const readClockRef = useRef<Map<string, number>>(new Map());
+  const lastAcceptedListOrderRef = useRef<Map<string, number>>(new Map());
+  const lastAcceptedAppOrderRef = useRef<Map<string, number>>(new Map());
   const prevTargetServerIdsRef = useRef<string[]>([]);
   const accountEpochRef = useRef(0);
   const unsupportedServersRef = useRef<Set<string>>(new Set());
   const onAfterUninstallRef = useRef(onAfterUninstall);
   onAfterUninstallRef.current = onAfterUninstall;
+
+  const nextReadOrder = useCallback((serverId: string): number => {
+    const next = (readClockRef.current.get(serverId) ?? 0) + 1;
+    readClockRef.current.set(serverId, next);
+    return next;
+  }, []);
 
   const clearHealthConfirmedForServer = useCallback((serverId: string) => {
     const prefix = `${serverId}\0`;
@@ -269,14 +278,26 @@ export function useMiniApps({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [referencedServerIdsKey, targetServerIdsKey, invalidateServer]);
 
-  // Abort and invalidate servers that leave the active polling set (e.g. bookmarks hidden during tunnel connect/fail).
+  // Abort, invalidate, and downgrade stale 'ok' servers when they leave the active polling set.
   useEffect(() => {
     const currentSet = new Set(targetServerIds);
     const removed = prevTargetServerIdsRef.current.filter((id) => !currentSet.has(id));
     prevTargetServerIdsRef.current = targetServerIds;
+    if (removed.length === 0) return;
     for (const id of removed) {
       invalidateServer(id, true);
     }
+    setServerStatusById((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of removed) {
+        if (next[id] === 'ok' || next[id] === 'loading') {
+          next[id] = 'idle';
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetServerIdsKey, invalidateServer]);
 
@@ -298,6 +319,9 @@ export function useMiniApps({
         listSeqRef.current.clear();
         invalidationSeqRef.current.clear();
         appDetailSeqRef.current.clear();
+        readClockRef.current.clear();
+        lastAcceptedListOrderRef.current.clear();
+        lastAcceptedAppOrderRef.current.clear();
         unsupportedServersRef.current.clear();
         setAppsByKey({});
         setAppsByPortKey({});
@@ -310,9 +334,39 @@ export function useMiniApps({
     return unsubscribe;
   }, [abortAllRequests]);
 
-  const applyServerList = useCallback((serverId: string, records: MiniAppRecord[]) => {
+  const applyServerList = useCallback((serverId: string, records: MiniAppRecord[], readOrder: number) => {
+    const lastListOrder = lastAcceptedListOrderRef.current.get(serverId) ?? 0;
+    if (readOrder < lastListOrder) return false;
+    lastAcceptedListOrderRef.current.set(serverId, readOrder);
+
     const prefix = `${serverId}\0`;
+    const recordById = new Map<string, MiniAppRecord>();
+    const acceptedAppIds = new Set<string>();
+    const protectedAppIds = new Set<string>();
+
+    for (const rec of records) {
+      const appId = rec.manifest.id;
+      const key = miniAppRecordKey(serverId, appId);
+      recordById.set(appId, rec);
+      const lastAppOrder = lastAcceptedAppOrderRef.current.get(key) ?? 0;
+      if (readOrder >= lastAppOrder) {
+        acceptedAppIds.add(appId);
+        lastAcceptedAppOrderRef.current.set(key, readOrder);
+      } else {
+        protectedAppIds.add(appId);
+      }
+    }
+    // Also protect any app currently cached/removed with a newer per-app order than this list read.
+    for (const [k, appOrder] of lastAcceptedAppOrderRef.current.entries()) {
+      if (!k.startsWith(prefix)) continue;
+      const appId = k.slice(prefix.length);
+      if (!recordById.has(appId) && readOrder < appOrder) {
+        protectedAppIds.add(appId);
+      }
+    }
+
     const mergedById = new Map<string, MiniAppRecord>();
+    const keptExistingIds = new Set<string>();
 
     setAppsByKey((prev) => {
       let changed = false;
@@ -320,10 +374,28 @@ export function useMiniApps({
       for (const [k, v] of Object.entries(prev)) {
         if (!k.startsWith(prefix)) {
           next[k] = v;
+          continue;
+        }
+        const appId = v.manifest.id;
+        // Preserve entries whose state was updated by a newer detail/mutation than this list read.
+        if (protectedAppIds.has(appId)) {
+          next[k] = v;
+          mergedById.set(appId, v);
+          keptExistingIds.add(appId);
+        } else if (!recordById.has(appId)) {
+          changed = true;
         }
       }
       for (const rec of records) {
-        const key = miniAppRecordKey(serverId, rec.manifest.id);
+        const appId = rec.manifest.id;
+        if (protectedAppIds.has(appId)) {
+          if (!prev[miniAppRecordKey(serverId, appId)]) {
+            // Protected because a newer uninstall removed this app; do not resurrect it from an older list.
+            continue;
+          }
+          continue;
+        }
+        const key = miniAppRecordKey(serverId, appId);
         const existing = prev[key];
         const sameManifest = Boolean(existing && existing.manifest.updatedAt === rec.manifest.updatedAt);
         // Preserve full description independently of crash logs for the same manifest revision.
@@ -360,7 +432,7 @@ export function useMiniApps({
                 : rec.runtime,
             }
           : rec;
-        mergedById.set(rec.manifest.id, merged);
+        mergedById.set(appId, merged);
         if (isRecordEqual(existing, merged)) {
           next[key] = existing!;
         } else {
@@ -368,8 +440,11 @@ export function useMiniApps({
           changed = true;
         }
       }
-      const prevServerCount = Object.keys(prev).filter((k) => k.startsWith(prefix)).length;
-      if (records.length !== prevServerCount) changed = true;
+      if (!changed) {
+        const prevKeys = Object.keys(prev).filter((k) => k.startsWith(prefix)).length;
+        const nextKeys = Object.keys(next).filter((k) => k.startsWith(prefix)).length;
+        if (prevKeys !== nextKeys) changed = true;
+      }
       return changed ? next : prev;
     });
 
@@ -380,11 +455,18 @@ export function useMiniApps({
       for (const [k, v] of Object.entries(prev)) {
         if (!k.startsWith(portPrefix)) {
           next[k] = v;
+          continue;
+        }
+        // Keep port index entries belonging to apps protected by a newer detail/mutation.
+        if (protectedAppIds.has(v.manifest.id)) {
+          next[k] = v;
+        } else {
+          changed = true;
         }
       }
-      let nextCount = 0;
-      for (const rec of records) {
-        const merged = mergedById.get(rec.manifest.id) ?? rec;
+      for (const appId of acceptedAppIds) {
+        const merged = mergedById.get(appId) ?? recordById.get(appId);
+        if (!merged) continue;
         const port = merged.runtime.port ?? merged.manifest.port;
         if (typeof port !== 'number') continue;
         const pKey = miniAppPortKey(serverId, port);
@@ -395,10 +477,12 @@ export function useMiniApps({
           next[pKey] = merged;
           changed = true;
         }
-        nextCount += 1;
       }
-      const prevServerCount = Object.keys(prev).filter((k) => k.startsWith(portPrefix)).length;
-      if (nextCount !== prevServerCount) changed = true;
+      if (!changed) {
+        const prevKeys = Object.keys(prev).filter((k) => k.startsWith(portPrefix)).length;
+        const nextKeys = Object.keys(next).filter((k) => k.startsWith(portPrefix)).length;
+        if (prevKeys !== nextKeys) changed = true;
+      }
       return changed ? next : prev;
     });
 
@@ -408,17 +492,24 @@ export function useMiniApps({
       for (const [k, v] of Object.entries(prev)) {
         if (!k.startsWith(prefix)) {
           next[k] = v;
-        } else if (!records.some((r) => miniAppRecordKey(serverId, r.manifest.id) === k)) {
+          continue;
+        }
+        const appId = k.slice(prefix.length);
+        if (acceptedAppIds.has(appId) || (protectedAppIds.has(appId) && v) || keptExistingIds.has(appId)) {
+          next[k] = v;
+        } else {
           changed = true;
         }
       }
-      for (const rec of records) {
-        const key = miniAppRecordKey(serverId, rec.manifest.id);
+      for (const appId of acceptedAppIds) {
+        const key = miniAppRecordKey(serverId, appId);
         next[key] = true;
         if (!prev[key]) changed = true;
       }
       return changed ? next : prev;
     });
+
+    return true;
   }, []);
 
   const mergeSingleRecord = useCallback((serverId: string, record: MiniAppRecord) => {
@@ -463,6 +554,7 @@ export function useMiniApps({
     if (!force && inFlightRef.current.has(serverId)) return;
 
     const seq = bumpListSeq(serverId);
+    const readOrder = nextReadOrder(serverId);
     const epoch = accountEpochRef.current;
     const ctrl = new AbortController();
     inFlightRef.current.add(serverId);
@@ -488,8 +580,9 @@ export function useMiniApps({
       ) {
         return;
       }
+      const applied = applyServerList(serverId, records, readOrder);
+      if (!applied) return;
       unsupportedServersRef.current.delete(serverId);
-      applyServerList(serverId, records);
       setServerStatusById((prev) => (prev[serverId] === 'ok' ? prev : { ...prev, [serverId]: 'ok' }));
     } catch (err) {
       if (
@@ -497,6 +590,7 @@ export function useMiniApps({
         || epoch !== accountEpochRef.current
         || listSeqRef.current.get(serverId) !== seq
         || ctrl.signal.aborted
+        || readOrder < (lastAcceptedListOrderRef.current.get(serverId) ?? 0)
       ) {
         return;
       }
@@ -508,6 +602,10 @@ export function useMiniApps({
       } else if (code === 'daemon_offline') {
         nextStatus = 'offline';
       }
+      lastAcceptedListOrderRef.current.set(
+        serverId,
+        Math.max(lastAcceptedListOrderRef.current.get(serverId) ?? 0, readOrder),
+      );
       clearHealthConfirmedForServer(serverId);
       setServerStatusById((prev) => (prev[serverId] === nextStatus ? prev : { ...prev, [serverId]: nextStatus }));
     } finally {
@@ -518,7 +616,7 @@ export function useMiniApps({
         }
       }
     }
-  }, [applyServerList, bumpListSeq, clearHealthConfirmedForServer, invalidateServer]);
+  }, [applyServerList, bumpListSeq, clearHealthConfirmedForServer, invalidateServer, nextReadOrder]);
 
   const refresh = useCallback(async (serverId?: string) => {
     if (serverId) {
@@ -534,6 +632,7 @@ export function useMiniApps({
     const epoch = accountEpochRef.current;
     const invSeq = invalidationSeqRef.current.get(serverId) ?? 0;
     const appSeq = bumpAppDetailSeq(serverId, appId);
+    const readOrder = nextReadOrder(serverId);
     const ctrl = new AbortController();
     detailAbortControllersRef.current.set(key, ctrl);
 
@@ -545,14 +644,44 @@ export function useMiniApps({
       && !ctrl.signal.aborted
     );
 
+    const isOrderFresh = () => {
+      const minOrder = Math.max(
+        lastAcceptedListOrderRef.current.get(serverId) ?? 0,
+        lastAcceptedAppOrderRef.current.get(key) ?? 0,
+      );
+      return readOrder >= minOrder;
+    };
+
     try {
       const record = await getMiniApp(serverId, appId, ctrl.signal);
       if (!isStillValid()) return null;
+      if (!isOrderFresh()) {
+        // Reject stale health/runtime/existence/port writes; only supplement longer static description on the same manifest revision.
+        setAppsByKey((prev) => {
+          const existing = prev[key];
+          if (
+            !existing
+            || existing.manifest.updatedAt !== record.manifest.updatedAt
+            || record.manifest.description.length <= existing.manifest.description.length
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            [key]: {
+              manifest: { ...existing.manifest, description: record.manifest.description },
+              runtime: existing.runtime,
+            },
+          };
+        });
+        return null;
+      }
+      lastAcceptedAppOrderRef.current.set(key, readOrder);
       // Single-app detail confirms only this app; it never promotes the whole server to 'ok'.
       mergeSingleRecord(serverId, record);
       return record;
     } catch (err) {
-      if (!isStillValid()) return null;
+      if (!isStillValid() || !isOrderFresh()) return null;
       const code = mapMiniAppErrorCode(err);
       if (code === 'daemon_offline' || code === 'unsupported') {
         if (code === 'unsupported') unsupportedServersRef.current.add(serverId);
@@ -569,7 +698,7 @@ export function useMiniApps({
         detailAbortControllersRef.current.delete(key);
       }
     }
-  }, [bumpAppDetailSeq, clearHealthConfirmedForServer, mergeSingleRecord]);
+  }, [bumpAppDetailSeq, clearHealthConfirmedForServer, mergeSingleRecord, nextReadOrder]);
 
   useEffect(() => {
     if (!enabled || targetServerIds.length === 0) return;
@@ -666,6 +795,7 @@ export function useMiniApps({
       if (!mountedRef.current || epoch !== accountEpochRef.current) return null;
       bumpListSeq(serverId);
       bumpAppDetailSeq(serverId, appId);
+      lastAcceptedAppOrderRef.current.set(key, nextReadOrder(serverId));
       updateSingleRuntime(serverId, runtime);
       return runtime;
     } catch (err) {
@@ -686,7 +816,7 @@ export function useMiniApps({
         setBusyByKey((prev) => ({ ...prev, [key]: null }));
       }
     }
-  }, [bumpAppDetailSeq, bumpListSeq, clearHealthConfirmedForServer, updateSingleRuntime]);
+  }, [bumpAppDetailSeq, bumpListSeq, clearHealthConfirmedForServer, nextReadOrder, updateSingleRuntime]);
 
   const start = useCallback((serverId: string, appId: string) => (
     runLifecycleAction(serverId, appId, 'start', () => startMiniApp(serverId, appId))
@@ -716,6 +846,7 @@ export function useMiniApps({
       if (!mountedRef.current || epoch !== accountEpochRef.current) return false;
       bumpListSeq(serverId);
       bumpAppDetailSeq(serverId, appId);
+      lastAcceptedAppOrderRef.current.set(key, nextReadOrder(serverId));
       setAppsByKey((prev) => {
         if (!(key in prev)) return prev;
         const next = { ...prev };
@@ -750,7 +881,7 @@ export function useMiniApps({
         setBusyByKey((prev) => ({ ...prev, [key]: null }));
       }
     }
-  }, [bumpAppDetailSeq, bumpListSeq]);
+  }, [bumpAppDetailSeq, bumpListSeq, nextReadOrder]);
 
   const loadLogs = useCallback((serverId: string, appId: string, lines?: number) => (
     fetchMiniAppLogs(serverId, appId, lines)

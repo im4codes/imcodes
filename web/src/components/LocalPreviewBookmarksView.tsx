@@ -440,8 +440,10 @@ export function LocalPreviewBookmarksView({
             const managedAppId = bm.managedAppId || matchedMiniApp?.manifest.id || null;
             const isManagedMiniApp = Boolean(managedAppId);
             const srvPollStatus = miniAppServerStatusById?.[bm.serverId];
-            const appConfirmed = srvPollStatus === 'ok'
-              || Boolean(managedAppId && miniAppHealthConfirmedByKey?.[miniAppRecordKey(bm.serverId, managedAppId)]);
+            // Prefer per-app confirmation bit from the current visible cycle whenever provided.
+            const appConfirmed = miniAppHealthConfirmedByKey !== undefined
+              ? Boolean(managedAppId && miniAppHealthConfirmedByKey[miniAppRecordKey(bm.serverId, managedAppId)])
+              : srvPollStatus === 'ok';
             // Never render a stale green Running badge or server-online dot on managed cards when unreachable/unconfirmed.
             const managedBadgeState: MiniAppDisplayState | null = !isManagedMiniApp
               ? null

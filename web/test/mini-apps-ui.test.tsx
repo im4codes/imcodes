@@ -835,4 +835,221 @@ describe('mini-apps UI components', () => {
     });
     expect(screen.getByTestId('ma-logs-viewer').textContent).toContain('second');
   });
+
+  it('orders LIST and GET reads uniformly across both directions, deletes, errors, and leave/re-enter without stale green', async () => {
+    const healthyNotes = makeRecord('notes', 'Notes', 18401, 'healthy');
+    const stoppedNotes = makeRecord('notes', 'Notes', 18401, 'stopped');
+    const movedHealthyNotes = makeRecord('notes', 'Notes', 18408, 'healthy');
+    const dashHealthy = makeRecord('dash', 'Dash', 18402, 'healthy');
+
+    // Initial LIST settles with notes=healthy, dash=healthy.
+    mockListMiniApps.mockResolvedValueOnce([healthyNotes, dashHealthy]);
+
+    let hook!: ReturnType<typeof useMiniApps>;
+    function Probe({ visible }: { visible: boolean }) {
+      const bookmarks = visible ? [makeBookmark('bm-notes', 'Notes', 18401, 'notes', 'srv-1')] : [];
+      hook = useMiniApps({
+        bookmarks,
+        servers: [{ id: 'srv-1', name: 'S1', online: true }],
+        enabled: true,
+      });
+      return (
+        <>
+          <LocalPreviewBookmarksView
+            bookmarks={bookmarks}
+            servers={[{ id: 'srv-1', name: 'S1', online: true }]}
+            currentServerId="srv-1"
+            filter="all"
+            loading={false}
+            saving={false}
+            error={null}
+            onLaunch={() => {}}
+            onEdit={() => {}}
+            onTogglePin={() => {}}
+            onDelete={() => {}}
+            miniAppsByKey={hook.appsByKey}
+            miniAppsByPortKey={hook.appsByPortKey}
+            miniAppHealthConfirmedByKey={hook.healthConfirmedByKey}
+            miniAppServerStatusById={hook.serverStatusById}
+          />
+          <MiniAppManageDrawer
+            open={visible}
+            serverId="srv-1"
+            serverName="S1"
+            appId="notes"
+            record={hook.appsByKey[miniAppRecordKey('srv-1', 'notes')] ?? null}
+            recordConfirmed={Boolean(hook.healthConfirmedByKey[miniAppRecordKey('srv-1', 'notes')])}
+            serverStatus={hook.serverStatusById['srv-1']}
+            busyAction={null}
+            error={null}
+            onClose={() => {}}
+            onRefresh={async () => {}}
+            onStart={async () => null}
+            onStop={async () => null}
+            onRestart={async () => null}
+            onExportBackup={async () => ({ status: 'downloaded', filename: 'x.tar.gz', sizeBytes: 1 })}
+            onUninstall={async () => true}
+            onLoadLogs={async () => ({ appId: 'notes', lines: [], truncated: false, totalLines: 0 })}
+            onLoadSchema={async () => ({ appId: 'notes', available: false, reason: 'app_not_running', statusCode: null, schema: null })}
+            onClearError={() => {}}
+          />
+        </>
+      );
+    }
+
+    const { rerender } = render(<Probe visible />);
+    await waitFor(() => expect(hook.serverStatusById['srv-1']).toBe('ok'));
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="healthy"]')).not.toBeNull();
+
+    // 1. Counterexample 1: older GET(healthy) starts first, newer LIST(stopped) wins, late GET MUST NOT restore Running (but may supplement description).
+    let resolveOldGet!: (r: MiniAppRecord) => void;
+    mockGetMiniApp.mockImplementationOnce(() => new Promise((res) => { resolveOldGet = res; }));
+    let oldGetPromise!: Promise<MiniAppRecord | null>;
+    act(() => {
+      oldGetPromise = hook.loadDetail('srv-1', 'notes');
+    });
+    const slimStopped = { ...stoppedNotes, manifest: { ...stoppedNotes.manifest, description: 'Short' } };
+    mockListMiniApps.mockResolvedValueOnce([slimStopped, dashHealthy]);
+    await act(async () => {
+      await hook.refresh('srv-1');
+    });
+    expect(hook.appsByKey[miniAppRecordKey('srv-1', 'notes')]?.runtime.state).toBe('stopped');
+
+    const richOldHealthy = { ...healthyNotes, manifest: { ...healthyNotes.manifest, description: 'Long static detail from same manifest' } };
+    await act(async () => {
+      resolveOldGet(richOldHealthy);
+      expect(await oldGetPromise).toBeNull();
+    });
+    expect(hook.appsByKey[miniAppRecordKey('srv-1', 'notes')]?.runtime.state).toBe('stopped');
+    expect(hook.appsByKey[miniAppRecordKey('srv-1', 'notes')]?.manifest.description).toBe('Long static detail from same manifest');
+    expect(hook.appsByPortKey[miniAppPortKey('srv-1', 18401)]?.runtime.state).toBe('stopped');
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="stopped"]')).not.toBeNull();
+
+    // 2. Reverse order: older LIST(healthy) starts first, newer GET(stopped/moved) wins, late LIST MUST NOT overwrite notes or revert port index.
+    let resolveOldList!: (recs: MiniAppRecord[]) => void;
+    mockListMiniApps.mockImplementationOnce(() => new Promise((res) => { resolveOldList = res; }));
+    act(() => {
+      void hook.refresh('srv-1');
+    });
+    mockGetMiniApp.mockResolvedValueOnce(movedHealthyNotes);
+    await act(async () => {
+      await hook.loadDetail('srv-1', 'notes');
+    });
+    expect(hook.appsByPortKey[miniAppPortKey('srv-1', 18408)]?.manifest.id).toBe('notes');
+    expect(hook.appsByPortKey[miniAppPortKey('srv-1', 18401)]).toBeUndefined();
+
+    await act(async () => {
+      resolveOldList([stoppedNotes, dashHealthy]);
+    });
+    expect(hook.appsByKey[miniAppRecordKey('srv-1', 'notes')]?.runtime.state).toBe('healthy');
+    expect(hook.appsByPortKey[miniAppPortKey('srv-1', 18408)]?.manifest.id).toBe('notes');
+    expect(hook.appsByPortKey[miniAppPortKey('srv-1', 18401)]).toBeUndefined();
+
+    // 3. Newer LIST deletes notes; late older GET MUST NOT resurrect it or flip serverStatus on late error.
+    let resolveStaleAfterDelete!: (r: MiniAppRecord) => void;
+    mockGetMiniApp.mockImplementationOnce(() => new Promise((res) => { resolveStaleAfterDelete = res; }));
+    let staleDeletePromise!: Promise<MiniAppRecord | null>;
+    act(() => {
+      staleDeletePromise = hook.loadDetail('srv-1', 'notes');
+    });
+    mockListMiniApps.mockResolvedValueOnce([dashHealthy]);
+    await act(async () => {
+      await hook.refresh('srv-1');
+    });
+    expect(hook.appsByKey[miniAppRecordKey('srv-1', 'notes')]).toBeUndefined();
+    expect(hook.appsByPortKey[miniAppPortKey('srv-1', 18408)]).toBeUndefined();
+    await act(async () => {
+      resolveStaleAfterDelete(movedHealthyNotes);
+      expect(await staleDeletePromise).toBeNull();
+    });
+    expect(hook.appsByKey[miniAppRecordKey('srv-1', 'notes')]).toBeUndefined();
+
+    let rejectOldErr!: (err: unknown) => void;
+    mockGetMiniApp.mockImplementationOnce(() => new Promise((_res, rej) => { rejectOldErr = rej; }));
+    let oldErrPromise!: Promise<MiniAppRecord | null>;
+    act(() => {
+      oldErrPromise = hook.loadDetail('srv-1', 'dash');
+    });
+    mockListMiniApps.mockResolvedValueOnce([healthyNotes, dashHealthy]);
+    await act(async () => {
+      await hook.refresh('srv-1');
+    });
+    await act(async () => {
+      rejectOldErr(new ApiError(503, 'daemon_offline'));
+      expect(await oldErrPromise).toBeNull();
+    });
+    expect(hook.serverStatusById['srv-1']).toBe('ok');
+
+    // 4. Normal background refresh while 'ok' does NOT flicker to unknown.
+    let resolveBgPoll!: (recs: MiniAppRecord[]) => void;
+    mockListMiniApps.mockImplementationOnce(() => new Promise((res) => { resolveBgPoll = res; }));
+    act(() => {
+      void hook.refresh('srv-1');
+    });
+    expect(hook.serverStatusById['srv-1']).toBe('ok');
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="healthy"]')).not.toBeNull();
+    await act(async () => {
+      resolveBgPoll([healthyNotes, dashHealthy]);
+    });
+
+    // 5. Counterexample 2: leaving visible polling set clears ok -> idle & confirmation; re-entering with hanging LIST shows Checking (unknown), never stale green.
+    rerender(<Probe visible={false} />);
+    await waitFor(() => expect(hook.serverStatusById['srv-1']).toBe('idle'));
+    expect(hook.healthConfirmedByKey[miniAppRecordKey('srv-1', 'notes')]).toBeUndefined();
+
+    mockListMiniApps.mockImplementationOnce(() => new Promise(() => {}));
+    rerender(<Probe visible />);
+    await waitFor(() => expect(hook.serverStatusById['srv-1']).toBe('loading'));
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="unknown"]')).not.toBeNull();
+    expect(screen.getByTestId('ma-manage-drawer').querySelector('[data-state="unknown"]')).not.toBeNull();
+    expect(screen.getByTestId('ma-uptime-value').textContent).toBe('—');
+  });
+
+  it('keeps card and drawer unconfirmed when miniAppHealthConfirmedByKey/recordConfirmed is false even if serverStatus is ok', () => {
+    const rec = makeRecord('notes', 'Notes', 18401, 'healthy');
+    render(
+      <>
+        <LocalPreviewBookmarksView
+          bookmarks={[makeBookmark('bm-notes', 'Notes', 18401, 'notes', 'srv-1')]}
+          servers={[{ id: 'srv-1', name: 'S1', online: true }]}
+          currentServerId="srv-1"
+          filter="all"
+          loading={false}
+          saving={false}
+          error={null}
+          onLaunch={() => {}}
+          onEdit={() => {}}
+          onTogglePin={() => {}}
+          onDelete={() => {}}
+          miniAppsByKey={{ [miniAppRecordKey('srv-1', 'notes')]: rec }}
+          miniAppHealthConfirmedByKey={{}}
+          miniAppServerStatusById={{ 'srv-1': 'ok' }}
+        />
+        <MiniAppManageDrawer
+          open
+          serverId="srv-1"
+          serverName="S1"
+          appId="notes"
+          record={rec}
+          recordConfirmed={false}
+          serverStatus="ok"
+          busyAction={null}
+          error={null}
+          onClose={() => {}}
+          onRefresh={async () => {}}
+          onStart={async () => null}
+          onStop={async () => null}
+          onRestart={async () => null}
+          onExportBackup={async () => ({ status: 'downloaded', filename: 'x.tar.gz', sizeBytes: 1 })}
+          onUninstall={async () => true}
+          onLoadLogs={async () => ({ appId: 'notes', lines: [], truncated: false, totalLines: 0 })}
+          onLoadSchema={async () => ({ appId: 'notes', available: false, reason: 'app_not_running', statusCode: null, schema: null })}
+          onClearError={() => {}}
+        />
+      </>,
+    );
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="unknown"]')).not.toBeNull();
+    expect(screen.getByTestId('ma-manage-drawer').querySelector('[data-state="unknown"]')).not.toBeNull();
+    expect(screen.getByTestId('ma-uptime-value').textContent).toBe('—');
+  });
 });
