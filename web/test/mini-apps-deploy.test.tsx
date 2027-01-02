@@ -102,4 +102,38 @@ describe('MiniAppDeployPanel', () => {
       expect(getByTestId('ma-deploy-error').textContent).toBe('err:controlled_node_denied');
     });
   });
+
+  it('excludes unknown-online servers and warns when bookmark sync is pending', async () => {
+    deployMock.deployMiniAppToTargetServer.mockResolvedValueOnce({
+      appId: 'notes-app',
+      upgraded: true,
+      bookmarkSynced: false,
+      bookmarkSyncError: 'server_busy',
+      runtime: { state: 'healthy', port: 18429 },
+      manifest: { port: 18429 },
+    });
+
+    const { getByTestId } = render(h(MiniAppDeployPanel, {
+      open: true,
+      sourceServerId: 'srv-1',
+      appId: 'notes-app',
+      availableServers: [
+        { id: 'srv-1', name: 'Current Host', online: true },
+        { id: 'srv-unknown', name: 'Unknown Status' },
+        { id: 'srv-offline', name: 'Offline Box', online: false },
+        { id: 'srv-ok', name: 'Office Mini-PC', online: true },
+      ],
+      formatError: (code) => `err:${code}`,
+    }));
+
+    fireEvent.click(getByTestId('ma-deploy-toggle'));
+    const select = getByTestId('ma-deploy-target-select') as HTMLSelectElement;
+    expect(Array.from(select.options).map((o) => o.value)).toEqual(['srv-ok']);
+
+    fireEvent.click(getByTestId('ma-deploy-submit'));
+    await waitFor(() => {
+      expect(getByTestId('ma-deploy-bookmark-pending')).toBeTruthy();
+    });
+    expect(getByTestId('ma-deploy-bookmark-pending').className).toContain('is-warn');
+  });
 });

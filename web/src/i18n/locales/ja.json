@@ -10648,7 +10648,9 @@
       "submitButton": "デプロイ",
       "deploying": "デプロイ中…",
       "deployedSuccess": "{{server}}{{port}} にデプロイしました。",
-      "updatedSuccess": "{{server}}{{port}} を更新しました。"
+      "updatedSuccess": "{{server}}{{port}} を更新しました。",
+      "deployedBookmarkPending": "{{server}}{{port}} にデプロイしましたが、ブックマーク同期は保留中です。",
+      "updatedBookmarkPending": "{{server}}{{port}} を更新しましたが、ブックマーク同期は保留中です。"
     }
   }
 }

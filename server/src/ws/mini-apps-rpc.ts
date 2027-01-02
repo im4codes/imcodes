@@ -18,6 +18,7 @@ export interface MiniAppsRpcParams {
   appId?: string;
   lines?: number;
   keepBookmark?: boolean;
+  ephemeral?: boolean;
   archiveBase64?: string;
   preserveData?: boolean;
   autoStart?: boolean;
@@ -62,6 +63,7 @@ export function forwardMiniAppsRpc(
     ...(params.appId !== undefined ? { appId: params.appId } : {}),
     ...(params.lines !== undefined ? { lines: params.lines } : {}),
     ...(params.keepBookmark !== undefined ? { keepBookmark: params.keepBookmark } : {}),
+    ...(params.ephemeral === true ? { ephemeral: true } : {}),
     ...(params.archiveBase64 !== undefined ? { archiveBase64: params.archiveBase64 } : {}),
     ...(params.preserveData !== undefined ? { preserveData: params.preserveData } : {}),
     ...(params.autoStart !== undefined ? { autoStart: params.autoStart } : {}),

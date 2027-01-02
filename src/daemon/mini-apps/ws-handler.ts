@@ -411,6 +411,25 @@ export async function handleMiniAppsWsRpcRequest(
     }
 
     if (action === MINI_APPS_WS_MESSAGE_TYPES.BACKUP) {
+      if (msg.ephemeral === true) {
+        const { packMiniAppForDeploy } = await import('./deploy.js');
+        const packed = await packMiniAppForDeploy(manager.store, appId, {
+          maxArchiveBytes: MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES,
+        });
+        const payload: MiniAppBackupRpcPayload = {
+          appId: packed.appId,
+          archivePath: '',
+          sizeBytes: packed.sizeBytes,
+          fileCount: packed.fileCount,
+          sqliteSnapshots: packed.sqliteSnapshots,
+          skippedSymlinks: 0,
+          createdAt: Date.now(),
+          filename: packed.filename,
+          dataBase64: packed.dataBase64,
+        };
+        sendRpcReply(link, requestId, action, { ok: true, data: payload });
+        return true;
+      }
       const result = await manager.exportBackup(appId);
       if (result.sizeBytes > MINI_APPS_LIMITS.BACKUP_DOWNLOAD_MAX_BYTES) {
         sendRpcReply(link, requestId, action, {

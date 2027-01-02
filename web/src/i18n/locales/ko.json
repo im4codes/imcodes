@@ -10648,7 +10648,9 @@
       "submitButton": "배포",
       "deploying": "배포 중…",
       "deployedSuccess": "{{server}}{{port}}에 배포되었습니다.",
-      "updatedSuccess": "{{server}}{{port}}에서 업데이트되었습니다."
+      "updatedSuccess": "{{server}}{{port}}에서 업데이트되었습니다.",
+      "deployedBookmarkPending": "{{server}}{{port}}에 배포했지만 북마크 동기화가 대기 중입니다.",
+      "updatedBookmarkPending": "{{server}}{{port}}에서 업데이트했지만 북마크 동기화가 대기 중입니다."
     }
   }
 }

@@ -10648,7 +10648,9 @@
       "submitButton": "Deploy",
       "deploying": "Deploying…",
       "deployedSuccess": "Deployed to {{server}}{{port}}.",
-      "updatedSuccess": "Updated on {{server}}{{port}}."
+      "updatedSuccess": "Updated on {{server}}{{port}}.",
+      "deployedBookmarkPending": "Deployed to {{server}}{{port}}, but bookmark sync is pending.",
+      "updatedBookmarkPending": "Updated on {{server}}{{port}}, but bookmark sync is pending."
     }
   }
 }

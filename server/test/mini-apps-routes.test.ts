@@ -374,4 +374,58 @@ describe('mini-apps REST routes', () => {
     expect(await offlineRes.json()).toMatchObject({ error: 'daemon_offline' });
     expect(requestDaemonRebalance).toHaveBeenCalledWith('srv-full', expect.anything());
   });
+
+  it('aborts chunked POST /api/mini-apps/deploy without Content-Length when streaming bytes exceed cap and forwards ephemeral=1 on backup', async () => {
+    const sendMiniAppsRpc = vi.fn().mockResolvedValue({
+      ok: true,
+      data: {
+        appId: 'notes-app',
+        filename: 'notes-app.tar.gz',
+        createdAt: 1700000000000,
+        dataBase64: Buffer.from('gz-bytes').toString('base64'),
+      },
+    });
+    setMiniAppsRouteDepsForTests({
+      getBridge: () => ({ isDaemonConnected: () => true, sendMiniAppsRpc }),
+      requestDaemonRebalance: vi.fn(),
+    });
+    const app = buildApp(makeEnv(makeMemDb(servers)));
+    const headers = await authHeaders('owner-1');
+
+    const maxBase64Len = Math.ceil(MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES / 3) * 4 + 16;
+    const maxBodyBytes = maxBase64Len + 4096;
+    const chunkSize = 512 * 1024;
+    let chunksSent = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (chunksSent * chunkSize > maxBodyBytes + chunkSize * 2) {
+          controller.close();
+          return;
+        }
+        chunksSent += 1;
+        controller.enqueue(new Uint8Array(chunkSize).fill(0x41));
+      },
+    });
+    const reqInit = {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: stream,
+      duplex: 'half',
+    } as RequestInit;
+    const streamRes = await app.request(`${MINI_APPS_API_PATH}/deploy?serverId=srv-full`, reqInit);
+    expect(streamRes.status).toBe(413);
+    expect(await streamRes.json()).toMatchObject({ error: 'deploy_too_large' });
+    expect(sendMiniAppsRpc).not.toHaveBeenCalled();
+
+    const ephRes = await app.request(`${MINI_APPS_API_PATH}/notes-app/backup?serverId=srv-full&ephemeral=1`, {
+      method: 'POST',
+      headers,
+    });
+    expect(ephRes.status).toBe(200);
+    expect(sendMiniAppsRpc).toHaveBeenCalledWith(expect.objectContaining({
+      action: MINI_APPS_WS_MESSAGE_TYPES.BACKUP,
+      appId: 'notes-app',
+      ephemeral: true,
+    }));
+  });
 });

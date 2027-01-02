@@ -567,6 +567,7 @@ export interface MiniAppDeployResult {
   fileCount: number;
   bookmarkId?: string | null;
   bookmarkSynced?: boolean;
+  bookmarkSyncError?: string;
   deployedAt: number;
 }
 

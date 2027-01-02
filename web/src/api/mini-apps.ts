@@ -213,8 +213,13 @@ export async function downloadMiniAppBackup(
   serverId: string,
   appId: string,
   signal?: AbortSignal,
+  options?: { ephemeral?: boolean },
 ): Promise<MiniAppBackupDownloadResult> {
-  const relPath = buildMiniAppsUrl(`/${encodeURIComponent(appId)}/backup`, serverId);
+  const relPath = buildMiniAppsUrl(
+    `/${encodeURIComponent(appId)}/backup`,
+    serverId,
+    options?.ephemeral ? { ephemeral: 1 } : undefined,
+  );
   const baseUrl = getApiBaseUrl();
   const fullUrl = baseUrl ? `${baseUrl.replace(/\/+$/, '')}${relPath}` : relPath;
   const headers = new Headers();
@@ -291,7 +296,7 @@ export async function deployMiniAppToTargetServer(
   targetServerId: string,
   options: MiniAppRemoteDeployOptions = {},
 ): Promise<MiniAppDeployResult> {
-  const packed = await downloadMiniAppBackup(sourceServerId, appId, options.signal);
+  const packed = await downloadMiniAppBackup(sourceServerId, appId, options.signal, { ephemeral: true });
   if (packed.sizeBytes > MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES) {
     throw new ApiError(413, 'deploy_too_large');
   }

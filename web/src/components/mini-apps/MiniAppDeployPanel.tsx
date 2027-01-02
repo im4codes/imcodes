@@ -31,6 +31,7 @@ export function MiniAppDeployPanel({
   const [deploying, setDeploying] = useState(false);
   const [deployError, setDeployError] = useState<string | null>(null);
   const [deploySuccess, setDeploySuccess] = useState<string | null>(null);
+  const [deployBookmarkPending, setDeployBookmarkPending] = useState(false);
 
   const mountedRef = useRef(true);
   const activeKeyRef = useRef(`${sourceServerId}\0${appId}`);
@@ -42,7 +43,7 @@ export function MiniAppDeployPanel({
     [availableServers, sourceServerId],
   );
   const onlineCandidates = useMemo(
-    () => candidates.filter((s) => s.online !== false),
+    () => candidates.filter((s) => s.online === true),
     [candidates],
   );
 
@@ -64,6 +65,7 @@ export function MiniAppDeployPanel({
     setDeploying(false);
     setDeployError(null);
     setDeploySuccess(null);
+    setDeployBookmarkPending(false);
     setPreserveData(true);
     setAutoStart(true);
   }, [open, sourceServerId, appId]);
@@ -88,6 +90,7 @@ export function MiniAppDeployPanel({
     setDeploying(true);
     setDeployError(null);
     setDeploySuccess(null);
+    setDeployBookmarkPending(false);
     try {
       const result = await deployMiniAppToTargetServer(
         sourceServerId,
@@ -103,15 +106,15 @@ export function MiniAppDeployPanel({
       );
       if (!mountedRef.current || genRef.current !== gen || activeKeyRef.current !== key) return;
       const port = result.runtime?.port ?? result.manifest?.port ?? null;
-      const label = result.upgraded
-        ? t('miniApps.deploy.updatedSuccess', {
-            server: target.name || targetServerId,
-            port: port ? `:${port}` : '',
-          })
-        : t('miniApps.deploy.deployedSuccess', {
-            server: target.name || targetServerId,
-            port: port ? `:${port}` : '',
-          });
+      const bookmarkPending = result.bookmarkSynced === false;
+      const keyName = result.upgraded
+        ? (bookmarkPending ? 'miniApps.deploy.updatedBookmarkPending' : 'miniApps.deploy.updatedSuccess')
+        : (bookmarkPending ? 'miniApps.deploy.deployedBookmarkPending' : 'miniApps.deploy.deployedSuccess');
+      const label = t(keyName, {
+        server: target.name || targetServerId,
+        port: port ? `:${port}` : '',
+      });
+      setDeployBookmarkPending(bookmarkPending);
       setDeploySuccess(label);
       onDeploySuccess?.(result, targetServerId);
     } catch (err) {
@@ -216,7 +219,11 @@ export function MiniAppDeployPanel({
           )}
 
           {deploySuccess && (
-            <div class="ma-alert is-success" role="status" data-testid="ma-deploy-success">
+            <div
+              class={`ma-alert ${deployBookmarkPending ? 'is-warn' : 'is-success'}`}
+              role="status"
+              data-testid={deployBookmarkPending ? 'ma-deploy-bookmark-pending' : 'ma-deploy-success'}
+            >
               <span class="ma-alert-content">{deploySuccess}</span>
             </div>
           )}

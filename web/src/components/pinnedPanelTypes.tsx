@@ -400,6 +400,7 @@ registerPanelType(LOCAL_WEB_PREVIEW_PANEL_TYPE, {
         serverId={ownerServerId}
         launchServerId={targetServerId}
         servers={ctx.servers}
+        deployTargetServers={ctx.deployTargetServers}
         port={panel.props?.port as string | number | undefined}
         path={panel.props?.path as string | undefined}
         onDraftChange={({ serverId: nextTargetSrv, port, path }) => {

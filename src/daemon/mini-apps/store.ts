@@ -503,19 +503,51 @@ export class MiniAppStore {
 
   async registerDeployedManifest(manifest: MiniAppManifest): Promise<MiniAppRegistryEntry | null> {
     return this.serialize(() => {
+      if (!isValidMiniAppId(manifest.id)) {
+        throw new MiniAppError('invalid_app_id', `Invalid mini-app id: ${String(manifest.id)}`);
+      }
       const registry = this.readRegistryUnlocked();
+      if (manifest.port !== undefined) {
+        for (const [otherId, entry] of Object.entries(registry.apps)) {
+          if (otherId !== manifest.id && entry.port === manifest.port) {
+            throw new MiniAppError(
+              'port_conflict',
+              `Port ${manifest.port} is already reserved by mini-app ${otherId}`,
+            );
+          }
+        }
+      }
       const previous = registry.apps[manifest.id] ?? null;
+      const appDirReal = this.resolveSafeAppDir(manifest.id, { mustExist: true });
+      const manifestPath = assertNoSymlinkEscape(appDirReal, join(appDirReal, MINI_APPS_FILES.MANIFEST));
+      const hadPrevManifestFile = existsSync(manifestPath);
+      const prevManifestBytes = hadPrevManifestFile ? readFileSync(manifestPath) : null;
+
       this.writeManifestUnlocked(manifest);
-      registry.apps[manifest.id] = {
-        id: manifest.id,
-        name: manifest.name,
-        port: manifest.port ?? previous?.port ?? 0,
-        entry: manifest.entry,
-        autoStart: manifest.autoStart,
-        updatedAt: manifest.updatedAt,
-      };
-      this.writeRegistryUnlocked(registry);
-      return previous;
+      try {
+        registry.apps[manifest.id] = {
+          id: manifest.id,
+          name: manifest.name,
+          port: manifest.port ?? previous?.port ?? 0,
+          entry: manifest.entry,
+          autoStart: manifest.autoStart,
+          updatedAt: manifest.updatedAt,
+        };
+        this.writeRegistryUnlocked(registry);
+        return previous;
+      } catch (err) {
+        // Restore prior app.json (or remove newly created one) and registry snapshot on failure.
+        try {
+          if (hadPrevManifestFile && prevManifestBytes !== null) {
+            writeFileAtomic(manifestPath, prevManifestBytes);
+          } else if (existsSync(manifestPath)) {
+            unlinkSync(manifestPath);
+          }
+        } catch { /* preserve original error */ }
+        if (previous) registry.apps[manifest.id] = previous;
+        else delete registry.apps[manifest.id];
+        throw err;
+      }
     });
   }
 

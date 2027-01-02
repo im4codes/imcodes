@@ -10648,7 +10648,9 @@
       "submitButton": "立即部署",
       "deploying": "部署中…",
       "deployedSuccess": "已部署到 {{server}}{{port}}。",
-      "updatedSuccess": "已在 {{server}}{{port}} 完成更新。"
+      "updatedSuccess": "已在 {{server}}{{port}} 完成更新。",
+      "deployedBookmarkPending": "已部署到 {{server}}{{port}}，但书签同步待完成。",
+      "updatedBookmarkPending": "已在 {{server}}{{port}} 更新，但书签同步待完成。"
     }
   }
 }

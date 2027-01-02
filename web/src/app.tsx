@@ -7443,6 +7443,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     () => sortServersByPreference(servers, serverOrder, effectivePinned),
     [servers, serverOrder, effectivePinned],
   );
+  const deployTargetServers = useMemo(
+    () => orderedServers
+      .filter((s) => (
+        ownedServerIdsRef.current.has(s.id)
+        && !sharedNavigationServerIdsRef.current.has(s.id)
+        && !companionServerIdsRef.current.has(s.id)
+        && !controlledMachineServerIdsRef.current.includes(s.id)
+        && s.isOwner !== false
+        && s.status === 'online'
+      ))
+      .map((s) => ({ id: s.id, name: s.name, online: true })),
+    [orderedServers, serverInventoryMeta.version],
+  );
   const { unfolded: unfoldedSidebarServers, folded: foldedSidebarServers } = useMemo(
     () => partitionServersByFold(orderedServers, foldedServerIds),
     [orderedServers, foldedServerIds],
@@ -28779,7 +28792,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       canManageFileShares: canManageServerFileShares,
       sharedSessionName: canonicalSharedSessionName,
       sessions,
-      servers: orderedServers.map((s) => ({ id: s.id, name: s.name })),
+      servers: orderedServers.map((s) => ({ id: s.id, name: s.name, online: s.status === 'online' })),
+      deployTargetServers,
       onQuote: (text) => {
         const inputEl = activeSession
       ? getScopedComposerInputEl(activeSession, selectedServerIdRef.current, activeAggregateRelayUrlRef.current)
@@ -31957,6 +31971,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   name: s.name,
                   online: s.status === 'online',
                 }))}
+                deployTargetServers={deployTargetServers}
                 port={localWebPreviewPort}
                 path={localWebPreviewPath}
                 launchToken={localWebPreviewLaunchToken}

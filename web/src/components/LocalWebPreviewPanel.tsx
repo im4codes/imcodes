@@ -43,6 +43,8 @@ interface Props {
   /** Explicit server target used by launchToken (chat link / unpin) so chat server switches never disturb an active cross-server preview. */
   launchServerId?: string;
   servers?: PreviewServerOption[];
+  /** Authoritative online owner-bound standard Daemon targets eligible for remote Mini-App deploy. */
+  deployTargetServers?: PreviewServerOption[];
   port?: string | number;
   path?: string;
   launchToken?: number;
@@ -271,6 +273,7 @@ export function LocalWebPreviewPanel({
   serverId,
   launchServerId,
   servers = [],
+  deployTargetServers = [],
   port,
   path,
   launchToken,
@@ -483,7 +486,7 @@ export function LocalWebPreviewPanel({
       open={manageTarget !== null}
       serverId={manageTarget?.serverId ?? ''}
       serverName={managedServerName}
-      availableServers={serverOptions}
+      availableServers={deployTargetServers}
       appId={manageTarget?.appId ?? ''}
       record={managedRecord}
       recordConfirmed={managedKey ? Boolean(miniAppsHook.healthConfirmedByKey[managedKey]) : false}

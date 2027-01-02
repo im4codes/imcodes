@@ -188,7 +188,7 @@ describe('Mini-Apps Phase 3 archive parser (parseUstarTarGz)', () => {
         data: Buffer.from('x'),
       })),
     );
-    expect(() => parseUstarTarGz(many, { maxFiles: 3 })).toThrow(/file count/i);
+    expect(() => parseUstarTarGz(many, { maxFiles: 3 })).toThrow(/entry count/i);
   });
 });
 

@@ -10648,7 +10648,9 @@
       "submitButton": "Desplegar",
       "deploying": "Desplegando…",
       "deployedSuccess": "Desplegado en {{server}}{{port}}.",
-      "updatedSuccess": "Actualizado en {{server}}{{port}}."
+      "updatedSuccess": "Actualizado en {{server}}{{port}}.",
+      "deployedBookmarkPending": "Desplegado en {{server}}{{port}}, pero la sincronización del marcador está pendiente.",
+      "updatedBookmarkPending": "Actualizado en {{server}}{{port}}, pero la sincronización del marcador está pendiente."
     }
   }
 }

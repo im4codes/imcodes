@@ -161,7 +161,7 @@ export function parseUstarTarGz(
   const entries: ParsedTarEntry[] = [];
   const seenPaths = new Set<string>();
   let totalUncompressed = 0;
-  let fileCount = 0;
+  let entryCount = 0;
   let offset = 0;
 
   while (offset + 512 <= tarBuf.length) {
@@ -219,14 +219,14 @@ export function parseUstarTarGz(
       );
     }
 
+    entryCount += 1;
+    if (entryCount > maxFiles) {
+      throw new MiniAppError(
+        'deploy_too_large',
+        `Deploy archive exceeds maximum entry count (${maxFiles})`,
+      );
+    }
     if (!isDirectory) {
-      fileCount += 1;
-      if (fileCount > maxFiles) {
-        throw new MiniAppError(
-          'deploy_too_large',
-          `Deploy archive exceeds maximum file count (${maxFiles})`,
-        );
-      }
       totalUncompressed += size;
       if (totalUncompressed > maxUncompressedBytes) {
         throw new MiniAppError(
@@ -417,11 +417,60 @@ export async function deployMiniAppFromArchive(
     mkdirSync(stagingDir, { recursive: true });
     let rollbackCreated = false;
     let swapped = false;
+    let committed = false;
+    let restored = false;
     let previousRegistryEntry: MiniAppRegistryEntry | null = null;
     let previousManifest: MiniAppManifest | null = null;
     let wasRunningBefore = false;
     let upgraded = false;
     let finalManifest!: MiniAppManifest;
+
+    const rollbackPrevious = async (opts: { restartIfPreviouslyRunning: boolean }): Promise<{ ok: boolean; error?: string }> => {
+      const problems: string[] = [];
+      try {
+        await supervisor.stopAndRunLocked(appId, async () => {
+          if (swapped && existsSync(targetDir)) {
+            try {
+              renameSync(targetDir, brokenDir);
+              swapped = false;
+            } catch (mvErr) {
+              problems.push(`failed to isolate broken dir: ${mvErr instanceof Error ? mvErr.message : String(mvErr)}`);
+              return;
+            }
+          }
+          if (rollbackCreated && existsSync(rollbackDir) && !existsSync(targetDir)) {
+            try {
+              renameSync(rollbackDir, targetDir);
+              rollbackCreated = false;
+              restored = true;
+            } catch (rvErr) {
+              problems.push(`failed to restore previous dir: ${rvErr instanceof Error ? rvErr.message : String(rvErr)}`);
+              return;
+            }
+          } else if (!rollbackCreated) {
+            restored = true;
+          }
+          try {
+            await store.restoreRegistryEntry(appId, previousRegistryEntry);
+          } catch (regErr) {
+            problems.push(`failed to restore registry entry: ${regErr instanceof Error ? regErr.message : String(regErr)}`);
+            restored = false;
+          }
+          supervisor.forgetApp(appId);
+        });
+      } catch (lockErr) {
+        problems.push(`failed during rollback lock: ${lockErr instanceof Error ? lockErr.message : String(lockErr)}`);
+      }
+      if (problems.length > 0) {
+        return { ok: false, error: problems.join('; ') };
+      }
+      if (opts.restartIfPreviouslyRunning && upgraded && wasRunningBefore && restored) {
+        await supervisor.startApp(appId).catch((restartErr) => {
+          problems.push(`failed to restart previous version: ${restartErr instanceof Error ? restartErr.message : String(restartErr)}`);
+        });
+      }
+      return problems.length > 0 ? { ok: false, error: problems.join('; ') } : { ok: true };
+    };
 
     try {
       const stagingReal = realpathSync(stagingDir);
@@ -463,10 +512,63 @@ export async function deployMiniAppFromArchive(
           previousRegistryEntry = reg.apps[appId] ?? null;
         }
 
-        // Resolve target port and bookmark metadata cleanly (never copy source bookmarkId).
-        let assignedPort: number;
+        const commitInstallWithPort = async (assignedPort: number): Promise<void> => {
+          const now = Date.now();
+          // Target deploy always enables bookmark sync by default and defaults pinned to true
+          // (source enabled=false or pinned=false must never suppress target bookmark creation).
+          const targetBookmark = {
+            ...(incomingManifest.bookmark?.path ? { path: incomingManifest.bookmark.path } : {}),
+            enabled: true,
+            pinned: params.pinned ?? true,
+          };
+          const manifestNormalized = normalizeMiniAppManifest({
+            ...incomingManifest,
+            manifestVersion: MINI_APPS_MANIFEST_VERSION,
+            port: assignedPort,
+            autoStart: params.autoStart !== undefined ? params.autoStart : incomingManifest.autoStart,
+            bookmark: targetBookmark,
+            bookmarkId: previousManifest?.bookmarkId,
+            createdAt: previousManifest?.createdAt ?? incomingManifest.createdAt,
+            updatedAt: now,
+          }, now);
+          if (!manifestNormalized.ok) {
+            throw new MiniAppError(manifestNormalized.code, manifestNormalized.error);
+          }
+          finalManifest = manifestNormalized.value;
+          // Never inherit source bookmarkId when deploying fresh onto a new target server.
+          if (!previousManifest?.bookmarkId && finalManifest.bookmarkId) {
+            delete finalManifest.bookmarkId;
+          }
+
+          if (existingDirExists) {
+            renameSync(targetDir, rollbackDir);
+            rollbackCreated = true;
+
+            // Preserve target's existing data/ on upgrade unless explicitly replaced.
+            if (preserveData) {
+              const prevDataDir = join(rollbackDir, MINI_APPS_FILES.DATA_DIR);
+              if (existsSync(prevDataDir) && !lstatSync(prevDataDir).isSymbolicLink()) {
+                const stagedDataDir = assertNoSymlinkEscape(stagingReal, join(stagingReal, MINI_APPS_FILES.DATA_DIR));
+                rmSync(stagedDataDir, { recursive: true, force: true });
+                copyDirectoryWithoutSymlinks(realpathSync(prevDataDir), stagedDataDir);
+              }
+            }
+          }
+
+          writeFileSync(
+            assertNoSymlinkEscape(stagingReal, join(stagingReal, MINI_APPS_FILES.MANIFEST)),
+            `${JSON.stringify(finalManifest, null, 2)}\n`,
+          );
+
+          renameSync(stagingDir, targetDir);
+          swapped = true;
+          await store.registerDeployedManifest(finalManifest);
+        };
+
         if (previousManifest?.port) {
-          assignedPort = previousManifest.port;
+          await portAllocator.runLocked(async () => {
+            await commitInstallWithPort(previousManifest!.port!);
+          });
         } else {
           const activePorts = new Set<number>();
           for (const status of Object.values(supervisor.getRuntimeSnapshot())) {
@@ -474,63 +576,20 @@ export async function deployMiniAppFromArchive(
               activePorts.add(status.port);
             }
           }
-          const alloc = await portAllocator.allocatePort(appId, {
-            preferredPort: incomingManifest.port,
-            excludedPorts: activePorts,
-            persist: false,
-          });
-          assignedPort = alloc.port;
+          // Hold the port allocation lock across port selection, directory swap, and registry write
+          // so concurrent deploys of distinct appIds can never reserve the same port.
+          await portAllocator.allocateAndCommit(
+            appId,
+            {
+              preferredPort: incomingManifest.port,
+              excludedPorts: activePorts,
+              persist: false,
+            },
+            async (alloc) => {
+              await commitInstallWithPort(alloc.port);
+            },
+          );
         }
-
-        const now = Date.now();
-        const mergedBookmark = {
-          ...(incomingManifest.bookmark ?? {}),
-          ...(params.pinned !== undefined
-            ? { pinned: params.pinned }
-            : (incomingManifest.bookmark?.pinned !== undefined ? {} : { pinned: true })),
-        };
-        const manifestNormalized = normalizeMiniAppManifest({
-          ...incomingManifest,
-          manifestVersion: MINI_APPS_MANIFEST_VERSION,
-          port: assignedPort,
-          autoStart: params.autoStart !== undefined ? params.autoStart : incomingManifest.autoStart,
-          bookmark: mergedBookmark,
-          bookmarkId: previousManifest?.bookmarkId,
-          createdAt: previousManifest?.createdAt ?? incomingManifest.createdAt,
-          updatedAt: now,
-        }, now);
-        if (!manifestNormalized.ok) {
-          throw new MiniAppError(manifestNormalized.code, manifestNormalized.error);
-        }
-        finalManifest = manifestNormalized.value;
-        // Never inherit source bookmarkId when deploying fresh onto a new target server.
-        if (!previousManifest?.bookmarkId && finalManifest.bookmarkId) {
-          delete finalManifest.bookmarkId;
-        }
-
-        if (existingDirExists) {
-          renameSync(targetDir, rollbackDir);
-          rollbackCreated = true;
-
-          // Preserve target's existing data/ on upgrade unless explicitly replaced.
-          if (preserveData) {
-            const prevDataDir = join(rollbackDir, MINI_APPS_FILES.DATA_DIR);
-            if (existsSync(prevDataDir) && !lstatSync(prevDataDir).isSymbolicLink()) {
-              const stagedDataDir = assertNoSymlinkEscape(stagingReal, join(stagingReal, MINI_APPS_FILES.DATA_DIR));
-              rmSync(stagedDataDir, { recursive: true, force: true });
-              copyDirectoryWithoutSymlinks(realpathSync(prevDataDir), stagedDataDir);
-            }
-          }
-        }
-
-        writeFileSync(
-          assertNoSymlinkEscape(stagingReal, join(stagingReal, MINI_APPS_FILES.MANIFEST)),
-          `${JSON.stringify(finalManifest, null, 2)}\n`,
-        );
-
-        renameSync(stagingDir, targetDir);
-        swapped = true;
-        await store.registerDeployedManifest(finalManifest);
       });
 
       let runtime = supervisor.getAppStatus(appId);
@@ -538,38 +597,47 @@ export async function deployMiniAppFromArchive(
         try {
           runtime = await supervisor.startApp(appId);
         } catch (startErr) {
-          // Roll back atomically to previous healthy version (or clean fresh install).
-          await supervisor.stopAndRunLocked(appId, async () => {
-            if (swapped && existsSync(targetDir)) {
-              renameSync(targetDir, brokenDir);
-              rmSync(brokenDir, { recursive: true, force: true });
-              swapped = false;
-            }
-            if (rollbackCreated && existsSync(rollbackDir)) {
-              renameSync(rollbackDir, targetDir);
-              rollbackCreated = false;
-            }
-            await store.restoreRegistryEntry(appId, previousRegistryEntry);
-            supervisor.forgetApp(appId);
-          });
-          if (upgraded && wasRunningBefore) {
-            await supervisor.startApp(appId).catch(() => undefined);
-          }
+          const rb = await rollbackPrevious({ restartIfPreviouslyRunning: true });
           const detail = startErr instanceof Error ? startErr.message : String(startErr);
+          if (!rb.ok) {
+            const recoveryNote = rollbackCreated && existsSync(rollbackDir)
+              ? ` Recovery copy preserved at ${rollbackDir}.`
+              : '';
+            throw new MiniAppError(
+              'deploy_failed',
+              `Deployed mini-app "${appId}" failed health check (${detail}) and rollback failed (${rb.error}).${recoveryNote}`,
+              { cause: startErr },
+            );
+          }
           throw new MiniAppError(
             'deploy_failed',
             `Deployed mini-app "${appId}" failed health check and was rolled back: ${detail}`,
             { cause: startErr },
           );
         }
+        // Re-read final manifest in case startup bumped the port on conflict.
+        try {
+          finalManifest = await store.getApp(appId);
+        } catch { /* keep last known manifest */ }
       }
+
+      committed = true;
 
       let bookmarkId: string | null = finalManifest.bookmarkId ?? null;
       let bookmarkSynced = false;
+      let bookmarkSyncError: string | undefined;
       if (bookmarkSync && runtime.state === 'healthy' && runtime.port !== null) {
-        const syncRes = await bookmarkSync.syncApp(appId);
-        bookmarkSynced = Boolean(syncRes.synced);
-        if (syncRes.bookmarkId) bookmarkId = syncRes.bookmarkId;
+        try {
+          const syncRes = await bookmarkSync.syncApp(appId);
+          bookmarkSynced = Boolean(syncRes.synced);
+          if (syncRes.bookmarkId) bookmarkId = syncRes.bookmarkId;
+          if (!syncRes.synced) {
+            bookmarkSyncError = syncRes.error ?? (syncRes.queued ? 'queued' : 'bookmark_sync_skipped');
+          }
+        } catch (syncErr) {
+          bookmarkSynced = false;
+          bookmarkSyncError = syncErr instanceof Error ? syncErr.message : String(syncErr);
+        }
       }
 
       return {
@@ -581,16 +649,23 @@ export async function deployMiniAppFromArchive(
         fileCount: entries.filter((e) => !e.isDirectory).length,
         ...(bookmarkId ? { bookmarkId } : {}),
         bookmarkSynced,
+        ...(bookmarkSyncError ? { bookmarkSyncError } : {}),
         deployedAt: Date.now(),
       };
     } catch (err) {
-      if (swapped && existsSync(targetDir) && !rollbackCreated) {
-        try { rmSync(targetDir, { recursive: true, force: true }); } catch { /* ignore */ }
-        await store.restoreRegistryEntry(appId, previousRegistryEntry).catch(() => undefined);
-      }
-      if (rollbackCreated && existsSync(rollbackDir) && !existsSync(targetDir)) {
-        try { renameSync(rollbackDir, targetDir); } catch { /* ignore */ }
-        await store.restoreRegistryEntry(appId, previousRegistryEntry).catch(() => undefined);
+      if (!committed && (swapped || rollbackCreated)) {
+        const rb = await rollbackPrevious({ restartIfPreviouslyRunning: true });
+        if (!rb.ok) {
+          const recoveryNote = rollbackCreated && existsSync(rollbackDir)
+            ? ` Recovery copy preserved at ${rollbackDir}.`
+            : '';
+          const origDetail = err instanceof Error ? err.message : String(err);
+          throw new MiniAppError(
+            'deploy_failed',
+            `Failed to deploy mini-app "${appId}" (${origDetail}) and rollback failed (${rb.error}).${recoveryNote}`,
+            { cause: err },
+          );
+        }
       }
       if (err instanceof MiniAppError) throw err;
       throw new MiniAppError(
@@ -600,8 +675,11 @@ export async function deployMiniAppFromArchive(
       );
     } finally {
       if (existsSync(stagingDir)) rmSync(stagingDir, { recursive: true, force: true });
-      if (existsSync(rollbackDir)) rmSync(rollbackDir, { recursive: true, force: true });
       if (existsSync(brokenDir)) rmSync(brokenDir, { recursive: true, force: true });
+      // Never delete the only recoverable backup copy if rollback did not complete.
+      if (existsSync(rollbackDir) && (committed || restored || !rollbackCreated)) {
+        rmSync(rollbackDir, { recursive: true, force: true });
+      }
     }
   });
 }
@@ -670,7 +748,10 @@ export async function deployMiniAppToRemote(
   timer.unref?.();
 
   try {
-    return await withSharedMachineAuthorityRetry<MiniAppDeployResult>(
+    type AttemptOutcome =
+      | { ok: true; data: MiniAppDeployResult }
+      | { ok: false; error: MiniAppError };
+    const outcome = await withSharedMachineAuthorityRetry<AttemptOutcome>(
       {
         loadSharedMachineAuthority: deps.loadSharedMachineAuthority,
         refreshSharedMachineAuthority: deps.refreshSharedMachineAuthority,
@@ -693,7 +774,13 @@ export async function deployMiniAppToRemote(
           payload = null;
         }
         if (isSharedMachineAuthorityInvalidationResponse(res, payload)) {
-          return { result: null as unknown as MiniAppDeployResult, authorityInvalidated: true };
+          const message = typeof payload?.message === 'string'
+            ? payload.message
+            : `Remote deploy authority rejected (HTTP ${res.status})`;
+          return {
+            result: { ok: false, error: new MiniAppError('forbidden', message) },
+            authorityInvalidated: true,
+          };
         }
         if (!res.ok || !payload || payload.ok !== true) {
           const rawCode = typeof payload?.error === 'string' ? payload.error : '';
@@ -708,9 +795,29 @@ export async function deployMiniAppToRemote(
           if (rawCode === 'invalid_archive') throw new MiniAppError('invalid_archive', message);
           throw new MiniAppError('deploy_failed', message);
         }
-        return { result: payload.data as MiniAppDeployResult, authorityInvalidated: false };
+        const data = payload.data as Partial<MiniAppDeployResult> | null | undefined;
+        if (
+          !data
+          || typeof data !== 'object'
+          || typeof data.appId !== 'string'
+          || !data.appId
+          || !data.manifest
+          || typeof data.manifest !== 'object'
+          || !data.runtime
+          || typeof data.runtime !== 'object'
+        ) {
+          throw new MiniAppError('deploy_failed', 'Remote deploy returned an invalid or empty result payload');
+        }
+        return {
+          result: { ok: true, data: data as MiniAppDeployResult },
+          authorityInvalidated: false,
+        };
       },
     );
+    if (!outcome.ok) {
+      throw outcome.error;
+    }
+    return outcome.data;
   } catch (err) {
     if (err instanceof MiniAppError) throw err;
     throw new MiniAppError(

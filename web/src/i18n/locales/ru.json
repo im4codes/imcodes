@@ -10648,7 +10648,9 @@
       "submitButton": "Развернуть",
       "deploying": "Развёртывание…",
       "deployedSuccess": "Развёрнуто на {{server}}{{port}}.",
-      "updatedSuccess": "Обновлено на {{server}}{{port}}."
+      "updatedSuccess": "Обновлено на {{server}}{{port}}.",
+      "deployedBookmarkPending": "Развёрнуто на {{server}}{{port}}, но синхронизация закладки ожидается.",
+      "updatedBookmarkPending": "Обновлено на {{server}}{{port}}, но синхронизация закладки ожидается."
     }
   }
 }

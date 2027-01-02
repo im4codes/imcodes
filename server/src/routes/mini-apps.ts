@@ -201,6 +201,39 @@ function respondWithRpcOutcome(c: Context<MiniAppsAppEnv>, outcome: MiniAppWsRpc
   );
 }
 
+async function readBoundedRequestText(
+  req: Request,
+  maxBytes: number,
+): Promise<{ ok: true; text: string } | { ok: false; tooLarge: boolean }> {
+  const body = req.body;
+  if (!body) return { ok: true, text: '' };
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, tooLarge: true };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, tooLarge: false };
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder('utf-8').decode(merged) };
+}
+
 miniAppsRoutes.post('/deploy', async (c) => {
   const auth = await authorizeMiniAppsOwner(c);
   if (!auth.ok) return auth.response;
@@ -222,22 +255,21 @@ miniAppsRoutes.post('/deploy', async (c) => {
     }
   }
 
-  let rawText: string;
-  try {
-    rawText = await c.req.text();
-  } catch {
+  const readRes = await readBoundedRequestText(c.req.raw, maxBodyBytes);
+  if (!readRes.ok) {
+    if (readRes.tooLarge) {
+      return c.json(
+        {
+          ok: false,
+          error: 'deploy_too_large',
+          message: `Deploy archive exceeds ${MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES} byte limit`,
+        },
+        413,
+      );
+    }
     return c.json({ ok: false, error: 'invalid_request', message: 'Failed to read deploy request body' }, 400);
   }
-  if (Buffer.byteLength(rawText, 'utf8') > maxBodyBytes) {
-    return c.json(
-      {
-        ok: false,
-        error: 'deploy_too_large',
-        message: `Deploy archive exceeds ${MINI_APPS_LIMITS.DEPLOY_MAX_ARCHIVE_BYTES} byte limit`,
-      },
-      413,
-    );
-  }
+  const rawText = readRes.text;
 
   let body: Record<string, unknown>;
   try {
@@ -376,9 +408,12 @@ miniAppsRoutes.post('/:appId/backup', async (c) => {
   if (!auth.ok) return auth.response;
   const idCheck = validateAppIdParam(c);
   if (!idCheck.ok) return idCheck.response;
+  const rawEphemeral = (c.req.query('ephemeral') ?? '').trim().toLowerCase();
+  const ephemeral = rawEphemeral === '1' || rawEphemeral === 'true';
   const outcome = await callDaemonMiniAppsRpc(c, auth.serverId, {
     action: MINI_APPS_WS_MESSAGE_TYPES.BACKUP,
     appId: idCheck.appId,
+    ...(ephemeral ? { ephemeral: true } : {}),
   });
   if (!outcome.ok) {
     return respondWithRpcOutcome(c, outcome);
