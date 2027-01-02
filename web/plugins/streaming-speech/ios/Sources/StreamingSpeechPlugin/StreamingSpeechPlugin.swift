@@ -2600,7 +2600,7 @@ final class SpeechCoordinator {
                 return
             }
             self.lock.lock()
-            let stillActive = self.eventOwner == owner && self.generation == owner && self.abortedOwner != owner
+            let stillActive = self.eventOwner == owner && self.abortedOwner != owner
             self.lock.unlock()
             guard stillActive else { return }
             self.activeDecoder = decoder

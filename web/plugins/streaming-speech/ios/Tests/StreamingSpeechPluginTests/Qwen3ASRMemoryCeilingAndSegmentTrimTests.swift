@@ -508,6 +508,97 @@ final class Qwen3ASRMemoryCeilingAndSegmentTrimTests: XCTestCase {
         XCTAssertTrue(pluginSource.contains("onFinished: { [weak self] in"))
     }
 
+    func testColdStartInitNormalStopFlushesFinalTextWhileAbortDiscardsTail() {
+        let speechSamples = [Float](repeating: 0.25, count: SpeechWindow.stride)
+
+        // Case A: normal endCapture while makeDecode is blocked MUST wait for init and emit final text.
+        do {
+            let worker = DispatchQueue(label: "test.speech.coldstart.normal.worker")
+            let emitQueue = DispatchQueue(label: "test.speech.coldstart.normal.emit")
+            let eventsLock = NSLock()
+            var finals: [String] = []
+            var stopError: String?
+            let stopExp = expectation(description: "normal cold-start stop completes")
+            let setupEntered = DispatchSemaphore(value: 0)
+            let releaseSetup = DispatchSemaphore(value: 0)
+
+            let coordinator = SpeechCoordinator(worker: worker, emitQueue: emitQueue) { event in
+                if case .final(let text) = event {
+                    eventsLock.lock()
+                    finals.append(text)
+                    eventsLock.unlock()
+                }
+            }
+            let owner = coordinator.beginStart(
+                warmupSamples: 0,
+                makeDecode: {
+                    setupEntered.signal()
+                    _ = releaseSetup.wait(timeout: .now() + 5.0)
+                    return SpeechCoordinator.Decoder(decode: { _, _, _ in ("buffered words", [1, 2]) })
+                },
+                onStartReady: {},
+                onSetupFailureTeardown: {}
+            )
+            XCTAssertEqual(setupEntered.wait(timeout: .now() + 5.0), .success)
+            XCTAssertTrue(coordinator.admitAndOffer(owner: owner, onOverloadTeardown: {}, produce: { .samples(speechSamples) }))
+            coordinator.endCapture(
+                stopCompletion: { err in
+                    stopError = err
+                    stopExp.fulfill()
+                },
+                stopAudio: {}
+            )
+            releaseSetup.signal()
+            wait(for: [stopExp], timeout: 5.0)
+            XCTAssertNil(stopError)
+            eventsLock.lock()
+            let recordedFinals = finals
+            eventsLock.unlock()
+            XCTAssertEqual(recordedFinals, ["buffered words"])
+        }
+
+        // Case B: abortCapture (WebContent termination) under the same blocked init MUST discard tail with zero decode.
+        do {
+            let worker = DispatchQueue(label: "test.speech.coldstart.abort.worker")
+            let emitQueue = DispatchQueue(label: "test.speech.coldstart.abort.emit")
+            let eventsLock = NSLock()
+            var emittedEvents: [SpeechCoordinator.Event] = []
+            var decodeCalls = 0
+            let setupEntered = DispatchSemaphore(value: 0)
+            let releaseSetup = DispatchSemaphore(value: 0)
+
+            let coordinator = SpeechCoordinator(worker: worker, emitQueue: emitQueue) { event in
+                eventsLock.lock()
+                emittedEvents.append(event)
+                eventsLock.unlock()
+            }
+            let owner = coordinator.beginStart(
+                warmupSamples: 0,
+                makeDecode: {
+                    setupEntered.signal()
+                    _ = releaseSetup.wait(timeout: .now() + 5.0)
+                    return SpeechCoordinator.Decoder(decode: { _, _, _ in
+                        decodeCalls += 1
+                        return ("must not emit", [3, 4])
+                    })
+                },
+                onStartReady: {},
+                onSetupFailureTeardown: {}
+            )
+            XCTAssertEqual(setupEntered.wait(timeout: .now() + 5.0), .success)
+            XCTAssertTrue(coordinator.admitAndOffer(owner: owner, onOverloadTeardown: {}, produce: { .samples(speechSamples) }))
+            coordinator.abortCapture(stopAudio: {})
+            releaseSetup.signal()
+            worker.sync {}
+            emitQueue.sync {}
+            XCTAssertEqual(decodeCalls, 0)
+            eventsLock.lock()
+            let recordedEvents = emittedEvents
+            eventsLock.unlock()
+            XCTAssertTrue(recordedEvents.isEmpty, "Expected zero stale events after abort, got: \(recordedEvents)")
+        }
+    }
+
     private func packageRootURL() -> URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
