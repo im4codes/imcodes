@@ -1,0 +1,68 @@
+/* Inline send alert and upload-wait hint rendered inside VoiceOverlay above the controls. */
+.voice-overlay-send-banner {
+  width: 100%;
+  max-width: 600px;
+  max-height: min(92px, 18vh);
+  overflow-y: auto;
+  margin-bottom: 10px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  box-sizing: border-box;
+  z-index: 2;
+  flex-shrink: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.voice-overlay-send-alert {
+  background: rgba(220, 38, 38, 0.22);
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  color: #fee2e2;
+}
+
+.voice-overlay-send-hint {
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(251, 191, 36, 0.42);
+  color: #fef3c7;
+}
+
+.voice-overlay-send-banner-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.voice-overlay-send-banner-dismiss {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.1);
+  color: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.voice-overlay-send-banner-dismiss:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+@media (max-width: 640px) {
+  .voice-overlay-send-banner {
+    max-height: min(76px, 16vh);
+    margin-bottom: 8px;
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+}

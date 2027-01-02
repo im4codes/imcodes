@@ -93,6 +93,12 @@ import {
 import { readChatClipboardText } from '../util/dom-to-text.js';
 import { isMacPlatform } from '../keyboard-shortcuts.js';
 import {
+  DICTATION_DRAFT_SAVE_INTERVAL_MS,
+  deleteVoiceDictationDraft,
+  readVoiceDictationDraft,
+  writeVoiceDictationDraft,
+} from '../voice-dictation-draft.js';
+import {
   buildNotepadInlineMessage,
   buildNotepadTranscriptFileName,
   needsNotepadTranscriptAttachment,
@@ -1403,9 +1409,6 @@ interface ComposerUploadActionProps {
   menuRef: { current: HTMLDivElement | null };
   scope: UploadScope;
   disabled: boolean;
-  uploading: boolean;
-  uploadingText: string;
-  uploadingGlyph: string;
   directLabel: string;
   relayLabel: string;
   chooseFilesLabel?: string;
@@ -1575,9 +1578,6 @@ function ComposerUploadAction({
   menuRef,
   scope,
   disabled,
-  uploading,
-  uploadingText,
-  uploadingGlyph,
   directLabel,
   relayLabel,
   chooseFilesLabel,
@@ -1601,7 +1601,7 @@ function ComposerUploadAction({
   const hasMenu = r2RelayAvailable || hasAndroidMediaActions;
   const gesture = useComposerUploadMenuGesture(
     scope,
-    hasMenu && !disabled && !uploading && (!isSplit || Boolean(defaultTransport)),
+    hasMenu && !disabled && (!isSplit || Boolean(defaultTransport)),
     () => !isSplit || Boolean(resolveDefaultTransport ? resolveDefaultTransport() : defaultTransport),
     onOpenMenu,
     preventFocusLoss,
@@ -1692,10 +1692,10 @@ function ComposerUploadAction({
         onPointerDown={preventFocusLoss}
         onClick={onDirectUpload}
         disabled={disabled}
-        title={uploading ? uploadingText : directLabel}
-        aria-label={uploading ? uploadingText : directLabel}
+        title={directLabel}
+        aria-label={directLabel}
       >
-        {uploading ? uploadingGlyph : '\u{1F4CE}'}
+        {'\u{1F4CE}'}
       </button>
     );
   }
@@ -1773,10 +1773,10 @@ function ComposerUploadAction({
               onPointerDown={preventFocusLoss}
               onClick={() => onToggleAndroidMediaMenu?.(FILE_RELAY_MODE.DIRECT)}
               disabled={disabled}
-              title={uploading ? uploadingText : directLabel}
-              aria-label={uploading ? uploadingText : directLabel}
+              title={directLabel}
+              aria-label={directLabel}
             >
-              {uploading ? uploadingGlyph : '\u{1F4CE}'}
+              {'\u{1F4CE}'}
             </button>
             {showMenuInCurrentLayout && renderAndroidMediaMenu(FILE_RELAY_MODE.DIRECT)}
           </div>
@@ -1790,10 +1790,10 @@ function ComposerUploadAction({
           onPointerDown={preventFocusLoss}
           onClick={onDirectUpload}
           disabled={disabled}
-          title={uploading ? uploadingText : directLabel}
-          aria-label={uploading ? uploadingText : directLabel}
+          title={directLabel}
+          aria-label={directLabel}
         >
-          {uploading ? uploadingGlyph : '\u{1F4CE}'}
+          {'\u{1F4CE}'}
         </button>
       );
     }
@@ -1825,11 +1825,11 @@ function ComposerUploadAction({
           })}
           onContextMenu={gesture.onContextMenu}
           disabled={disabled}
-          title={uploading ? uploadingText : directLabel}
-          aria-label={uploading ? uploadingText : directLabel}
+          title={directLabel}
+          aria-label={directLabel}
         >
-          {uploading ? uploadingGlyph : '\u{1F4CE}'}
-          {isDirectDefault && !uploading && (
+          {'\u{1F4CE}'}
+          {isDirectDefault && (
             <span class="composer-upload-default-dot is-direct" aria-hidden="true" />
           )}
         </button>
@@ -1856,11 +1856,11 @@ function ComposerUploadAction({
           })}
           onContextMenu={gesture.onContextMenu}
           disabled={disabled}
-          title={uploading ? uploadingText : relayLabel}
-          aria-label={uploading ? uploadingText : relayLabel}
+          title={relayLabel}
+          aria-label={relayLabel}
         >
-          {uploading ? uploadingGlyph : <ComposerRelayUploadIcon />}
-          {isRelayDefault && !uploading && (
+          <ComposerRelayUploadIcon />
+          {isRelayDefault && (
             <span class="composer-upload-default-dot is-relay" aria-hidden="true" />
           )}
         </button>
@@ -1894,7 +1894,7 @@ function ComposerUploadAction({
       </div>
     );
   }
-  const resolvedMenuTitle = uploading ? uploadingText : (buttonTitle || menuLabel);
+  const resolvedMenuTitle = buttonTitle || menuLabel;
   return (
     <div ref={menuRef} class="composer-upload-menu-anchor">
       <button
@@ -1927,8 +1927,8 @@ function ComposerUploadAction({
         title={resolvedMenuTitle}
         aria-label={resolvedMenuTitle}
       >
-        {uploading ? uploadingGlyph : <ComposerUploadPlusIcon />}
-        {defaultTransport && !uploading && (
+        <ComposerUploadPlusIcon />
+        {defaultTransport && (
           <span
             class={`composer-upload-default-dot ${defaultTransport === FILE_RELAY_MODE.R2 ? 'is-relay' : 'is-direct'}`}
             aria-hidden="true"
@@ -3812,7 +3812,7 @@ interface PendingComboSendConfirmation {
   clearComposer: boolean;
   retainOnRejection: boolean;
   onConfirmedAccepted?: () => void;
-  onConfirmedRejected?: () => void;
+  onConfirmedRejected?: (reason?: string) => void;
   onCanceled?: () => void;
 }
 
@@ -4322,6 +4322,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setPcAppInlineVoice(isPcAppInlineVoiceSupported());
   }, { includeResize: false }), []);
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const voiceOverlayInitialSnapshotRef = useRef('');
+  const inlineDictationLastSaveAtRef = useRef(0);
+  const inlineDictationLastSavedTextRef = useRef('');
   const [voiceOverlayInitialText, setVoiceOverlayInitialText] = useState<string | null>(null);
   const [voiceOverlayAutoStart, setVoiceOverlayAutoStart] = useState(true);
   const [inlineVoiceActive, setInlineVoiceActive] = useState(false);
@@ -5921,6 +5924,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const voiceNotepadDraftScope = !activeSessionIncognito && composerDraftScope
     ? composerDraftScope
     : null;
+  const voiceNotepadDraftScopeRef = useRef<string | null>(voiceNotepadDraftScope);
+  voiceNotepadDraftScopeRef.current = voiceNotepadDraftScope;
   const [hasVoiceNotepadDraft, setHasVoiceNotepadDraft] = useState(false);
   useEffect(() => {
     // Re-read when the overlay closes: that is when a notepad is left behind
@@ -6080,6 +6085,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const uploadNow = useNowTicker(uploading);
   const uploadError = uploadSnapshot.error;
   const [sendWarning, setSendWarning] = useState<string | null>(null);
+  const lastSendWarningRef = useRef<string | null>(null);
   const [appendSuccessNotice, setAppendSuccessNotice] = useState<string | null>(null);
   const [deliveryModeNotice, setDeliveryModeNotice] = useState<{ append: boolean; message: string } | null>(null);
   const [autoDictateToast, setAutoDictateToast] = useState<{ enabled: boolean; message: string } | null>(null);
@@ -6420,14 +6426,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       clearTimeout(sendWarningTimerRef.current);
       sendWarningTimerRef.current = null;
     }
+    lastSendWarningRef.current = null;
     setSendWarning(null);
   }, []);
 
   const showSendWarning = useCallback((message: string) => {
     if (sendWarningTimerRef.current) clearTimeout(sendWarningTimerRef.current);
+    lastSendWarningRef.current = message;
     setSendWarning(message);
     sendWarningTimerRef.current = setTimeout(() => {
       sendWarningTimerRef.current = null;
+      lastSendWarningRef.current = null;
       setSendWarning(null);
     }, 5000);
   }, []);
@@ -6491,10 +6500,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useEffect(() => {
     if (!draftKey || !divRef.current) return;
     const saved = safeSessionStorageGetItem(draftKey);
-    if (saved) {
-      writeComposerManualText(divRef.current, saved);
-      setHasText(!!saved.trim());
-      publishComposerText(saved);
+    const crashRecovered = !saved && voiceNotepadDraftScope
+      ? readVoiceDictationDraft(voiceNotepadDraftScope)?.text ?? null
+      : null;
+    const restored = saved || crashRecovered;
+    if (restored) {
+      writeComposerManualText(divRef.current, restored);
+      setHasText(!!restored.trim());
+      publishComposerText(restored);
+      draftRef.current = restored;
+      if (!saved && crashRecovered) {
+        safeSessionStorageSetItem(draftKey, crashRecovered);
+      }
     } else {
       setInlineVoiceExpanded(false);
       publishComposerText('');
@@ -6504,7 +6521,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       const text = divRef.current ? readComposerElementText(divRef.current) : '';
       if (draftKey) safeSessionStorageSetItem(draftKey, text);
     };
-  }, [draftKey, publishComposerText]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [draftKey, publishComposerText, voiceNotepadDraftScope]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     setHydratedAttachmentDraftKey(null);
@@ -8273,6 +8290,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const idx = histIdxRef.current;
     if (idx === -1) {
       draftRef.current = text;
+      if (!text.trim() && !voiceOpenRef.current && voiceNotepadDraftScopeRef.current) {
+        deleteVoiceDictationDraft(voiceNotepadDraftScopeRef.current);
+        inlineDictationLastSavedTextRef.current = '';
+        inlineDictationLastSaveAtRef.current = 0;
+      }
       return;
     }
     const original = history?.[idx];
@@ -10895,6 +10917,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       draftRef.current = '';
       historyEditsRef.current.clear();
       if (draftKey) safeSessionStorageRemoveItem(draftKey);
+      if (voiceNotepadDraftScopeRef.current) {
+        deleteVoiceDictationDraft(voiceNotepadDraftScopeRef.current);
+        inlineDictationLastSavedTextRef.current = '';
+        inlineDictationLastSaveAtRef.current = 0;
+      }
       if (attachmentDraftKey) safeSessionStorageRemoveItem(attachmentDraftKey);
       if (skillDraftKey && !clearOpts?.preserveMountedSkills) safeSessionStorageRemoveItem(skillDraftKey);
     };
@@ -11394,7 +11421,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       clearComposer?: boolean;
       retainOnRejection?: boolean;
       onConfirmedAccepted?: () => void;
-      onConfirmedRejected?: () => void;
+      onConfirmedRejected?: (reason?: string) => void;
       onCanceled?: () => void;
     },
   ): 'accepted' | 'pending' | 'rejected' => {
@@ -11527,6 +11554,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         activeSessionIncognitoRef.current ? undefined : resolveLiveSession()?.name ?? undefined,
       ),
     );
+    const inlineScope = voiceNotepadDraftScopeRef.current;
+    if (inlineScope && currentEditing.trim()) {
+      const nowMs = Date.now();
+      if (
+        currentEditing !== inlineDictationLastSavedTextRef.current
+        && nowMs - inlineDictationLastSaveAtRef.current >= DICTATION_DRAFT_SAVE_INTERVAL_MS
+      ) {
+        if (writeVoiceDictationDraft({ scope: inlineScope, text: currentEditing, source: 'inline' }, undefined, nowMs)) {
+          inlineDictationLastSavedTextRef.current = currentEditing;
+          inlineDictationLastSaveAtRef.current = nowMs;
+        }
+      }
+    }
     syncMobileComposerMetrics();
     scrollComposerToInlineVoiceTail(
       target,
@@ -11601,7 +11641,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
       if (!stoppedText.trim()) {
         setInlineVoiceExpanded(false);
+        if (wasActive && voiceNotepadDraftScopeRef.current) {
+          deleteVoiceDictationDraft(voiceNotepadDraftScopeRef.current);
+          inlineDictationLastSavedTextRef.current = '';
+          inlineDictationLastSaveAtRef.current = 0;
+        }
       } else {
+        if (wasActive && voiceNotepadDraftScopeRef.current) {
+          const nowMs = Date.now();
+          if (writeVoiceDictationDraft({ scope: voiceNotepadDraftScopeRef.current, text: stoppedText, source: 'inline' }, undefined, nowMs)) {
+            inlineDictationLastSavedTextRef.current = stoppedText;
+            inlineDictationLastSaveAtRef.current = nowMs;
+          }
+        }
         scrollComposerToInlineVoiceTail(
           divRef.current,
           null,
@@ -11974,7 +12026,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       retainOnRejection: pending.retainOnRejection,
     });
     if (outcome === 'accepted') pending.onConfirmedAccepted?.();
-    else pending.onConfirmedRejected?.();
+    else pending.onConfirmedRejected?.(lastSendWarningRef.current ?? undefined);
   }, [finalizeSend, maybePersistComboSendSkip, mountedSkillsContextKey]);
 
   const sendOpenSpecPrompt = useCallback((
@@ -12047,22 +12099,111 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const handleVoiceSend = useCallback((
     voiceText: string,
     options?: {
-      onRejected?: () => void;
+      onRejected?: (reason?: string) => void;
       onPendingCanceled?: () => void;
+      reopenOverlay?: boolean;
     },
   ) => {
-    return requestSend(buildSendPayload({ textOverride: voiceText }), {
+    const reopenWithText = () => {
+      if (!options?.reopenOverlay) return;
+      setVoiceOverlayInitialText(voiceText);
+      setVoiceOverlayAutoStart(false);
+      setVoiceOpen(true);
+    };
+    const outcome = requestSend(buildSendPayload({ textOverride: voiceText }), {
       clearComposer: true,
       retainOnRejection: true,
       onConfirmedAccepted: () => {
+        if (voiceNotepadDraftScopeRef.current) {
+          deleteVoiceDictationDraft(voiceNotepadDraftScopeRef.current);
+          inlineDictationLastSavedTextRef.current = '';
+          inlineDictationLastSaveAtRef.current = 0;
+        }
         setVoiceOpen(false);
         setVoiceOverlayInitialText(null);
         setVoiceOverlayAutoStart(true);
       },
-      onConfirmedRejected: options?.onRejected,
-      onCanceled: options?.onPendingCanceled,
+      onConfirmedRejected: (reason) => {
+        reopenWithText();
+        options?.onRejected?.(reason);
+      },
+      onCanceled: () => {
+        reopenWithText();
+        options?.onPendingCanceled?.();
+      },
     });
+    if (outcome === 'rejected') {
+      options?.onRejected?.(lastSendWarningRef.current ?? undefined);
+    }
+    return outcome;
   }, [buildSendPayload, requestSend]);
+
+  const handleVoiceOverlaySend = useCallback(
+    (voiceText: string) => handleVoiceSend(voiceText, { reopenOverlay: true }),
+    [handleVoiceSend],
+  );
+  const getLastSendWarning = useCallback(() => lastSendWarningRef.current, []);
+
+  const handleVoicePendingClose = useCallback((pendingText: string) => {
+    if (divRef.current) {
+      writeComposerManualText(divRef.current, pendingText);
+    }
+    hasTextRef.current = !!pendingText.trim();
+    setHasText(!!pendingText.trim());
+    publishComposerText(pendingText);
+    draftRef.current = pendingText;
+    if (draftKey) safeSessionStorageSetItem(draftKey, pendingText);
+    setVoiceOverlayInitialText(pendingText);
+    setVoiceOverlayAutoStart(false);
+    setVoiceOpen(false);
+  }, [draftKey, publishComposerText]);
+
+  const handleVoiceDismissWithDraft = useCallback((unsentText: string): boolean => {
+    if (!unsentText.trim()) return true;
+    const el = divRef.current;
+    const currentComposer = el ? readComposerElementText(el) : '';
+    const openingSnapshot = voiceOverlayInitialSnapshotRef.current;
+    if (currentComposer.trim() && currentComposer !== openingSnapshot) {
+      return false;
+    }
+    if (el) {
+      writeComposerManualText(el, unsentText);
+    }
+    hasTextRef.current = true;
+    setHasText(true);
+    publishComposerText(unsentText);
+    draftRef.current = unsentText;
+    if (draftKey) safeSessionStorageSetItem(draftKey, unsentText);
+    syncMobileComposerMetrics();
+    return true;
+  }, [draftKey, publishComposerText, syncMobileComposerMetrics]);
+
+  // Flush active inline dictation to crash-safe localStorage before WKWebView hides or reloads.
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const flushInlineDictation = () => {
+      if (!inlineVoiceActiveRef.current) return;
+      const scope = voiceNotepadDraftScopeRef.current;
+      const el = divRef.current;
+      if (!scope || !el) return;
+      const text = readComposerElementText(el, { preserveEditingLines: true });
+      if (!text.trim()) return;
+      const nowMs = Date.now();
+      if (writeVoiceDictationDraft({ scope, text, source: 'inline' }, undefined, nowMs)) {
+        inlineDictationLastSavedTextRef.current = text;
+        inlineDictationLastSaveAtRef.current = nowMs;
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushInlineDictation();
+    };
+    window.addEventListener('pagehide', flushInlineDictation);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flushInlineDictation);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
 
   const openStandardVoiceOverlay = useCallback(() => {
     if (inputDisabledRef.current) return;
@@ -12071,6 +12212,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!hasVoiceNotepadDraft && VoiceInput.isAvailable()) {
       primeVoiceInputGesture({ deferAudioPause: false, projectKey: resolvedVoiceHotwordProjectKey });
     }
+    voiceOverlayInitialSnapshotRef.current = divRef.current ? readComposerElementText(divRef.current) : '';
     setVoiceOverlayInitialText(null);
     setVoiceOverlayAutoStart(true);
     setVoiceOpen(true);
@@ -13497,6 +13639,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             didPrimeVoiceGestureRef.current = false;
             cancelVoiceInputGesturePrime();
           }
+          voiceOverlayInitialSnapshotRef.current = divRef.current ? readComposerElementText(divRef.current) : '';
           setVoiceOverlayInitialText(combined);
           setVoiceOverlayAutoStart(false);
           setVoiceOpen(true);
@@ -16437,7 +16580,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     + Number(showEmbeddedPasteButton)
     + embeddedAttachmentColumnCount
     + Number(showEmbeddedMobileSendButton);
-  const uploadDisabled = inputDisabled || uploading;
+  const uploadDisabled = inputDisabled;
   const activePendingUploadChoice = (
     pendingUploadChoice
     && r2RelayAvailable
@@ -16885,8 +17028,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     menuRef: uploadMenuRef,
     scope: currentUploadChoiceScope,
     disabled: uploadDisabled,
-    uploading,
-    uploadingText: t('upload.uploading'),
     directLabel: t(r2RelayAvailable ? 'upload.choice_direct_btn' : 'upload.upload_file'),
     relayLabel: t('r2_relay.upload_btn'),
     menuLabel: r2RelayAvailable ? t('upload.upload_menu') : t('upload.upload_file'),
@@ -21183,7 +21324,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 layout={uploadActionLayout}
                 buttonClass="btn btn-voice btn-attachment-embedded"
                 {...sharedUploadActionProps}
-                uploadingGlyph="…"
                 preferOpenDown={isMobileLayout && mobileComposerExpanded}
                 preventPointerBlur
               />
@@ -21197,7 +21337,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 layout={uploadActionLayout}
                 buttonClass="btn btn-voice btn-attachment-mobile-stacked"
                 {...sharedUploadActionProps}
-                uploadingGlyph="…"
                 preferOpenDown={false}
                 preventPointerBlur
               />
@@ -21312,7 +21451,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   layout={uploadActionLayout}
                   buttonClass="btn btn-voice"
                   {...sharedUploadActionProps}
-                  uploadingGlyph="..."
                 />
               </>
             )}
@@ -21907,7 +22045,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         setVoiceOverlayInitialText(null);
         setVoiceOverlayAutoStart(true);
       }}
-      onSend={handleVoiceSend}
+      onSend={handleVoiceOverlaySend}
+      sendWarning={sendWarning}
+      getLastSendWarning={getLastSendWarning}
+      sendBlockedReason={sendBlockedByUpload ? getUploadSendWarning() : null}
+      onClearSendWarning={clearSendWarning}
+      onPendingClose={handleVoicePendingClose}
+      onDismissWithDraft={handleVoiceDismissWithDraft}
       onSendNotepad={handleVoiceNotepadSend}
       draftScope={voiceNotepadDraftScope}
       sessionLabel={composerTargetName}

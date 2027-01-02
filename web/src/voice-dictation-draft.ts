@@ -1,0 +1,183 @@
+/**
+ * Crash-safe local draft backup for standard (non-notepad) voice dictation.
+ *
+ * Uses localStorage instead of sessionStorage because iOS WKWebView discards
+ * sessionStorage when the WebContent process terminates and reloads. Keys are
+ * strictly distinct from Voice Notepad drafts so the two features never collide.
+ */
+
+export const DICTATION_DRAFT_SAVE_INTERVAL_MS = 1500;
+export const DICTATION_DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
+export const DICTATION_DRAFT_MAX_CHARS = 50_000;
+
+const DICTATION_DRAFT_KEY_PREFIX = 'imcodes_voice_dictation_draft_v1:';
+
+export type VoiceDictationDraftSource = 'overlay' | 'inline';
+
+export interface VoiceDictationDraft {
+  version: 1;
+  scope: string;
+  text: string;
+  source: VoiceDictationDraftSource;
+  updatedAt: number;
+}
+
+export function voiceDictationDraftKey(scope: string): string {
+  return `${DICTATION_DRAFT_KEY_PREFIX}${scope}`;
+}
+
+function defaultStorage(): Storage | null {
+  try {
+    return typeof localStorage === 'undefined' ? null : localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function isDraftSource(value: unknown): value is VoiceDictationDraftSource {
+  return value === 'overlay' || value === 'inline';
+}
+
+function parseDraft(raw: string, expectedScope?: string): VoiceDictationDraft | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const draft = parsed as Partial<VoiceDictationDraft> | null;
+  if (
+    !draft
+    || draft.version !== 1
+    || typeof draft.scope !== 'string'
+    || !draft.scope
+    || (expectedScope !== undefined && draft.scope !== expectedScope)
+    || typeof draft.text !== 'string'
+    || !draft.text.trim()
+    || !isDraftSource(draft.source)
+    || typeof draft.updatedAt !== 'number'
+    || !Number.isFinite(draft.updatedAt)
+  ) {
+    return null;
+  }
+  return {
+    version: 1,
+    scope: draft.scope,
+    text: draft.text.length > DICTATION_DRAFT_MAX_CHARS
+      ? draft.text.slice(0, DICTATION_DRAFT_MAX_CHARS)
+      : draft.text,
+    source: draft.source,
+    updatedAt: draft.updatedAt,
+  };
+}
+
+export function pruneExpiredVoiceDictationDrafts(
+  storage: Storage | null = defaultStorage(),
+  now = Date.now(),
+): number {
+  if (!storage) return 0;
+  const toRemove: string[] = [];
+  try {
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i);
+      if (!key || !key.startsWith(DICTATION_DRAFT_KEY_PREFIX)) continue;
+      const raw = storage.getItem(key);
+      if (!raw) {
+        toRemove.push(key);
+        continue;
+      }
+      const parsed = parseDraft(raw);
+      if (!parsed || now - parsed.updatedAt > DICTATION_DRAFT_TTL_MS) {
+        toRemove.push(key);
+      }
+    }
+    for (const key of toRemove) {
+      storage.removeItem(key);
+    }
+  } catch {
+    return toRemove.length;
+  }
+  return toRemove.length;
+}
+
+export function readVoiceDictationDraft(
+  scope: string | null | undefined,
+  storage: Storage | null = defaultStorage(),
+  now = Date.now(),
+): VoiceDictationDraft | null {
+  if (!scope || !storage) return null;
+  const key = voiceDictationDraftKey(scope);
+  let raw: string | null = null;
+  try {
+    raw = storage.getItem(key);
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  const parsed = parseDraft(raw, scope);
+  if (!parsed || now - parsed.updatedAt > DICTATION_DRAFT_TTL_MS) {
+    try {
+      storage.removeItem(key);
+    } catch {
+      /* ignore cleanup errors */
+    }
+    return null;
+  }
+  return parsed;
+}
+
+export function writeVoiceDictationDraft(
+  input: {
+    scope: string | null | undefined;
+    text: string;
+    source: VoiceDictationDraftSource;
+  },
+  storage: Storage | null = defaultStorage(),
+  now = Date.now(),
+): boolean {
+  if (!input.scope || !storage) return false;
+  const key = voiceDictationDraftKey(input.scope);
+  if (!input.text.trim()) {
+    try {
+      storage.removeItem(key);
+    } catch {
+      /* ignore cleanup errors */
+    }
+    return false;
+  }
+  const boundedText = input.text.length > DICTATION_DRAFT_MAX_CHARS
+    ? input.text.slice(0, DICTATION_DRAFT_MAX_CHARS)
+    : input.text;
+  const payload = JSON.stringify({
+    version: 1,
+    scope: input.scope,
+    text: boundedText,
+    source: input.source,
+    updatedAt: now,
+  } satisfies VoiceDictationDraft);
+  try {
+    storage.setItem(key, payload);
+    return true;
+  } catch {
+    // Reclaim stale/expired entries once on quota failure before giving up.
+    pruneExpiredVoiceDictationDrafts(storage, now);
+    try {
+      storage.setItem(key, payload);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+export function deleteVoiceDictationDraft(
+  scope: string | null | undefined,
+  storage: Storage | null = defaultStorage(),
+): void {
+  if (!scope || !storage) return;
+  try {
+    storage.removeItem(voiceDictationDraftKey(scope));
+  } catch {
+    /* ignore cleanup errors */
+  }
+}

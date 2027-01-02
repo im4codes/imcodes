@@ -32,6 +32,12 @@ import {
 } from '../voice-hotwords.js';
 import { hasNativeProPlugin, polishTranscriptViaNativePro } from '../pro-extension.js';
 import {
+  DICTATION_DRAFT_SAVE_INTERVAL_MS,
+  deleteVoiceDictationDraft,
+  readVoiceDictationDraft,
+  writeVoiceDictationDraft,
+} from '../voice-dictation-draft.js';
+import {
   NOTEPAD_DRAFT_SAVE_INTERVAL_MS,
   buildNotepadInlineMessage,
   deleteVoiceNotepadDraft,
@@ -47,6 +53,21 @@ interface Props {
   open: boolean;
   onClose: () => void;
   onSend: (text: string) => 'accepted' | 'pending' | 'rejected';
+  /** Live send rejection/warning message from the host composer. */
+  sendWarning?: string | null;
+  /** Synchronous getter for the host's latest rejection reason when onSend returns 'rejected'. */
+  getLastSendWarning?: () => string | null;
+  /** Live upload-blocking reason while attachments are in flight, failed, or awaiting choice. */
+  sendBlockedReason?: string | null;
+  /** Clears host sendWarning when the user edits text or dismisses the inline alert. */
+  onClearSendWarning?: () => void;
+  /** Called when onSend returns 'pending' so the host can hide the overlay while keeping confirmation reachable. */
+  onPendingClose?: (text: string) => void;
+  /**
+   * Called on intentional close of standard (non-notepad) dictation with unsent text.
+   * Return true when the host safely absorbed the text so the crash-safe draft can be cleared.
+   */
+  onDismissWithDraft?: (text: string) => boolean;
   initialText?: string;
   /** When false, opens the overlay with initialText for editing without auto-starting microphone capture. */
   autoStartListening?: boolean;
@@ -232,6 +253,12 @@ export function VoiceOverlay({
   open,
   onClose,
   onSend,
+  sendWarning = null,
+  getLastSendWarning,
+  sendBlockedReason = null,
+  onClearSendWarning,
+  onPendingClose,
+  onDismissWithDraft,
   initialText,
   autoStartListening = true,
   draftScope,
@@ -318,6 +345,20 @@ export function VoiceOverlay({
   const draftSegmentsRef = useRef<VoiceNotepadSegment[]>([]);
   const draftInstructionRef = useRef<string | undefined>(undefined);
   const lastSavedDraftRef = useRef('');
+  // Crash-safe localStorage backup for standard (non-notepad) dictation.
+  // Scope is pinned when the overlay opens so switching sessions never leaks text.
+  const dictationScopeRef = useRef<string | null>(null);
+  const dictationSettledRef = useRef(false);
+  const lastSavedDictationRef = useRef('');
+  const lastDictationSaveAtRef = useRef(0);
+  // Inline send rejection feedback so Send never fails silently behind the overlay.
+  const [sendRejection, setSendRejection] = useState<string | null>(null);
+  const sendRejectionFromUploadRef = useRef(false);
+  const prevSendBlockedReasonRef = useRef<string | null>(sendBlockedReason);
+  const sendWarningRef = useRef<string | null>(sendWarning);
+  sendWarningRef.current = sendWarning;
+  const sendBlockedReasonRef = useRef<string | null>(sendBlockedReason);
+  sendBlockedReasonRef.current = sendBlockedReason;
   // An unfinished notepad found for this session when the overlay opened.
   const [recoverableDraft, setRecoverableDraft] = useState<VoiceNotepadDraft | null>(null);
   // Review step: shown when a notepad stops or Send is tapped in notepad mode.
@@ -387,6 +428,40 @@ export function VoiceOverlay({
     draftSettledRef.current = true;
     const scope = draftScopeRef.current;
     if (scope) deleteVoiceNotepadDraft(scope);
+  }, []);
+
+  /** Persist standard (non-notepad) dictation text so WKWebView reloads do not lose speech. */
+  const saveDictationDraft = useCallback((force = false) => {
+    const scope = dictationScopeRef.current;
+    if (!openRef.current || !scope || notepadRef.current || reviewRef.current || dictationSettledRef.current) {
+      return;
+    }
+    const text = taRef.current?.value ?? '';
+    if (!text.trim() || text === initialTextRef.current) {
+      if (lastSavedDictationRef.current) {
+        deleteVoiceDictationDraft(scope);
+        lastSavedDictationRef.current = '';
+        lastDictationSaveAtRef.current = 0;
+      }
+      return;
+    }
+    if (text === lastSavedDictationRef.current) return;
+    const nowMs = Date.now();
+    if (!force && nowMs - lastDictationSaveAtRef.current < DICTATION_DRAFT_SAVE_INTERVAL_MS) {
+      return;
+    }
+    if (writeVoiceDictationDraft({ scope, text, source: 'overlay' }, undefined, nowMs)) {
+      lastSavedDictationRef.current = text;
+      lastDictationSaveAtRef.current = nowMs;
+    }
+  }, []);
+
+  const clearDictationDraft = useCallback(() => {
+    dictationSettledRef.current = true;
+    lastSavedDictationRef.current = '';
+    lastDictationSaveAtRef.current = 0;
+    const scope = dictationScopeRef.current;
+    if (scope) deleteVoiceDictationDraft(scope);
   }, []);
 
   /** Start (or adopt) the draft this opening of the overlay writes to. */
@@ -509,6 +584,8 @@ export function VoiceOverlay({
       stopErrorTokenRef.current = null;
       pendingResumeAfterStopRef.current = false;
       pendingResumeWaiterRef.current = null;
+      setSendRejection(null);
+      sendRejectionFromUploadRef.current = false;
       prewarmVoiceInput();
       return;
     }
@@ -528,8 +605,20 @@ export function VoiceOverlay({
     pendingResumeAfterStopRef.current = false;
     pendingResumeWaiterRef.current = null;
     stopErrorTokenRef.current = null;
-    const init = initialText ?? '';
-    initialTextRef.current = init;
+    dictationScopeRef.current = draftScopeRef.current;
+    dictationSettledRef.current = false;
+    lastSavedDictationRef.current = '';
+    lastDictationSaveAtRef.current = 0;
+    setSendRejection(null);
+    sendRejectionFromUploadRef.current = false;
+    const scope = draftScopeRef.current;
+    const recoverable = scope ? readVoiceNotepadDraft(scope) : null;
+    const rawInit = initialText ?? '';
+    const recoveredDictation = (!rawInit.trim() && !recoverable && scope)
+      ? readVoiceDictationDraft(scope)?.text ?? ''
+      : '';
+    const init = rawInit || recoveredDictation;
+    initialTextRef.current = rawInit;
     // Never auto-focus the textarea on open: popping up the mobile soft keyboard
     // occludes the Send button. The keyboard only opens when the user manually taps the textarea.
     if (taRef.current) { taRef.current.value = init; }
@@ -567,8 +656,6 @@ export function VoiceOverlay({
     voiceRetryPendingRef.current = false;
     flushingTokenRef.current = null;
     pendingFlushRef.current = null;
-    const scope = draftScopeRef.current;
-    const recoverable = scope ? readVoiceNotepadDraft(scope) : null;
     setRecoverableDraft(recoverable);
     startingTokenRef.current = null;
     setStarting(!recoverable && autoStartListening);
@@ -719,6 +806,9 @@ export function VoiceOverlay({
       insertPosRef.current += committedLen;
       voiceLenRef.current = 0;
       syncStreamMirror(insertPosRef.current, 0);
+      if (!notepadRef.current && !reviewRef.current) {
+        saveDictationDraft(true);
+      }
       if (committedLen > 0 && taRef.current && document.activeElement === taRef.current) {
         const endPos = insertPosRef.current;
         taRef.current.setSelectionRange(endPos, endPos);
@@ -900,6 +990,9 @@ export function VoiceOverlay({
         ta.scrollTop = ta.scrollHeight;
         setHasText(!!ta.value.trim());
         syncStreamMirror(actualPos, newVoiceLen);
+        if (!notepadRef.current && !reviewRef.current) {
+          saveDictationDraft(false);
+        }
         pulseRecognizing(900);
       }, (next) => {
         if (sessionTokenRef.current !== token) return;
@@ -1302,6 +1395,34 @@ export function VoiceOverlay({
     };
   }, [open, notepad, reviewing, saveDraft]);
 
+  // Crash-safe localStorage backup for standard (non-notepad) voice dictation.
+  useEffect(() => {
+    if (!open || notepad || reviewing) return;
+    const id = setInterval(() => saveDictationDraft(false), DICTATION_DRAFT_SAVE_INTERVAL_MS);
+    const onPageHide = () => saveDictationDraft(true);
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') saveDictationDraft(true);
+    };
+    window.addEventListener('pagehide', onPageHide);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(id);
+      window.removeEventListener('pagehide', onPageHide);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [open, notepad, reviewing, saveDictationDraft]);
+
+  // Clear stale upload-rejection alerts as soon as the upload blocker clears.
+  useEffect(() => {
+    const prev = prevSendBlockedReasonRef.current;
+    prevSendBlockedReasonRef.current = sendBlockedReason;
+    if (prev && !sendBlockedReason && sendRejectionFromUploadRef.current) {
+      setSendRejection(null);
+      sendRejectionFromUploadRef.current = false;
+      onClearSendWarning?.();
+    }
+  }, [sendBlockedReason, onClearSendWarning]);
+
   const handleSend = useCallback(async () => {
     cancelMicGesturePrime();
     if (isVoiceSendPendingForCurrentOpen()) return;
@@ -1314,26 +1435,78 @@ export function VoiceOverlay({
     voiceSendOwnerRef.current = { token: sendToken, openSeq: sendOpenSeq };
     pendingResumeAfterStopRef.current = false;
     voicePolishTokenRef.current++;
+    setSendRejection(null);
+    sendRejectionFromUploadRef.current = false;
     try {
       clearRestartTimer();
       if (listeningRef.current || startingTokenRef.current !== null || restartTimerRef.current !== null || pendingFlushRef.current !== null) {
-        if (!await commitAndStop(true)) return;
+        const committed = await commitAndStop(true);
+        if (!openRef.current || openSeqRef.current !== sendOpenSeq) return;
+        if (!committed) {
+          // A non-fatal stop-drain error or token race must not drop valid text already in the textarea.
+          if (!(taRef.current?.value ?? '').trim()) return;
+          const committedLen = voiceLenRef.current;
+          if (committedLen > 0) {
+            insertPosRef.current += committedLen;
+            voiceLenRef.current = 0;
+            syncStreamMirror(insertPosRef.current, 0);
+          }
+          setListeningState(false);
+        }
       }
       if (!openRef.current || openSeqRef.current !== sendOpenSeq) return;
       const transcript = (taRef.current?.value ?? '').trim();
       if (!transcript) return;
-      if (onSend(transcript) === 'accepted') {
+      const outcome = onSend(transcript);
+      if (outcome === 'accepted') {
         polishRequestCacheRef.current = null;
         lastAppliedPolishValueRef.current = null;
+        setSendRejection(null);
+        sendRejectionFromUploadRef.current = false;
         if (draftActiveRef.current) settleDraft();
+        clearDictationDraft();
         onClose();
+        return;
       }
+      if (outcome === 'pending') {
+        // Keep the crash-safe draft until confirmation succeeds, and hide the overlay
+        // so confirmation dialogs rendered underneath are immediately reachable.
+        saveDictationDraft(true);
+        if (onPendingClose) onPendingClose(transcript);
+        else onClose();
+        return;
+      }
+      const blockedReason = sendBlockedReasonRef.current?.trim() || null;
+      const syncReason = getLastSendWarning?.()?.trim() || null;
+      const resolvedReason = syncReason
+        || sendWarningRef.current?.trim()
+        || blockedReason
+        || t('voice.send_failed_generic');
+      sendRejectionFromUploadRef.current = Boolean(blockedReason && resolvedReason === blockedReason);
+      setSendRejection(resolvedReason);
+      saveDictationDraft(true);
     } finally {
       if (voiceSendOwnerRef.current?.token === sendToken) {
         voiceSendOwnerRef.current = null;
       }
     }
-  }, [onSend, onClose, openReview, commitAndStop, clearRestartTimer, settleDraft, cancelMicGesturePrime, isVoiceSendPendingForCurrentOpen]);
+  }, [
+    onSend,
+    getLastSendWarning,
+    onClose,
+    onPendingClose,
+    openReview,
+    commitAndStop,
+    clearRestartTimer,
+    settleDraft,
+    clearDictationDraft,
+    saveDictationDraft,
+    syncStreamMirror,
+    setListeningState,
+    cancelMicGesturePrime,
+    isVoiceSendPendingForCurrentOpen,
+    t,
+  ]);
 
   const endMicPress = useCallback((pointerId: number, cancelled = false) => {
     if (micPointerRef.current !== pointerId) return;
@@ -1496,6 +1669,22 @@ export function VoiceOverlay({
     // Closing is neither sending nor discarding: the notepad stays on this
     // device and is offered again the next time voice input opens here.
     saveDraft();
+    if (!notepadRef.current && !reviewRef.current) {
+      const unsentText = taRef.current?.value ?? '';
+      if (unsentText.trim() && unsentText !== initialTextRef.current) {
+        if (onDismissWithDraft) {
+          if (onDismissWithDraft(unsentText)) {
+            clearDictationDraft();
+          } else {
+            saveDictationDraft(true);
+          }
+        } else {
+          saveDictationDraft(true);
+        }
+      } else {
+        clearDictationDraft();
+      }
+    }
     clearRestartTimer();
     if (holdTimerRef.current) {
       clearTimeout(holdTimerRef.current);
@@ -1526,8 +1715,10 @@ export function VoiceOverlay({
     setStarting(false);
     VoiceInput.stopListening();
     setListeningState(false);
+    setSendRejection(null);
+    sendRejectionFromUploadRef.current = false;
     onClose();
-  }, [onClose, saveDraft, setListeningState, clearRestartTimer, cancelMicGesturePrime]);
+  }, [onClose, onDismissWithDraft, saveDraft, saveDictationDraft, clearDictationDraft, setListeningState, clearRestartTimer, cancelMicGesturePrime]);
 
   /** User manually edited the textarea — commit voice zone and stop recognition */
   const handleInput = useCallback(() => {
@@ -1535,6 +1726,12 @@ export function VoiceOverlay({
     syncStreamMirror();
     // Ignore programmatic writes from partial callbacks
     if (programmaticWriteRef.current) return;
+    setSendRejection(null);
+    sendRejectionFromUploadRef.current = false;
+    onClearSendWarning?.();
+    if (!notepadRef.current && !reviewRef.current) {
+      saveDictationDraft(true);
+    }
     lastMicTapRef.current = null;
     cancelMicGesturePrime();
     primeSeqRef.current++;
@@ -1546,7 +1743,7 @@ export function VoiceOverlay({
       clearRestartTimer();
       void commitAndStop();
     }
-  }, [commitAndStop, clearRestartTimer, syncStreamMirror, cancelMicGesturePrime]);
+  }, [commitAndStop, clearRestartTimer, syncStreamMirror, cancelMicGesturePrime, onClearSendWarning, saveDictationDraft]);
 
   useEffect(() => {
     if ((listening || starting) && mirrorRef.current && taRef.current) {
@@ -1858,6 +2055,48 @@ export function VoiceOverlay({
           onKeyUp={handleCursorChange}
         />
       </div>
+
+      {!review && (() => {
+        const activeSendAlert = sendRejection ?? (sendWarning && sendWarning.trim() ? sendWarning : null);
+        const activeBlockedHint = !activeSendAlert && sendBlockedReason && sendBlockedReason.trim()
+          ? sendBlockedReason
+          : null;
+        if (activeSendAlert) {
+          return (
+            <div
+              class="voice-overlay-send-banner voice-overlay-send-alert"
+              data-testid="voice-overlay-send-alert"
+              role="alert"
+            >
+              <span class="voice-overlay-send-banner-text">{activeSendAlert}</span>
+              <button
+                type="button"
+                class="voice-overlay-send-banner-dismiss"
+                aria-label={t('common.close')}
+                onClick={() => {
+                  setSendRejection(null);
+                  sendRejectionFromUploadRef.current = false;
+                  onClearSendWarning?.();
+                }}
+              >
+                ×
+              </button>
+            </div>
+          );
+        }
+        if (activeBlockedHint) {
+          return (
+            <div
+              class="voice-overlay-send-banner voice-overlay-send-hint"
+              data-testid="voice-overlay-send-hint"
+              role="status"
+            >
+              <span class="voice-overlay-send-banner-text">{activeBlockedHint}</span>
+            </div>
+          );
+        }
+        return null;
+      })()}
 
       <div class="voice-overlay-controls" style={review ? { display: 'none' } : undefined}>
         <VoiceWaveform ref={waveformRef} listening={listening} liveAudio={liveAudio} />

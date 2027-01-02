@@ -2249,7 +2249,8 @@
     "auto_dictate_enable": "开启",
     "auto_dictate_decline": "不用了",
     "auto_dictate_enabled_toast": "自动听写已开启",
-    "auto_dictate_disabled_toast": "自动听写已关闭"
+    "auto_dictate_disabled_toast": "自动听写已关闭",
+    "send_failed_generic": "发送失败，语音文字已保留，请重试。"
   },
   "p2p": {
     "final_original_request_reminder": "在完成讨论综合后，务必直接落实并完整回应用户的原始请求，不要只停留在讨论总结。\n用户的原始请求是：\"{{request}}\"",

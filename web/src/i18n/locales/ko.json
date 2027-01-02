@@ -2249,7 +2249,8 @@
     "auto_dictate_enable": "켜기",
     "auto_dictate_decline": "아니요",
     "auto_dictate_enabled_toast": "자동 받아쓰기가 켜졌습니다",
-    "auto_dictate_disabled_toast": "자동 받아쓰기가 꺼졌습니다"
+    "auto_dictate_disabled_toast": "자동 받아쓰기가 꺼졌습니다",
+    "send_failed_generic": "전송하지 못했습니다. 텍스트는 유지되어 있습니다. 다시 시도해 주세요."
   },
   "p2p": {
     "final_original_request_reminder": "토론 요약으로 끝내지 말고, 논의를 종합한 뒤에는 반드시 원래 사용자 요청을 직접 완전히 처리하세요.\n원래 사용자 요청: \"{{request}}\"",

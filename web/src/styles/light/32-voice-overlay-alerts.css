@@ -1,0 +1,20 @@
+/* Light theme overrides for VoiceOverlay inline send alert and upload-wait hint. */
+html[data-theme="light"] .voice-overlay-send-alert {
+  background: #fef2f2;
+  border-color: #fca5a5;
+  color: #991b1b;
+}
+
+html[data-theme="light"] .voice-overlay-send-hint {
+  background: #fffbeb;
+  border-color: #fcd34d;
+  color: #92400e;
+}
+
+html[data-theme="light"] .voice-overlay-send-banner-dismiss {
+  background: rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .voice-overlay-send-banner-dismiss:hover {
+  background: rgba(15, 23, 42, 0.14);
+}

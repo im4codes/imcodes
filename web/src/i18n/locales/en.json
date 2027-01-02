@@ -2249,7 +2249,8 @@
     "auto_dictate_enable": "Enable",
     "auto_dictate_decline": "No thanks",
     "auto_dictate_enabled_toast": "Auto-dictation enabled",
-    "auto_dictate_disabled_toast": "Auto-dictation disabled"
+    "auto_dictate_disabled_toast": "Auto-dictation disabled",
+    "send_failed_generic": "Couldn't send message. Your text is still here — please try again."
   },
   "p2p": {
     "final_original_request_reminder": "After synthesizing the discussion, directly address and fulfill the user's original request instead of stopping at a discussion summary.\nThe original user request is: \"{{request}}\"",

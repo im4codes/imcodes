@@ -935,7 +935,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBe(FILE_RELAY_MODE.R2);
   });
 
-  it('preserves the unified mobile + upload trigger default click, right-click clear, and uploading disabled states on split desktop buttons', async () => {
+  it('preserves the unified mobile + upload trigger default click, right-click clear, and keeps split desktop buttons enabled while uploading', async () => {
     setServerR2RelayEnabled(true);
     saveServerDefaultUploadTransport('user-a', 'srv-1', FILE_RELAY_MODE.R2);
     const ws = makeWs();
@@ -987,17 +987,19 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
       const directBtn = screen.getByTestId('composer-upload-direct-btn') as HTMLButtonElement;
       const r2Btn = screen.getByTestId('composer-r2-upload-btn') as HTMLButtonElement;
       await waitFor(() => {
-        expect(directBtn.disabled).toBe(true);
-        expect(r2Btn.disabled).toBe(true);
         expect(resolveUpload).toBeTypeOf('function');
       });
-      expect(directBtn.textContent).toBe('...');
-      expect(r2Btn.textContent).toBe('...');
+      // Upload triggers remain enabled with normal icons, default dot, and menu gesture during active uploads.
+      expect(directBtn.disabled).toBe(false);
+      expect(r2Btn.disabled).toBe(false);
+      expect(directBtn.textContent).not.toBe('...');
+      expect(r2Btn.textContent).not.toBe('...');
+      expect(r2Btn.querySelector('.composer-upload-default-dot.is-relay')).toBeTruthy();
       vi.useFakeTimers();
       try {
-        uploadPointer(directBtn, 'down');
+        uploadPointer(r2Btn, 'down');
         await act(async () => vi.advanceTimersByTimeAsync(450));
-        expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+        expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
       } finally {
         vi.useRealTimers();
       }

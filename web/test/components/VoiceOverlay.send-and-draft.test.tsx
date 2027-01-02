@@ -1,0 +1,348 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, act } from '@testing-library/preact';
+
+const { voiceApi } = vi.hoisted(() => ({
+  voiceApi: {
+    partialHandler: null as ((partial: string) => void) | null,
+    listeningHandler: null as ((listening: boolean) => void) | null,
+    errorHandler: null as ((error: string) => void) | null,
+    startListening: vi.fn(),
+    stopListening: vi.fn(),
+    onAudioLevel: vi.fn(),
+    needsPointerDownGesturePrime: vi.fn(() => false),
+    primeVoiceGesture: vi.fn(() => false),
+    cancelVoiceGesturePrime: vi.fn(),
+    activeService: null as { kind: string; label?: string } | null,
+  },
+}));
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, opts?: Record<string, unknown>) =>
+      opts?.error ? `${key}:${String(opts.error)}` : key,
+  }),
+}));
+
+vi.mock('../../src/components/VoiceInput.js', () => ({
+  onAudioLevel: (...args: unknown[]) => voiceApi.onAudioLevel(...args),
+  startListening: (...args: unknown[]) => voiceApi.startListening(...args),
+  stopListening: (...args: unknown[]) => voiceApi.stopListening(...args),
+  needsPointerDownGesturePrime: () => voiceApi.needsPointerDownGesturePrime(),
+  primeVoiceGesture: (...args: unknown[]) => voiceApi.primeVoiceGesture(...args),
+  cancelVoiceGesturePrime: () => voiceApi.cancelVoiceGesturePrime(),
+  getActiveVoiceService: () => voiceApi.activeService,
+}));
+
+vi.mock('../../src/screen-awake.js', () => ({
+  holdScreenAwake: () => () => {},
+}));
+
+import { VoiceOverlay } from '../../src/components/VoiceOverlay.js';
+import {
+  readVoiceDictationDraft,
+  writeVoiceDictationDraft,
+} from '../../src/voice-dictation-draft.js';
+import { readVoiceNotepadDraft, writeVoiceNotepadDraft } from '../../src/voice-notepad.js';
+
+function getTextarea(): HTMLTextAreaElement {
+  return document.querySelector('.voice-overlay-text') as HTMLTextAreaElement;
+}
+
+function getSendButton(): HTMLButtonElement {
+  return document.querySelector('.voice-overlay-send') as HTMLButtonElement;
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  localStorage.clear();
+  sessionStorage.clear();
+  voiceApi.partialHandler = null;
+  voiceApi.listeningHandler = null;
+  voiceApi.errorHandler = null;
+  voiceApi.startListening.mockReset().mockImplementation(async (
+    handler: (partial: string) => void,
+    onListeningChange?: (listening: boolean) => void,
+    onError?: (error: string) => void,
+  ) => {
+    voiceApi.partialHandler = handler;
+    voiceApi.listeningHandler = onListeningChange ?? null;
+    voiceApi.errorHandler = onError ?? null;
+    onListeningChange?.(true);
+    return true;
+  });
+  voiceApi.stopListening.mockReset().mockImplementation(async () => {
+    voiceApi.listeningHandler?.(false);
+  });
+  voiceApi.onAudioLevel.mockReset();
+});
+
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+  sessionStorage.clear();
+  vi.useRealTimers();
+});
+
+describe('VoiceOverlay send feedback, stop-drain resilience, and crash-safe dictation drafts', () => {
+  it('shows inline rejection alert with exact reason, clears on edit/upload resolve, and allows retry', async () => {
+    const onClearSendWarning = vi.fn();
+    const onClose = vi.fn();
+    let reject = true;
+    let lastWarning: string | null = null;
+    const onSend = vi.fn(() => {
+      if (reject) {
+        lastWarning = 'upload.uploading';
+        return 'rejected' as const;
+      }
+      lastWarning = null;
+      return 'accepted' as const;
+    });
+
+    const { rerender } = render(
+      <VoiceOverlay
+        open
+        initialText="hello world"
+        draftScope="srv-1:sess-a"
+        sendBlockedReason="upload.uploading"
+        getLastSendWarning={() => lastWarning}
+        onClearSendWarning={onClearSendWarning}
+        onSend={onSend}
+        onClose={onClose}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(150);
+
+    // Subtle upload-wait hint is shown even before tapping Send.
+    expect(screen.getByTestId('voice-overlay-send-hint').textContent).toContain('upload.uploading');
+
+    await act(async () => {
+      fireEvent.click(getSendButton());
+      await Promise.resolve();
+    });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByTestId('voice-overlay-send-alert').textContent).toContain('upload.uploading');
+
+    // Upload finishes while overlay is open -> stale upload alert clears automatically.
+    rerender(
+      <VoiceOverlay
+        open
+        initialText="hello world"
+        draftScope="srv-1:sess-a"
+        sendBlockedReason={null}
+        onClearSendWarning={onClearSendWarning}
+        onSend={onSend}
+        onClose={onClose}
+      />,
+    );
+    expect(screen.queryByTestId('voice-overlay-send-alert')).toBeNull();
+    expect(onClearSendWarning).toHaveBeenCalled();
+
+    // Retry succeeds immediately once blocker is gone.
+    reject = false;
+    await act(async () => {
+      fireEvent.click(getSendButton());
+      await Promise.resolve();
+    });
+    expect(onSend).toHaveBeenCalledTimes(2);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to localized generic alert when onSend rejects without a reason', async () => {
+    const onSend = vi.fn(() => 'rejected' as const);
+    render(
+      <VoiceOverlay
+        open
+        initialText="draft text"
+        draftScope="srv-1:sess-generic"
+        onSend={onSend}
+        onClose={vi.fn()}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(150);
+
+    await act(async () => {
+      fireEvent.click(getSendButton());
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('voice-overlay-send-alert').textContent).toContain('voice.send_failed_generic');
+
+    // Editing text clears the stale rejection banner.
+    const ta = getTextarea();
+    ta.value = 'draft text edited';
+    fireEvent.input(ta);
+    expect(screen.queryByTestId('voice-overlay-send-alert')).toBeNull();
+  });
+
+  it('calls onPendingClose and keeps crash-safe draft when onSend returns pending', async () => {
+    const onClose = vi.fn();
+    const onPendingClose = vi.fn();
+    const onSend = vi.fn(() => 'pending' as const);
+
+    render(
+      <VoiceOverlay
+        open
+        initialText=""
+        draftScope="srv-1:sess-pending"
+        onSend={onSend}
+        onPendingClose={onPendingClose}
+        onClose={onClose}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    act(() => {
+      voiceApi.partialHandler?.('combo confirmation text');
+    });
+
+    await act(async () => {
+      fireEvent.click(getSendButton());
+      await Promise.resolve();
+    });
+    expect(onPendingClose).toHaveBeenCalledWith('combo confirmation text');
+    expect(onClose).not.toHaveBeenCalled();
+    expect(readVoiceDictationDraft('srv-1:sess-pending')?.text).toBe('combo confirmation text');
+  });
+
+  it('still sends valid transcript when commitAndStop fails with a non-fatal stop error', async () => {
+    voiceApi.stopListening.mockRejectedValueOnce(new Error('native stop raced'));
+    const onClose = vi.fn();
+    const onSend = vi.fn(() => 'accepted' as const);
+
+    render(
+      <VoiceOverlay
+        open
+        initialText=""
+        draftScope="srv-1:sess-stop-err"
+        onSend={onSend}
+        onClose={onClose}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    act(() => {
+      voiceApi.partialHandler?.('spoken before stop error');
+    });
+
+    await act(async () => {
+      fireEvent.click(getSendButton());
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend.mock.calls[0]?.[0]).toBe('spoken before stop error');
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(readVoiceDictationDraft('srv-1:sess-stop-err')).toBeNull();
+  });
+
+  it('persists regular dictation across reload, clears on accepted send or intentional dismiss-to-composer, and keeps incognito & notepad isolated', async () => {
+    const scope = 'srv-1:sess-draft';
+    const onDismissWithDraft = vi.fn(() => true);
+    const { unmount } = render(
+      <VoiceOverlay
+        open
+        initialText=""
+        draftScope={scope}
+        onSend={() => 'accepted'}
+        onDismissWithDraft={onDismissWithDraft}
+        onClose={vi.fn()}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    act(() => {
+      voiceApi.partialHandler?.('unsent words before crash');
+    });
+    // Flush via pagehide simulating WKWebView termination.
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    expect(readVoiceDictationDraft(scope)?.text).toBe('unsent words before crash');
+
+    // Unmounting without normal close must preserve the crash draft.
+    unmount();
+    expect(readVoiceDictationDraft(scope)?.text).toBe('unsent words before crash');
+
+    // Reopening with empty initialText recovers the spoken text.
+    const onClose = vi.fn();
+    render(
+      <VoiceOverlay
+        open
+        initialText=""
+        draftScope={scope}
+        onSend={() => 'accepted'}
+        onDismissWithDraft={onDismissWithDraft}
+        onClose={onClose}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    expect(getTextarea().value).toBe('unsent words before crash');
+
+    // Intentional close hands unsent text back to composer and clears crash draft.
+    fireEvent.click(screen.getByLabelText('common.close'));
+    expect(onDismissWithDraft).toHaveBeenCalledWith('unsent words before crash');
+    expect(readVoiceDictationDraft(scope)).toBeNull();
+
+    // Incognito (null draftScope) never writes to localStorage.
+    cleanup();
+    render(
+      <VoiceOverlay
+        open
+        initialText=""
+        draftScope={null}
+        onSend={() => 'accepted'}
+        onClose={vi.fn()}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    act(() => {
+      voiceApi.partialHandler?.('incognito speech');
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    expect(localStorage.length).toBe(0);
+
+    // Distinct from notepad draft key.
+    cleanup();
+    writeVoiceNotepadDraft({
+      version: 1,
+      scope,
+      text: 'meeting notes',
+      segments: [],
+      startedAt: 100,
+      updatedAt: Date.now(),
+    });
+    writeVoiceDictationDraft({ scope, text: 'quick note', source: 'overlay' });
+    expect(readVoiceNotepadDraft(scope)?.text).toBe('meeting notes');
+    expect(readVoiceDictationDraft(scope)?.text).toBe('quick note');
+  });
+
+  it('pins dictation scope on open so switching draftScope mid-session never leaks text', async () => {
+    const { rerender } = render(
+      <VoiceOverlay
+        open
+        initialText=""
+        draftScope="srv-1:origin"
+        onSend={() => 'accepted'}
+        onClose={vi.fn()}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    act(() => {
+      voiceApi.partialHandler?.('origin words');
+    });
+    rerender(
+      <VoiceOverlay
+        open
+        initialText=""
+        draftScope="srv-1:other"
+        onSend={() => 'accepted'}
+        onClose={vi.fn()}
+      />,
+    );
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    expect(readVoiceDictationDraft('srv-1:origin')?.text).toBe('origin words');
+    expect(readVoiceDictationDraft('srv-1:other')).toBeNull();
+  });
+});

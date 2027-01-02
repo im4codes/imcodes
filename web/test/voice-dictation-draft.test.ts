@@ -1,0 +1,149 @@
+import { describe, expect, it } from 'vitest';
+import {
+  DICTATION_DRAFT_MAX_CHARS,
+  DICTATION_DRAFT_TTL_MS,
+  deleteVoiceDictationDraft,
+  pruneExpiredVoiceDictationDrafts,
+  readVoiceDictationDraft,
+  voiceDictationDraftKey,
+  writeVoiceDictationDraft,
+} from '../src/voice-dictation-draft.js';
+import { voiceNotepadDraftKey, writeVoiceNotepadDraft, readVoiceNotepadDraft } from '../src/voice-notepad.js';
+
+function createMemoryStorage(options?: { failSetCalls?: number }): Storage {
+  const map = new Map<string, string>();
+  let remainingSetFails = options?.failSetCalls ?? 0;
+  return {
+    get length() {
+      return map.size;
+    },
+    clear() {
+      map.clear();
+    },
+    getItem(key: string) {
+      return map.has(key) ? map.get(key)! : null;
+    },
+    key(index: number) {
+      return Array.from(map.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      map.delete(key);
+    },
+    setItem(key: string, value: string) {
+      if (remainingSetFails > 0) {
+        remainingSetFails -= 1;
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      map.set(key, value);
+    },
+  };
+}
+
+describe('voice-dictation-draft', () => {
+  it('round-trips drafts per session scope and isolates sessions', () => {
+    const storage = createMemoryStorage();
+    const now = 1_700_000_000_000;
+
+    expect(writeVoiceDictationDraft({ scope: 'srv-1:session-a', text: 'hello alpha', source: 'overlay' }, storage, now)).toBe(true);
+    expect(writeVoiceDictationDraft({ scope: 'srv-1:session-b', text: 'hello beta', source: 'inline' }, storage, now)).toBe(true);
+
+    expect(readVoiceDictationDraft('srv-1:session-a', storage, now)).toEqual({
+      version: 1,
+      scope: 'srv-1:session-a',
+      text: 'hello alpha',
+      source: 'overlay',
+      updatedAt: now,
+    });
+    expect(readVoiceDictationDraft('srv-1:session-b', storage, now)).toEqual({
+      version: 1,
+      scope: 'srv-1:session-b',
+      text: 'hello beta',
+      source: 'inline',
+      updatedAt: now,
+    });
+
+    deleteVoiceDictationDraft('srv-1:session-a', storage);
+    expect(readVoiceDictationDraft('srv-1:session-a', storage, now)).toBeNull();
+    expect(readVoiceDictationDraft('srv-1:session-b', storage, now)?.text).toBe('hello beta');
+  });
+
+  it('never writes or reads when scope is null/empty (incognito)', () => {
+    const storage = createMemoryStorage();
+    expect(writeVoiceDictationDraft({ scope: null, text: 'secret', source: 'overlay' }, storage)).toBe(false);
+    expect(writeVoiceDictationDraft({ scope: '', text: 'secret', source: 'inline' }, storage)).toBe(false);
+    expect(storage.length).toBe(0);
+    expect(readVoiceDictationDraft(null, storage)).toBeNull();
+    expect(readVoiceDictationDraft('', storage)).toBeNull();
+  });
+
+  it('uses a distinct key from voice notepad drafts so they never collide', () => {
+    const storage = createMemoryStorage();
+    const scope = 'srv-1:meeting';
+    const now = 1_700_000_000_000;
+
+    expect(voiceDictationDraftKey(scope)).not.toBe(voiceNotepadDraftKey(scope));
+    writeVoiceNotepadDraft({
+      version: 1,
+      scope,
+      text: 'notepad transcript',
+      segments: [],
+      startedAt: now,
+      updatedAt: now,
+    }, storage);
+    writeVoiceDictationDraft({ scope, text: 'regular dictation', source: 'overlay' }, storage, now);
+
+    deleteVoiceDictationDraft(scope, storage);
+    expect(readVoiceDictationDraft(scope, storage, now)).toBeNull();
+    expect(readVoiceNotepadDraft(scope, storage)?.text).toBe('notepad transcript');
+  });
+
+  it('deletes whitespace-only writes and rejects expired drafts', () => {
+    const storage = createMemoryStorage();
+    const scope = 'srv-1:ttl';
+    const start = 1_700_000_000_000;
+
+    expect(writeVoiceDictationDraft({ scope, text: 'keep me', source: 'overlay' }, storage, start)).toBe(true);
+    expect(readVoiceDictationDraft(scope, storage, start + DICTATION_DRAFT_TTL_MS)).not.toBeNull();
+    expect(readVoiceDictationDraft(scope, storage, start + DICTATION_DRAFT_TTL_MS + 1)).toBeNull();
+    expect(storage.getItem(voiceDictationDraftKey(scope))).toBeNull();
+
+    expect(writeVoiceDictationDraft({ scope, text: 'draft', source: 'inline' }, storage, start)).toBe(true);
+    expect(writeVoiceDictationDraft({ scope, text: '   ', source: 'inline' }, storage, start)).toBe(false);
+    expect(storage.getItem(voiceDictationDraftKey(scope))).toBeNull();
+  });
+
+  it('bounds oversized text and prunes expired drafts on quota errors', () => {
+    const storage = createMemoryStorage({ failSetCalls: 0 });
+    const now = 1_700_000_000_000;
+    const huge = 'a'.repeat(DICTATION_DRAFT_MAX_CHARS + 500);
+    expect(writeVoiceDictationDraft({ scope: 'srv-1:big', text: huge, source: 'overlay' }, storage, now)).toBe(true);
+    expect(readVoiceDictationDraft('srv-1:big', storage, now)?.text.length).toBe(DICTATION_DRAFT_MAX_CHARS);
+
+    const quotaStorage = createMemoryStorage();
+    writeVoiceDictationDraft({ scope: 'srv-1:old', text: 'stale', source: 'overlay' }, quotaStorage, now - DICTATION_DRAFT_TTL_MS - 100);
+    const origSet = quotaStorage.setItem.bind(quotaStorage);
+    let failedOnce = false;
+    quotaStorage.setItem = (k, v) => {
+      if (!failedOnce) {
+        failedOnce = true;
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      origSet(k, v);
+    };
+    expect(writeVoiceDictationDraft({ scope: 'srv-1:new', text: 'fresh', source: 'overlay' }, quotaStorage, now)).toBe(true);
+    expect(readVoiceDictationDraft('srv-1:old', quotaStorage, now)).toBeNull();
+    expect(readVoiceDictationDraft('srv-1:new', quotaStorage, now)?.text).toBe('fresh');
+    expect(pruneExpiredVoiceDictationDrafts(quotaStorage, now + DICTATION_DRAFT_TTL_MS + 10)).toBe(1);
+  });
+
+  it('ignores malformed JSON or mismatched scope entries', () => {
+    const storage = createMemoryStorage();
+    storage.setItem(voiceDictationDraftKey('srv-1:bad'), '{not json');
+    expect(readVoiceDictationDraft('srv-1:bad', storage)).toBeNull();
+    storage.setItem(
+      voiceDictationDraftKey('srv-1:mismatch'),
+      JSON.stringify({ version: 1, scope: 'srv-1:other', text: 'wrong', source: 'overlay', updatedAt: Date.now() }),
+    );
+    expect(readVoiceDictationDraft('srv-1:mismatch', storage)).toBeNull();
+  });
+});

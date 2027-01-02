@@ -3127,5 +3127,108 @@ describe('SessionControls (attachments & uploads)', () => {
     }
   });
 
+  it('keeps upload button(s) enabled with normal icon/label during an active upload and allows starting a second concurrent upload while keeping Send blocked', async () => {
+    const resolvers: Array<(value: { attachment: { daemonPath: string } }) => void> = [];
+    uploadFileMock.mockImplementation(() => new Promise((resolve) => {
+      resolvers.push(resolve);
+    }));
+
+    const ws = makeWs();
+    render(
+      <SessionControls
+        ws={ws as any}
+        activeSession={makeSession({ name: 'concurrent-up' })}
+        quickData={makeQuickData() as any}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    input.textContent = 'waiting for uploads';
+    fireEvent.input(input);
+
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const firstFile = new File(['one'], 'first.txt', { type: 'text/plain' });
+    Object.defineProperty(fileInput, 'files', { configurable: true, value: [firstFile] });
+    await act(async () => {
+      fireEvent(fileInput, new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => expect(uploadFileMock).toHaveBeenCalledTimes(1));
+
+    // Upload button stays enabled, clickable, and keeps its normal clip icon/label while uploading.
+    const uploadBtn = screen.getByTitle('upload_file') as HTMLButtonElement;
+    expect(uploadBtn.disabled).toBe(false);
+    expect(uploadBtn.textContent).not.toBe('...');
+    expect(uploadBtn.textContent).not.toBe('…');
+
+    // Send remains blocked until both uploads commit their daemon paths.
+    const sendBtn = screen.getByRole('button', { name: /send/i }) as HTMLButtonElement;
+    expect(sendBtn.disabled).toBe(true);
+
+    // Selecting a second file while the first upload is in flight starts a concurrent upload.
+    const secondFile = new File(['two'], 'second.txt', { type: 'text/plain' });
+    Object.defineProperty(fileInput, 'files', { configurable: true, value: [secondFile] });
+    await act(async () => {
+      fireEvent.click(uploadBtn);
+      fireEvent(fileInput, new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => expect(uploadFileMock).toHaveBeenCalledTimes(2));
+    expect(sendBtn.disabled).toBe(true);
+
+    await act(async () => {
+      resolvers[0]?.({ attachment: { daemonPath: '/tmp/first.txt' } });
+      await Promise.resolve();
+    });
+    expect(sendBtn.disabled).toBe(true);
+
+    await act(async () => {
+      resolvers[1]?.({ attachment: { daemonPath: '/tmp/second.txt' } });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(sendBtn.disabled).toBe(false));
+  });
+
+  it('recovers crash-safe dictation draft into composer when sessionStorage is empty after reload, and skips recovery for incognito sessions', async () => {
+    const {
+      writeVoiceDictationDraft,
+      readVoiceDictationDraft,
+      deleteVoiceDictationDraft,
+    } = await import('../../src/voice-dictation-draft.js');
+    localStorage.clear();
+    sessionStorage.clear();
+    const scope = 'srv-rec:session:sess-rec';
+    writeVoiceDictationDraft({ scope, text: 'recovered after crash', source: 'inline' });
+
+    const { unmount } = render(
+      <SessionControls
+        ws={makeWs() as any}
+        activeSession={makeSession({ name: 'sess-rec' })}
+        quickData={makeQuickData() as any}
+        serverId="srv-rec"
+      />,
+    );
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    await waitFor(() => {
+      expect(input.textContent).toBe('recovered after crash');
+    });
+    unmount();
+
+    // Incognito sessions must ignore and never leak normal dictation drafts.
+    writeVoiceDictationDraft({ scope: 'srv-inc:session:sess-inc', text: 'do not leak', source: 'overlay' });
+    const inc = render(
+      <SessionControls
+        ws={makeWs() as any}
+        activeSession={makeSession({ name: 'sess-inc', incognito: true })}
+        quickData={makeQuickData() as any}
+        serverId="srv-inc"
+      />,
+    );
+    expect(screen.getByRole('textbox').textContent).toBe('');
+    expect(readVoiceDictationDraft('srv-inc:session:sess-inc')?.text).toBe('do not leak');
+    inc.unmount();
+
+    deleteVoiceDictationDraft(scope);
+    deleteVoiceDictationDraft('srv-inc:session:sess-inc');
+  });
 
 });
