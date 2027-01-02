@@ -244,6 +244,31 @@ describe('computer use protocol', () => {
     expect(safety).toContain('stopOnWindowChange');
     expect(safety).toContain('unlock_screen');
     expect(tools).toContain('unlock_screen');
+
+    // Authorized remote-machine autonomous popup handling & proactive unlock_screen guidance
+    expect(workflow).toContain('already-authorized remote machine');
+    expect(workflow).toContain('unlock_screen ({})');
+    expect(workflow).toContain('routine clickable in-scope app/browser/OS permission and confirmation dialogs');
+    expect(workflow).toContain('never ask for or pass plaintext passwords');
+    expect(workflow).toContain('winsta0\\Winlogon');
+    expect(workflow).toContain('CAPTCHA/anti-bot gate');
+
+    expect(tools).toContain('proactively invoke this with arguments {}');
+    expect(tools).toContain('already-authorized Windows or macOS controlled node');
+    expect(tools).toContain('host_auto_unlock_disabled');
+    expect(tools).toContain('target_auto_unlock_not_configured');
+    expect(tools).toContain('host_auto_unlock_revoked');
+    expect(tools).toContain('target_auto_unlock_revoked');
+    expect(tools).toContain('unsupported_platform');
+    expect(tools).toContain('never ask for or pass plaintext passwords');
+
+    expect(safety).toContain('On an already-authorized remote machine');
+    expect(safety).toContain('routine clickable in-scope app/browser/OS permission and confirmation dialogs');
+    expect(safety).toContain('CAPTCHA/anti-bot gates');
+    expect(safety).toContain('Invoke it proactively when an already-authorized Windows/macOS controlled node is locked');
+    expect(safety).toContain('Allow MCP auto-unlock');
+    expect(safety).toContain('autoUnlockConfigured=true');
+    expect(safety).toContain('Plaintext unlock passwords are never accepted or transmitted');
   });
 
   it('registers unlock_screen as non-read-only GUI_INPUT, rejects non-empty args, and parses unlock results', async () => {

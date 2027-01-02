@@ -39,6 +39,7 @@
  */
 import { IMCODES_SESSION_ENV } from './imcodes-send.js';
 import { SSH_TARGET_ROUTING_GUIDANCE } from './ssh-target-guidance.js';
+import { COMPUTER_USE_UNLOCK_SCREEN_TOOL } from './computer-use.js';
 import { MEMORY_MCP_TOOL_NAMES } from './memory-mcp-contracts.js';
 import { VERIFICATION_MACHINE_MCP_TOOLS } from './verification-machine.js';
 import { normalizeStrictUiLocaleTag } from './ui-locale.js';
@@ -65,6 +66,9 @@ export const REAL_DEVICE_AUTHORIZATION_GUIDANCE = [
   `Use the exact target with its tool's own schema, authority, resource-claim, reachability, and credential checks; for a controlled_node use ${MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE} with its nodeId.`,
   `When the user has not specified a target, call ${VERIFICATION_MACHINE_MCP_TOOLS.LIST} and, when availability matters, ${VERIFICATION_MACHINE_MCP_TOOLS.VERIFY} before selecting a machine.`,
   'Deleting user data, destructively overwriting out-of-scope or production files, migrating ownership, restarting or stopping production, cleaning resources outside this task, or writing default-user data is destructive or irreversible and requires confirmation of the precise scope before execution; routine in-scope code edits, isolated workspace builds/tests, and read-only diagnostics do not require extra confirmation.',
+  `On an already-authorized remote machine, handle routine clickable in-scope app/browser/OS permission and confirmation dialogs (e.g., Allow, Continue, Trust, OK, folder, clipboard, or wizard prompts) directly via ${MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL} instead of asking the user to click them.`,
+  `When an already-authorized Windows/macOS controlled node is on the lock screen (password unlock required), proactively call ${MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL} with tool="${COMPUTER_USE_UNLOCK_SCREEN_TOOL}" and arguments={} (or \`imcodes rcu <nodeId> ${COMPUTER_USE_UNLOCK_SCREEN_TOOL}\`) to trigger configured auto-unlock instead of asking the user to unlock manually; never ask for or pass plaintext passwords, and respect all server/host authorization and auto-unlock gates (owner/group, host CLI control, host "Allow MCP auto-unlock", and target autoUnlockConfigured=true).`,
+  `Pause for the user only when ${COMPUTER_USE_UNLOCK_SCREEN_TOOL} is refused, unconfigured, or unsupported, when a dialog is genuinely OS-isolated and unreachable by RCU input injection (such as Windows Secure Desktop winsta0\\Winlogon UAC or an OS-isolated admin password prompt), for CAPTCHA/anti-bot gates, or for destructive/out-of-scope actions.`,
   'Never bypass tool authority or resource claims, expose credentials, or fabricate device evidence; report commands, targets, and outcomes exactly.',
 ].join(' ');
 

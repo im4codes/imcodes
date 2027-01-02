@@ -56,6 +56,23 @@ describe('canonical SSH target routing contract', () => {
     expect(REAL_DEVICE_AUTHORIZATION_GUIDANCE).toContain('routine in-scope code edits, isolated workspace builds/tests, and read-only diagnostics do not require extra confirmation');
     expect(REAL_DEVICE_AUTHORIZATION_GUIDANCE).not.toContain('Deleting, overwriting, migrating ownership');
   });
+  it('handles clickable in-scope dialogs and proactive unlock_screen on already-authorized remote machines without weakening safety gates', () => {
+    for (const text of [REAL_DEVICE_AUTHORIZATION_GUIDANCE, REAL_DEVICE_TESTING_SYSTEM_GUIDANCE]) {
+      expect(text).toContain('On an already-authorized remote machine');
+      expect(text).toContain('routine clickable in-scope app/browser/OS permission and confirmation dialogs');
+      expect(text).toContain(`directly via ${MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL}`);
+      expect(text).toContain('When an already-authorized Windows/macOS controlled node is on the lock screen');
+      expect(text).toContain('tool="unlock_screen" and arguments={}');
+      expect(text).toContain('imcodes rcu <nodeId> unlock_screen');
+      expect(text).toContain('never ask for or pass plaintext passwords');
+      expect(text).toContain('host CLI control');
+      expect(text).toContain('Allow MCP auto-unlock');
+      expect(text).toContain('autoUnlockConfigured=true');
+      expect(text).toContain('winsta0\\Winlogon');
+      expect(text).toContain('CAPTCHA/anti-bot gates');
+      expect(text).toContain('destructive/out-of-scope actions');
+    }
+  });
   it('is generic prose, not a baked-in target, credential or machine-specific rule', () => {
     expect(rule).not.toMatch(/\b\d{1,3}(?:\.\d{1,3}){3}\b|ai@|ESXi|BEGIN .*PRIVATE KEY|StrictHostKeyChecking=no/);
     expect(rule.length).toBeLessThan(3000);

@@ -82,7 +82,7 @@ name: remote-host-tools
 description: Run local or remote host-bound CLIs and desktop/GUI browser tools (ego-browser, agent-browser, playwright-cli, xcodebuild/xcrun, Windows/macOS tools) across managed IM.codes machines.
 category: automation
 ${BUILTIN_SKILL_MARKER_KEY}: ${BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS}
-${BUILTIN_SKILL_VERSION_KEY}: "3"
+${BUILTIN_SKILL_VERSION_KEY}: "4"
 ---
 # Remote Host Tools
 
@@ -132,8 +132,9 @@ For deterministic, repeatable, or scheduled remote automation (0 LLM tokens when
 ## 5. Safety, Authorization & Post-Approval Automation
 
 - **Before user approval**: **Never** silently download or install closed-source / third-party desktop installers (DMG, EXE, MSI, PKG) or trigger unexpected UAC / macOS Gatekeeper / TCC permission prompts. If a required desktop host app or CLI is missing, ask the user for authorization first.
-- **After user approval**: Do **not** stop at handing the user manual setup instructions—automate the rest end-to-end (downloading/running the installer with silent/unattended CLI flags when available, or completing normal wizard and onboarding GUI steps via \`shell_session1\` plus OCU \`computer_use_call\` mouse/keyboard actions).
-- **System-isolated security dialogs only**: Pause for user action (or ask the user to click once / handle via Remote Desktop) **only** when an OS-isolated security prompt blocks OCU input injection—such as Windows Secure Desktop UAC (\`winsta0\\Winlogon\`, unreachable from OCU running on \`winsta0\\default\`), macOS Gatekeeper, or a system admin password prompt—and then automatically resume and finish the remaining onboarding/setup steps.
+- **After user approval**: Do **not** stop at handing the user manual setup instructions—automate the rest end-to-end (downloading/running the installer with silent/unattended CLI flags when available, completing normal wizard and onboarding GUI steps, and clicking routine in-scope app/browser/OS permission and confirmation dialogs directly via \`shell_session1\` plus OCU \`computer_use_call\` mouse/keyboard actions instead of asking the user to click them).
+- **Locked authorized nodes (\`unlock_screen\`)**: On an already-authorized Windows/macOS controlled node, if the desktop is on the lock screen (password unlock required), proactively invoke \`computer_use_call(machine="<nodeId>", tool="unlock_screen", arguments={})\` (or \`imcodes rcu <nodeId> unlock_screen\`) to trigger configured auto-unlock—never ask for or pass plaintext passwords. Server/host gates (owner/group, host CLI control, host "Allow MCP auto-unlock", and target \`autoUnlockConfigured=true\`) still apply; pause for manual unlock only if refused, unconfigured, or unsupported.
+- **System-isolated security dialogs only**: Pause for user action (or ask the user to click once / handle via Remote Desktop) **only** when an OS-isolated security prompt blocks OCU input injection—such as Windows Secure Desktop UAC (\`winsta0\\Winlogon\`, unreachable from OCU running on \`winsta0\\default\`), macOS Gatekeeper, or an OS-isolated admin password prompt—or for CAPTCHA/anti-bot gates and destructive/out-of-scope actions, and then automatically resume and finish the remaining onboarding/setup steps.
 `;
 
 const EGO_BROWSER_MARKDOWN = `---
@@ -141,7 +142,7 @@ name: ego-browser
 description: Drive the user's logged-in desktop browser locally or on a Windows/macOS controlled node via ego-browser (ego-lite).
 category: automation
 ${BUILTIN_SKILL_MARKER_KEY}: ${BUILTIN_SKILL_NAMES.EGO_BROWSER}
-${BUILTIN_SKILL_VERSION_KEY}: "1"
+${BUILTIN_SKILL_VERSION_KEY}: "2"
 ---
 # ego-browser (IM.codes Bridge)
 
@@ -165,8 +166,9 @@ First-party IM.codes bridge for driving a real, logged-in desktop browser via \`
 ## 3. When \`ego-browser\` or \`ego lite\` Is Missing
 
 - **Before user approval**: **Never** silently download or install the closed-source \`ego lite\` desktop app or trigger unexpected UAC/Gatekeeper prompts. Tell the user what is missing and ask for authorization first.
-- **After user approval**: Do **not** stop with manual installation steps—run \`npx skills add citrolabs/ego-lite --skill ego-browser\` when needed, download/run the \`ego lite\` installer, and automate normal setup/onboarding steps (including \`https://lite.ego.app/\` onboarding) via silent flags or \`shell_session1\` + OCU \`computer_use_call\` GUI automation.
-- **System-isolated security dialogs only**: Pause and ask the user to click once (or complete it via Remote Desktop) **only** if an OS-isolated security dialog prevents OCU injection (Windows Secure Desktop \`winsta0\\Winlogon\` UAC from \`winsta0\\default\`, macOS Gatekeeper, or an admin password prompt), then immediately resume and finish the remaining setup.
+- **After user approval**: Do **not** stop with manual installation steps—run \`npx skills add citrolabs/ego-lite --skill ego-browser\` when needed, download/run the \`ego lite\` installer, and automate normal setup/onboarding steps (including \`https://lite.ego.app/\` onboarding) and routine clickable in-scope app/browser/OS permission and confirmation dialogs via silent flags or \`shell_session1\` + OCU \`computer_use_call\` GUI automation instead of asking the user to click them.
+- **Locked authorized nodes (\`unlock_screen\`)**: On an already-authorized Windows/macOS controlled node, if the desktop is locked, proactively call \`computer_use_call(machine="<nodeId>", tool="unlock_screen", arguments={})\` (or \`imcodes rcu <nodeId> unlock_screen\`) to trigger configured auto-unlock—never ask for or pass plaintext passwords. Respect all server/host auto-unlock gates and ask for manual unlock only if refused, unconfigured, or unsupported.
+- **System-isolated security dialogs only**: Pause and ask the user to click once (or complete it via Remote Desktop) **only** if an OS-isolated security dialog prevents OCU injection (Windows Secure Desktop \`winsta0\\Winlogon\` UAC from \`winsta0\\default\`, macOS Gatekeeper, or an admin password prompt), or for CAPTCHA/anti-bot gates and destructive/out-of-scope actions, then immediately resume and finish the remaining setup.
 `;
 
 const IMCODES_GUIDE_MARKDOWN = `---
@@ -206,12 +208,12 @@ Use this skill when introducing IM.codes core capabilities (including post-onboa
 export const DEFAULT_BUILTIN_SKILLS: readonly BuiltinSkillDefinition[] = [
   {
     name: BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS,
-    version: 3,
+    version: 4,
     markdown: REMOTE_HOST_TOOLS_MARKDOWN,
   },
   {
     name: BUILTIN_SKILL_NAMES.EGO_BROWSER,
-    version: 1,
+    version: 2,
     platforms: ['win32', 'darwin'],
     markdown: EGO_BROWSER_MARKDOWN,
   },

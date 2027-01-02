@@ -85,8 +85,8 @@ describe('ensureDefaultBuiltinSkills', () => {
       skills: Record<string, { version: number; seededAt: string }>;
     };
     expect(state.version).toBe(1);
-    expect(state.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(3);
-    expect(state.skills[BUILTIN_SKILL_NAMES.EGO_BROWSER]?.version).toBe(1);
+    expect(state.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(4);
+    expect(state.skills[BUILTIN_SKILL_NAMES.EGO_BROWSER]?.version).toBe(2);
     expect(state.skills[BUILTIN_SKILL_NAMES.IMCODES_GUIDE]?.version).toBe(2);
   });
 
@@ -169,8 +169,36 @@ describe('ensureDefaultBuiltinSkills', () => {
     expect(res.updated).toEqual([BUILTIN_SKILL_NAMES.EGO_BROWSER]);
     expect(res.seeded).toEqual([BUILTIN_SKILL_NAMES.IMCODES_GUIDE]);
     expect(res.skipped).toEqual([BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]);
-    expect(readFileSync(join(egoDir, AGENT_SKILL_FILE_NAME), 'utf8')).toContain(`${BUILTIN_SKILL_VERSION_KEY}: "1"`);
+    expect(readFileSync(join(egoDir, AGENT_SKILL_FILE_NAME), 'utf8')).toContain(`${BUILTIN_SKILL_VERSION_KEY}: "2"`);
     expect(readFileSync(join(remoteDir, AGENT_SKILL_FILE_NAME), 'utf8')).toBe(customRemote);
+  });
+
+  it('upgrades older IM.codes-marked remote-host-tools v3 and ego-browser v1 skills to v4 and v2', () => {
+    const { homeDir, stateDir } = createTempSandbox();
+    const remoteDir = join(homeDir, ...AGENT_SKILLS_DIRECTORY_SEGMENTS, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS);
+    const egoDir = join(homeDir, ...AGENT_SKILLS_DIRECTORY_SEGMENTS, BUILTIN_SKILL_NAMES.EGO_BROWSER);
+    mkdirSync(remoteDir, { recursive: true });
+    mkdirSync(egoDir, { recursive: true });
+
+    writeFileSync(
+      join(remoteDir, AGENT_SKILL_FILE_NAME),
+      `---\nname: remote-host-tools\ndescription: Old remote\n${BUILTIN_SKILL_MARKER_KEY}: ${BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS}\n${BUILTIN_SKILL_VERSION_KEY}: "3"\n---\nold remote\n`,
+      'utf8',
+    );
+    writeFileSync(
+      join(egoDir, AGENT_SKILL_FILE_NAME),
+      `---\nname: ego-browser\ndescription: Old ego\n${BUILTIN_SKILL_MARKER_KEY}: ${BUILTIN_SKILL_NAMES.EGO_BROWSER}\n${BUILTIN_SKILL_VERSION_KEY}: "1"\n---\nold ego\n`,
+      'utf8',
+    );
+
+    const res = ensureDefaultBuiltinSkills({ homeDir, stateDir, platform: 'darwin' });
+    expect(res.errors).toEqual([]);
+    expect(res.updated).toEqual([
+      BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS,
+      BUILTIN_SKILL_NAMES.EGO_BROWSER,
+    ]);
+    expect(readFileSync(join(remoteDir, AGENT_SKILL_FILE_NAME), 'utf8')).toContain(`${BUILTIN_SKILL_VERSION_KEY}: "4"`);
+    expect(readFileSync(join(egoDir, AGENT_SKILL_FILE_NAME), 'utf8')).toContain(`${BUILTIN_SKILL_VERSION_KEY}: "2"`);
   });
 
   it('skips symlinks pointing outside homeDir and dangling symlinks safely', () => {
@@ -315,6 +343,13 @@ describe('ensureDefaultBuiltinSkills', () => {
     expect(remoteRaw).toContain('winsta0\\Winlogon');
     expect(remoteRaw).toContain('Remote Desktop');
     expect(remoteRaw).toMatch(/after user approval/i);
+    expect(remoteRaw).toContain('routine in-scope app/browser/OS permission and confirmation dialogs');
+    expect(remoteRaw).toContain('computer_use_call(machine="<nodeId>", tool="unlock_screen", arguments={})');
+    expect(remoteRaw).toContain('imcodes rcu <nodeId> unlock_screen');
+    expect(remoteRaw).toContain('never ask for or pass plaintext passwords');
+    expect(remoteRaw).toContain('Allow MCP auto-unlock');
+    expect(remoteRaw).toContain('autoUnlockConfigured=true');
+    expect(remoteRaw).toContain('CAPTCHA/anti-bot gates');
 
     const egoRaw = readFileSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.EGO_BROWSER), 'utf8');
     const egoParsed = parseExternalAgentSkillMarkdown(egoRaw, { name: 'fallback', category: 'general' });
@@ -344,6 +379,11 @@ describe('ensureDefaultBuiltinSkills', () => {
     expect(egoRaw).not.toContain('darwin');
     expect(egoRaw).toMatch(/never.*silently download/i);
     expect(egoRaw).toMatch(/after user approval/i);
+    expect(egoRaw).toContain('routine clickable in-scope app/browser/OS permission and confirmation dialogs');
+    expect(egoRaw).toContain('computer_use_call(machine="<nodeId>", tool="unlock_screen", arguments={})');
+    expect(egoRaw).toContain('imcodes rcu <nodeId> unlock_screen');
+    expect(egoRaw).toContain('never ask for or pass plaintext passwords');
+    expect(egoRaw).toContain('CAPTCHA/anti-bot gates');
 
     const guideRaw = readFileSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.IMCODES_GUIDE), 'utf8');
     const guideParsed = parseExternalAgentSkillMarkdown(guideRaw, { name: 'fallback', category: 'general' });
@@ -436,7 +476,7 @@ describe('ensureDefaultBuiltinSkills', () => {
     const backfilledState = JSON.parse(readFileSync(join(backfillBox.stateDir, SEEDED_DEFAULT_SKILLS_FILENAME), 'utf8')) as {
       skills: Record<string, { version: number }>;
     };
-    expect(backfilledState.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(3);
+    expect(backfilledState.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(4);
     expect(backfilledState.skills[BUILTIN_SKILL_NAMES.IMCODES_GUIDE]?.version).toBe(2);
     expect(backfilledState.skills[BUILTIN_SKILL_NAMES.EGO_BROWSER]).toBeUndefined();
     expect(readFileSync(skillPath(backfillBox.homeDir, BUILTIN_SKILL_NAMES.EGO_BROWSER), 'utf8')).toBe(customEgo);
