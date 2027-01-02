@@ -251,7 +251,7 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
     await waitFor(() => expect(getByTestId('mas-inbox-download-error')).toBeTruthy());
   });
 
-  it('collapses all 3 setup tutorial disclosures by default and reveals exact localized steps on expand', () => {
+  it('expands the recommended Option A setup guide by default while collapsing secondary disclosures', () => {
     const { getByTestId, queryByTestId } = render(
       <MobileAssistantSmsIphoneSection
         webhooks={[]}
@@ -262,18 +262,21 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
         onMessageReceived={() => {}}
       />,
     );
-    // All 3 verbose tutorial blocks are collapsed by default.
-    expect(getByTestId('mas-iphone-option-a-toggle').getAttribute('aria-expanded')).toBe('false');
+    // Recommended Option A guide is expanded by default; secondary tutorial blocks remain collapsed.
+    expect(getByTestId('mas-iphone-option-a-toggle').getAttribute('aria-expanded')).toBe('true');
     expect(getByTestId('mas-shortcuts-guide-toggle').getAttribute('aria-expanded')).toBe('false');
     expect(getByTestId('mas-webhook-tutorial-toggle').getAttribute('aria-expanded')).toBe('false');
-    expect(queryByTestId('mas-iphone-option-a')).toBeNull();
+    expect(getByTestId('mas-iphone-option-a').textContent).toContain('mobile_assistant_sms.iphone.option_a_step3');
     expect(queryByTestId('mas-shortcuts-6-guide')).toBeNull();
     expect(queryByTestId('mas-webhook-tutorial-body')).toBeNull();
 
     // Primary "+ Add Webhook" button is directly accessible without opening tutorials.
     expect(getByTestId('mas-webhook-add-btn')).toBeTruthy();
 
-    // Expand each disclosure and verify localized content renders.
+    // Option A can still be collapsed and re-expanded on click.
+    fireEvent.click(getByTestId('mas-iphone-option-a-toggle'));
+    expect(getByTestId('mas-iphone-option-a-toggle').getAttribute('aria-expanded')).toBe('false');
+    expect(queryByTestId('mas-iphone-option-a')).toBeNull();
     fireEvent.click(getByTestId('mas-iphone-option-a-toggle'));
     expect(getByTestId('mas-iphone-option-a').textContent).toContain('mobile_assistant_sms.iphone.option_a_step3');
 

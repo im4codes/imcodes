@@ -321,8 +321,8 @@ describe('MobileAssistantSmsCard', () => {
     fireEvent.click(getByTestId('mas-tab-setup'));
     expect(getByTestId('mas-panel-setup').hidden).toBe(false);
 
-    // Tutorial blocks are collapsed by default; expand both Option A and Option B tutorials.
-    fireEvent.click(getByTestId('mas-iphone-option-a-toggle'));
+    // Recommended Option A guide is expanded by default; Option B tutorial remains collapsed by default.
+    expect(getByTestId('mas-iphone-option-a-toggle').getAttribute('aria-expanded')).toBe('true');
     expect(getByTestId('mas-iphone-option-a')).toBeTruthy();
     fireEvent.click(getByTestId('mas-webhook-tutorial-toggle'));
     expect(getByTestId('mas-iphone-option-b')).toBeTruthy();

@@ -74,7 +74,7 @@ export function MobileAssistantSmsIphoneSection({
   const [copiedJson, setCopiedJson] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testOutcome, setTestOutcome] = useState<SmsWebhookTestResult | null>(null);
-  const [optionAOpen, setOptionAOpen] = useState(false);
+  const [optionAOpen, setOptionAOpen] = useState(true);
   const [shortcutsGuideOpen, setShortcutsGuideOpen] = useState(false);
   const [webhookTutorialOpen, setWebhookTutorialOpen] = useState(false);
 
@@ -270,7 +270,7 @@ export function MobileAssistantSmsIphoneSection({
         </div>
       )}
 
-      {/* Option A: Recommended native AppIntent path (iOS & cross-device Web only) — collapsed by default */}
+      {/* Option A: Recommended native AppIntent path (iOS & cross-device Web only) — expanded by default */}
       {showIosGuides && (
       <MasDisclosure
         id="mas-iphone-option-a-disclosure"
