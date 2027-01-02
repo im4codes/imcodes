@@ -144,6 +144,8 @@ export function useMiniApps({
   const readClockRef = useRef<Map<string, number>>(new Map());
   const lastAcceptedListOrderRef = useRef<Map<string, number>>(new Map());
   const lastAcceptedAppOrderRef = useRef<Map<string, number>>(new Map());
+  const lastReachabilityOrderRef = useRef<Map<string, number>>(new Map());
+  const lastGlobalFailureOrderRef = useRef<Map<string, number>>(new Map());
   const prevTargetServerIdsRef = useRef<string[]>([]);
   const accountEpochRef = useRef(0);
   const unsupportedServersRef = useRef<Set<string>>(new Set());
@@ -257,12 +259,38 @@ export function useMiniApps({
   const referencedServerIdsKey = referencedServerIds.join('\0');
   const targetServerIdsKey = targetServerIds.join('\0');
 
+  const applyReachabilityFailure = useCallback((
+    serverId: string,
+    order: number,
+    nextStatus: 'offline' | 'unsupported' | 'error',
+  ): boolean => {
+    const lastReach = lastReachabilityOrderRef.current.get(serverId) ?? 0;
+    if (order < lastReach) return false;
+    lastReachabilityOrderRef.current.set(serverId, order);
+    lastGlobalFailureOrderRef.current.set(
+      serverId,
+      Math.max(lastGlobalFailureOrderRef.current.get(serverId) ?? 0, order),
+    );
+    if (nextStatus === 'unsupported') {
+      unsupportedServersRef.current.add(serverId);
+    } else if (nextStatus === 'offline' || nextStatus === 'error') {
+      // Keep unsupported sticky only when the latest verdict itself is unsupported.
+      unsupportedServersRef.current.delete(serverId);
+    }
+    clearHealthConfirmedForServer(serverId);
+    setServerStatusById((prev) => (prev[serverId] === nextStatus ? prev : { ...prev, [serverId]: nextStatus }));
+    return true;
+  }, [clearHealthConfirmedForServer]);
+
   // Immediately mark offline servers & cancel any in-flight list/detail requests when connectivity changes.
   useEffect(() => {
     const offlineIds = referencedServerIds.filter((id) => serverOnlineById.get(id) === false);
     if (offlineIds.length === 0) return;
     for (const id of offlineIds) {
       invalidateServer(id, true);
+      const order = nextReadOrder(id);
+      lastReachabilityOrderRef.current.set(id, order);
+      lastGlobalFailureOrderRef.current.set(id, order);
     }
     setServerStatusById((prev) => {
       let changed = false;
@@ -276,7 +304,7 @@ export function useMiniApps({
       return changed ? next : prev;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [referencedServerIdsKey, targetServerIdsKey, invalidateServer]);
+  }, [referencedServerIdsKey, targetServerIdsKey, invalidateServer, nextReadOrder]);
 
   // Abort, invalidate, and downgrade stale 'ok' servers when they leave the active polling set.
   useEffect(() => {
@@ -322,6 +350,8 @@ export function useMiniApps({
         readClockRef.current.clear();
         lastAcceptedListOrderRef.current.clear();
         lastAcceptedAppOrderRef.current.clear();
+        lastReachabilityOrderRef.current.clear();
+        lastGlobalFailureOrderRef.current.clear();
         unsupportedServersRef.current.clear();
         setAppsByKey({});
         setAppsByPortKey({});
@@ -336,8 +366,13 @@ export function useMiniApps({
 
   const applyServerList = useCallback((serverId: string, records: MiniAppRecord[], readOrder: number) => {
     const lastListOrder = lastAcceptedListOrderRef.current.get(serverId) ?? 0;
-    if (readOrder < lastListOrder) return false;
+    const lastGlobalFail = lastGlobalFailureOrderRef.current.get(serverId) ?? 0;
+    if (readOrder < lastListOrder || readOrder < lastGlobalFail) return false;
     lastAcceptedListOrderRef.current.set(serverId, readOrder);
+    lastReachabilityOrderRef.current.set(
+      serverId,
+      Math.max(lastReachabilityOrderRef.current.get(serverId) ?? 0, readOrder),
+    );
 
     const prefix = `${serverId}\0`;
     const recordById = new Map<string, MiniAppRecord>();
@@ -449,9 +484,9 @@ export function useMiniApps({
     });
 
     setAppsByPortKey((prev) => {
-      let changed = false;
       const next: Record<string, MiniAppRecord> = {};
       const portPrefix = `${serverId}\0:`;
+      const protectedPortKeys = new Set<string>();
       for (const [k, v] of Object.entries(prev)) {
         if (!k.startsWith(portPrefix)) {
           next[k] = v;
@@ -460,8 +495,7 @@ export function useMiniApps({
         // Keep port index entries belonging to apps protected by a newer detail/mutation.
         if (protectedAppIds.has(v.manifest.id)) {
           next[k] = v;
-        } else {
-          changed = true;
+          protectedPortKeys.add(k);
         }
       }
       for (const appId of acceptedAppIds) {
@@ -470,20 +504,17 @@ export function useMiniApps({
         const port = merged.runtime.port ?? merged.manifest.port;
         if (typeof port !== 'number') continue;
         const pKey = miniAppPortKey(serverId, port);
+        if (protectedPortKeys.has(pKey)) continue;
         const existing = prev[pKey];
-        if (isRecordEqual(existing, merged)) {
-          next[pKey] = existing!;
-        } else {
-          next[pKey] = merged;
-          changed = true;
-        }
+        next[pKey] = isRecordEqual(existing, merged) ? existing! : merged;
       }
-      if (!changed) {
-        const prevKeys = Object.keys(prev).filter((k) => k.startsWith(portPrefix)).length;
-        const nextKeys = Object.keys(next).filter((k) => k.startsWith(portPrefix)).length;
-        if (prevKeys !== nextKeys) changed = true;
+      const prevKeys = Object.keys(prev);
+      const nextKeys = Object.keys(next);
+      if (prevKeys.length !== nextKeys.length) return next;
+      for (const k of nextKeys) {
+        if (prev[k] !== next[k]) return next;
       }
-      return changed ? next : prev;
+      return prev;
     });
 
     setHealthConfirmedByKey((prev) => {
@@ -595,19 +626,16 @@ export function useMiniApps({
         return;
       }
       const code = mapMiniAppErrorCode(err);
-      let nextStatus: MiniAppServerPollStatus = 'error';
-      if (code === 'unsupported') {
-        unsupportedServersRef.current.add(serverId);
-        nextStatus = 'unsupported';
-      } else if (code === 'daemon_offline') {
-        nextStatus = 'offline';
-      }
+      const nextStatus: MiniAppServerPollStatus = code === 'unsupported'
+        ? 'unsupported'
+        : code === 'daemon_offline'
+          ? 'offline'
+          : 'error';
+      if (!applyReachabilityFailure(serverId, readOrder, nextStatus)) return;
       lastAcceptedListOrderRef.current.set(
         serverId,
         Math.max(lastAcceptedListOrderRef.current.get(serverId) ?? 0, readOrder),
       );
-      clearHealthConfirmedForServer(serverId);
-      setServerStatusById((prev) => (prev[serverId] === nextStatus ? prev : { ...prev, [serverId]: nextStatus }));
     } finally {
       if (listSeqRef.current.get(serverId) === seq) {
         inFlightRef.current.delete(serverId);
@@ -616,7 +644,7 @@ export function useMiniApps({
         }
       }
     }
-  }, [applyServerList, bumpListSeq, clearHealthConfirmedForServer, invalidateServer, nextReadOrder]);
+  }, [applyReachabilityFailure, applyServerList, bumpListSeq, clearHealthConfirmedForServer, invalidateServer, nextReadOrder]);
 
   const refresh = useCallback(async (serverId?: string) => {
     if (serverId) {
@@ -648,6 +676,7 @@ export function useMiniApps({
       const minOrder = Math.max(
         lastAcceptedListOrderRef.current.get(serverId) ?? 0,
         lastAcceptedAppOrderRef.current.get(key) ?? 0,
+        lastGlobalFailureOrderRef.current.get(serverId) ?? 0,
       );
       return readOrder >= minOrder;
     };
@@ -656,41 +685,47 @@ export function useMiniApps({
       const record = await getMiniApp(serverId, appId, ctrl.signal);
       if (!isStillValid()) return null;
       if (!isOrderFresh()) {
-        // Reject stale health/runtime/existence/port writes; only supplement longer static description on the same manifest revision.
-        setAppsByKey((prev) => {
-          const existing = prev[key];
-          if (
-            !existing
-            || existing.manifest.updatedAt !== record.manifest.updatedAt
-            || record.manifest.description.length <= existing.manifest.description.length
-          ) {
-            return prev;
-          }
-          return {
-            ...prev,
-            [key]: {
-              manifest: { ...existing.manifest, description: record.manifest.description },
-              runtime: existing.runtime,
-            },
-          };
-        });
+        // Reject stale health/runtime/existence/port/reachability writes; only supplement longer description if not globally failed.
+        if (readOrder >= (lastGlobalFailureOrderRef.current.get(serverId) ?? 0)) {
+          setAppsByKey((prev) => {
+            const existing = prev[key];
+            if (
+              !existing
+              || existing.manifest.updatedAt !== record.manifest.updatedAt
+              || record.manifest.description.length <= existing.manifest.description.length
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [key]: {
+                manifest: { ...existing.manifest, description: record.manifest.description },
+                runtime: existing.runtime,
+              },
+            };
+          });
+        }
         return null;
       }
       lastAcceptedAppOrderRef.current.set(key, readOrder);
-      // Single-app detail confirms only this app; it never promotes the whole server to 'ok'.
+      lastReachabilityOrderRef.current.set(
+        serverId,
+        Math.max(lastReachabilityOrderRef.current.get(serverId) ?? 0, readOrder),
+      );
+      unsupportedServersRef.current.delete(serverId);
+      // Single-app recovery moves a failed server to 'loading' so only this app is confirmed while peers remain unknown.
+      setServerStatusById((prev) => (
+        prev[serverId] === 'offline' || prev[serverId] === 'unsupported' || prev[serverId] === 'error'
+          ? { ...prev, [serverId]: 'loading' }
+          : prev
+      ));
       mergeSingleRecord(serverId, record);
       return record;
     } catch (err) {
-      if (!isStillValid() || !isOrderFresh()) return null;
+      if (!isStillValid() || readOrder < (lastReachabilityOrderRef.current.get(serverId) ?? 0)) return null;
       const code = mapMiniAppErrorCode(err);
       if (code === 'daemon_offline' || code === 'unsupported') {
-        if (code === 'unsupported') unsupportedServersRef.current.add(serverId);
-        clearHealthConfirmedForServer(serverId);
-        const nextStatus: MiniAppServerPollStatus = code === 'daemon_offline' ? 'offline' : 'unsupported';
-        setServerStatusById((prev) => (prev[serverId] === nextStatus ? prev : {
-          ...prev,
-          [serverId]: nextStatus,
-        }));
+        applyReachabilityFailure(serverId, readOrder, code === 'daemon_offline' ? 'offline' : 'unsupported');
       }
       return null;
     } finally {
@@ -698,7 +733,7 @@ export function useMiniApps({
         detailAbortControllersRef.current.delete(key);
       }
     }
-  }, [bumpAppDetailSeq, clearHealthConfirmedForServer, mergeSingleRecord, nextReadOrder]);
+  }, [applyReachabilityFailure, bumpAppDetailSeq, mergeSingleRecord, nextReadOrder]);
 
   useEffect(() => {
     if (!enabled || targetServerIds.length === 0) return;
@@ -788,6 +823,7 @@ export function useMiniApps({
     // Invalidate any in-flight list polls on this server and detail requests for this app.
     bumpListSeq(serverId);
     bumpAppDetailSeq(serverId, appId);
+    const actionStartOrder = nextReadOrder(serverId);
     setBusyByKey((prev) => ({ ...prev, [key]: actionName }));
     setErrorByKey((prev) => ({ ...prev, [key]: null }));
     try {
@@ -795,7 +831,18 @@ export function useMiniApps({
       if (!mountedRef.current || epoch !== accountEpochRef.current) return null;
       bumpListSeq(serverId);
       bumpAppDetailSeq(serverId, appId);
-      lastAcceptedAppOrderRef.current.set(key, nextReadOrder(serverId));
+      const settledOrder = nextReadOrder(serverId);
+      lastAcceptedAppOrderRef.current.set(key, settledOrder);
+      lastReachabilityOrderRef.current.set(
+        serverId,
+        Math.max(lastReachabilityOrderRef.current.get(serverId) ?? 0, settledOrder),
+      );
+      unsupportedServersRef.current.delete(serverId);
+      setServerStatusById((prev) => (
+        prev[serverId] === 'offline' || prev[serverId] === 'unsupported' || prev[serverId] === 'error'
+          ? { ...prev, [serverId]: 'loading' }
+          : prev
+      ));
       updateSingleRuntime(serverId, runtime);
       return runtime;
     } catch (err) {
@@ -803,12 +850,7 @@ export function useMiniApps({
       const code = mapMiniAppErrorCode(err);
       setErrorByKey((prev) => ({ ...prev, [key]: code }));
       if (code === 'daemon_offline' || code === 'unsupported') {
-        if (code === 'unsupported') unsupportedServersRef.current.add(serverId);
-        clearHealthConfirmedForServer(serverId);
-        setServerStatusById((prev) => ({
-          ...prev,
-          [serverId]: code === 'daemon_offline' ? 'offline' : 'unsupported',
-        }));
+        applyReachabilityFailure(serverId, actionStartOrder, code === 'daemon_offline' ? 'offline' : 'unsupported');
       }
       return null;
     } finally {
@@ -816,7 +858,7 @@ export function useMiniApps({
         setBusyByKey((prev) => ({ ...prev, [key]: null }));
       }
     }
-  }, [bumpAppDetailSeq, bumpListSeq, clearHealthConfirmedForServer, nextReadOrder, updateSingleRuntime]);
+  }, [applyReachabilityFailure, bumpAppDetailSeq, bumpListSeq, nextReadOrder, updateSingleRuntime]);
 
   const start = useCallback((serverId: string, appId: string) => (
     runLifecycleAction(serverId, appId, 'start', () => startMiniApp(serverId, appId))

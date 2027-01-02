@@ -1052,4 +1052,139 @@ describe('mini-apps UI components', () => {
     expect(screen.getByTestId('ma-manage-drawer').querySelector('[data-state="unknown"]')).not.toBeNull();
     expect(screen.getByTestId('ma-uptime-value').textContent).toBe('—');
   });
+
+  it('orders reachability errors uniformly across LIST/GET/501 and preserves appsByPortKey reference on identical polls', async () => {
+    const notesHealthy = makeRecord('notes', 'Notes', 18401, 'healthy');
+    const dashHealthy = makeRecord('dash', 'Dash', 18402, 'healthy');
+    mockListMiniApps.mockResolvedValueOnce([notesHealthy, dashHealthy]);
+
+    let hook!: ReturnType<typeof useMiniApps>;
+    function Probe() {
+      const bookmarks = [
+        makeBookmark('bm-notes', 'Notes', 18401, 'notes', 'srv-1'),
+        makeBookmark('bm-dash', 'Dash', 18402, 'dash', 'srv-1'),
+      ];
+      hook = useMiniApps({
+        bookmarks,
+        servers: [{ id: 'srv-1', name: 'S1', online: true }],
+        enabled: true,
+      });
+      return (
+        <LocalPreviewBookmarksView
+          bookmarks={bookmarks}
+          servers={[{ id: 'srv-1', name: 'S1', online: true }]}
+          currentServerId="srv-1"
+          filter="all"
+          loading={false}
+          saving={false}
+          error={null}
+          onLaunch={() => {}}
+          onEdit={() => {}}
+          onTogglePin={() => {}}
+          onDelete={() => {}}
+          miniAppsByKey={hook.appsByKey}
+          miniAppsByPortKey={hook.appsByPortKey}
+          miniAppHealthConfirmedByKey={hook.healthConfirmedByKey}
+          miniAppServerStatusById={hook.serverStatusById}
+        />
+      );
+    }
+
+    render(<Probe />);
+    await waitFor(() => expect(hook.serverStatusById['srv-1']).toBe('ok'));
+
+    // P2: identical consecutive LIST polls preserve appsByPortKey reference.
+    const portMapBefore = hook.appsByPortKey;
+    mockListMiniApps.mockResolvedValueOnce([notesHealthy, dashHealthy]);
+    await act(async () => {
+      await hook.refresh('srv-1');
+    });
+    expect(hook.appsByPortKey).toBe(portMapBefore);
+
+    // Counterexample ①: older LIST(healthy) hangs; newer GET fails 503 offline; late LIST MUST NOT restore green Running.
+    let resolveOldHealthyList!: (recs: MiniAppRecord[]) => void;
+    mockListMiniApps.mockImplementationOnce(() => new Promise((res) => { resolveOldHealthyList = res; }));
+    act(() => {
+      void hook.refresh('srv-1');
+    });
+    mockGetMiniApp.mockRejectedValueOnce(new ApiError(503, 'daemon_offline'));
+    await act(async () => {
+      await hook.loadDetail('srv-1', 'notes');
+    });
+    expect(hook.serverStatusById['srv-1']).toBe('offline');
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="offline"]')).not.toBeNull();
+
+    await act(async () => {
+      resolveOldHealthyList([notesHealthy, dashHealthy]);
+    });
+    expect(hook.serverStatusById['srv-1']).toBe('offline');
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="offline"]')).not.toBeNull();
+    expect(hook.healthConfirmedByKey[miniAppRecordKey('srv-1', 'notes')]).toBeUndefined();
+
+    // Recovery after offline: single-app GET confirms ONLY notes (moves server offline->loading, dash stays unknown).
+    mockGetMiniApp.mockResolvedValueOnce(notesHealthy);
+    await act(async () => {
+      await hook.loadDetail('srv-1', 'notes');
+    });
+    expect(hook.serverStatusById['srv-1']).toBe('loading');
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="healthy"]')).not.toBeNull();
+    expect(screen.getByTestId('lpb-card-bm-dash').querySelector('[data-state="unknown"]')).not.toBeNull();
+
+    // Counterexample ②: older LIST hangs then rejects 503 AFTER newer GET confirmed notes; MUST NOT flip offline or clear notes.
+    let rejectOldList!: (err: unknown) => void;
+    mockListMiniApps.mockImplementationOnce(() => new Promise((_res, rej) => { rejectOldList = rej; }));
+    act(() => {
+      void hook.refresh('srv-1');
+    });
+    mockGetMiniApp.mockResolvedValueOnce(notesHealthy);
+    await act(async () => {
+      await hook.loadDetail('srv-1', 'notes');
+    });
+    await act(async () => {
+      rejectOldList(new ApiError(503, 'daemon_offline'));
+    });
+    expect(hook.serverStatusById['srv-1']).toBe('loading');
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="healthy"]')).not.toBeNull();
+
+    // Cross-app old 501 error MUST NOT mark server unsupported or clear newer app confirmation or block polling.
+    let rejectOldUnsupported!: (err: unknown) => void;
+    mockGetMiniApp.mockImplementationOnce(() => new Promise((_res, rej) => { rejectOldUnsupported = rej; }));
+    let oldUnsupportedPromise!: Promise<MiniAppRecord | null>;
+    act(() => {
+      oldUnsupportedPromise = hook.loadDetail('srv-1', 'dash');
+    });
+    mockGetMiniApp.mockResolvedValueOnce(notesHealthy);
+    await act(async () => {
+      await hook.loadDetail('srv-1', 'notes');
+    });
+    await act(async () => {
+      rejectOldUnsupported(new ApiError(501, 'unsupported'));
+      expect(await oldUnsupportedPromise).toBeNull();
+    });
+    expect(hook.serverStatusById['srv-1']).toBe('loading');
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="healthy"]')).not.toBeNull();
+
+    // Newest 501 marks unsupported, blocks older healthy LIST, and stops non-forced polling; fresh LIST recovers cleanly.
+    let resolveStaleListBefore501!: (recs: MiniAppRecord[]) => void;
+    mockListMiniApps.mockImplementationOnce(() => new Promise((res) => { resolveStaleListBefore501 = res; }));
+    act(() => {
+      void hook.refresh('srv-1');
+    });
+    mockGetMiniApp.mockRejectedValueOnce(new ApiError(501, 'unsupported'));
+    await act(async () => {
+      await hook.loadDetail('srv-1', 'notes');
+    });
+    expect(hook.serverStatusById['srv-1']).toBe('unsupported');
+    await act(async () => {
+      resolveStaleListBefore501([notesHealthy, dashHealthy]);
+    });
+    expect(hook.serverStatusById['srv-1']).toBe('unsupported');
+
+    mockListMiniApps.mockResolvedValueOnce([notesHealthy, dashHealthy]);
+    await act(async () => {
+      await hook.refresh('srv-1');
+    });
+    expect(hook.serverStatusById['srv-1']).toBe('ok');
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="healthy"]')).not.toBeNull();
+  });
 });
