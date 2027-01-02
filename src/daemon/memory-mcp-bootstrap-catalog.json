@@ -9357,6 +9357,129 @@
       }
     },
     {
+      "name": "mini_apps_manage",
+      "description": "Manage local Mini-Apps (`imcodes apps`).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "get",
+              "create",
+              "start",
+              "stop",
+              "restart",
+              "logs",
+              "health",
+              "schema",
+              "backup",
+              "uninstall"
+            ]
+          },
+          "appId": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 48
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 280
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32
+          },
+          "entry": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 18400,
+            "maximum": 18999
+          },
+          "healthPath": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "schemaPath": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "autoStart": {
+            "type": "boolean"
+          },
+          "startImmediately": {
+            "type": "boolean"
+          },
+          "env": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "files": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "bookmark": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string",
+                "maxLength": 512
+              }
+            },
+            "additionalProperties": false
+          },
+          "lines": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500
+          },
+          "outputPath": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "keepBookmark": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
       "name": "mobile_assistant_status",
       "description": "List phones & capabilities.",
       "inputSchema": {

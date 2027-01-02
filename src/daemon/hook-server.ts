@@ -96,6 +96,8 @@ import {
 import { getAuthenticatedCapabilityOwner } from '../capability/capability-authorization.js';
 import { ADVISORY_COUNCIL_HOOK_PATH } from '../../shared/advisory-council.js';
 import { ORG_UNIT_PROVISION_HOOK_PATH } from '../../shared/org-units.js';
+import { MINI_APPS_HOOK_PATH } from '../../shared/mini-apps.js';
+import { handleMiniAppsHookRequest, type MiniAppsRpcResponse } from './mini-apps/local-ipc.js';
 import { isLocalOrgHierarchyDirectPair } from './session-identity-resolver.js';
 
 function checkLocalOrgHierarchyDirectPairSync(fromName: string, toName: string): boolean {
@@ -1497,6 +1499,8 @@ export interface HookServerOptions {
   forwardSessionIdentityReport?: (
     report: Record<string, unknown>,
   ) => void | SessionIdentityReportAck | null | Promise<void | SessionIdentityReportAck | null>;
+  /** Test seam overriding the live `MiniAppsRuntimeManager` for `/mini-apps/rpc`. */
+  manageMiniApps?: (request: Record<string, unknown>) => Promise<MiniAppsRpcResponse>;
 }
 
 function readHookBearerOrHeaderToken(headers: http.IncomingHttpHeaders): string | null {
@@ -2131,6 +2135,18 @@ export async function startHookServer(
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
       }
+      return;
+    }
+
+    if (urlPath === MINI_APPS_HOOK_PATH) {
+      await handleMiniAppsHookRequest(req, res, {
+        authorityHome: options.authorityHome,
+        expectedToken: options.sessionIdentityReportToken,
+        readBody,
+        readToken: readHookBearerOrHeaderToken,
+        isParticipantTurn: (sessionName) => readSenderParticipantTurn(sessionName) !== null,
+        manageMiniApps: options.manageMiniApps,
+      });
       return;
     }
 

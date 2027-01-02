@@ -9,12 +9,14 @@ import {
   normalizeMiniAppManifest,
   validateMiniAppRelativeEntryPath,
   type MiniAppBackupResult,
+  type MiniAppBookmarkConfig,
   type MiniAppManifest,
   type MiniAppPortChangeEvent,
   type MiniAppRecord,
   type MiniAppRuntimeStatus,
 } from '../../../shared/mini-apps.js';
 import { exportMiniAppBackup } from './backup.js';
+import { MiniAppBookmarkSync, type MiniAppBookmarkSyncOptions } from './bookmark-sync.js';
 import { fetchMiniAppSchema, probeMiniAppHealth } from './health-probe.js';
 import { readMiniAppLogTail } from './log-rotator.js';
 import { assertLoopbackHost, MiniAppPortAllocator, type MiniAppPortProbe } from './port-allocator.js';
@@ -37,8 +39,13 @@ export interface CreateMiniAppParams {
   schemaPath?: string;
   autoStart?: boolean;
   env?: Record<string, string>;
+  bookmark?: MiniAppBookmarkConfig;
   files?: Record<string, string | Buffer>;
   startImmediately?: boolean;
+}
+
+export interface UninstallMiniAppOptions {
+  keepBookmark?: boolean;
 }
 
 export interface MiniAppsRuntimeManagerOptions
@@ -47,22 +54,57 @@ export interface MiniAppsRuntimeManagerOptions
   maxPort?: number;
   probePort?: MiniAppPortProbe;
   onPortChanged?: (event: MiniAppPortChangeEvent) => void;
+  /** Pass `null` to disable bookmark sync in unit tests, or options to customize endpoint/fetch. */
+  bookmarkSync?: MiniAppBookmarkSync | Omit<MiniAppBookmarkSyncOptions, 'store'> | null;
 }
 
 export class MiniAppsRuntimeManager {
   readonly store: MiniAppStore;
   readonly portAllocator: MiniAppPortAllocator;
   readonly supervisor: MiniAppSupervisor;
+  readonly bookmarkSync: MiniAppBookmarkSync | null;
 
   constructor(options: MiniAppsRuntimeManagerOptions = {}) {
     const safeHost = assertLoopbackHost(options.host);
     this.store = new MiniAppStore();
+    if (options.bookmarkSync === null) {
+      this.bookmarkSync = null;
+    } else if (options.bookmarkSync instanceof MiniAppBookmarkSync) {
+      this.bookmarkSync = options.bookmarkSync;
+    } else {
+      this.bookmarkSync = new MiniAppBookmarkSync({
+        store: this.store,
+        ...options.bookmarkSync,
+      });
+    }
     const emitPortChanged = (event: MiniAppPortChangeEvent) => {
       options.onPortChanged?.(event);
       options.callbacks?.onAppPortChanged?.(event);
+      if (this.bookmarkSync) {
+        const status = this.supervisor.getAppStatus(event.appId);
+        // Sync immediately when an already-healthy or previously-bookmarked app changes port.
+        if (status.state === 'healthy') {
+          void this.bookmarkSync.syncApp(event.appId, event.port);
+        } else {
+          void this.store.getApp(event.appId)
+            .then((manifest) => {
+              if (manifest.bookmarkId && manifest.bookmark?.enabled !== false) {
+                return this.bookmarkSync?.syncApp(event.appId, event.port);
+              }
+              return undefined;
+            })
+            .catch(() => undefined);
+        }
+      }
     };
     const callbacks: MiniAppSupervisorCallbacks = {
       ...options.callbacks,
+      onAppHealthy: (status) => {
+        options.callbacks?.onAppHealthy?.(status);
+        if (this.bookmarkSync && status.port !== null) {
+          void this.bookmarkSync.syncApp(status.id, status.port);
+        }
+      },
       onAppPortChanged: emitPortChanged,
     };
     this.portAllocator = new MiniAppPortAllocator({
@@ -112,6 +154,7 @@ export class MiniAppsRuntimeManager {
       schemaPath: params.schemaPath,
       autoStart: params.autoStart ?? false,
       env: params.env ?? {},
+      ...(params.bookmark ? { bookmark: params.bookmark } : {}),
     });
     if (!preflight.ok) {
       throw new MiniAppError(preflight.code, preflight.error);
@@ -153,6 +196,7 @@ export class MiniAppsRuntimeManager {
         schemaPath: params.schemaPath,
         autoStart: params.autoStart,
         env: params.env,
+        ...(params.bookmark ? { bookmark: params.bookmark } : {}),
         files,
       }),
     );
@@ -205,11 +249,29 @@ export class MiniAppsRuntimeManager {
     });
   }
 
-  async uninstallApp(appId: string): Promise<void> {
+  async uninstallApp(appId: string, options: UninstallMiniAppOptions = {}): Promise<void> {
+    let bookmarkSnapshot: { bookmarkId?: string; port?: number; path?: string } = {};
+    try {
+      const existing = await this.store.getApp(appId);
+      bookmarkSnapshot = {
+        ...(existing.bookmarkId ? { bookmarkId: existing.bookmarkId } : {}),
+        ...(existing.port !== undefined ? { port: existing.port } : {}),
+        ...(existing.bookmark?.path ? { path: existing.bookmark.path } : {}),
+      };
+    } catch {
+      // Proceed even if manifest is corrupt/missing so broken apps can still be removed.
+    }
     await this.supervisor.stopAndRunLocked(appId, async () => {
       await this.store.removeAppDir(appId);
       this.supervisor.forgetApp(appId);
     });
+    if (this.bookmarkSync && options.keepBookmark !== true) {
+      await this.bookmarkSync.deleteBookmarkForApp(appId, bookmarkSnapshot);
+    }
+  }
+
+  async flushPendingBookmarkSyncs(): Promise<void> {
+    await this.bookmarkSync?.flushPendingOnReconnect();
   }
 
   async startAutoStartApps(): Promise<void> {
@@ -251,6 +313,7 @@ export {
   MiniAppStore,
   MiniAppPortAllocator,
   MiniAppSupervisor,
+  MiniAppBookmarkSync,
   exportMiniAppBackup,
   buildStarterTemplateFiles,
   readMiniAppLogTail,

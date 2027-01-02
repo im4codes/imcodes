@@ -122,9 +122,13 @@ export const MCP_INJECTED_EXECUTION_BLOCK = Object.freeze({ taskSupport: 'forbid
 // (static_full 108,831 raw / 94,863 authored; dynamic bootstrap 34,116 <= 35,000);
 // calibrate RAW to 111,300 and AUTHORED to 97,300 while keeping BOOTSTRAP (35,000)
 // unchanged.
-export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 97_300;
+// Adding lazy `mini_apps_manage` (`group:mini-apps`, 1,414 raw bytes) brings the
+// full stdio surface to 112,596 raw bytes (static_full 110,448 raw / 96,388 authored;
+// dynamic bootstrap unchanged at 34,264 <= 35,000); calibrate RAW to 112,800 and
+// AUTHORED to 98,700 while keeping BOOTSTRAP (35,000) unchanged.
+export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 98_700;
 // Raw = authored + the MCP SDK framing across all groups.
-export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 111_300;
+export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 112_800;
 /**
  * Default model-visible surface: one discovery tool plus the stable minimal
  * delegation, supervision-task, basic-memory/source-expansion, scheduling,

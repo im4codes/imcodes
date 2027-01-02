@@ -50,6 +50,10 @@ import {
   registerLocalPreviewBookmarksMcpTools,
   type LocalPreviewBookmarksMcpToolDeps,
 } from './local-preview-bookmarks-mcp-tools.js';
+import {
+  registerMiniAppsMcpTools,
+  type MiniAppsMcpToolDeps,
+} from './mini-apps/mcp-tools.js';
 import { registerMobileAssistantMcpTools, type MobileAssistantMcpToolDeps } from './mobile-assistant-mcp.js';
 import { registerOrgUnitsMcpTool, type OrgUnitsMcpToolDeps } from './org-units-mcp.js';
 import {
@@ -784,6 +788,9 @@ export function createMemoryMcpServer(
         }
       : {}),
   } satisfies LocalPreviewBookmarksMcpToolDeps)) registered.set(name, tool);
+  for (const [name, tool] of registerMiniAppsMcpTools(server, caller, {
+    ...(toolDeps.miniAppsToolDeps ? toolDeps.miniAppsToolDeps : {}),
+  } satisfies MiniAppsMcpToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerMobileAssistantMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   const rawOrgUnitsToolDeps = (toolDeps as { orgUnitsToolDeps?: OrgUnitsMcpToolDeps }).orgUnitsToolDeps;
   const mergedOrgUnitsDeps = mergeOrgUnitsToolDeps(rawOrgUnitsToolDeps, sharedAuthorityOptions);

@@ -12,6 +12,7 @@ import { P2P_MCP_TOOL_NAME_LIST } from './p2p-mcp-tools.js';
 import { REMOTE_EXEC_MAX_TIMEOUT_MS } from './remote-exec.js';
 import { VOICE_HOTWORDS_MCP_TOOLS } from './voice-hotwords.js';
 import { LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL } from './local-preview-bookmarks.js';
+import { MINI_APPS_MCP_GROUP, MINI_APPS_MCP_TOOL } from './mini-apps.js';
 import { COLLAB_MCP_TOOL_NAME_LIST } from './cross-server-collab.js';
 import { QUICK_COLLAB_MCP_TOOL_NAME_LIST } from './quick-collab-agents.js';
 import { ADVISORY_COUNCIL_MCP_GROUP_ID, ADVISORY_COUNCIL_MCP_TOOL } from './advisory-council.js';
@@ -295,6 +296,12 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
     aliases: Object.freeze(['advisory council', 'advisor', 'advisors', '参谋团', '参谋']),
     summary: 'Configure 0-5 pinned heterogeneous advisors per Brain session (templates, custom, remove).',
     tools: Object.freeze([ADVISORY_COUNCIL_MCP_TOOL]),
+  }),
+  Object.freeze({
+    id: MINI_APPS_MCP_GROUP,
+    aliases: Object.freeze(['mini app', 'mini apps', 'mini-app', 'mini-apps', 'local app', 'local apps', 'imcodes apps', '小应用', '本地应用', '自建应用']),
+    summary: 'Create, start, stop, inspect, backup, and uninstall daemon-supervised local Mini-Apps (mini_apps_manage).',
+    tools: Object.freeze([MINI_APPS_MCP_TOOL]),
   }),
 ]);
 

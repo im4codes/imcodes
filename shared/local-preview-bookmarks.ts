@@ -6,6 +6,7 @@
  */
 
 import { parseTcpTunnelPort } from './local-tcp-tunnel.js';
+import { isValidMiniAppId } from './mini-apps.js';
 
 export const LOCAL_PREVIEW_BOOKMARKS_PREF_KEY = 'local_preview_bookmarks_v1' as const;
 export const LOCAL_PREVIEW_BOOKMARKS_API_PATH = '/api/local-preview-bookmarks' as const;
@@ -30,6 +31,7 @@ export const LOCAL_PREVIEW_BOOKMARK_ERRORS = Object.freeze({
   FORBIDDEN: 'forbidden',
   INVALID_PORT: 'invalid_port',
   INVALID_SERVER_ID: 'invalid_server_id',
+  INVALID_MANAGED_APP_ID: 'invalid_managed_app_id',
 } as const);
 
 export interface LocalPreviewBookmark {
@@ -40,6 +42,8 @@ export interface LocalPreviewBookmark {
   port: number;
   path: string;
   pinned: boolean;
+  /** Optional link to a daemon-managed Mini-App id (`shared/mini-apps.ts`). */
+  managedAppId?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -58,6 +62,8 @@ export interface LocalPreviewBookmarkUpsertInput {
   port: number | string;
   path?: string;
   pinned?: boolean;
+  /** Pass a valid app id to link, `null` to clear, or omit to preserve existing link. */
+  managedAppId?: string | null;
 }
 
 export interface LocalPreviewBookmarkDeleteSelector {
@@ -69,7 +75,7 @@ export interface LocalPreviewBookmarkDeleteSelector {
 
 export type LocalPreviewBookmarkUpsertResult =
   | { ok: true; store: LocalPreviewBookmarkStore; bookmark: LocalPreviewBookmark }
-  | { ok: false; error: 'invalid_server_id' | 'invalid_port' | 'limit_reached' | 'bookmark_conflict' };
+  | { ok: false; error: 'invalid_server_id' | 'invalid_port' | 'invalid_managed_app_id' | 'limit_reached' | 'bookmark_conflict' };
 
 export type LocalPreviewBookmarkDeleteResult =
   | { ok: true; deleted: boolean; store: LocalPreviewBookmarkStore }
@@ -107,6 +113,11 @@ export function normalizeLocalPreviewBookmarkId(raw: unknown): string | null {
   const cleaned = stripControlChars(raw).trim();
   if (!cleaned || cleaned.length > LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_ID_CHARS) return null;
   return cleaned;
+}
+
+export function normalizeLocalPreviewBookmarkManagedAppId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  return isValidMiniAppId(raw) ? raw : null;
 }
 
 export function normalizeLocalPreviewBookmarkServerId(raw: unknown): string | null {
@@ -184,6 +195,7 @@ function sanitizeBookmarkEntry(raw: unknown): LocalPreviewBookmark | null {
   const title = normalizeLocalPreviewBookmarkTitle(raw.title, port, path);
   const serverNameSnapshot = normalizeLocalPreviewBookmarkServerName(raw.serverNameSnapshot, serverId);
   const pinned = raw.pinned === true;
+  const managedAppId = normalizeLocalPreviewBookmarkManagedAppId(raw.managedAppId);
   const createdAt = normalizeNonNegativeInt(raw.createdAt, 0);
   const updatedAt = normalizeNonNegativeInt(raw.updatedAt, createdAt);
   return {
@@ -194,6 +206,7 @@ function sanitizeBookmarkEntry(raw: unknown): LocalPreviewBookmark | null {
     port,
     path,
     pinned,
+    ...(managedAppId ? { managedAppId } : {}),
     createdAt,
     updatedAt,
   };
@@ -263,16 +276,29 @@ export function upsertLocalPreviewBookmark(
   const targetKey = makeLocalPreviewBookmarkTargetKey(serverId, port, path);
   const explicitId = input.id !== undefined ? normalizeLocalPreviewBookmarkId(input.id) : null;
 
+  let explicitManagedAppId: string | null | undefined;
+  if (input.managedAppId === null) {
+    explicitManagedAppId = null;
+  } else if (input.managedAppId !== undefined) {
+    const cleanManagedAppId = normalizeLocalPreviewBookmarkManagedAppId(input.managedAppId);
+    if (!cleanManagedAppId) return { ok: false, error: LOCAL_PREVIEW_BOOKMARK_ERRORS.INVALID_MANAGED_APP_ID };
+    explicitManagedAppId = cleanManagedAppId;
+  }
+
   const existingById = explicitId ? store.items.find((item) => item.id === explicitId) : undefined;
+  const existingByManagedAppId = !explicitId && typeof explicitManagedAppId === 'string'
+    ? store.items.find((item) => item.serverId === serverId && item.managedAppId === explicitManagedAppId)
+    : undefined;
   const existingByTarget = store.items.find(
     (item) => makeLocalPreviewBookmarkTargetKey(item.serverId, item.port, item.path) === targetKey,
   );
-  // Editing an existing bookmark must never silently delete a distinct card
-  // that already owns the requested target triple.
-  if (existingById && existingByTarget && existingById.id !== existingByTarget.id) {
+  // Editing an existing bookmark (by id or managedAppId) must never silently delete
+  // a distinct card that already owns the requested target triple.
+  const identityMatch = existingById ?? existingByManagedAppId;
+  if (identityMatch && existingByTarget && identityMatch.id !== existingByTarget.id) {
     return { ok: false, error: LOCAL_PREVIEW_BOOKMARK_ERRORS.CONFLICT };
   }
-  const baseExisting = existingById ?? existingByTarget;
+  const baseExisting = identityMatch ?? existingByTarget;
 
   const hasExplicitTitle = typeof input.title === 'string' && stripControlChars(input.title).trim().length > 0;
   const title = hasExplicitTitle
@@ -288,6 +314,10 @@ export function upsertLocalPreviewBookmark(
     ? input.pinned
     : (baseExisting?.pinned ?? false);
 
+  const managedAppId = explicitManagedAppId === null
+    ? undefined
+    : (explicitManagedAppId ?? baseExisting?.managedAppId);
+
   const nextId = baseExisting?.id ?? explicitId ?? generateBookmarkId(now);
   const createdAt = baseExisting?.createdAt ?? Math.trunc(now);
   const updatedAt = Math.max(Math.trunc(now), (baseExisting?.updatedAt ?? 0) + (baseExisting ? 1 : 0));
@@ -300,6 +330,7 @@ export function upsertLocalPreviewBookmark(
     port,
     path,
     pinned,
+    ...(managedAppId ? { managedAppId } : {}),
     createdAt,
     updatedAt,
   };

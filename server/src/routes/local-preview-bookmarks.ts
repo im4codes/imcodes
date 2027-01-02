@@ -26,6 +26,7 @@ import {
   emptyLocalPreviewBookmarkStore,
   makeLocalPreviewBookmarkTargetKey,
   normalizeLocalPreviewBookmarkId,
+  normalizeLocalPreviewBookmarkManagedAppId,
   normalizeLocalPreviewBookmarkPath,
   normalizeLocalPreviewBookmarkServerId,
   normalizeLocalPreviewBookmarkStore,
@@ -230,6 +231,16 @@ localPreviewBookmarksRoutes.post('/', async (c) => {
   if (pinned === null) {
     return c.json({ error: 'invalid_pinned' }, 400);
   }
+  let managedAppId: string | null | undefined;
+  if (body.managedAppId === null) {
+    managedAppId = null;
+  } else if (body.managedAppId !== undefined) {
+    const cleanManagedAppId = normalizeLocalPreviewBookmarkManagedAppId(body.managedAppId);
+    if (!cleanManagedAppId) {
+      return c.json({ error: LOCAL_PREVIEW_BOOKMARK_ERRORS.INVALID_MANAGED_APP_ID }, 400);
+    }
+    managedAppId = cleanManagedAppId;
+  }
   const hasExpectedUpdatedAt = body.expectedUpdatedAt !== undefined;
   const expectedUpdatedAt = hasExpectedUpdatedAt
     ? (typeof body.expectedUpdatedAt === 'number' && Number.isFinite(body.expectedUpdatedAt) && body.expectedUpdatedAt >= 0
@@ -319,6 +330,7 @@ localPreviewBookmarksRoutes.post('/', async (c) => {
       port,
       ...(hasExplicitPath ? { path } : {}),
       ...(pinned !== undefined ? { pinned } : {}),
+      ...(managedAppId !== undefined ? { managedAppId } : {}),
     });
     if (!upserted.ok) {
       const isConflict = upserted.error === LOCAL_PREVIEW_BOOKMARK_ERRORS.CONFLICT;

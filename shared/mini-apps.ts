@@ -12,8 +12,25 @@ export const MINI_APPS_PORT_RANGE = {
 export const MINI_APPS_LOOPBACK_HOST = '127.0.0.1' as const;
 export const MINI_APPS_MANIFEST_VERSION = 1 as const;
 export const MINI_APPS_API_PATH = '/api/mini-apps' as const;
+export const MINI_APPS_HOOK_PATH = '/mini-apps/rpc' as const;
+export const MINI_APPS_HOOK_MAX_BODY_BYTES = 2 * 1024 * 1024;
 export const MINI_APPS_MCP_TOOL = 'mini_apps_manage' as const;
 export const MINI_APPS_MCP_GROUP = 'mini-apps' as const;
+
+export const MINI_APPS_MCP_ACTIONS = [
+  'list',
+  'get',
+  'create',
+  'start',
+  'stop',
+  'restart',
+  'logs',
+  'health',
+  'schema',
+  'backup',
+  'uninstall',
+] as const;
+export type MiniAppMcpAction = (typeof MINI_APPS_MCP_ACTIONS)[number];
 
 export const MINI_APPS_STATES = [
   'stopped',
@@ -119,6 +136,12 @@ const SAFE_HTTP_PATH_RE = /^\/(?:[A-Za-z0-9\-._~:@!$&'()*+,;=/]|%[0-9A-Fa-f]{2})
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
+export interface MiniAppBookmarkConfig {
+  enabled?: boolean;
+  pinned?: boolean;
+  path?: string;
+}
+
 export interface MiniAppManifest {
   manifestVersion: typeof MINI_APPS_MANIFEST_VERSION;
   id: string;
@@ -131,6 +154,8 @@ export interface MiniAppManifest {
   schemaPath: string;
   autoStart: boolean;
   env: Record<string, string>;
+  bookmark?: MiniAppBookmarkConfig;
+  bookmarkId?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -201,7 +226,7 @@ export class MiniAppError extends Error {
     super(message);
     this.name = 'MiniAppError';
     this.code = code;
-    if (options && 'cause' in options) {
+    if (options && 'cause' in options && options.cause !== undefined) {
       (this as Error & { cause?: unknown }).cause = options.cause;
     }
   }
@@ -370,6 +395,29 @@ export function normalizeMiniAppManifest(
   }
   const autoStart = typeof obj.autoStart === 'boolean' ? obj.autoStart : false;
   const { env } = sanitizeMiniAppStaticEnv(obj.env);
+  let bookmark: MiniAppBookmarkConfig | undefined;
+  if (obj.bookmark !== undefined && obj.bookmark !== null) {
+    if (typeof obj.bookmark !== 'object' || Array.isArray(obj.bookmark)) {
+      return { ok: false, code: 'invalid_manifest', error: 'Manifest bookmark config must be an object' };
+    }
+    const rawBm = obj.bookmark as Record<string, unknown>;
+    const bmPathCheck = validateMiniAppHttpPath(rawBm.path, '/');
+    if (!bmPathCheck.ok) {
+      return { ok: false, code: 'invalid_manifest', error: bmPathCheck.error };
+    }
+    bookmark = {
+      ...(typeof rawBm.enabled === 'boolean' ? { enabled: rawBm.enabled } : {}),
+      ...(typeof rawBm.pinned === 'boolean' ? { pinned: rawBm.pinned } : {}),
+      ...(rawBm.path !== undefined ? { path: bmPathCheck.value } : {}),
+    };
+  }
+  let bookmarkId: string | undefined;
+  if (typeof obj.bookmarkId === 'string') {
+    const cleanBookmarkId = obj.bookmarkId.trim();
+    if (cleanBookmarkId && cleanBookmarkId.length <= 64 && !CONTROL_CHAR_RE.test(cleanBookmarkId)) {
+      bookmarkId = cleanBookmarkId;
+    }
+  }
   const createdAt = typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt) && obj.createdAt > 0
     ? Math.trunc(obj.createdAt)
     : now;
@@ -391,6 +439,8 @@ export function normalizeMiniAppManifest(
       schemaPath: schemaCheck.value,
       autoStart,
       env,
+      ...(bookmark ? { bookmark } : {}),
+      ...(bookmarkId ? { bookmarkId } : {}),
       createdAt,
       updatedAt,
     },

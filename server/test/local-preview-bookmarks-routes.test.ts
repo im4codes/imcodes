@@ -506,4 +506,74 @@ describe('local preview bookmarks routes', () => {
     expect(afterList.bookmarks[0]).toMatchObject({ id: 'bm-b', title: 'Card B', pinned: true, port: 4000, path: '/b' });
     expect(afterList.bookmarks[1]).toMatchObject({ id: 'bm-a', title: 'Card A', pinned: false, port: 3000, path: '/a' });
   });
+
+  it('supports optional backward-compatible managedAppId on POST and preserves it across metadata edits', async () => {
+    const { db } = makeMemDb([
+      { id: 'srv-1', user_id: 'user-1', name: 'Office Mac', node_role: 'full', revoked_at: null },
+    ]);
+    const env = makeEnv(db);
+    const app = buildApp(env);
+    const headers = humanHeaders('user-1');
+
+    // Legacy bookmark omits managedAppId.
+    const legacyRes = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ serverId: 'srv-1', port: 3000, path: '/', title: 'Legacy' }),
+    }, env);
+    expect(legacyRes.status).toBe(200);
+    const legacyJson = await legacyRes.json() as { bookmark: Record<string, unknown> };
+    expect('managedAppId' in legacyJson.bookmark).toBe(false);
+
+    // Reject invalid managedAppId.
+    const badRes = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ serverId: 'srv-1', port: 18500, managedAppId: 'INVALID ID!' }),
+    }, env);
+    expect(badRes.status).toBe(400);
+    expect(((await badRes.json()) as { error: string }).error).toBe('invalid_managed_app_id');
+
+    // Create linked bookmark.
+    const appRes = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ serverId: 'srv-1', port: 18500, path: '/ui', title: 'Demo App', pinned: true, managedAppId: 'demo-app' }),
+    }, env);
+    expect(appRes.status).toBe(200);
+    const appJson = await appRes.json() as { bookmark: { id: string; port: number; managedAppId?: string } };
+    expect(appJson.bookmark.managedAppId).toBe('demo-app');
+
+    // Human edit without managedAppId preserves link.
+    const editRes = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: appJson.bookmark.id, serverId: 'srv-1', port: 18500, path: '/ui', title: 'Renamed Demo' }),
+    }, env);
+    expect(editRes.status).toBe(200);
+    const editJson = await editRes.json() as { bookmark: { id: string; title: string; managedAppId?: string } };
+    expect(editJson.bookmark.title).toBe('Renamed Demo');
+    expect(editJson.bookmark.managedAppId).toBe('demo-app');
+
+    // Port update by managedAppId without explicit id updates same bookmark card in place.
+    const bumpRes = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ serverId: 'srv-1', port: 18501, path: '/ui', managedAppId: 'demo-app' }),
+    }, env);
+    expect(bumpRes.status).toBe(200);
+    const bumpJson = await bumpRes.json() as { bookmark: { id: string; port: number; managedAppId?: string } };
+    expect(bumpJson.bookmark.id).toBe(appJson.bookmark.id);
+    expect(bumpJson.bookmark.port).toBe(18501);
+
+    // Explicit null clears managedAppId.
+    const clearRes = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: appJson.bookmark.id, serverId: 'srv-1', port: 18501, path: '/ui', managedAppId: null }),
+    }, env);
+    expect(clearRes.status).toBe(200);
+    const clearJson = await clearRes.json() as { bookmark: Record<string, unknown> };
+    expect('managedAppId' in clearJson.bookmark).toBe(false);
+  });
 });

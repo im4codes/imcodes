@@ -121,7 +121,7 @@ import { timelineStore } from './timeline-store.js';
 import { getDefaultAckOutbox } from './ack-outbox.js';
 import { closeHookServer, drainQueue, startHookServer } from './hook-server.js';
 import { initializeCronRuntime, startCronPreCheckCallbackSweeper, stopCronPreCheckCallbackSweeper } from './cron-executor.js';
-import { initializeMiniAppsRuntime, shutdownMiniAppsRuntime } from './mini-apps/index.js';
+import { getMiniAppsRuntimeManager, initializeMiniAppsRuntime, shutdownMiniAppsRuntime } from './mini-apps/index.js';
 import { initTempFileStore } from '../store/temp-file-store.js';
 import { setupCCHooks } from '../agent/signal.js';
 import type http from 'http';
@@ -1450,6 +1450,7 @@ export async function startup(): Promise<DaemonContext> {
       sessionPersistQueue?.flushOnReconnect();
       void reconcileDurableTransportQueues();
       void drainPendingCollabOnReconnect(serverLink ?? null);
+      void getMiniAppsRuntimeManager()?.flushPendingBookmarkSyncs();
       // Sub-sessions need the same treatment.
       //
       // The server drops its `activeSubSessions` map when the daemon socket

@@ -27,6 +27,7 @@ import {
   sanitizeMiniAppStaticEnv,
   validateMiniAppHttpPath,
   validateMiniAppRelativeEntryPath,
+  type MiniAppBookmarkConfig,
   type MiniAppManifest,
   type MiniAppRegistry,
   type MiniAppRegistryEntry,
@@ -120,6 +121,8 @@ export interface CreateMiniAppInput {
   schemaPath?: string;
   autoStart?: boolean;
   env?: Record<string, string>;
+  bookmark?: MiniAppBookmarkConfig;
+  bookmarkId?: string;
   files: Record<string, string | Buffer>;
 }
 
@@ -133,6 +136,8 @@ export interface UpdateMiniAppPatch {
   schemaPath?: string;
   autoStart?: boolean;
   env?: Record<string, string>;
+  bookmark?: MiniAppBookmarkConfig;
+  bookmarkId?: string | null;
 }
 
 export class MiniAppStore {
@@ -327,6 +332,8 @@ export class MiniAppStore {
         schemaPath: input.schemaPath,
         autoStart: input.autoStart ?? false,
         env: input.env ?? {},
+        ...(input.bookmark ? { bookmark: input.bookmark } : {}),
+        ...(input.bookmarkId ? { bookmarkId: input.bookmarkId } : {}),
         createdAt: now,
         updatedAt: now,
       }, now);
@@ -423,6 +430,14 @@ export class MiniAppStore {
       if (patch.autoStart !== undefined) nextRaw.autoStart = patch.autoStart;
       if (patch.env !== undefined) {
         nextRaw.env = sanitizeMiniAppStaticEnv(patch.env).env;
+      }
+      if (patch.bookmark !== undefined) {
+        nextRaw.bookmark = patch.bookmark;
+      }
+      if (patch.bookmarkId === null) {
+        delete nextRaw.bookmarkId;
+      } else if (patch.bookmarkId !== undefined) {
+        nextRaw.bookmarkId = patch.bookmarkId;
       }
       const normalized = normalizeMiniAppManifest(nextRaw);
       if (!normalized.ok) {
