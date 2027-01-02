@@ -811,4 +811,159 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     const finalStop = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, ...ports }), brokenEnv);
     expect(finalStop.code, finalStop.stderr).toBe(0);
   }, 60_000);
+
+  it('inherits handed-off lock reliably across launcher exit races, delayed handoff, fresh empty lock, launcher crash, and live contention', async () => {
+    const dir = mkTemp();
+    const helpers = buildPosixHelpers({
+      os: 'linux',
+      port: 18066,
+      installDir: dir,
+      mirror: 'modelscope',
+      quant: 'Q4_K_M',
+      dirExpr: `'${dir}'`,
+      probeMarker: 'P',
+      deployMarker: 'D',
+      controlMarker: 'C',
+      managedBy: LIVE_CONTROL_SETUP_MANAGED_BY,
+      managedMarker: LIVE_CONTROL_SETUP_MANAGED_MARKER,
+      configFile: LIVE_CONTROL_SETUP_CONFIG_FILE,
+      internalGatewayPort: 18067,
+      workerPort: LIVE_CONTROL_SETUP_WORKER_PORT,
+      backendPort: LIVE_CONTROL_SETUP_BACKEND_PORT,
+      quantFiles: { Q4_K_M: 'a.gguf', Q8_0: 'b.gguf' },
+      requiredAssets: [],
+      requiredFiles: [],
+      repoId: 'r',
+      llamaRepoUrl: 'u1',
+      demoRepoUrl: 'u2',
+    }).join('\n');
+    const preamble = [
+      'set -eu',
+      `LC_DIR='${dir}'`,
+      'LC_PORT=18066',
+      'LC_QUANT=Q4_K_M',
+      'LC_MIRROR=modelscope',
+      helpers,
+    ].join('\n');
+
+    // 1. Fresh empty .lock dir (transient missing owner.json) populated to child PID after 150ms -> child must inherit, not fail.
+    mkdirSync(join(dir, '.lock'), { recursive: true });
+    const freshChild = spawn(
+      'bash',
+      ['-c', `${preamble}\nif lc_inherit_or_acquire_lock deploy deploy.sh; then echo INHERITED; lc_release_lock_if_owned; else echo FAILED; fi # deploy.sh`],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let freshOut = '';
+    freshChild.stdout.on('data', (c) => { freshOut += c.toString('utf8'); });
+    setTimeout(() => {
+      writeFileSync(
+        join(dir, '.lock', 'owner.json'),
+        JSON.stringify({ role: 'deploy', pid: freshChild.pid, startTime: '', command: 'deploy.sh', needle: 'deploy.sh' }),
+      );
+    }, 150);
+    await new Promise<void>((resolve) => freshChild.once('close', () => resolve()));
+    expect(freshOut.trim()).toBe('INHERITED');
+    expect(existsSync(join(dir, '.lock'))).toBe(false);
+
+    // 2. Repeated rapid handoff-and-immediate-launcher-exit race (the TOCTOU window where parent writes child PID and exits).
+    for (let i = 0; i < 12; i += 1) {
+      const raceRes = await runBash([
+        preamble,
+        'lc_acquire_lock "launcher" ""',
+        'CHILD_SCRIPT="$LC_DIR/race-deploy.sh"',
+        'cat >"$CHILD_SCRIPT" <<\'__RACE_EOF__\'',
+        '#!/usr/bin/env bash',
+        'set -eu',
+        `LC_DIR='${dir}'`,
+        'LC_PORT=18066',
+        'LC_QUANT=Q4_K_M',
+        'LC_MIRROR=modelscope',
+        helpers,
+        'if lc_inherit_or_acquire_lock "deploy" "race-deploy.sh"; then',
+        '  echo "OK" >"$LC_DIR/race.out"',
+        '  lc_release_lock_if_owned',
+        'else',
+        '  echo "FAIL" >"$LC_DIR/race.out"',
+        'fi',
+        '__RACE_EOF__',
+        'chmod +x "$CHILD_SCRIPT"',
+        'rm -f "$LC_DIR/race.out"',
+        'CPID=$(lc_spawn_detached "$LC_DIR/race.log" bash "$CHILD_SCRIPT")',
+        `sleep 0.0${(i % 4) + 1}`,
+        'lc_write_lock_owner "deploy" "$CPID" "race-deploy.sh"',
+      ].join('\n'));
+      expect(raceRes.code, raceRes.stderr).toBe(0);
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline && (!existsSync(join(dir, 'race.out')) || existsSync(join(dir, '.lock')))) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(existsSync(join(dir, 'race.out')), `iteration ${i}`).toBe(true);
+      expect(readFileSync(join(dir, 'race.out'), 'utf8').trim(), `iteration ${i}`).toBe('OK');
+      expect(existsSync(join(dir, '.lock')), `iteration ${i}`).toBe(false);
+    }
+
+    // 3. Delayed launcher handoff (> 2.5s under load) still inherits cleanly instead of expiring early.
+    const slowLauncher = spawn('sleep', ['10'], { stdio: 'ignore' });
+    try {
+      mkdirSync(join(dir, '.lock'), { recursive: true });
+      writeFileSync(
+        join(dir, '.lock', 'owner.json'),
+        JSON.stringify({ role: 'launcher', pid: slowLauncher.pid, startTime: '', command: 'sleep 10', needle: '' }),
+      );
+      const slowChild = spawn(
+        'bash',
+        ['-c', `${preamble}\nif lc_inherit_or_acquire_lock deploy deploy.sh; then echo SLOW_OK; lc_release_lock_if_owned; else echo SLOW_FAIL; fi # deploy.sh`],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      let slowOut = '';
+      slowChild.stdout.on('data', (c) => { slowOut += c.toString('utf8'); });
+      setTimeout(() => {
+        writeFileSync(
+          join(dir, '.lock', 'owner.json'),
+          JSON.stringify({ role: 'deploy', pid: slowChild.pid, startTime: '', command: 'deploy.sh', needle: 'deploy.sh' }),
+        );
+        try { slowLauncher.kill('SIGKILL'); } catch { /* ignore */ }
+      }, 2_600);
+      await new Promise<void>((resolve) => slowChild.once('close', () => resolve()));
+      expect(slowOut.trim()).toBe('SLOW_OK');
+      expect(existsSync(join(dir, '.lock'))).toBe(false);
+    } finally {
+      try { slowLauncher.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+
+    // 4. Dead launcher without handoff is reclaimed cleanly; live non-launcher owner fails fast (< 2s); aged empty lock reclaims fast (< 2s).
+    mkdirSync(join(dir, '.lock'), { recursive: true });
+    writeFileSync(
+      join(dir, '.lock', 'owner.json'),
+      JSON.stringify({ role: 'launcher', pid: 999999, startTime: 'Mon Jan  1 00:00:00 1990', command: 'bash', needle: '' }),
+    );
+    const deadLauncherRes = await runBash(`${preamble}\nif lc_inherit_or_acquire_lock deploy deploy.sh; then echo RECLAIMED; lc_release_lock_if_owned; else echo FAIL; fi`);
+    expect(deadLauncherRes.stdout.trim()).toBe('RECLAIMED');
+    expect(existsSync(join(dir, '.lock'))).toBe(false);
+
+    const otherOwner = spawn('bash', ['-c', 'sleep 30; true # deploy.sh'], { stdio: 'ignore' });
+    try {
+      mkdirSync(join(dir, '.lock'), { recursive: true });
+      writeFileSync(
+        join(dir, '.lock', 'owner.json'),
+        JSON.stringify({ role: 'deploy', pid: otherOwner.pid, startTime: '', command: 'deploy.sh', needle: 'deploy.sh' }),
+      );
+      const t0 = Date.now();
+      const busyRes = await runBash(`${preamble}\nif lc_inherit_or_acquire_lock deploy deploy.sh; then echo ACQ; else echo BUSY; fi`);
+      expect(busyRes.stdout.trim()).toBe('BUSY');
+      expect(Date.now() - t0).toBeLessThan(3_000);
+    } finally {
+      try { otherOwner.kill('SIGKILL'); } catch { /* ignore */ }
+      rmSync(join(dir, '.lock'), { recursive: true, force: true });
+    }
+
+    mkdirSync(join(dir, '.lock'), { recursive: true });
+    const oldTime = new Date(Date.now() - 10_000);
+    utimesSync(join(dir, '.lock'), oldTime, oldTime);
+    const tAged = Date.now();
+    const agedRes = await runBash(`${preamble}\nif lc_inherit_or_acquire_lock deploy deploy.sh; then echo AGED_OK; lc_release_lock_if_owned; else echo AGED_FAIL; fi`);
+    expect(agedRes.stdout.trim()).toBe('AGED_OK');
+    expect(Date.now() - tAged).toBeLessThan(3_000);
+    expect(existsSync(join(dir, '.lock'))).toBe(false);
+  }, 30_000);
 });
