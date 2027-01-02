@@ -204,7 +204,6 @@ import {
   advanceReaderRetentionState,
   computeBlankTopGapRecovery,
   computeHeadTrimHeightDelta,
-  computeLogicalScrollTop,
   computeMeasuredScrollCorrection,
   computeReaderAnchorDelta,
   computeVisualViewportReaderTargetTop,
@@ -212,6 +211,7 @@ import {
   pickReaderAnchor,
   READER_WINDOW_EXTRA_LIMIT_CAP,
   reconcileTopOffset,
+  resolveLoadOlderTopDistance,
   shouldClearZeroScrollReaderState,
   topOffsetStyle,
   type ReaderAnchor,
@@ -9184,10 +9184,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     lastScrollTopRef.current = scrollTop;
     lastScrollHeightRef.current = scrollHeight;
     lastClientHeightRef.current = clientHeight;
-    const virtualMetrics = virtualScrollMetricsRef.current?.();
-    const effectiveTopDistance = virtualMetrics && !virtualMetrics.atTop
-      ? computeLogicalScrollTop(scrollTop, virtualMetrics.bias)
-      : scrollTop;
+    const effectiveTopDistance = resolveLoadOlderTopDistance(scrollTop, virtualScrollMetricsRef.current?.());
     if (effectiveTopDistance > LOAD_OLDER_SCROLL_THRESHOLD + 80) {
       lastLoadOlderAttemptRef.current = null;
     }

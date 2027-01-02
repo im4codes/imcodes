@@ -285,6 +285,22 @@ export function computeLogicalScrollTop(scrollTop: number, bias: number): number
 }
 
 /**
+ * Resolve the effective top distance used to gate `onLoadOlder` and local older-history
+ * reveals. While unmounted rows remain above the viewport (`atTop === false`), negative
+ * reader `bias` is restored so a collapsed spacer at raw `scrollTop < threshold` never
+ * triggers premature prepends. Once item 0 is mounted (`atTop === true`), raw `scrollTop`
+ * is authoritative even if a transient negative bias has not yet flushed.
+ */
+export function resolveLoadOlderTopDistance(
+  scrollTop: number,
+  virtualMetrics: { bias: number; atTop: boolean } | null | undefined,
+): number {
+  return virtualMetrics && !virtualMetrics.atTop
+    ? computeLogicalScrollTop(scrollTop, virtualMetrics.bias)
+    : scrollTop;
+}
+
+/**
  * Guard the virtualizer's render-phase `domScrollTop === 0` reset branch so it
  * never wipes negative reader `bias`, a staged bias-compensation target, or a
  * keep-alive visibility snapshot without compensating `scrollTop`.

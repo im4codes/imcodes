@@ -12,6 +12,7 @@ import {
   pickReaderAnchor,
   READER_WINDOW_EXTRA_LIMIT_CAP,
   reconcileTopOffset,
+  resolveLoadOlderTopDistance,
   shouldClearZeroScrollReaderState,
   topOffsetStyle,
 } from '../src/chat-scroll-anchoring.js';
@@ -343,6 +344,16 @@ describe('chat scroll anchoring', () => {
     expect(computeLogicalScrollTop(0, -1500)).toBe(1500);
     expect(computeLogicalScrollTop(240, 0)).toBe(240);
     expect(computeLogicalScrollTop(240, 80)).toBe(240);
+  });
+
+  it('resolves load-older top distance using logical distance only while unmounted rows remain above', () => {
+    expect(resolveLoadOlderTopDistance(0, { bias: -5500, atTop: false })).toBe(5500);
+    expect(resolveLoadOlderTopDistance(120, { bias: -5500, atTop: false })).toBe(5620);
+    expect(resolveLoadOlderTopDistance(120, { bias: 80, atTop: false })).toBe(120);
+    expect(resolveLoadOlderTopDistance(0, { bias: -5500, atTop: true })).toBe(0);
+    expect(resolveLoadOlderTopDistance(40, { bias: -200, atTop: true })).toBe(40);
+    expect(resolveLoadOlderTopDistance(40, null)).toBe(40);
+    expect(resolveLoadOlderTopDistance(40, undefined)).toBe(40);
   });
 
   it('protects reader state from uncompensated zero-scroll clears when negative bias, pending targets, or hide snapshots exist', () => {

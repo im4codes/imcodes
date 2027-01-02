@@ -677,11 +677,20 @@ describe('ChatView — mobile scroll stability & finalized-text unread count', (
       if (this === scrollEl) {
         return { top: 0, bottom: geom.clientHeight, left: 0, right: 390, width: 390, height: geom.clientHeight, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
       }
-      if (this.hasAttribute('data-virtual-key')) {
-        const key = this.getAttribute('data-virtual-key') || '';
+      const virtualNode = this.hasAttribute('data-virtual-key')
+        ? this
+        : (this.hasAttribute('data-event-id') ? this.closest('[data-virtual-key]') : null);
+      if (virtualNode) {
+        const key = virtualNode.getAttribute('data-virtual-key') || '';
         const idx = Number(key.match(/(\d+)$/)?.[1] ?? 0);
-        const h = tallAbove && idx < 40 ? 900 : 100;
-        const top = idx * 100 - geom.scrollTop;
+        const firstNode = scrollEl.querySelector('[data-virtual-key]');
+        const firstIdx = firstNode ? (Number((firstNode.getAttribute('data-virtual-key') || '').match(/(\d+)$/)?.[1] ?? 0)) : 0;
+        const h = tallAbove && idx < 54 ? 900 : 100;
+        let offsetAbove = 0;
+        for (let j = firstIdx; j < idx; j += 1) {
+          offsetAbove += tallAbove && j < 54 ? 900 : 100;
+        }
+        const top = readTopOffset(scrollEl).total + offsetAbove - geom.scrollTop;
         return { top, bottom: top + h, left: 0, right: 390, width: 390, height: h, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
       }
       return origRect.call(this);
@@ -707,10 +716,12 @@ describe('ChatView — mobile scroll stability & finalized-text unread count', (
     expect(scrollEl.querySelector('[data-event-id="evt-0"]')).toBeNull();
 
     // Grow upper mounted rows to 900px and fire ResizeObserver while touching/moving to scrollTop=0
-    // so VirtualizedViewItems accumulates negative bias with raw scrollTop=0 and unmounted rows above.
+    // so VirtualizedViewItems absorbs the shift into deep negative bias (`marginTop < 0`).
     fireEvent.touchStart(scrollEl, { touches: [{ clientX: 195, clientY: 200 }] });
     fireEvent.touchMove(scrollEl, { touches: [{ clientX: 195, clientY: 320 }] });
     tallAbove = true;
+    // Grow mock scrollHeight alongside the 900px upper rows just as real browser layout does.
+    geom.scrollHeight = 5500 + 15 * 800;
     const sampleMounted = Array.from(scrollEl.querySelectorAll<HTMLElement>('[data-virtual-key]'));
     act(() => {
       for (const [cb, set] of [...observers.entries()]) {
@@ -718,20 +729,24 @@ describe('ChatView — mobile scroll stability & finalized-text unread count', (
         if (entries.length > 0) cb(entries, {} as ResizeObserver);
       }
     });
+    // Wait a tick for the commit with absorbed negative bias, then drop raw scrollTop=0 while touching.
+    await act(async () => { await Promise.resolve(); });
     geom.scrollTop = 0;
     fireEvent.scroll(scrollEl);
     fireEvent.touchEnd(scrollEl, { touches: [], changedTouches: [{ clientX: 195, clientY: 320 }] });
 
     const preIdleTop = readTopOffset(scrollEl);
-    // Negative bias while evt-0 is unmounted MUST keep raw scrollTop=0 from triggering onLoadOlder.
-    if (preIdleTop.marginTop < 0) {
-      expect(scrollEl.querySelector('[data-event-id="evt-0"]')).toBeNull();
-      expect(onLoadOlder).not.toHaveBeenCalled();
-    }
+    // Grow assertions unconditionally: negative bias MUST be exercised on real ChatView
+    // when unmounted rows remain above (`evt-0` absent) and raw scrollTop=0 MUST NOT call onLoadOlder.
+    expect(scrollEl.querySelector('[data-event-id="evt-0"]')).toBeNull();
+    expect(preIdleTop.marginTop).toBeLessThan(0);
+    expect(onLoadOlder).not.toHaveBeenCalled();
 
-    // Settle idle reconcile, confirm marginTop flushed to 0, then reset frontier (> 400px)
+    // Settle idle reconcile (two ticks if measurement pass re-absorbs residual bias while
+    // updating heights), confirm marginTop flushed to 0, then reset frontier (> 400px)
     // and approach true top (500 -> 120 -> 40) to prove onLoadOlder DOES fire cleanly.
-    await act(async () => { vi.advanceTimersByTime(500); });
+    await act(async () => { vi.advanceTimersByTime(260); });
+    await act(async () => { vi.advanceTimersByTime(260); });
     expect(readTopOffset(scrollEl).marginTop).toBe(0);
     onLoadOlder.mockClear();
     geom.scrollTop = 500;
@@ -816,8 +831,9 @@ describe('ChatView — mobile scroll stability & finalized-text unread count', (
     expect(metricsPreIdle.bias).toBeLessThanOrEqual(-5000);
 
     // Raw scrollTop is 0 (< 320), but logical distance is >= 5000 so load-older MUST stay blocked.
-    const { computeLogicalScrollTop } = await import('../../src/chat-scroll-anchoring.js');
-    expect(computeLogicalScrollTop(vGeom.scrollTop, metricsPreIdle.bias)).toBeGreaterThanOrEqual(5000);
+    const { resolveLoadOlderTopDistance } = await import('../../src/chat-scroll-anchoring.js');
+    expect(resolveLoadOlderTopDistance(vGeom.scrollTop, metricsPreIdle)).toBeGreaterThanOrEqual(5000);
+    expect(resolveLoadOlderTopDistance(vGeom.scrollTop, { ...metricsPreIdle, atTop: true })).toBe(0);
 
     // Capture visible anchor BEFORE idle reconcile runs.
     const rootTopBefore = root.getBoundingClientRect().top;
