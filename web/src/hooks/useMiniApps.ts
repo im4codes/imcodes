@@ -823,12 +823,19 @@ export function useMiniApps({
     // Invalidate any in-flight list polls on this server and detail requests for this app.
     bumpListSeq(serverId);
     bumpAppDetailSeq(serverId, appId);
+    const actionInvSeq = invalidationSeqRef.current.get(serverId) ?? 0;
     const actionStartOrder = nextReadOrder(serverId);
     setBusyByKey((prev) => ({ ...prev, [key]: actionName }));
     setErrorByKey((prev) => ({ ...prev, [key]: null }));
     try {
       const runtime = await fn();
       if (!mountedRef.current || epoch !== accountEpochRef.current) return null;
+      const isStaleCycle = (invalidationSeqRef.current.get(serverId) ?? 0) !== actionInvSeq;
+      const isStaleFailure = actionStartOrder < (lastGlobalFailureOrderRef.current.get(serverId) ?? 0);
+      if (isStaleCycle || isStaleFailure) {
+        // Keep the action return value, but never cancel newer reads or restore green/clear unsupported over a newer failure or cycle change.
+        return runtime;
+      }
       bumpListSeq(serverId);
       bumpAppDetailSeq(serverId, appId);
       const settledOrder = nextReadOrder(serverId);
@@ -849,7 +856,10 @@ export function useMiniApps({
       if (!mountedRef.current || epoch !== accountEpochRef.current) return null;
       const code = mapMiniAppErrorCode(err);
       setErrorByKey((prev) => ({ ...prev, [key]: code }));
-      if (code === 'daemon_offline' || code === 'unsupported') {
+      if (
+        (code === 'daemon_offline' || code === 'unsupported')
+        && (invalidationSeqRef.current.get(serverId) ?? 0) === actionInvSeq
+      ) {
         applyReachabilityFailure(serverId, actionStartOrder, code === 'daemon_offline' ? 'offline' : 'unsupported');
       }
       return null;
@@ -881,13 +891,19 @@ export function useMiniApps({
     const epoch = accountEpochRef.current;
     bumpListSeq(serverId);
     bumpAppDetailSeq(serverId, appId);
+    const actionInvSeq = invalidationSeqRef.current.get(serverId) ?? 0;
+    const actionStartOrder = nextReadOrder(serverId);
     setBusyByKey((prev) => ({ ...prev, [key]: 'uninstall' }));
     setErrorByKey((prev) => ({ ...prev, [key]: null }));
     try {
       await uninstallMiniApp(serverId, appId, keepBookmark);
       if (!mountedRef.current || epoch !== accountEpochRef.current) return false;
-      bumpListSeq(serverId);
-      bumpAppDetailSeq(serverId, appId);
+      const isStaleCycle = (invalidationSeqRef.current.get(serverId) ?? 0) !== actionInvSeq;
+      const isStaleFailure = actionStartOrder < (lastGlobalFailureOrderRef.current.get(serverId) ?? 0);
+      if (!isStaleCycle && !isStaleFailure) {
+        bumpListSeq(serverId);
+        bumpAppDetailSeq(serverId, appId);
+      }
       lastAcceptedAppOrderRef.current.set(key, nextReadOrder(serverId));
       setAppsByKey((prev) => {
         if (!(key in prev)) return prev;

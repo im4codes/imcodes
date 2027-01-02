@@ -1187,4 +1187,139 @@ describe('mini-apps UI components', () => {
     expect(hook.serverStatusById['srv-1']).toBe('ok');
     expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="healthy"]')).not.toBeNull();
   });
+
+  it('rejects late start/restart success receipts after newer 503/501 or visibility-cycle changes while allowing fresh recovery actions', async () => {
+    const notesHealthy = makeRecord('notes', 'Notes', 18401, 'healthy');
+    const dashHealthy = makeRecord('dash', 'Dash', 18402, 'healthy');
+    mockListMiniApps.mockResolvedValueOnce([notesHealthy, dashHealthy]);
+
+    let hook!: ReturnType<typeof useMiniApps>;
+    function Probe({ visible }: { visible: boolean }) {
+      const bookmarks = visible
+        ? [
+            makeBookmark('bm-notes', 'Notes', 18401, 'notes', 'srv-1'),
+            makeBookmark('bm-dash', 'Dash', 18402, 'dash', 'srv-1'),
+          ]
+        : [];
+      hook = useMiniApps({
+        bookmarks,
+        servers: [{ id: 'srv-1', name: 'S1', online: true }],
+        enabled: true,
+      });
+      return (
+        <LocalPreviewBookmarksView
+          bookmarks={bookmarks}
+          servers={[{ id: 'srv-1', name: 'S1', online: true }]}
+          currentServerId="srv-1"
+          filter="all"
+          loading={false}
+          saving={false}
+          error={null}
+          onLaunch={() => {}}
+          onEdit={() => {}}
+          onTogglePin={() => {}}
+          onDelete={() => {}}
+          miniAppsByKey={hook.appsByKey}
+          miniAppsByPortKey={hook.appsByPortKey}
+          miniAppHealthConfirmedByKey={hook.healthConfirmedByKey}
+          miniAppServerStatusById={hook.serverStatusById}
+        />
+      );
+    }
+
+    const { rerender } = render(<Probe visible />);
+    await waitFor(() => expect(hook.serverStatusById['srv-1']).toBe('ok'));
+
+    // 1. Counterexample: hang restart(healthy), newer LIST returns 503 offline, release old restart -> stays offline, no green dot, busy cleared, receipt returned.
+    let resolveOldRestart!: (rt: MiniAppRecord['runtime']) => void;
+    mockRestartMiniApp.mockImplementationOnce(() => new Promise((res) => { resolveOldRestart = res; }));
+    let oldRestartPromise!: Promise<MiniAppRecord['runtime'] | null>;
+    act(() => {
+      oldRestartPromise = hook.restart('srv-1', 'notes');
+    });
+    expect(hook.busyByKey[miniAppRecordKey('srv-1', 'notes')]).toBe('restart');
+
+    mockListMiniApps.mockRejectedValueOnce(new ApiError(503, 'daemon_offline'));
+    await act(async () => {
+      await hook.refresh('srv-1');
+    });
+    expect(hook.serverStatusById['srv-1']).toBe('offline');
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="offline"]')).not.toBeNull();
+
+    let returnedRuntime: MiniAppRecord['runtime'] | null = null;
+    await act(async () => {
+      resolveOldRestart(notesHealthy.runtime);
+      returnedRuntime = await oldRestartPromise;
+    });
+    expect(returnedRuntime).toEqual(notesHealthy.runtime);
+    expect(hook.busyByKey[miniAppRecordKey('srv-1', 'notes')]).toBeNull();
+    expect(hook.serverStatusById['srv-1']).toBe('offline');
+    expect(hook.healthConfirmedByKey[miniAppRecordKey('srv-1', 'notes')]).toBeUndefined();
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="offline"]')).not.toBeNull();
+
+    // 2. Same invariant for start() across newer 501 unsupported (does NOT clear unsupported or restore green).
+    mockListMiniApps.mockResolvedValueOnce([notesHealthy, dashHealthy]);
+    await act(async () => {
+      await hook.refresh('srv-1');
+    });
+    expect(hook.serverStatusById['srv-1']).toBe('ok');
+
+    let resolveOldStart!: (rt: MiniAppRecord['runtime']) => void;
+    mockStartMiniApp.mockImplementationOnce(() => new Promise((res) => { resolveOldStart = res; }));
+    let oldStartPromise!: Promise<MiniAppRecord['runtime'] | null>;
+    act(() => {
+      oldStartPromise = hook.start('srv-1', 'notes');
+    });
+    mockListMiniApps.mockRejectedValueOnce(new ApiError(501, 'unsupported'));
+    await act(async () => {
+      await hook.refresh('srv-1');
+    });
+    expect(hook.serverStatusById['srv-1']).toBe('unsupported');
+
+    await act(async () => {
+      resolveOldStart(notesHealthy.runtime);
+      expect(await oldStartPromise).toEqual(notesHealthy.runtime);
+    });
+    expect(hook.serverStatusById['srv-1']).toBe('unsupported');
+    expect(hook.busyByKey[miniAppRecordKey('srv-1', 'notes')]).toBeNull();
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="unsupported"]')).not.toBeNull();
+
+    // 3. Freshly initiated action AFTER 501 recovers cleanly for ONLY that app (server moves unsupported->loading, peer stays unknown).
+    mockStartMiniApp.mockResolvedValueOnce(notesHealthy.runtime);
+    await act(async () => {
+      await hook.start('srv-1', 'notes');
+    });
+    expect(hook.serverStatusById['srv-1']).toBe('loading');
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="healthy"]')).not.toBeNull();
+    expect(screen.getByTestId('lpb-card-bm-dash').querySelector('[data-state="unknown"]')).not.toBeNull();
+
+    // 4. Visibility-cycle change (leave -> re-enter with hanging fresh LIST): late restart receipt MUST NOT abort the new LIST or restore green.
+    let resolveCycleRestart!: (rt: MiniAppRecord['runtime']) => void;
+    mockRestartMiniApp.mockImplementationOnce(() => new Promise((res) => { resolveCycleRestart = res; }));
+    let cycleRestartPromise!: Promise<MiniAppRecord['runtime'] | null>;
+    act(() => {
+      cycleRestartPromise = hook.restart('srv-1', 'notes');
+    });
+
+    rerender(<Probe visible={false} />);
+    await waitFor(() => expect(hook.serverStatusById['srv-1']).toBe('idle'));
+
+    let newCycleSignal: AbortSignal | undefined;
+    mockListMiniApps.mockImplementationOnce((_srv: string, sig?: AbortSignal) => {
+      newCycleSignal = sig;
+      return new Promise(() => {});
+    });
+    rerender(<Probe visible />);
+    await waitFor(() => expect(hook.serverStatusById['srv-1']).toBe('loading'));
+    expect(newCycleSignal?.aborted).toBe(false);
+
+    await act(async () => {
+      resolveCycleRestart(notesHealthy.runtime);
+      expect(await cycleRestartPromise).toEqual(notesHealthy.runtime);
+    });
+    expect(newCycleSignal?.aborted).toBe(false);
+    expect(hook.serverStatusById['srv-1']).toBe('loading');
+    expect(hook.healthConfirmedByKey[miniAppRecordKey('srv-1', 'notes')]).toBeUndefined();
+    expect(screen.getByTestId('lpb-card-bm-notes').querySelector('[data-state="unknown"]')).not.toBeNull();
+  });
 });
