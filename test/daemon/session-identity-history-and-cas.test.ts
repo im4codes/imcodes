@@ -404,4 +404,159 @@ describe('daemon session identity history, CAS healing, and MCP clear guards', (
     // Internal session_close cleanup bypasses MCP clear guard.
     await expect(removeSessionIdentitiesForSession('deck_proj_brain')).resolves.toBe(1);
   });
+
+  it('keeps local user identity intact on offline/rejected clear and reports cloudSynced=false on offline project clear', async () => {
+    const userSeed = await putLocalSessionIdentityProfile({
+      scope: 'user', scopeKey: '', content: 'Critical user policy.', source: 'web', skipReport: true,
+    });
+    // Offline clear (null ACK) fails closed and keeps local row untouched.
+    setSessionIdentityReportSender(() => null);
+    await expect(removeLocalSessionIdentityProfile('user', '', {
+      source: 'mcp',
+      expectedContentHash: userSeed.contentHash,
+      clearReason: 'Replacing outdated global policy after account migration',
+      previousContentReview: 'Previously contained critical user policy line only',
+    })).rejects.toMatchObject({ code: SESSION_IDENTITY_GUARD_ERROR.CLOUD_SYNC_UNAVAILABLE });
+    expect((await getLocalSessionIdentityProfile('user', ''))?.content).toBe('Critical user policy.');
+
+    // Server conflict heals local user profile and refuses delete.
+    const newerContent = 'Server newer user policy.';
+    setSessionIdentityReportSender((report) => ({
+      type: SESSION_IDENTITY_WS.REPORT_ACK,
+      requestId: String(report.requestId ?? ''),
+      ok: false,
+      status: 'conflict',
+      code: SESSION_IDENTITY_GUARD_ERROR.REVISION_CONFLICT,
+      profile: {
+        scope: 'user', scopeKey: '', content: newerContent, contentHash: sha256(newerContent),
+        revision: 5, updatedAt: Date.now(), source: 'web',
+      },
+      revision: 5,
+      deleted: false,
+    }));
+    await expect(removeLocalSessionIdentityProfile('user', '', {
+      source: 'mcp',
+      expectedContentHash: userSeed.contentHash,
+      clearReason: 'Replacing outdated global policy after account migration',
+      previousContentReview: 'Previously contained critical user policy line only',
+    })).rejects.toMatchObject({ code: SESSION_IDENTITY_GUARD_ERROR.REVISION_CONFLICT });
+    expect((await getLocalSessionIdentityProfile('user', ''))?.content).toBe(newerContent);
+
+    // Offline canonical project clear remains allowed locally and reports cloudSynced=false.
+    const projSeed = await putLocalSessionIdentityProfile({
+      scope: 'project', scopeKey: canonicalProject, content: 'Offline clearable repo rule.', source: 'web', skipReport: true,
+    });
+    setSessionIdentityReportSender(() => null);
+    const cleared = await clearSessionIdentityProfile('project', canonicalProject, undefined, {}, projSeed.contentHash, {
+      clearReason: 'Retiring deprecated repository identity locally while offline',
+      previousContentReview: 'Contained offline clearable repo rule only',
+    });
+    expect(cleared).toMatchObject({ status: 'ok', deleted: true, cloudSynced: false });
+    expect(await getLocalSessionIdentityProfile('project', canonicalProject)).toBeNull();
+  });
+
+  it('prevents late ACKs from overwriting newer PUSH versions and handles user tombstone conflict ACKs', async () => {
+    const { applyUserCloudSync, applyCanonicalProjectCloudSync } = await import('../../src/daemon/session-identity-local-store.js');
+    // Newer PUSH arrives at revision 5.
+    await applyUserCloudSync({ deleted: false, revision: 5, updatedAt: 5000, content: 'Newest user rev 5', contentHash: sha256('Newest user rev 5') });
+    await applyCanonicalProjectCloudSync({ scopeKey: canonicalProject, deleted: false, revision: 5, updatedAt: 5000, content: 'Newest proj rev 5', contentHash: sha256('Newest proj rev 5') });
+
+    // Late ACK at revision 3 MUST be ignored for both user and project.
+    await applyUserCloudSync({ deleted: false, revision: 3, updatedAt: 3000, content: 'Stale user rev 3', contentHash: sha256('Stale user rev 3') });
+    await applyCanonicalProjectCloudSync({ scopeKey: canonicalProject, deleted: false, revision: 3, updatedAt: 3000, content: 'Stale proj rev 3', contentHash: sha256('Stale proj rev 3') });
+    expect((await getLocalSessionIdentityProfile('user', ''))?.content).toBe('Newest user rev 5');
+    expect((await getLocalSessionIdentityProfile('project', canonicalProject))?.content).toBe('Newest proj rev 5');
+
+    // User tombstone ACK at rev 6 clears local copy and rejects stale live rev 6.
+    await applyUserCloudSync({ deleted: true, revision: 6, updatedAt: 6000 });
+    expect(await getLocalSessionIdentityProfile('user', '')).toBeNull();
+    await applyUserCloudSync({ deleted: false, revision: 6, updatedAt: 6001, content: 'Should stay dead', contentHash: sha256('Should stay dead') });
+    expect(await getLocalSessionIdentityProfile('user', '')).toBeNull();
+  });
+
+  it('caps history strictly at 15 rows on oldest restore and snapshots empty state for undo', async () => {
+    const { restoreLocalSessionIdentityFromHistory } = await import('../../src/daemon/session-identity-local-store.js');
+    const key = 'srv-1:deck_cap_brain';
+    for (let i = 1; i <= 16; i += 1) {
+      await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: key, content: `Cap version ${i}`, source: 'web' });
+    }
+    const before = await listLocalSessionIdentityHistory('session', key);
+    expect(before).toHaveLength(15);
+    const oldest = before[before.length - 1]!;
+    const restored = await restoreLocalSessionIdentityFromHistory('session', key, oldest.id);
+    expect(restored.status).toBe('restored');
+    const after = await listLocalSessionIdentityHistory('session', key);
+    expect(after).toHaveLength(15);
+
+    // Clear completely, restore a saved entry, then verify undo back to cleared state works.
+    await removeLocalSessionIdentityProfile('session', key, { source: 'web' });
+    expect(await getLocalSessionIdentityProfile('session', key)).toBeNull();
+    const afterClear = await listLocalSessionIdentityHistory('session', key);
+    const savedEntry = afterClear.find((e) => !e.isDeleted)!;
+    const restoredFromEmpty = await restoreLocalSessionIdentityFromHistory('session', key, savedEntry.id);
+    expect(restoredFromEmpty.status).toBe('restored');
+    const afterRestoreFromEmpty = await listLocalSessionIdentityHistory('session', key);
+    expect(afterRestoreFromEmpty[0]?.isDeleted).toBe(true);
+    const undone = await restoreLocalSessionIdentityFromHistory('session', key, afterRestoreFromEmpty[0]!.id);
+    expect(undone).toMatchObject({ status: 'restored', deleted: true });
+    expect(await getLocalSessionIdentityProfile('session', key)).toBeNull();
+  });
+
+  it('merges concurrent addRules across two SQLite connections and refuses bulk session overwrite on non-empty sub-sessions', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const { localSessionIdentityDbPath } = await import('../../src/daemon/session-identity-local-store.js');
+    const { applySessionIdentityAddRules } = await import('../../shared/session-identity-guard.js');
+    const key = 'srv-1:deck_conc_brain';
+    await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: key, content: 'Base rule.', source: 'web' });
+
+    const dbPath = localSessionIdentityDbPath();
+    const connA = new DatabaseSync(dbPath);
+    const connB = new DatabaseSync(dbPath);
+    connA.exec('PRAGMA busy_timeout = 5000;');
+    connB.exec('PRAGMA busy_timeout = 5000;');
+    try {
+      // Simulate sequential BEGIN IMMEDIATE locking as enforced by putLocalSessionIdentityProfile.
+      for (const [conn, rule] of [[connA, 'Rule from A.'], [connB, 'Rule from B.']] as const) {
+        conn.exec('BEGIN IMMEDIATE');
+        const row = conn.prepare(`SELECT content, revision FROM session_identity_profiles WHERE scope = 'session' AND scope_key = ?`).get(key) as { content: string; revision: number };
+        const merged = applySessionIdentityAddRules(row.content, [rule], 'session');
+        expect(merged.ok).toBe(true);
+        if (merged.ok) {
+          conn.prepare(`UPDATE session_identity_profiles SET content = ?, content_hash = ?, revision = ? WHERE scope = 'session' AND scope_key = ?`)
+            .run(merged.content, sha256(merged.content), row.revision + 1, key);
+        }
+        conn.exec('COMMIT');
+      }
+    } finally {
+      connA.close();
+      connB.close();
+    }
+    const finalProfile = await getLocalSessionIdentityProfile('session', key);
+    expect(finalProfile?.content).toContain('Rule from A.');
+    expect(finalProfile?.content).toContain('Rule from B.');
+
+    // Bulk session overwrite with all:true leaves non-empty sub-session untouched in writeFailed while writing empty sub-session.
+    const brain = { name: 'deck_bulk_brain', projectName: 'proj', projectDir: home, role: 'brain', state: 'running', agentType: 'claude-code-sdk', contextNamespace: { scope: 'user_private', userId: 'user-1', projectId: canonicalProject } };
+    const busySub = { ...brain, name: 'deck_bulk_w1', role: 'w1', parentSession: 'deck_bulk_brain', userCreated: true };
+    const emptySub = { ...brain, name: 'deck_bulk_w2', role: 'w2', parentSession: 'deck_bulk_brain', userCreated: true };
+    const handlers = createMemoryMcpToolHandlers(
+      { sessionName: 'deck_bulk_brain', namespace: brain.contextNamespace },
+      {
+        sendDeps: { listSessions: () => [brain, busySub, emptySub] as never },
+        identityOptions: { endpoint: { serverId: 'srv-1', workerUrl: 'http://localhost', token: 'tok' } },
+        applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
+      },
+    );
+    const seedRes = await handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'session', target: 'deck_bulk_w1', content: 'Keep this sub-session rule intact.',
+    }) as { status: string; profile: { scopeKey: string } };
+    expect(seedRes.status).toBe('ok');
+    const bulkRes = await handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'session', content: 'New brain rule.', all: true,
+    }) as { status: string; written: string[]; writeFailed?: string[] };
+    expect(bulkRes.status).toBe('ok');
+    expect(bulkRes.written).toContain('deck_bulk_w2');
+    expect(bulkRes.writeFailed).toContain('deck_bulk_w1');
+    expect((await getLocalSessionIdentityProfile('session', seedRes.profile.scopeKey))?.content).toBe('Keep this sub-session rule intact.');
+  });
 });

@@ -205,6 +205,7 @@ export interface SessionIdentityProjectReport {
   sourceFile?: string;
   requestId?: string;
   baseContentHash?: string | null;
+  baseRevision?: number | null;
   mode?: SessionIdentitySetMode;
   changeSummary?: string;
   addRules?: string[];
@@ -224,6 +225,9 @@ export interface SessionIdentityReportAck {
   ok: boolean;
   status: SessionIdentityReportAckStatus;
   profile?: SessionIdentityProfile | null;
+  revision?: number;
+  updatedAt?: number;
+  deleted?: boolean;
   previousHistoryId?: number;
   error?: string;
   code?: string;

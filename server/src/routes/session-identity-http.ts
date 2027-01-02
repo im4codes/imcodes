@@ -177,6 +177,27 @@ export async function denyIdentityServerAccess<
   return null;
 }
 
+export async function denyIdentityServerOwnerAccess<
+  TVariables extends object, TPath extends string, TInput extends Input,
+>(
+  c: Context<IdentityHttpEnv<TVariables>, TPath, TInput>,
+  serverId: string,
+): Promise<Response | null> {
+  const actingUserId = (c as unknown as { get(name: string): unknown }).get('userId');
+  if (typeof actingUserId !== 'string' || !actingUserId) {
+    return c.json({ error: 'forbidden', reason: 'not_authorized_for_server' }, 403);
+  }
+  const access = await resolveHttpShareAccess(c.env.DB, {
+    serverId,
+    userId: actingUserId,
+    target: { kind: 'server', serverId },
+  });
+  if (access.membership !== 'owner' || access.actor.kind !== 'server-member') {
+    return c.json({ error: 'forbidden', reason: access.actor.kind === 'none' ? 'not_authorized_for_server' : 'share-role-denied' }, 403);
+  }
+  return null;
+}
+
 /**
  * A PROJECT/SESSION daemon-local RPC call, shared by get/set/delete below.
  * Never HTTP: the daemon is reached only over its existing WebSocket, so a
@@ -200,14 +221,18 @@ async function callDaemonLocal<
     expectedContentHash?: string | null;
   },
   sessionCoveredParticipant = false,
+  ownerOnly = false,
 ): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false; response: Response }> {
   if (!serverId) {
     return { ok: false, response: c.json({ error: 'identity_server_required' }, 400) };
   }
   // The ONE admission point for every route that relays to a daemon: `serverId` arrives from the request (a query string on the flat
-  // route), so being logged in says nothing about this server. The acting user must be its owner or a whole-server participant;
-  // without this any registered user could read/overwrite/delete PROJECT/SESSION identity on someone else's daemon.
-  if (!sessionCoveredParticipant) {
+  // route), so being logged in says nothing about this server. History/restore require the server OWNER strictly;
+  // get/set/delete allow owner or whole-server participant.
+  if (ownerOnly) {
+    const denied = await denyIdentityServerOwnerAccess(c, serverId);
+    if (denied) return { ok: false, response: denied };
+  } else if (!sessionCoveredParticipant) {
     const denied = await denyIdentityServerAccess(c, serverId);
     if (denied) return { ok: false, response: denied };
   }
@@ -837,7 +862,7 @@ export async function handleSessionIdentityHistoryGet<
       scope,
       scopeKey: targetScopeKey,
       ...(historyId !== undefined ? { historyId } : { includeContent }),
-    });
+    }, false, true);
     if (!daemon.ok) return daemon.response;
     if (historyId !== undefined) return c.json({ entry: daemon.body.entry ?? null });
     return c.json({ scope, scopeKey: targetScopeKey, entries: Array.isArray(daemon.body.entries) ? daemon.body.entries : [] });
@@ -915,7 +940,7 @@ export async function handleSessionIdentityRestore<
       scopeKey: targetScopeKey,
       historyId,
       ...(expectedContentHash !== undefined ? { expectedContentHash } : {}),
-    });
+    }, false, true);
     if (!daemon.ok) return daemon.response;
     const deleted = daemon.body.deleted === true;
     const revision = typeof daemon.body.revision === 'number' ? daemon.body.revision : undefined;

@@ -249,45 +249,24 @@ export function restoreLocalSessionIdentityFromHistoryWithDb(
 
     const now = Date.now();
     let previousHistoryId: number | null = null;
-    if (existing) {
-      // Inline snapshot while keeping the target history row pinned before pruning.
-      db.prepare(`
-        DELETE FROM session_identity_history
-        WHERE scope = ? AND scope_key = ? AND content_hash = ? AND is_deleted = 0 AND id <> ?
-      `).run(input.scope, input.scopeKey, existing.content_hash, target.id);
-      const inserted = db.prepare(`
-        INSERT INTO session_identity_history
-          (scope, scope_key, content, content_hash, revision, source, action, change_summary, is_deleted, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, 'before_restore', ?, 0, ?)
-      `).run(
-        input.scope,
-        input.scopeKey,
-        existing.content,
-        existing.content_hash,
-        existing.revision,
-        existing.source,
-        `Restore from history #${target.id}`,
-        now,
-      );
-      previousHistoryId = Number(inserted.lastInsertRowid);
-      db.prepare(`
-        DELETE FROM session_identity_history
-        WHERE scope = ? AND scope_key = ?
-          AND id <> ?
-          AND id NOT IN (
-            SELECT id FROM session_identity_history
-            WHERE scope = ? AND scope_key = ?
-            ORDER BY id DESC
-            LIMIT ?
-          )
-      `).run(
-        input.scope,
-        input.scopeKey,
-        target.id,
-        input.scope,
-        input.scopeKey,
-        SESSION_IDENTITY_HISTORY_MAX_ENTRIES,
-      );
+    const sameAsTarget = existing
+      ? (!target.isDeleted && existing.content_hash === target.contentHash)
+      : target.isDeleted;
+    if (!sameAsTarget) {
+      // Target is already captured in memory above, so we reuse the standard
+      // dedup + 15-entry cap helper without pinning a 16th row.
+      previousHistoryId = recordLocalIdentityHistoryInTx(db, {
+        scope: input.scope,
+        scopeKey: input.scopeKey,
+        content: existing ? existing.content : '',
+        contentHash: existing ? existing.content_hash : '',
+        revision: existing ? existing.revision : 0,
+        source: existing ? existing.source : 'web',
+        action: 'before_restore',
+        changeSummary: `Restore from history #${target.id}`,
+        isDeleted: !existing,
+        createdAt: now,
+      });
     }
 
     const nextRevision = (existing?.revision ?? 0) + 1;

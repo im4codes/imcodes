@@ -144,7 +144,7 @@ describe('cross-machine plain personal USER identity push sync with ACL epoch wa
       updatedAt: 9_000,
     });
 
-    // Delete clears watermark; recreated row at rev 1 must be accepted
+    // Delete sets tombstone at rev 10; stale pre-delete rev 1 is rejected while monotonic rev 11 is accepted.
     await handleSessionIdentityPush({
       type: SESSION_IDENTITY_WS.PUSH,
       scope: 'user',
@@ -157,15 +157,25 @@ describe('cross-machine plain personal USER identity push sync with ACL epoch wa
     await handleSessionIdentityPush({
       type: SESSION_IDENTITY_WS.PUSH,
       scope: 'user',
-      content: 'recreated-rev-1',
-      contentHash: sha256('recreated-rev-1'),
+      content: 'stale-rev-1',
+      contentHash: sha256('stale-rev-1'),
       revision: 1,
       updatedAt: 11_000,
     });
+    expect(await getLocalSessionIdentityProfile('user', '')).toBeNull();
+
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'recreated-rev-11',
+      contentHash: sha256('recreated-rev-11'),
+      revision: 11,
+      updatedAt: 11_500,
+    });
     expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({
-      content: 'recreated-rev-1',
-      revision: 1,
-      updatedAt: 11_000,
+      content: 'recreated-rev-11',
+      revision: 11,
+      updatedAt: 11_500,
       source: 'web',
     });
   });
@@ -175,6 +185,16 @@ describe('cross-machine plain personal USER identity push sync with ACL epoch wa
     const sentReports: Array<Record<string, unknown>> = [];
     setSessionIdentityReportSender(async (msg) => {
       sentReports.push(msg as Record<string, unknown>);
+      return {
+        type: SESSION_IDENTITY_WS.REPORT_ACK,
+        requestId: String((msg as Record<string, unknown>).requestId ?? ''),
+        ok: true,
+        status: 'saved',
+        profile: null,
+        deleted: true,
+        revision: 10,
+        updatedAt: 15_000,
+      };
     });
     invalidateSharedMemoryAcl(12);
 
@@ -208,18 +228,28 @@ describe('cross-machine plain personal USER identity push sync with ACL epoch wa
     ]);
     expect(await getLocalSessionIdentityProfile('user', '')).toBeNull();
 
-    // Another machine recreates the personal profile starting at rev 1
+    // Peer recreates monotonically at rev 11 (stale rev 1 stays rejected by tombstone rev 10)
     await handleSessionIdentityPush({
       type: SESSION_IDENTITY_WS.PUSH,
       scope: 'user',
-      content: 'recreated-from-peer-rev-1',
-      contentHash: sha256('recreated-from-peer-rev-1'),
+      content: 'stale-peer-rev-1',
+      contentHash: sha256('stale-peer-rev-1'),
       revision: 1,
+      updatedAt: 19_000,
+    });
+    expect(await getLocalSessionIdentityProfile('user', '')).toBeNull();
+
+    await handleSessionIdentityPush({
+      type: SESSION_IDENTITY_WS.PUSH,
+      scope: 'user',
+      content: 'recreated-from-peer-rev-11',
+      contentHash: sha256('recreated-from-peer-rev-11'),
+      revision: 11,
       updatedAt: 20_000,
     });
     expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({
-      content: 'recreated-from-peer-rev-1',
-      revision: 1,
+      content: 'recreated-from-peer-rev-11',
+      revision: 11,
       updatedAt: 20_000,
       source: 'web',
     });
@@ -234,8 +264,8 @@ describe('cross-machine plain personal USER identity push sync with ACL epoch wa
       updatedAt: 19_999,
     });
     expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({
-      content: 'recreated-from-peer-rev-1',
-      revision: 1,
+      content: 'recreated-from-peer-rev-11',
+      revision: 11,
       updatedAt: 20_000,
     });
   });

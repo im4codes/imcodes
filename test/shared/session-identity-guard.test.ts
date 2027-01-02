@@ -366,4 +366,33 @@ describe('session-identity anti-replacement guard', () => {
       expect(okClear.formattedSummary).toContain('Reviewed:');
     }
   });
+
+  it('rejects in-place rule modification as non-lossless and preserves CRLF line endings in addRules', () => {
+    const existingRule = 'Allow staging deploy after smoke checks pass.';
+    const modifiedInline = 'Allow staging deploy after smoke checks pass unless weekend freeze is active.';
+    const inlineCheck = checkSessionIdentityGuard(existingRule, modifiedInline, SESSION_IDENTITY_SCOPES.USER, {
+      source: 'mcp',
+      mode: SESSION_IDENTITY_SET_MODES.MERGE,
+      requireReflection: true,
+    });
+    expect(inlineCheck.ok).toBe(false);
+    if (!inlineCheck.ok) {
+      expect(inlineCheck.code).toBe(SESSION_IDENTITY_GUARD_ERROR.REFLECTION_REQUIRED);
+      expect(inlineCheck.metrics.isLosslessAddOrExactDedup).toBe(false);
+    }
+
+    const crlfDoc = `Rule One\r\nRule Two\r\n\r\n${IMCODES_COLLAB_TOPOLOGY_START}\r\n- node-a\r\n${IMCODES_COLLAB_TOPOLOGY_END}`;
+    const added = applySessionIdentityAddRules(crlfDoc, ['Rule Three'], SESSION_IDENTITY_SCOPES.PROJECT);
+    expect(added.ok).toBe(true);
+    if (added.ok) {
+      expect(added.content).toContain('Rule One\r\nRule Two\r\nRule Three\r\n\r\n');
+      expect(added.content).toContain(`${IMCODES_COLLAB_TOPOLOGY_START}\r\n- node-a\r\n${IMCODES_COLLAB_TOPOLOGY_END}`);
+    }
+    const unchanged = applySessionIdentityAddRules(crlfDoc, ['Rule Two'], SESSION_IDENTITY_SCOPES.PROJECT);
+    expect(unchanged.ok).toBe(true);
+    if (unchanged.ok) {
+      expect(unchanged.changed).toBe(false);
+      expect(unchanged.content).toBe(crlfDoc);
+    }
+  });
 });

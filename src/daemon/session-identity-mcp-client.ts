@@ -24,7 +24,7 @@ import {
   getLocalSessionIdentityProfileStrict,
   listLocalSessionIdentityProfiles,
   putLocalSessionIdentityProfile,
-  removeLocalSessionIdentityProfile,
+  removeLocalSessionIdentityProfileWithSyncMeta,
   type LocalIdentityProfileWithSyncMeta,
 } from './session-identity-local-store.js';
 import {
@@ -61,7 +61,7 @@ export type IdentityWriteResult = {
   cloudSynced?: boolean;
   previousHistoryId?: number;
 } | Failure;
-export type IdentityDeleteResult = { status: 'ok'; deleted: boolean } | Failure;
+export type IdentityDeleteResult = { status: 'ok'; deleted: boolean; cloudSynced?: boolean } | Failure;
 export type IdentityListResult = {
   status: 'ok';
   serverId: string;
@@ -206,21 +206,23 @@ export async function clearSessionIdentityProfile(
     // retired HTTP protocol; enforce strict local CAS only when callers opt in
     // by supplying `expectedContentHash` alongside `expectedRevision`.
     const enforceCas = expectedContentHash !== undefined;
+    const result = await removeLocalSessionIdentityProfileWithSyncMeta(scope, scopeKey, {
+      ...(enforceCas
+        ? {
+            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+            ...(expectedContentHash !== undefined ? { expectedContentHash } : {}),
+          }
+        : {}),
+      source: 'mcp',
+      ...(extra?.internalManagedBlock ? { internalManagedBlock: extra.internalManagedBlock } : {}),
+      ...(extra?.clearReason ? { clearReason: extra.clearReason } : {}),
+      ...(extra?.previousContentReview ? { previousContentReview: extra.previousContentReview } : {}),
+      ...(extra?.reportTimeoutMs !== undefined ? { reportTimeoutMs: extra.reportTimeoutMs } : {}),
+    });
     return {
       status: 'ok',
-      deleted: await removeLocalSessionIdentityProfile(scope, scopeKey, {
-        ...(enforceCas
-          ? {
-              ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-              expectedContentHash,
-            }
-          : {}),
-        source: 'mcp',
-        ...(extra?.internalManagedBlock ? { internalManagedBlock: extra.internalManagedBlock } : {}),
-        ...(extra?.clearReason ? { clearReason: extra.clearReason } : {}),
-        ...(extra?.previousContentReview ? { previousContentReview: extra.previousContentReview } : {}),
-        ...(extra?.reportTimeoutMs !== undefined ? { reportTimeoutMs: extra.reportTimeoutMs } : {}),
-      }),
+      deleted: result.deleted,
+      ...(result.cloudSynced !== undefined ? { cloudSynced: result.cloudSynced } : {}),
     };
   } catch (err) {
     return mapIdentityError(err, MCP_ERROR_REASONS.INTERNAL_ERROR);

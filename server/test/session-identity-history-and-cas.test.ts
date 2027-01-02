@@ -18,6 +18,7 @@ import {
   handleSessionIdentityHistoryGet,
   handleSessionIdentityRestore,
 } from '../src/routes/session-identity-http.js';
+import { WsBridge } from '../src/ws/bridge.js';
 import { SESSION_IDENTITY_GUARD_ERROR } from '../../shared/session-identity-guard.js';
 
 interface StoredProfile {
@@ -474,5 +475,157 @@ describe('server session identity CAS, soft-delete tombstones, and 15-version hi
       WsBridge.get = origGet;
       WsBridge.broadcastSessionIdentityChanged = origBroadcast;
     }
+  });
+
+  it('denies history/restore to whole-server and session participants while allowing the server owner', async () => {
+    const { db } = makeFakePgDb();
+    const origGet = WsBridge.get;
+    const origQueryOne = db.queryOne;
+    let roleMode: 'whole_server_participant' | 'session_participant' | 'owner' = 'whole_server_participant';
+    WsBridge.get = (() => ({
+      isDaemonConnected: () => true,
+      sendSessionIdentityLocalRequest: async () => ({ status: 'ok', entries: [], restored: true, deleted: false, content: 'ok', contentHash: sha256('ok'), revision: 2, updatedAt: 100 }),
+    })) as unknown as typeof WsBridge.get;
+    (db as unknown as { queryOne: typeof db.queryOne }).queryOne = async (sql: string, params?: unknown[]) => {
+      if (sql.includes('FROM servers')) {
+        return {
+          id: 'srv-1',
+          user_id: 'owner-1',
+          owner_user_id: 'owner-1',
+          owner_status: 'active',
+          actor_status: 'active',
+          visibility: 'private',
+        } as never;
+      }
+      if (sql.includes('FROM resource_shares') || sql.includes('FROM server_shares')) {
+        if (roleMode === 'whole_server_participant') {
+          return {
+            id: 'share-1',
+            scope_type: 'server',
+            role: 'participant',
+            effective_role: 'participant',
+            status: 'active',
+          } as never;
+        }
+        if (roleMode === 'session_participant') {
+          return {
+            id: 'share-2',
+            scope_type: 'session',
+            session_name: 'deck_proj_brain',
+            role: 'participant',
+            effective_role: 'participant',
+            status: 'active',
+          } as never;
+        }
+        return null;
+      }
+      return origQueryOne.call(db, sql, params);
+    };
+
+    const makeApp = (actingUserId: string) => {
+      const app = new Hono<{ Bindings: { DB: Database }; Variables: { userId: string } }>();
+      app.use('*', async (c, next) => {
+        c.env = { DB: db };
+        c.set('userId', actingUserId);
+        await next();
+      });
+      app.get('/api/session-identities/history', (c) => handleSessionIdentityHistoryGet(c, actingUserId, c.req.query('serverId')));
+      app.post('/api/session-identities/restore', (c) => handleSessionIdentityRestore(c, actingUserId, c.req.query('serverId')));
+      return app;
+    };
+
+    try {
+      roleMode = 'whole_server_participant';
+      const participantApp = makeApp('member-1');
+      expect((await participantApp.request('/api/session-identities/history?scope=session&serverId=srv-1&scopeKey=srv-1:deck_proj_brain')).status).toBe(403);
+      expect((await participantApp.request('/api/session-identities/restore?serverId=srv-1', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'session', scopeKey: 'srv-1:deck_proj_brain', historyId: 1 }),
+      })).status).toBe(403);
+
+      roleMode = 'session_participant';
+      expect((await participantApp.request('/api/session-identities/history?scope=session&serverId=srv-1&scopeKey=srv-1:deck_proj_brain')).status).toBe(403);
+
+      roleMode = 'owner';
+      const ownerApp = makeApp('owner-1');
+      expect((await ownerApp.request('/api/session-identities/history?scope=session&serverId=srv-1&scopeKey=srv-1:deck_proj_brain')).status).toBe(200);
+      expect((await ownerApp.request('/api/session-identities/restore?serverId=srv-1', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'session', scopeKey: 'srv-1:deck_proj_brain', historyId: 1 }),
+      })).status).toBe(200);
+    } finally {
+      WsBridge.get = origGet;
+    }
+  });
+
+  it('prevents late pre-delete reports and stale addRules from resurrecting tombstoned cloud identities', async () => {
+    const { db } = makeFakePgDb();
+
+    const created = await mutateServerIdentityReportAtomic(db, {
+      userId: 'u-tomb',
+      scope: 'user',
+      scopeKey: '',
+      source: 'mcp',
+      content: 'Original user rule',
+      baseContentHash: null,
+    });
+    expect(created.ack.ok).toBe(true);
+    expect(created.ack.revision).toBe(1);
+    expect(created.ack.deleted).toBe(false);
+
+    const deleted = await deleteServerIdentityReportAtomic(db, {
+      userId: 'u-tomb',
+      scope: 'user',
+      scopeKey: '',
+      source: 'web',
+    });
+    expect(deleted.ack.ok).toBe(true);
+    expect(deleted.ack.deleted).toBe(true);
+    expect(deleted.ack.revision).toBe(2);
+
+    // Late create without baseRevision or with stale baseRevision=1 is rejected with tombstone revision 2.
+    const lateNoRev = await mutateServerIdentityReportAtomic(db, {
+      userId: 'u-tomb',
+      scope: 'user',
+      scopeKey: '',
+      source: 'mcp',
+      content: 'Late pre-delete write',
+      baseContentHash: null,
+    });
+    expect(lateNoRev.ack).toMatchObject({ ok: false, status: 'conflict', deleted: true, revision: 2, profile: null });
+
+    const lateStaleRev = await mutateServerIdentityReportAtomic(db, {
+      userId: 'u-tomb',
+      scope: 'user',
+      scopeKey: '',
+      source: 'mcp',
+      content: 'Late pre-delete write 2',
+      baseContentHash: null,
+      baseRevision: 1,
+    });
+    expect(lateStaleRev.ack).toMatchObject({ ok: false, status: 'conflict', deleted: true, revision: 2, profile: null });
+
+    const staleAddRules = await mutateServerIdentityReportAtomic(db, {
+      userId: 'u-tomb',
+      scope: 'user',
+      scopeKey: '',
+      source: 'mcp',
+      addRules: ['Should not resurrect'],
+    });
+    expect(staleAddRules.ack).toMatchObject({ ok: false, status: 'conflict', deleted: true, revision: 2 });
+
+    // Explicit recreate observing tombstone revision 2 succeeds at revision 3.
+    const recreated = await mutateServerIdentityReportAtomic(db, {
+      userId: 'u-tomb',
+      scope: 'user',
+      scopeKey: '',
+      source: 'mcp',
+      content: 'Recreated after observing delete',
+      baseContentHash: null,
+      baseRevision: 2,
+    });
+    expect(recreated.ack).toMatchObject({ ok: true, status: 'saved', deleted: false, revision: 3 });
   });
 });

@@ -58,6 +58,21 @@ function installLoopbackAckSender(capture?: Array<Record<string, unknown>>): voi
         },
       };
     }
+    if (
+      (report.type === SESSION_IDENTITY_WS.USER_REPORT || report.type === SESSION_IDENTITY_WS.PROJECT_REPORT)
+      && report.deleted === true
+    ) {
+      return {
+        type: SESSION_IDENTITY_WS.REPORT_ACK,
+        requestId: String(report.requestId ?? ''),
+        ok: true,
+        status: 'saved',
+        profile: null,
+        deleted: true,
+        revision: 2,
+        updatedAt: Date.now(),
+      };
+    }
     return undefined;
   });
 }
@@ -114,6 +129,7 @@ describe('daemon-local session identity store', () => {
 
   it('preserves independent scopes and removes only the requested key', async () => {
     vi.stubEnv('IMCODES_HOME', home);
+    installLoopbackAckSender();
     await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'user', source: 'mcp' });
     await putLocalSessionIdentityProfile({ scope: 'project', scopeKey: 'repo', content: 'project', source: 'mcp' });
     expect((await listLocalSessionIdentityProfiles()).map((profile) => profile.scope)).toEqual(['user', 'project']);
@@ -490,6 +506,7 @@ describe('daemon-local session identity store', () => {
     legacyDb.close();
 
     expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({ content: 'legacy' });
+    installLoopbackAckSender();
     expect(await removeLocalSessionIdentityProfile('user', '', { source: 'web' })).toBe(true);
     const legacyCheck = new DatabaseSync(localSessionIdentityDbPath());
     try {

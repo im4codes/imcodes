@@ -22,6 +22,15 @@ import type {
   SessionIdentitySetMode,
 } from '../../shared/session-identity-guard.js';
 import {
+  PROJECT_CLOUD_REV_META_PREFIX,
+  USER_CLOUD_DELETED_META_KEY,
+  USER_CLOUD_REV_META_KEY,
+  applyAuthoritativeCloudSyncWithDb,
+  readCloudWatermarkWithDb,
+  sanitizeExactIdentityContent,
+  writeCloudWatermarkWithDb,
+} from './session-identity-cloud-sync-store.js';
+import {
   ensureSessionIdentityHistorySchema,
   getLocalSessionIdentityHistoryEntryWithDb,
   listLocalSessionIdentityHistoryWithDb,
@@ -557,65 +566,55 @@ export async function setSessionIdentityMeta(key: string, value: string): Promis
   });
 }
 
-const PROJECT_CLOUD_REV_META_PREFIX = 'project_cloud_rev:';
-
 export async function getProjectCloudRevisionWatermark(scopeKey: string): Promise<number | null> {
   const trimmed = scopeKey.trim();
   if (!trimmed) return null;
-  const db = getDb();
-  const row = db.prepare(`SELECT value FROM session_identity_meta WHERE key = ?`)
-    .get(`${PROJECT_CLOUD_REV_META_PREFIX}${trimmed}`) as { value: string } | undefined;
-  if (!row) return null;
-  const parsed = Number(row.value);
-  return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : null;
+  return readCloudWatermarkWithDb(getDb(), SESSION_IDENTITY_SCOPES.PROJECT, trimmed)?.revision ?? null;
 }
 
 export async function setProjectCloudRevisionWatermark(scopeKey: string, revision: number): Promise<void> {
   const trimmed = scopeKey.trim();
   if (!trimmed || !Number.isFinite(revision)) return;
-  const nextRev = Math.max(0, Math.trunc(revision));
   return enqueueMutation(async () => {
     const db = getDb();
-    const metaKey = `${PROJECT_CLOUD_REV_META_PREFIX}${trimmed}`;
-    const currentRow = db.prepare(`SELECT value FROM session_identity_meta WHERE key = ?`).get(metaKey) as { value: string } | undefined;
-    const currentVal = currentRow && Number.isFinite(Number(currentRow.value)) ? Math.trunc(Number(currentRow.value)) : -1;
-    const effective = Math.max(currentVal, nextRev);
-    db.prepare(`
-      INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES (?, ?)
-    `).run(metaKey, String(effective));
+    writeCloudWatermarkWithDb(db, SESSION_IDENTITY_SCOPES.PROJECT, trimmed, revision, false);
     checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
   });
 }
 
-function sanitizeAndHashExactIdentityContent(input: {
-  rawContent: string;
-  providedHash?: string;
-  scope?: SessionIdentityScope;
-}): {
-  content: string;
-  contentHash: string;
-  strippedChanged: boolean;
-  truncated: boolean;
-} {
-  const normalizedOriginal = normalizeSessionIdentityContent(input.rawContent);
-  const stripped = normalizeSessionIdentityContent(stripProtectedCloudDocsFromUserIdentity(normalizedOriginal).stripped);
-  const strippedChanged = stripped !== normalizedOriginal;
-  if (!stripped) {
-    return { content: '', contentHash: '', strippedChanged, truncated: false };
-  }
-  const truncatedResult = input.scope
-    ? truncateSessionIdentityForSync(stripped, input.scope)
-    : { content: stripped, truncated: false };
-  const finalContent = truncatedResult.content;
-  const effectiveHash = !strippedChanged && !truncatedResult.truncated && input.providedHash
-    ? input.providedHash
-    : contentHash(finalContent);
-  return {
-    content: finalContent,
-    contentHash: effectiveHash,
-    strippedChanged,
-    truncated: truncatedResult.truncated,
-  };
+export async function clearUserCloudWatermark(): Promise<void> {
+  return enqueueMutation(async () => {
+    const db = getDb();
+    db.prepare(`DELETE FROM session_identity_meta WHERE key IN (?, ?)`).run(USER_CLOUD_REV_META_KEY, USER_CLOUD_DELETED_META_KEY);
+    checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
+  });
+}
+
+export async function applyUserCloudSync(input: {
+  deleted: boolean;
+  revision?: number;
+  updatedAt?: number;
+  content?: string;
+  contentHash?: string;
+  source?: 'web' | 'mcp';
+  sourceFile?: string;
+}): Promise<{ applied: boolean; profile?: SessionIdentityProfile | null }> {
+  return enqueueMutation(async () => {
+    const db = getDb();
+    const out = applyAuthoritativeCloudSyncWithDb(db, {
+      scope: SESSION_IDENTITY_SCOPES.USER,
+      scopeKey: '',
+      ...input,
+    });
+    if (out.applied) {
+      if (out.deletedRow) {
+        localUserIdentityDeletionSeq += 1;
+        maybeBoundedIncrementalVacuum(db);
+      }
+      checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
+    }
+    return { applied: out.applied, profile: out.profile };
+  });
 }
 
 export async function applyCanonicalProjectCloudSync(input: {
@@ -625,147 +624,26 @@ export async function applyCanonicalProjectCloudSync(input: {
   updatedAt?: number;
   content?: string;
   contentHash?: string;
+  source?: 'web' | 'mcp';
+  sourceFile?: string;
   onlyIfAbsent?: boolean;
-}): Promise<{ applied: boolean; profile?: SessionIdentityProfile }> {
+}): Promise<{ applied: boolean; profile?: SessionIdentityProfile | null }> {
   const scopeKey = input.scopeKey.trim();
   if (!scopeKey || isLocalProjectIdentityOverrideKey(scopeKey) || !isCanonicalProjectIdentityKey(scopeKey)) {
     return { applied: false };
   }
   return enqueueMutation(async () => {
     const db = getDb();
-    const metaKey = `${PROJECT_CLOUD_REV_META_PREFIX}${scopeKey}`;
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const wmRow = db.prepare(`SELECT value FROM session_identity_meta WHERE key = ?`).get(metaKey) as { value: string } | undefined;
-      const watermark = wmRow && Number.isFinite(Number(wmRow.value)) && Number(wmRow.value) >= 0
-        ? Math.trunc(Number(wmRow.value))
-        : null;
-      const existingRow = db.prepare(`
-        SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
-        FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
-      `).get(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey) as ProfileRow | undefined;
-
-      const rev = typeof input.revision === 'number' && Number.isFinite(input.revision)
-        ? Math.max(0, Math.trunc(input.revision))
-        : undefined;
-
-      if (input.deleted) {
-        if (rev !== undefined && watermark !== null && rev < watermark) {
-          db.exec('ROLLBACK');
-          return { applied: false };
-        }
-        if (existingRow) {
-          recordLocalIdentityHistoryInTx(db, {
-            scope: SESSION_IDENTITY_SCOPES.PROJECT,
-            scopeKey,
-            content: existingRow.content,
-            contentHash: existingRow.content_hash,
-            revision: existingRow.revision,
-            source: existingRow.source,
-            action: 'before_cloud_delete',
-            isDeleted: false,
-            createdAt: input.updatedAt ?? Date.now(),
-          });
-        }
-        const delRes = db.prepare(`
-          DELETE FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
-        `).run(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey);
-        if (rev !== undefined) {
-          const nextWm = watermark !== null ? Math.max(watermark, rev) : rev;
-          db.prepare(`INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES (?, ?)`).run(metaKey, String(nextWm));
-        }
-        db.exec('COMMIT');
-        if (Number(delRes.changes) > 0) maybeBoundedIncrementalVacuum(db);
-        checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
-        return { applied: true };
-      }
-
-      if (input.onlyIfAbsent && existingRow) {
-        db.exec('ROLLBACK');
-        return { applied: false };
-      }
-      const effectiveRev = rev ?? 1;
-      if (watermark !== null && (effectiveRev < watermark || (effectiveRev === watermark && !existingRow))) {
-        db.exec('ROLLBACK');
-        return { applied: false };
-      }
-      if (typeof input.content !== 'string') {
-        db.exec('ROLLBACK');
-        return { applied: false };
-      }
-      const sanitized = sanitizeAndHashExactIdentityContent({
-        rawContent: input.content,
-        providedHash: typeof input.contentHash === 'string' && input.contentHash ? input.contentHash : undefined,
-        scope: SESSION_IDENTITY_SCOPES.PROJECT,
-      });
-      if (!sanitized.content) {
-        if (sanitized.strippedChanged) {
-          const delRes = db.prepare(`
-            DELETE FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
-          `).run(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey);
-          const nextWm = watermark !== null ? Math.max(watermark, effectiveRev) : effectiveRev;
-          db.prepare(`INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES (?, ?)`).run(metaKey, String(nextWm));
-          db.exec('COMMIT');
-          if (Number(delRes.changes) > 0) maybeBoundedIncrementalVacuum(db);
-          checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
-          return { applied: true };
-        }
-        db.exec('ROLLBACK');
-        return { applied: false };
-      }
-      if (watermark !== null && effectiveRev === watermark && existingRow?.content_hash === sanitized.contentHash) {
-        db.exec('ROLLBACK');
-        return { applied: false };
-      }
-      const updatedAt = typeof input.updatedAt === 'number' && Number.isFinite(input.updatedAt) ? input.updatedAt : Date.now();
-      const source: 'web' | 'mcp' = input.onlyIfAbsent ? 'mcp' : 'web';
-      if (existingRow && existingRow.content_hash !== sanitized.contentHash) {
-        recordLocalIdentityHistoryInTx(db, {
-          scope: SESSION_IDENTITY_SCOPES.PROJECT,
-          scopeKey,
-          content: existingRow.content,
-          contentHash: existingRow.content_hash,
-          revision: existingRow.revision,
-          source: existingRow.source,
-          action: 'before_cloud_sync',
-          isDeleted: false,
-          createdAt: updatedAt,
-        });
-      }
-      db.prepare(`
-        INSERT OR REPLACE INTO session_identity_profiles
-          (scope, scope_key, content, content_hash, revision, updated_at, source, source_file)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        SESSION_IDENTITY_SCOPES.PROJECT,
-        scopeKey,
-        sanitized.content,
-        sanitized.contentHash,
-        effectiveRev,
-        updatedAt,
-        source,
-        null,
-      );
-      const nextWm = watermark !== null ? Math.max(watermark, effectiveRev) : effectiveRev;
-      db.prepare(`INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES (?, ?)`).run(metaKey, String(nextWm));
-      db.exec('COMMIT');
+    const out = applyAuthoritativeCloudSyncWithDb(db, {
+      ...input,
+      scope: SESSION_IDENTITY_SCOPES.PROJECT,
+      scopeKey,
+    });
+    if (out.applied) {
+      if (out.deletedRow) maybeBoundedIncrementalVacuum(db);
       checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
-      return {
-        applied: true,
-        profile: {
-          scope: SESSION_IDENTITY_SCOPES.PROJECT,
-          scopeKey,
-          content: sanitized.content,
-          contentHash: sanitized.contentHash,
-          revision: effectiveRev,
-          updatedAt,
-          source,
-        },
-      };
-    } catch (err) {
-      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
-      throw err;
     }
+    return { applied: out.applied, profile: out.profile };
   });
 }
 
@@ -970,55 +848,24 @@ export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite):
     && !isDaemonHostConfirmedShared()
   );
 
-  // Pre-validate locally inside SQLite without holding locks across network I/O.
+  // Perform baseline read, CAS, addRules, guard, reflection, snapshot, and write
+  // inside ONE BEGIN IMMEDIATE transaction (user cloud writes stay read-only until ACK).
   const precheck = await enqueueMutation(async () => {
     const db = getDb();
-    const previous = db.prepare(`
-      SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
-      FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
-    `).get(input.scope, input.scopeKey) as ProfileRow | undefined;
-    const prevProfile = previous ? rowToProfile(previous) : null;
-
-    if (input.expectedRevision !== undefined && !hasAddRules) {
-      const actualRevision = prevProfile?.revision ?? null;
-      if (actualRevision !== input.expectedRevision) {
-        throw new SessionIdentityRevisionConflictError(
-          `identity revision conflict (${input.scope}:${input.scopeKey}: expected=${String(input.expectedRevision)}, actual=${String(actualRevision)})`,
-        );
-      }
-    }
-    if (input.expectedContentHash !== undefined && !hasAddRules) {
-      const actualHash = prevProfile?.contentHash ?? null;
-      if (actualHash !== input.expectedContentHash) {
-        throw new SessionIdentityRevisionConflictError(
-          `identity content conflict (${input.scope}:${input.scopeKey})`,
-        );
-      }
-    }
-
-    const { content, formattedChangeSummary } = resolveGuardedLocalIdentityContent({
-      scope: input.scope, source: input.source, rawContent: input.content,
-      strippedContent: stripProtectedCloudDocsFromUserIdentity(input.content).stripped,
-      prevProfile, addRules: input.addRules, mode: input.mode,
-      changeSummary: input.changeSummary, changeReason: input.changeReason,
-      keptSummary: input.keptSummary, removedSummary: input.removedSummary,
-      requireReflection: input.requireReflection, internalManagedBlock: input.internalManagedBlock,
-    });
-    const baseHash = prevProfile?.contentHash ?? null;
-    if (isUserCloudWrite) return { content, baseHash, prevProfile, formattedChangeSummary, localProfile: null as LocalIdentityProfileWithSyncMeta | null };
-
-    const hash = contentHash(content);
-    const now = Date.now();
-    let revision = 1;
-    let previousHistoryId: number | undefined;
-    db.exec('BEGIN IMMEDIATE');
+    db.exec(isUserCloudWrite ? 'BEGIN DEFERRED' : 'BEGIN IMMEDIATE');
     try {
-      const freshPrev = db.prepare(`
+      const previous = db.prepare(`
         SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
         FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
       `).get(input.scope, input.scopeKey) as ProfileRow | undefined;
+      const prevProfile = previous ? rowToProfile(previous) : null;
+      const cloudWm = (isUserCloudWrite || isCanonicalProjectCloudWrite)
+        ? readCloudWatermarkWithDb(db, input.scope as 'user' | 'project', input.scopeKey)
+        : null;
+      const baseRevision = cloudWm ? cloudWm.revision : null;
+
       if (input.expectedRevision !== undefined && !hasAddRules) {
-        const actualRevision = freshPrev?.revision ?? null;
+        const actualRevision = prevProfile?.revision ?? null;
         if (actualRevision !== input.expectedRevision) {
           throw new SessionIdentityRevisionConflictError(
             `identity revision conflict (${input.scope}:${input.scopeKey}: expected=${String(input.expectedRevision)}, actual=${String(actualRevision)})`,
@@ -1026,28 +873,46 @@ export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite):
         }
       }
       if (input.expectedContentHash !== undefined && !hasAddRules) {
-        const actualHash = freshPrev?.content_hash ?? null;
+        const actualHash = prevProfile?.contentHash ?? null;
         if (actualHash !== input.expectedContentHash) {
           throw new SessionIdentityRevisionConflictError(
             `identity content conflict (${input.scope}:${input.scopeKey})`,
           );
         }
       }
-      if (freshPrev && freshPrev.content_hash !== hash) {
+
+      const { content, formattedChangeSummary } = resolveGuardedLocalIdentityContent({
+        scope: input.scope, source: input.source, rawContent: input.content,
+        strippedContent: stripProtectedCloudDocsFromUserIdentity(input.content).stripped,
+        prevProfile, addRules: input.addRules, mode: input.mode,
+        changeSummary: input.changeSummary, changeReason: input.changeReason,
+        keptSummary: input.keptSummary, removedSummary: input.removedSummary,
+        requireReflection: input.requireReflection, internalManagedBlock: input.internalManagedBlock,
+      });
+      const baseHash = prevProfile?.contentHash ?? null;
+      if (isUserCloudWrite) {
+        db.exec('COMMIT');
+        return { content, baseHash, baseRevision, prevProfile, formattedChangeSummary, localProfile: null as LocalIdentityProfileWithSyncMeta | null };
+      }
+
+      const hash = contentHash(content);
+      const now = Date.now();
+      let previousHistoryId: number | undefined;
+      if (previous && previous.content_hash !== hash) {
         previousHistoryId = recordLocalIdentityHistoryInTx(db, {
           scope: input.scope,
           scopeKey: input.scopeKey,
-          content: freshPrev.content,
-          contentHash: freshPrev.content_hash,
-          revision: freshPrev.revision,
-          source: freshPrev.source,
+          content: previous.content,
+          contentHash: previous.content_hash,
+          revision: previous.revision,
+          source: previous.source,
           action: input.internalManagedBlock ? `before_${input.internalManagedBlock}` : 'before_update',
           changeSummary: formattedChangeSummary ?? input.changeSummary ?? null,
           isDeleted: false,
           createdAt: now,
         });
       }
-      revision = Math.max(freshPrev?.revision ?? 0, input.revision ?? 0) + 1;
+      const revision = Math.max(previous?.revision ?? 0, input.revision ?? 0) + 1;
       db.prepare(`
         INSERT OR REPLACE INTO session_identity_profiles
           (scope, scope_key, content, content_hash, revision, updated_at, source, source_file)
@@ -1063,32 +928,34 @@ export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite):
         input.sourceFile ?? null,
       );
       db.exec('COMMIT');
+
+      checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
+
+      const localProfile: LocalIdentityProfileWithSyncMeta = {
+        scope: input.scope,
+        scopeKey: input.scopeKey,
+        content,
+        contentHash: hash,
+        revision,
+        updatedAt: now,
+        source: input.source,
+        ...(input.sourceFile ? { sourceFile: input.sourceFile } : {}),
+        ...(previousHistoryId ? { previousHistoryId } : {}),
+      };
+      return { content, baseHash, baseRevision, prevProfile, formattedChangeSummary, localProfile };
     } catch (err) {
       try { db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
-
-    checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
-
-    const localProfile: LocalIdentityProfileWithSyncMeta = {
-      scope: input.scope,
-      scopeKey: input.scopeKey,
-      content,
-      contentHash: hash,
-      revision,
-      updatedAt: now,
-      source: input.source,
-      ...(input.sourceFile ? { sourceFile: input.sourceFile } : {}),
-      ...(previousHistoryId ? { previousHistoryId } : {}),
-    };
-    return { content, baseHash, prevProfile, formattedChangeSummary, localProfile };
   });
 
   if (isUserCloudWrite || isCanonicalProjectCloudWrite) {
     const isUser = isUserCloudWrite;
     const reportPayload = buildCloudIdentityReportPayload({
       isUser, scope: input.scope, scopeKey: input.scopeKey, content: precheck.content,
-      baseHash: precheck.baseHash, source: input.source, sourceFile: input.sourceFile,
+      baseHash: precheck.baseHash,
+      ...(precheck.baseRevision !== null ? { baseRevision: precheck.baseRevision } : {}),
+      source: input.source, sourceFile: input.sourceFile,
       addRules: input.addRules, mode: input.mode,
       changeSummary: precheck.formattedChangeSummary ?? input.changeSummary,
       changeReason: input.changeReason, keptSummary: input.keptSummary, removedSummary: input.removedSummary,
@@ -1101,18 +968,35 @@ export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite):
       isUser,
       scope: input.scope as 'user' | 'project',
       baseHash: precheck.baseHash,
-      applyAuthoritative: (serverProfile) => putLocalSessionIdentityProfileExact({
-        scope: input.scope,
-        scopeKey: input.scopeKey,
-        content: serverProfile.content,
-        contentHash: serverProfile.contentHash,
-        revision: serverProfile.revision,
-        updatedAt: serverProfile.updatedAt,
-        source: serverProfile.source,
-        ...(serverProfile.sourceFile ? { sourceFile: serverProfile.sourceFile } : {}),
-      }),
-      removeAuthoritative: async () => {
-        await removeLocalSessionIdentityProfileQuiet(input.scope, input.scopeKey);
+      applyAuthoritative: async (serverProfile) => {
+        const synced = isUser
+          ? await applyUserCloudSync({
+              deleted: false,
+              revision: serverProfile.revision,
+              updatedAt: serverProfile.updatedAt,
+              content: serverProfile.content,
+              contentHash: serverProfile.contentHash,
+              source: serverProfile.source,
+              ...(serverProfile.sourceFile ? { sourceFile: serverProfile.sourceFile } : {}),
+            })
+          : await applyCanonicalProjectCloudSync({
+              scopeKey: input.scopeKey,
+              deleted: false,
+              revision: serverProfile.revision,
+              updatedAt: serverProfile.updatedAt,
+              content: serverProfile.content,
+              contentHash: serverProfile.contentHash,
+              source: serverProfile.source,
+              ...(serverProfile.sourceFile ? { sourceFile: serverProfile.sourceFile } : {}),
+            });
+        return synced.profile ?? serverProfile;
+      },
+      removeAuthoritative: async (revision, updatedAt) => {
+        if (isUser) {
+          await applyUserCloudSync({ deleted: true, revision, updatedAt });
+        } else {
+          await applyCanonicalProjectCloudSync({ scopeKey: input.scopeKey, deleted: true, revision, updatedAt });
+        }
       },
       localFallback: precheck.localProfile ?? precheck.prevProfile,
       localPreviousHistoryId: precheck.localProfile?.previousHistoryId,
@@ -1146,7 +1030,7 @@ export async function putLocalSessionIdentityProfileExact(input: {
   source: 'web' | 'mcp';
   sourceFile?: string;
 }): Promise<SessionIdentityProfile> {
-  const { content, contentHash: effectiveHash } = sanitizeAndHashExactIdentityContent({
+  const { content, contentHash: effectiveHash } = sanitizeExactIdentityContent({
     rawContent: input.content,
     providedHash: input.contentHash,
   });
@@ -1291,7 +1175,7 @@ export async function removeLocalSessionIdentityProfileQuiet(
   });
 }
 
-export async function removeLocalSessionIdentityProfile(
+export async function removeLocalSessionIdentityProfileWithSyncMeta(
   scope: SessionIdentityScope,
   scopeKey: string,
   opts?: {
@@ -1299,12 +1183,14 @@ export async function removeLocalSessionIdentityProfile(
     internalManagedBlock?: SessionIdentityInternalManagedBlock;
     clearReason?: string; previousContentReview?: string; reportTimeoutMs?: number;
   } & LocalIdentityDeleteExpected,
-): Promise<boolean> {
+): Promise<{ deleted: boolean; cloudSynced?: boolean }> {
   const source = opts?.source ?? 'mcp';
+  const isUserCloudDelete = scope === SESSION_IDENTITY_SCOPES.USER && !opts?.skipReport && !isDaemonHostConfirmedShared();
   const isCanonicalProject = scope === SESSION_IDENTITY_SCOPES.PROJECT && !isLocalProjectIdentityOverrideKey(scopeKey) && isCanonicalProjectIdentityKey(scopeKey);
   const isLocalProjectOverride = scope === SESSION_IDENTITY_SCOPES.PROJECT && isLocalProjectIdentityOverrideKey(scopeKey);
   const isProtectedScope = scope === SESSION_IDENTITY_SCOPES.USER || isCanonicalProject || scope === SESSION_IDENTITY_SCOPES.SESSION;
   let clearChangeSummary: string | null = null;
+
   if (source === 'mcp' && !opts?.skipReport && isProtectedScope && !isLocalProjectOverride) {
     const existing = await getLocalSessionIdentityProfileStrict(scope, scopeKey);
     if (opts?.expectedRevision !== undefined && (existing?.revision ?? null) !== opts.expectedRevision) {
@@ -1318,22 +1204,68 @@ export async function removeLocalSessionIdentityProfile(
       expectedContentHash: opts?.expectedContentHash, clearReason: opts?.clearReason, previousContentReview: opts?.previousContentReview,
     });
   }
+
+  // User cloud clears must wait for server ACK BEFORE mutating local SQLite.
+  if (isUserCloudDelete) {
+    const reportOut = await dispatchLocalIdentityDeleteReport({
+      scope, scopeKey, isCanonicalProject: false, isSharedHost: isDaemonHostConfirmedShared(), source,
+      internalManagedBlock: opts?.internalManagedBlock, expectedContentHash: opts?.expectedContentHash,
+      clearReason: opts?.clearReason, previousContentReview: opts?.previousContentReview, reportTimeoutMs: opts?.reportTimeoutMs,
+      applyAuthoritative: async (serverProfile) => (await applyUserCloudSync({
+        deleted: false, revision: serverProfile.revision, updatedAt: serverProfile.updatedAt,
+        content: serverProfile.content, contentHash: serverProfile.contentHash,
+        source: serverProfile.source, ...(serverProfile.sourceFile ? { sourceFile: serverProfile.sourceFile } : {}),
+      })).profile ?? serverProfile,
+      removeAuthoritative: async (revision, updatedAt) => {
+        await applyUserCloudSync({ deleted: true, revision, updatedAt });
+      },
+    });
+    const existed = await removeLocalSessionIdentityProfileQuiet(scope, scopeKey, {
+      expectedRevision: opts?.expectedRevision, expectedContentHash: opts?.expectedContentHash,
+    }, clearChangeSummary);
+    if (reportOut.ack?.revision !== undefined) {
+      writeCloudWatermarkWithDb(getDb(), SESSION_IDENTITY_SCOPES.USER, '', reportOut.ack.revision, true);
+      checkpointWal(getDb(), activeDbPath ?? localSessionIdentityDbPath(), 'write');
+    }
+    return { deleted: existed, cloudSynced: true };
+  }
+
   const existed = await removeLocalSessionIdentityProfileQuiet(scope, scopeKey, {
     expectedRevision: opts?.expectedRevision, expectedContentHash: opts?.expectedContentHash,
   }, clearChangeSummary);
   if (existed && !opts?.skipReport) {
-    await dispatchLocalIdentityDeleteReport({
+    const reportOut = await dispatchLocalIdentityDeleteReport({
       scope, scopeKey, isCanonicalProject, isSharedHost: isDaemonHostConfirmedShared(), source,
       internalManagedBlock: opts?.internalManagedBlock, expectedContentHash: opts?.expectedContentHash,
       clearReason: opts?.clearReason, previousContentReview: opts?.previousContentReview, reportTimeoutMs: opts?.reportTimeoutMs,
-      applyAuthoritative: (serverProfile) => putLocalSessionIdentityProfileExact({
-        scope, scopeKey, content: serverProfile.content, contentHash: serverProfile.contentHash,
-        revision: serverProfile.revision, updatedAt: serverProfile.updatedAt, source: serverProfile.source,
-        ...(serverProfile.sourceFile ? { sourceFile: serverProfile.sourceFile } : {}),
-      }),
+      applyAuthoritative: async (serverProfile) => (await applyCanonicalProjectCloudSync({
+        scopeKey, deleted: false, revision: serverProfile.revision, updatedAt: serverProfile.updatedAt,
+        content: serverProfile.content, contentHash: serverProfile.contentHash,
+        source: serverProfile.source, ...(serverProfile.sourceFile ? { sourceFile: serverProfile.sourceFile } : {}),
+      })).profile ?? serverProfile,
+      removeAuthoritative: async (revision, updatedAt) => {
+        await applyCanonicalProjectCloudSync({ scopeKey, deleted: true, revision, updatedAt });
+      },
     });
+    if (isCanonicalProject && reportOut.ack?.ok && reportOut.ack.revision !== undefined) {
+      writeCloudWatermarkWithDb(getDb(), SESSION_IDENTITY_SCOPES.PROJECT, scopeKey, reportOut.ack.revision, true);
+      checkpointWal(getDb(), activeDbPath ?? localSessionIdentityDbPath(), 'write');
+    }
+    return { deleted: existed, ...(reportOut.cloudSynced !== undefined ? { cloudSynced: reportOut.cloudSynced } : {}) };
   }
-  return existed;
+  return { deleted: existed };
+}
+
+export async function removeLocalSessionIdentityProfile(
+  scope: SessionIdentityScope,
+  scopeKey: string,
+  opts?: {
+    skipReport?: boolean; source?: 'web' | 'mcp';
+    internalManagedBlock?: SessionIdentityInternalManagedBlock;
+    clearReason?: string; previousContentReview?: string; reportTimeoutMs?: number;
+  } & LocalIdentityDeleteExpected,
+): Promise<boolean> {
+  return (await removeLocalSessionIdentityProfileWithSyncMeta(scope, scopeKey, opts)).deleted;
 }
 
 export async function listLocalSessionIdentityHistory(scope: SessionIdentityScope, scopeKey: string, includeContent = false): Promise<Array<LocalIdentityHistoryRecord | LocalIdentityHistorySummary>> {

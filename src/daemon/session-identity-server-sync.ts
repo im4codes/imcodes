@@ -26,6 +26,8 @@ import { listSessions, type SessionRecord } from '../store/session-store.js';
 import type { ServerLink } from './server-link.js';
 import {
   applyCanonicalProjectCloudSync,
+  applyUserCloudSync,
+  clearUserCloudWatermark,
   getLocalSessionIdentityHistoryEntry,
   getLocalSessionIdentityProfile,
   getLocalUserIdentityDeletionSeq,
@@ -204,6 +206,7 @@ let lastAcceptedPlainUserPush: {
 export function resetPlainUserPushWatermark(): void {
   userPushConnectionEpoch += 1;
   lastAcceptedPlainUserPush = null;
+  void clearUserCloudWatermark().catch(() => {});
 }
 
 /** Reset the in-memory plain USER push watermark (for isolated unit tests). */
@@ -300,7 +303,12 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
         }
         lastAcceptedPlainUserPush = null;
         setLiveProtectedUserIdentityOverlay(null);
-        await removeLocalSessionIdentityProfileQuiet(SESSION_IDENTITY_SCOPES.USER, '');
+        const pushRev = typeof cmd.revision === 'number' && Number.isFinite(cmd.revision) ? Math.trunc(cmd.revision) : undefined;
+        await applyUserCloudSync({
+          deleted: true,
+          revision: pushRev,
+          updatedAt: typeof cmd.updatedAt === 'number' && Number.isFinite(cmd.updatedAt) ? cmd.updatedAt : undefined,
+        });
       } else if (typeof cmd.content === 'string' && typeof cmd.contentHash === 'string'
         && typeof cmd.revision === 'number' && Number.isFinite(cmd.revision)
         && typeof cmd.updatedAt === 'number' && Number.isFinite(cmd.updatedAt)) {
@@ -387,8 +395,8 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
           if (currentGlobalEpoch === 0 && seqBefore === 0) {
             setLiveProtectedUserIdentityOverlay(null);
           }
-          await putLocalSessionIdentityProfileExact({
-            scope: SESSION_IDENTITY_SCOPES.USER, scopeKey: '', content: stripped, contentHash: effectiveContentHash,
+          await applyUserCloudSync({
+            deleted: false, content: stripped, contentHash: effectiveContentHash,
             revision: cmd.revision, updatedAt: cmd.updatedAt, source: 'web',
           });
           recordAcceptedPlainUserPush(cmd.revision, cmd.updatedAt, deleteSeqBefore, connectionEpochAtReceive);
@@ -432,8 +440,8 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
               }
             : null,
         );
-        await putLocalSessionIdentityProfileExact({
-          scope: SESSION_IDENTITY_SCOPES.USER, scopeKey: '', content: stripped, contentHash: effectiveContentHash,
+        await applyUserCloudSync({
+          deleted: false, content: stripped, contentHash: effectiveContentHash,
           revision: cmd.revision, updatedAt: cmd.updatedAt, source: 'web',
         });
         recordAcceptedPlainUserPush(cmd.revision, cmd.updatedAt, deleteSeqBefore, connectionEpochAtReceive);

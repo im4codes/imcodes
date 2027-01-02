@@ -34,6 +34,7 @@ export interface ParsedServerIdentityReportMeta {
   source: 'web' | 'mcp';
   sourceFile?: string;
   baseContentHash?: string | null;
+  baseRevision?: number | null;
   mode?: SessionIdentitySetMode;
   changeSummary?: string;
   changeReason?: string;
@@ -55,6 +56,12 @@ export function parseServerIdentityReportMeta(msg: Record<string, unknown>): Par
     baseContentHash = null;
   } else if (typeof msg.baseContentHash === 'string') {
     baseContentHash = msg.baseContentHash.trim() || null;
+  }
+  let baseRevision: number | null | undefined;
+  if (msg.baseRevision === null) {
+    baseRevision = null;
+  } else if (typeof msg.baseRevision === 'number' && Number.isFinite(msg.baseRevision) && msg.baseRevision >= 0) {
+    baseRevision = Math.trunc(msg.baseRevision);
   }
   const mode: SessionIdentitySetMode | undefined = msg.mode === SESSION_IDENTITY_SET_MODES.COMPRESS
     ? SESSION_IDENTITY_SET_MODES.COMPRESS
@@ -82,6 +89,7 @@ export function parseServerIdentityReportMeta(msg: Record<string, unknown>): Par
     source,
     ...(sourceFile ? { sourceFile } : {}),
     ...(baseContentHash !== undefined ? { baseContentHash } : {}),
+    ...(baseRevision !== undefined ? { baseRevision } : {}),
     ...(mode ? { mode } : {}),
     ...(changeSummary ? { changeSummary } : {}),
     ...(changeReason ? { changeReason } : {}),
@@ -103,6 +111,7 @@ export interface ServerIdentityReportMutationInput {
   content?: string;
   addRules?: string[];
   baseContentHash?: string | null;
+  baseRevision?: number | null;
   mode?: SessionIdentitySetMode;
   changeSummary?: string;
   changeReason?: string;
@@ -138,8 +147,36 @@ export async function mutateServerIdentityReportAtomic(
   return runIdentityTransaction(db, lockKey, async (tx) => {
     const existing = await getSessionIdentityProfileState(tx, input.userId, input.scope, input.scopeKey);
     const liveExisting = existing && !existing.isDeleted && existing.hasContent ? existing.profile : null;
+    const isTombstoned = Boolean(existing?.isDeleted);
+    const tombstoneRevision = isTombstoned ? Number(existing!.profile.revision) : 0;
+    const tombstoneUpdatedAt = isTombstoned ? Number(existing!.profile.updatedAt) : 0;
     const actualHash = liveExisting ? liveExisting.contentHash : null;
     const existingContent = liveExisting ? liveExisting.content : '';
+
+    // Prevent late pre-delete creates (or legacy reports unaware of the tombstone)
+    // from resurrecting a soft-deleted cloud identity profile.
+    if (isTombstoned) {
+      const seenRev = typeof input.baseRevision === 'number' && Number.isFinite(input.baseRevision)
+        ? Math.trunc(input.baseRevision)
+        : null;
+      if (seenRev === null || seenRev < tombstoneRevision) {
+        return {
+          ack: {
+            ok: false,
+            status: 'conflict',
+            profile: null,
+            deleted: true,
+            revision: tombstoneRevision,
+            updatedAt: tombstoneUpdatedAt,
+            code: SESSION_IDENTITY_GUARD_ERROR.REVISION_CONFLICT,
+            error: `Identity conflict on ${input.scope} profile: profile was deleted at revision ${tombstoneRevision}. Refresh with session_identity_get before recreating.`,
+          },
+          profile: null,
+          truncated: false,
+          shouldBroadcast: false,
+        };
+      }
+    }
 
     let nextRawContent: string;
     let mode: SessionIdentitySetMode = input.mode === SESSION_IDENTITY_SET_MODES.COMPRESS
@@ -154,6 +191,7 @@ export async function mutateServerIdentityReportAtomic(
             ok: false,
             status: 'blocked',
             profile: liveExisting,
+            ...(liveExisting ? { revision: liveExisting.revision, updatedAt: liveExisting.updatedAt, deleted: false } : {}),
             code: added.code,
             error: added.message,
           },
@@ -168,6 +206,9 @@ export async function mutateServerIdentityReportAtomic(
             ok: true,
             status: 'unchanged',
             profile: liveExisting,
+            revision: liveExisting.revision,
+            updatedAt: liveExisting.updatedAt,
+            deleted: false,
           },
           profile: liveExisting,
           truncated: false,
@@ -183,6 +224,7 @@ export async function mutateServerIdentityReportAtomic(
             ok: false,
             status: 'rejected',
             profile: liveExisting,
+            ...(liveExisting ? { revision: liveExisting.revision, updatedAt: liveExisting.updatedAt, deleted: false } : {}),
             code: SESSION_IDENTITY_GUARD_ERROR.DESTRUCTIVE_REPLACEMENT_BLOCKED,
             error: 'identity content is required',
           },
@@ -200,6 +242,9 @@ export async function mutateServerIdentityReportAtomic(
               ok: false,
               status: 'conflict',
               profile: liveExisting,
+              revision: liveExisting?.revision ?? tombstoneRevision,
+              updatedAt: liveExisting?.updatedAt ?? tombstoneUpdatedAt,
+              deleted: !liveExisting,
               code: SESSION_IDENTITY_GUARD_ERROR.REVISION_CONFLICT,
               error: `Identity conflict on ${input.scope} profile: expected contentHash ${String(expectedHash)}, server has ${String(actualHash)}. Refresh with session_identity_get and retry.`,
             },
@@ -252,6 +297,9 @@ export async function mutateServerIdentityReportAtomic(
             ok: false,
             status: 'blocked',
             profile: liveExisting,
+            revision: liveExisting.revision,
+            updatedAt: liveExisting.updatedAt,
+            deleted: false,
             code: guard.code,
             error: guard.message,
             missingUnitPreviews: guard.missingUnitPreviews,
@@ -271,6 +319,9 @@ export async function mutateServerIdentityReportAtomic(
           ok: true,
           status: 'unchanged',
           profile: liveExisting,
+          revision: liveExisting.revision,
+          updatedAt: liveExisting.updatedAt,
+          deleted: false,
         },
         profile: liveExisting,
         truncated: truncatedResult.truncated,
@@ -372,6 +423,9 @@ export async function mutateServerIdentityReportAtomic(
         ok: true,
         status: 'saved',
         profile: savedProfile,
+        revision: savedProfile.revision,
+        updatedAt: savedProfile.updatedAt,
+        deleted: false,
         ...(previousHistoryId ? { previousHistoryId } : {}),
       },
       profile: savedProfile,
@@ -431,6 +485,9 @@ export async function deleteServerIdentityReportAtomic(
               ok: false,
               status: 'blocked',
               profile: liveExisting,
+              revision: liveExisting.revision,
+              updatedAt: liveExisting.updatedAt,
+              deleted: false,
               code: SESSION_IDENTITY_GUARD_ERROR.BASE_HASH_REQUIRED,
               error: `Clearing non-empty ${input.scope} identity via MCP requires exact expectedContentHash matching ${actualHash} plus substantive clearReason and previousContentReview.`,
             },
@@ -446,6 +503,9 @@ export async function deleteServerIdentityReportAtomic(
               ok: false,
               status: 'conflict',
               profile: liveExisting,
+              revision: liveExisting.revision,
+              updatedAt: liveExisting.updatedAt,
+              deleted: false,
               code: SESSION_IDENTITY_GUARD_ERROR.REVISION_CONFLICT,
               error: `Identity conflict on ${input.scope} delete: expected contentHash ${String(expectedHash)}, server has ${String(actualHash)}. Refresh with session_identity_get and retry.`,
             },
@@ -465,6 +525,9 @@ export async function deleteServerIdentityReportAtomic(
               ok: false,
               status: 'blocked',
               profile: liveExisting,
+              revision: liveExisting.revision,
+              updatedAt: liveExisting.updatedAt,
+              deleted: false,
               code: review.code,
               error: review.message,
             },
@@ -486,6 +549,9 @@ export async function deleteServerIdentityReportAtomic(
             ok: false,
             status: 'conflict',
             profile: liveExisting,
+            revision: existing?.profile.revision ?? 0,
+            updatedAt: existing?.profile.updatedAt ?? Date.now(),
+            deleted: !liveExisting,
             code: SESSION_IDENTITY_GUARD_ERROR.REVISION_CONFLICT,
             error: `Identity conflict on ${input.scope} delete: expected contentHash ${String(expectedHash)}, server has ${String(actualHash)}. Refresh with session_identity_get and retry.`,
           },
@@ -507,6 +573,9 @@ export async function deleteServerIdentityReportAtomic(
           ok: true,
           status: 'unchanged',
           profile: null,
+          deleted: true,
+          revision: existing?.profile.revision ?? 0,
+          updatedAt: existing?.profile.updatedAt ?? now,
         },
         deleted: false,
         revision: existing?.profile.revision ?? 0,
@@ -569,6 +638,9 @@ export async function deleteServerIdentityReportAtomic(
         ok: true,
         status: 'saved',
         profile: null,
+        deleted: true,
+        revision: nextRevision,
+        updatedAt: nextUpdatedAt,
         ...(previousHistoryId ? { previousHistoryId } : {}),
       },
       deleted: Boolean(row),

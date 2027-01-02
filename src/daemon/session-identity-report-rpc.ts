@@ -182,7 +182,7 @@ export async function settleSessionIdentityReportAck(params: {
   scope: 'user' | 'project';
   baseHash: string | null;
   applyAuthoritative: (profile: SessionIdentityProfile) => Promise<SessionIdentityProfile>;
-  removeAuthoritative: () => Promise<void>;
+  removeAuthoritative: (revision?: number, updatedAt?: number) => Promise<void>;
   localFallback?: SessionIdentityProfile | null;
   localPreviousHistoryId?: number;
 }): Promise<SessionIdentityProfile & { cloudSynced: boolean; previousHistoryId?: number }> {
@@ -228,8 +228,8 @@ export async function settleSessionIdentityReportAck(params: {
 
   if (ack.profile) {
     await params.applyAuthoritative(ack.profile);
-  } else if (ack.status === 'conflict' && ack.profile === null && !isUser) {
-    await params.removeAuthoritative();
+  } else if (ack.status === 'conflict' && (ack.profile === null || ack.deleted === true)) {
+    await params.removeAuthoritative(ack.revision, ack.updatedAt);
   }
 
   const code = ack.code ?? (
@@ -313,6 +313,7 @@ export function buildCloudIdentityReportPayload(params: {
   scopeKey: string;
   content: string;
   baseHash: string | null;
+  baseRevision?: number | null;
   source: 'web' | 'mcp';
   sourceFile?: string;
   addRules?: string[];
@@ -329,10 +330,14 @@ export function buildCloudIdentityReportPayload(params: {
     requestId: createIdentityReportRequestId(),
     ...(params.isUser ? {} : { scopeKey: params.scopeKey }),
     ...(hasAddRules
-      ? { addRules: params.addRules }
+      ? {
+          addRules: params.addRules,
+          ...(params.baseRevision !== undefined ? { baseRevision: params.baseRevision } : {}),
+        }
       : {
           content: truncateSessionIdentityForSync(params.content, params.scope).content,
           baseContentHash: params.baseHash,
+          ...(params.baseRevision !== undefined ? { baseRevision: params.baseRevision } : {}),
         }),
     source: params.source,
     ...(params.sourceFile ? { sourceFile: params.sourceFile } : {}),
@@ -405,10 +410,11 @@ export async function dispatchLocalIdentityDeleteReport(params: {
   previousContentReview?: string;
   reportTimeoutMs?: number;
   applyAuthoritative: (profile: SessionIdentityProfile) => Promise<SessionIdentityProfile>;
-}): Promise<void> {
+  removeAuthoritative?: (revision?: number, updatedAt?: number) => Promise<void>;
+}): Promise<{ cloudSynced?: boolean; ack: SessionIdentityReportAck | null }> {
   if (params.scope === 'user') {
-    if (params.isSharedHost) return;
-    await dispatchSessionIdentityReport({
+    if (params.isSharedHost) return { ack: null };
+    const ack = await dispatchSessionIdentityReport({
       type: SESSION_IDENTITY_WS.USER_REPORT,
       requestId: createIdentityReportRequestId(),
       deleted: true,
@@ -417,10 +423,29 @@ export async function dispatchLocalIdentityDeleteReport(params: {
       ...(params.clearReason ? { clearReason: params.clearReason } : {}),
       ...(params.previousContentReview ? { previousContentReview: params.previousContentReview } : {}),
     }, params.reportTimeoutMs);
-    return;
+    if (!ack) {
+      throw new SessionIdentityGuardError(
+        SESSION_IDENTITY_GUARD_ERROR.CLOUD_SYNC_UNAVAILABLE,
+        'Cloud sync is unavailable for user identity clear. Local profile was not modified; retry when connected.',
+        { currentContentHash: params.expectedContentHash ?? null },
+      );
+    }
+    if (!ack.ok) {
+      if (ack.profile) {
+        await params.applyAuthoritative(ack.profile);
+      } else if (ack.status === 'conflict' && (ack.profile === null || ack.deleted === true)) {
+        await params.removeAuthoritative?.(ack.revision, ack.updatedAt);
+      }
+      throw new SessionIdentityGuardError(
+        ack.code ?? (ack.status === 'conflict' ? SESSION_IDENTITY_GUARD_ERROR.REVISION_CONFLICT : SESSION_IDENTITY_GUARD_ERROR.CLEAR_CONFIRMATION_REQUIRED),
+        ack.error ?? `Identity delete ${ack.status} on server (${params.scope}).`,
+        { profile: ack.profile ?? null, currentContentHash: ack.profile?.contentHash ?? null },
+      );
+    }
+    return { cloudSynced: true, ack };
   }
   if (params.scope === 'project') {
-    if (!params.isCanonicalProject || params.isSharedHost) return;
+    if (!params.isCanonicalProject || params.isSharedHost) return { ack: null };
     const ack = await dispatchSessionIdentityReport({
       type: SESSION_IDENTITY_WS.PROJECT_REPORT,
       requestId: createIdentityReportRequestId(),
@@ -432,15 +457,22 @@ export async function dispatchLocalIdentityDeleteReport(params: {
       ...(params.clearReason ? { clearReason: params.clearReason } : {}),
       ...(params.previousContentReview ? { previousContentReview: params.previousContentReview } : {}),
     }, params.reportTimeoutMs);
-    if (ack && !ack.ok) {
-      if (ack.profile) await params.applyAuthoritative(ack.profile);
+    if (!ack) {
+      return { cloudSynced: false, ack: null };
+    }
+    if (!ack.ok) {
+      if (ack.profile) {
+        await params.applyAuthoritative(ack.profile);
+      } else if (ack.status === 'conflict' && (ack.profile === null || ack.deleted === true)) {
+        await params.removeAuthoritative?.(ack.revision, ack.updatedAt);
+      }
       throw new SessionIdentityGuardError(
         ack.code ?? (ack.status === 'conflict' ? SESSION_IDENTITY_GUARD_ERROR.REVISION_CONFLICT : SESSION_IDENTITY_GUARD_ERROR.CLEAR_CONFIRMATION_REQUIRED),
         ack.error ?? `Identity delete ${ack.status} on server (${params.scope}).`,
         { profile: ack.profile ?? null, currentContentHash: ack.profile?.contentHash ?? null },
       );
     }
-    return;
+    return { cloudSynced: true, ack };
   }
   void dispatchSessionIdentityReport({
     type: SESSION_IDENTITY_WS.LOCAL_REPORT,
@@ -448,6 +480,7 @@ export async function dispatchLocalIdentityDeleteReport(params: {
     scopeKey: params.scopeKey,
     deleted: true,
   });
+  return { ack: null };
 }
 
 interface PendingReportAck {

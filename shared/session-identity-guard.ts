@@ -353,7 +353,9 @@ export function applySessionIdentityAddRules(
     };
   }
 
-  const existingRaw = typeof existingContent === 'string' ? normalizeLineEndings(existingContent) : '';
+  const existingOrig = typeof existingContent === 'string' ? existingContent.normalize('NFC') : '';
+  const existingRaw = normalizeLineEndings(existingOrig);
+  const eol = existingOrig.includes('\r\n') ? '\r\n' : '\n';
   const existingLines = new Set(
     existingRaw
       .split('\n')
@@ -411,18 +413,34 @@ export function applySessionIdentityAddRules(
     return {
       ok: true,
       changed: false,
-      content: normalizeSessionIdentityContent(existingRaw),
+      content: normalizeSessionIdentityContent(existingOrig),
       addedCount: 0,
       skippedCount,
     };
   }
 
-  const { body, trailingBlocks } = extractTrailingManagedBlocksSplit(existingRaw);
-  const appended = normalizedIncoming.join('\n');
-  const nextBody = body ? `${body}\n${appended}` : appended;
-  const nextContent = normalizeSessionIdentityContent(
-    trailingBlocks ? `${nextBody}\n\n${trailingBlocks}` : nextBody,
-  );
+  // Locate trailing managed-block split in the normalized view, then map back to the
+  // original text so existing line endings (e.g. CRLF) remain intact verbatim.
+  const { body: normBody, trailingBlocks: normTrailing } = extractTrailingManagedBlocksSplit(existingRaw);
+  const appended = normalizedIncoming.map((rule) => rule.replace(/\n/gu, eol)).join(eol);
+  let nextContent: string;
+  if (!normTrailing) {
+    const origBody = existingOrig.replace(/\s+$/u, '');
+    nextContent = normalizeSessionIdentityContent(origBody ? `${origBody}${eol}${appended}` : appended);
+  } else {
+    const firstMarkerStart = existingOrig.indexOf(
+      normTrailing.split('\n')[0]!,
+    );
+    if (firstMarkerStart >= 0) {
+      const origBody = existingOrig.slice(0, firstMarkerStart).replace(/\s+$/u, '');
+      const origTrailing = existingOrig.slice(firstMarkerStart).trim();
+      const nextBody = origBody ? `${origBody}${eol}${appended}` : appended;
+      nextContent = normalizeSessionIdentityContent(`${nextBody}${eol}${eol}${origTrailing}`);
+    } else {
+      const nextBody = normBody ? `${normBody}${eol}${appended}` : appended;
+      nextContent = normalizeSessionIdentityContent(`${nextBody}${eol}${eol}${normTrailing}`);
+    }
+  }
 
   const limit = sessionIdentityMaxChars(scope);
   if (sessionIdentityContentLength(nextContent) > limit) {
@@ -761,10 +779,19 @@ export function checkSessionIdentityGuard(
     && (existingStripped.startsWith(nextStripped) || existingStripped.endsWith(nextStripped)),
   );
 
+  const nextUnitsSet = new Set(decomposeAtomicUnits(nextStripped));
+  const nextLinesSet = new Set(
+    nextStripped
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean),
+  );
   const verbatimMissingUnits: string[] = [];
   const semanticMissingUnits: string[] = [];
   for (const unit of units) {
-    if (nextStripped.includes(unit)) continue;
+    // Require exact standalone unit/line equality so modifying an existing rule
+    // (or wrapping it with extra constraints inside the same unit) cannot bypass review.
+    if (nextUnitsSet.has(unit) || nextLinesSet.has(unit)) continue;
     verbatimMissingUnits.push(unit);
     if (!matchesUnitByAnchors(unit, nextStripped, nextAnchors)) {
       semanticMissingUnits.push(unit);
@@ -773,7 +800,7 @@ export function checkSessionIdentityGuard(
 
   const isLosslessAddOrExactDedup = units.length > 0 && verbatimMissingUnits.length === 0;
   const unitCoverage = units.length === 0
-    ? (nextStripped.includes(existingStripped) ? 1 : 0)
+    ? ((nextLinesSet.has(existingStripped.trim()) || nextStripped === existingStripped) ? 1 : 0)
     : (units.length - semanticMissingUnits.length) / units.length;
 
   const missingSections: string[] = [];

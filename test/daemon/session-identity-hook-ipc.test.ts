@@ -113,6 +113,18 @@ describe('stdio MCP -> daemon hook IPC identity reporting', () => {
           },
         };
       }
+      if (payload.deleted === true && (payload.type === SESSION_IDENTITY_WS.USER_REPORT || payload.type === SESSION_IDENTITY_WS.PROJECT_REPORT)) {
+        return {
+          type: SESSION_IDENTITY_WS.REPORT_ACK,
+          requestId: String(payload.requestId ?? ''),
+          ok: true,
+          status: 'saved' as const,
+          profile: null,
+          deleted: true,
+          revision: 2,
+          updatedAt: Date.now(),
+        };
+      }
       return undefined;
     };
     const forwarded: Array<Record<string, unknown>> = [];

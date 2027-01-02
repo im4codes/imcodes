@@ -17,18 +17,20 @@ CREATE TABLE IF NOT EXISTS session_identity_history (
 );
 
 DO $$
+DECLARE
+  idx RECORD;
 BEGIN
-  IF EXISTS (
-    SELECT 1
-      FROM pg_class c
-      JOIN pg_index i ON i.indexrelid = c.oid
+  FOR idx IN
+    SELECT n.nspname, c.relname
+      FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indexrelid
       JOIN pg_namespace n ON n.oid = c.relnamespace
-     WHERE c.relname = 'idx_session_identity_history_lookup'
-       AND n.nspname = current_schema()
+     WHERE n.nspname = current_schema()
+       AND c.relname = 'idx_session_identity_history_lookup'
        AND NOT i.indisvalid
-  ) THEN
-    DROP INDEX CONCURRENTLY idx_session_identity_history_lookup;
-  END IF;
+  LOOP
+    EXECUTE format('DROP INDEX IF EXISTS %I.%I', idx.nspname, idx.relname);
+  END LOOP;
 END
 $$;
 

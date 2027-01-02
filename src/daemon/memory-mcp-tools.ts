@@ -5787,6 +5787,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const requireReflection = hasExistingGuardedContent
         && addRules === undefined
         && !(scopeValue === SESSION_IDENTITY_SCOPES.PROJECT && effectiveLocalOverride);
+      const rawExpectedRevision = args.expectedRevision;
+      const expectedRevisionArg = rawExpectedRevision === null
+        ? null
+        : (typeof rawExpectedRevision === 'number' && Number.isFinite(rawExpectedRevision) ? Math.trunc(rawExpectedRevision) : undefined);
       const saved = await identitySet({
         scope: scopeValue,
         scopeKey: targetScopeKey,
@@ -5794,6 +5798,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         ...(filePath ? { sourceFile: filePath } : {}),
         ...(addRules !== undefined ? { addRules: addRules as string[] } : {}),
         ...(casHashToForward !== undefined && addRules === undefined ? { expectedContentHash: casHashToForward } : {}),
+        ...(expectedRevisionArg !== undefined && addRules === undefined ? { expectedRevision: expectedRevisionArg } : {}),
         ...(mode ? { mode } : {}),
         ...(changeSummary ? { changeSummary } : {}),
         ...(changeReason ? { changeReason } : {}),
@@ -5805,20 +5810,30 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       // Session scope is keyed per exact session name, so `all` must also
       // WRITE this same content into each sub-session's own storage slot --
       // refreshing them alone would just re-apply whatever they already had.
+      // For full overwrites, never clobber non-empty sub-session slots without per-slot CAS.
       let fanoutWritten: string[] = [];
       let fanoutFailed: string[] = [];
       if (scopeValue === SESSION_IDENTITY_SCOPES.SESSION && all) {
         const subSessions = await sessionScopeSubSessions(target);
-        const results = await Promise.all(subSessions.map(async (session) => ({
-          session,
-          result: await identitySet({
-            scope: scopeValue,
-            scopeKey: identityScopeKey(scopeValue, session),
-            content: addRules !== undefined ? '' : content,
-            ...(filePath ? { sourceFile: filePath } : {}),
-            ...(addRules !== undefined ? { addRules: addRules as string[] } : {}),
-          }, identityOptions),
-        })));
+        const results = await Promise.all(subSessions.map(async (session) => {
+          const subKey = identityScopeKey(scopeValue, session);
+          if (addRules === undefined) {
+            const subExisting = await identityGet(scopeValue, subKey, identityOptions).catch(() => null);
+            if (subExisting?.status === 'ok' && subExisting.profile?.content) {
+              return { session, result: { status: 'error' as const, code: SESSION_IDENTITY_GUARD_ERROR.BASE_HASH_REQUIRED } };
+            }
+          }
+          return {
+            session,
+            result: await identitySet({
+              scope: scopeValue,
+              scopeKey: subKey,
+              content: addRules !== undefined ? '' : content,
+              ...(filePath ? { sourceFile: filePath } : {}),
+              ...(addRules !== undefined ? { addRules: addRules as string[] } : {}),
+            }, identityOptions),
+          };
+        }));
         fanoutWritten = results.filter((entry) => entry.result.status === 'ok').map((entry) => entry.session.name);
         fanoutFailed = results.filter((entry) => entry.result.status !== 'ok').map((entry) => entry.session.name);
       }
@@ -5934,11 +5949,15 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const extraClearOpts = (clearReason || previousContentReview)
         ? { ...(clearReason ? { clearReason } : {}), ...(previousContentReview ? { previousContentReview } : {}) }
         : undefined;
-      const cleared = (expectedContentHashArg !== undefined || extraClearOpts)
+      const rawClearExpectedRevision = args.expectedRevision;
+      const clearExpectedRevisionArg = rawClearExpectedRevision === null
+        ? null
+        : (typeof rawClearExpectedRevision === 'number' && Number.isFinite(rawClearExpectedRevision) ? Math.trunc(rawClearExpectedRevision) : undefined);
+      const cleared = (expectedContentHashArg !== undefined || clearExpectedRevisionArg !== undefined || extraClearOpts)
         ? await identityClear(
             scopeValue,
             targetScopeKey,
-            undefined,
+            clearExpectedRevisionArg,
             identityOptions,
             needsClearReview && expectedContentHashArg !== undefined ? expectedContentHashArg : undefined,
             needsClearReview ? extraClearOpts : undefined,
@@ -5946,16 +5965,23 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         : await identityClear(scopeValue, targetScopeKey, undefined, identityOptions);
       if (cleared.status !== 'ok') return cleared;
       // See the matching note in SESSION_IDENTITY_SET: session scope is keyed
-      // per exact session name, so `all` must also CLEAR each sub-session's
-      // own storage slot, not just re-apply whatever they already had.
+      // per exact session name, so `all` must not silently clear non-empty
+      // sub-session slots without per-slot CAS and review.
       let fanoutDeleted: string[] = [];
       let fanoutFailed: string[] = [];
       if (scopeValue === SESSION_IDENTITY_SCOPES.SESSION && all) {
         const subSessions = await sessionScopeSubSessions(target);
-        const results = await Promise.all(subSessions.map(async (session) => ({
-          session,
-          result: await identityClear(scopeValue, identityScopeKey(scopeValue, session), undefined, identityOptions),
-        })));
+        const results = await Promise.all(subSessions.map(async (session) => {
+          const subKey = identityScopeKey(scopeValue, session);
+          const subExisting = await identityGet(scopeValue, subKey, identityOptions).catch(() => null);
+          if (subExisting?.status === 'ok' && subExisting.profile?.content) {
+            return { session, result: { status: 'error' as const, code: SESSION_IDENTITY_GUARD_ERROR.BASE_HASH_REQUIRED } };
+          }
+          return {
+            session,
+            result: await identityClear(scopeValue, subKey, undefined, identityOptions),
+          };
+        }));
         fanoutDeleted = results.filter((entry) => entry.result.status === 'ok').map((entry) => entry.session.name);
         fanoutFailed = results.filter((entry) => entry.result.status !== 'ok').map((entry) => entry.session.name);
       }
@@ -5965,6 +5991,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         deleted: cleared.deleted,
         target: target.name,
         all,
+        ...(cleared.cloudSynced !== undefined ? { cloudSynced: cleared.cloudSynced } : {}),
         ...(scopeValue === SESSION_IDENTITY_SCOPES.PROJECT ? { localOverride: effectiveLocalOverride } : {}),
         ...(sharedHost && scopeValue === SESSION_IDENTITY_SCOPES.PROJECT ? {
           sharedHostLocalOnly: true,

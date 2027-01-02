@@ -161,6 +161,7 @@ describe('session identity MCP tools', () => {
       scope: 'session',
       scopeKey: 'srv-1:deck_proj_cc1',
       content: 'You are the release engineer.',
+      expectedRevision: 0,
     }, {});
     expect(applyEffectiveIdentity).toHaveBeenCalledTimes(1);
   });
@@ -963,13 +964,15 @@ describe('pair identity in MCP tools', () => {
     });
 
     expect(res).toMatchObject({ status: 'ok', saved: true, target: 'deck_proj_brain', all: true });
-    expect(getIdentityProfile).toHaveBeenCalledTimes(1);
+    expect(getIdentityProfile).toHaveBeenCalledTimes(2);
     expect(setIdentityProfile).toHaveBeenCalledWith(
       expect.objectContaining({ scope: 'session', scopeKey: 'srv-1:deck_proj_brain', content: 'compact shared session rule' }),
       {},
     );
-    expect(setIdentityProfile).toHaveBeenCalledWith(
-      expect.objectContaining({ scope: 'session', scopeKey: 'srv-1:deck_proj_w1', content: 'compact shared session rule' }),
+    // Non-empty sub-session must NOT be overwritten without per-slot CAS.
+    expect(res).toMatchObject({ writeFailed: ['deck_proj_w1'] });
+    expect(setIdentityProfile).not.toHaveBeenCalledWith(
+      expect.objectContaining({ scope: 'session', scopeKey: 'srv-1:deck_proj_w1' }),
       {},
     );
   });

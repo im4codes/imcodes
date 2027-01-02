@@ -1546,6 +1546,11 @@ function parseOptionalIdentityReportGuardFields(record: Record<string, unknown>)
       extra.baseContentHash = trimmed;
     }
   }
+  if (record.baseRevision === null) {
+    extra.baseRevision = null;
+  } else if (typeof record.baseRevision === 'number' && Number.isFinite(record.baseRevision) && record.baseRevision >= 0) {
+    extra.baseRevision = Math.trunc(record.baseRevision);
+  }
   if (record.mode === SESSION_IDENTITY_SET_MODES.MERGE || record.mode === SESSION_IDENTITY_SET_MODES.COMPRESS) {
     extra.mode = record.mode as SessionIdentitySetMode;
   }
