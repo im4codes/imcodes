@@ -1627,8 +1627,35 @@ export function verifyPackagedMacosApp(
       throw new Error(`Bundled app-update.yml is empty at ${bundledAppUpdateYml}`);
     }
     const appUpdateContent = readFileSync(bundledAppUpdateYml, 'utf8');
-    const appUpdateUrlMatch = /^\s*url:\s*(.+?)\s*$/mu.exec(appUpdateContent);
-    if (!appUpdateUrlMatch?.[1]?.replace(/^['"]|['"]$/gu, '').trim()) {
+    let parsedAppUpdate;
+    try {
+      parsedAppUpdate = parseYaml(appUpdateContent);
+    } catch (err) {
+      throw new Error(`Bundled app-update.yml is invalid YAML at ${bundledAppUpdateYml}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const rawAppUpdateUrl = (
+      parsedAppUpdate
+      && typeof parsedAppUpdate === 'object'
+      && !Array.isArray(parsedAppUpdate)
+      && typeof parsedAppUpdate.url === 'string'
+    )
+      ? parsedAppUpdate.url.trim()
+      : '';
+    let validAppUpdateUrl = false;
+    if (rawAppUpdateUrl) {
+      try {
+        const parsedUrl = new URL(rawAppUpdateUrl);
+        validAppUpdateUrl = (
+          parsedUrl.protocol === 'https:'
+          && !parsedUrl.username
+          && !parsedUrl.password
+          && Boolean(parsedUrl.hostname)
+        );
+      } catch {
+        validAppUpdateUrl = false;
+      }
+    }
+    if (!validAppUpdateUrl) {
       throw new Error(`Bundled app-update.yml missing valid url entry at ${bundledAppUpdateYml}`);
     }
   }

@@ -817,6 +817,39 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
     expect(() => verifyPackagedMacosApp(appPath, { execFn: mockExec, requireNotarized: true })).toThrow(
       /missing valid url entry/,
     );
+    writeFileSync(bundledAppUpdateYml, 'url:\nupdaterCacheDirName: pc\n', 'utf8');
+    expect(() => verifyPackagedMacosApp(appPath, { execFn: mockExec, requireNotarized: true })).toThrow(
+      /missing valid url entry/,
+    );
+    writeFileSync(bundledAppUpdateYml, 'provider: generic\nurl: # unset\n', 'utf8');
+    expect(() => verifyPackagedMacosApp(appPath, { execFn: mockExec, requireNotarized: true })).toThrow(
+      /missing valid url entry/,
+    );
+    writeFileSync(bundledAppUpdateYml, 'provider: generic\nurl: invalid\n', 'utf8');
+    expect(() => verifyPackagedMacosApp(appPath, { execFn: mockExec, requireNotarized: true })).toThrow(
+      /missing valid url entry/,
+    );
+    writeFileSync(bundledAppUpdateYml, 'provider: generic\nurl: http://dl.im.codes/pc-app\n', 'utf8');
+    expect(() => verifyPackagedMacosApp(appPath, { execFn: mockExec, requireNotarized: true })).toThrow(
+      /missing valid url entry/,
+    );
+    writeFileSync(bundledAppUpdateYml, 'provider: generic\nurl: https://user:pass@dl.im.codes/pc-app\n', 'utf8');
+    expect(() => verifyPackagedMacosApp(appPath, { execFn: mockExec, requireNotarized: true })).toThrow(
+      /missing valid url entry/,
+    );
+    writeFileSync(bundledAppUpdateYml, 'provider: generic\nnested:\n  url: https://dl.im.codes/pc-app\n', 'utf8');
+    expect(() => verifyPackagedMacosApp(appPath, { execFn: mockExec, requireNotarized: true })).toThrow(
+      /missing valid url entry/,
+    );
+    writeFileSync(bundledAppUpdateYml, 'provider: generic\nurl: [unclosed\n', 'utf8');
+    expect(() => verifyPackagedMacosApp(appPath, { execFn: mockExec, requireNotarized: true })).toThrow(
+      /invalid YAML/,
+    );
+    // Valid quoted HTTPS URL (and inline YAML comment) pass verification
+    writeFileSync(bundledAppUpdateYml, 'provider: generic\nurl: "https://dl.im.codes/pc-app" # production\n', 'utf8');
+    expect(verifyPackagedMacosApp(appPath, { execFn: mockExec, requireNotarized: true }).stapleValidated).toBe(true);
+    writeFileSync(bundledAppUpdateYml, "provider: generic\nurl: 'https://dl.im.codes/dev/pc-app'\n", 'utf8');
+    expect(verifyPackagedMacosApp(appPath, { execFn: mockExec, requireNotarized: true }).stapleValidated).toBe(true);
     rmSync(bundledAppUpdateYml);
     mkdirSync(bundledAppUpdateYml);
     expect(() => verifyPackagedMacosApp(appPath, { execFn: mockExec, requireNotarized: true })).toThrow(
