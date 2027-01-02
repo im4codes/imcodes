@@ -1,17 +1,16 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { registerAuthScopedCleanup } from '../../stores/auth-scope.js';
 
 export type OverlayYieldTarget = 'legacy_history' | 'cloud_docs';
 
-const activeTargets = new Set<OverlayYieldTarget>();
-const listeners = new Set<() => void>();
-let cleanupRegistered = false;
-
-function emit(): void {
-  for (const listener of [...listeners]) {
-    listener();
-  }
+interface YieldSubscriber {
+  targets: Set<OverlayYieldTarget>;
+  notify: (yielded: boolean) => void;
 }
+
+let nextSubscriberId = 1;
+const subscribers = new Map<number, YieldSubscriber>();
+let cleanupRegistered = false;
 
 function ensureCleanupRegistered(): void {
   if (cleanupRegistered) return;
@@ -19,45 +18,77 @@ function ensureCleanupRegistered(): void {
   registerAuthScopedCleanup(clearOverlayYields);
 }
 
-/** Temporarily yields high-stack modal overlays while a jumped-to panel is active. */
+/**
+ * Temporarily yields only the currently mounted high-stack caller overlays
+ * for `target`. Later-mounted dialogs always start visible and never inherit
+ * a yield from an earlier jump.
+ */
 export function yieldOverlaysFor(target: OverlayYieldTarget): void {
   ensureCleanupRegistered();
-  if (activeTargets.has(target)) return;
-  activeTargets.add(target);
-  emit();
+  for (const sub of [...subscribers.values()]) {
+    if (!sub.targets.has(target)) {
+      sub.targets.add(target);
+      sub.notify(true);
+    }
+  }
 }
 
-/** Restores yielded modal overlays once the jumped-to panel closes or minimizes. */
+/** Restores yielded caller overlays once `target` closes or minimizes. */
 export function releaseOverlayYield(target: OverlayYieldTarget): void {
-  if (!activeTargets.delete(target)) return;
-  emit();
+  for (const sub of [...subscribers.values()]) {
+    if (sub.targets.delete(target) && sub.targets.size === 0) {
+      sub.notify(false);
+    }
+  }
 }
 
+/** Clears all per-instance yields (e.g. auth switch or explicit identity jump). */
 export function clearOverlayYields(): void {
-  if (activeTargets.size === 0) return;
-  activeTargets.clear();
-  emit();
-}
-
-export function isOverlayYielded(): boolean {
-  return activeTargets.size > 0;
+  for (const sub of [...subscribers.values()]) {
+    if (sub.targets.size > 0) {
+      sub.targets.clear();
+      sub.notify(false);
+    }
+  }
 }
 
 /**
- * Minimal boolean subscription so high-stack caller dialogs yield visibility,
- * pointer events, and Escape handling without unmounting or losing unsaved edits.
+ * Returns true if ANY currently mounted overlay instance is yielded.
+ * Intended primarily for diagnostics and unit tests.
  */
-export function useOverlayYielded(): boolean {
+export function hasAnyYieldedOverlay(): boolean {
+  for (const sub of subscribers.values()) {
+    if (sub.targets.size > 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Per-instance subscription so high-stack caller dialogs yield visibility,
+ * pointer events, and Escape handling without unmounting or losing unsaved edits.
+ * Newly mounted instances and instances whose `resetKey` changes start visible.
+ */
+export function useOverlayYielded(resetKey?: string): boolean {
   ensureCleanupRegistered();
-  const [yielded, setYielded] = useState<boolean>(() => activeTargets.size > 0);
+  const [yielded, setYielded] = useState<boolean>(false);
+  const subRef = useRef<YieldSubscriber | null>(null);
+
   useEffect(() => {
-    const sync = () => setYielded(activeTargets.size > 0);
-    listeners.add(sync);
-    sync();
-    return () => {
-      listeners.delete(sync);
+    const id = nextSubscriberId++;
+    const sub: YieldSubscriber = {
+      targets: new Set<OverlayYieldTarget>(),
+      notify: (next) => setYielded(next),
     };
-  }, []);
+    subRef.current = sub;
+    subscribers.set(id, sub);
+    setYielded(false);
+    return () => {
+      subscribers.delete(id);
+      sub.targets.clear();
+      if (subRef.current === sub) subRef.current = null;
+    };
+  }, [resetKey]);
+
   return yielded;
 }
 

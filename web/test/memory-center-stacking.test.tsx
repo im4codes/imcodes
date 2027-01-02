@@ -15,7 +15,7 @@ import { MemoryCenterPanel } from '../src/components/memory-center/MemoryCenterP
 import { LegacyPreferencesCleanupSection } from '../src/components/memory-center/LegacyPreferencesCleanupModal.js';
 import {
   clearOverlayYields,
-  isOverlayYielded,
+  hasAnyYieldedOverlay,
   jumpFromMemoryCenterToCloudDoc,
   jumpFromMemoryCenterToLegacyHistory,
   releaseOverlayYield,
@@ -316,7 +316,7 @@ describe('MemoryCenterPanel stacking & Escape hierarchy', () => {
         openCloudDocPreview,
       });
     });
-    expect(isOverlayYielded()).toBe(false);
+    expect(hasAnyYieldedOverlay()).toBe(false);
     expect(openCloudDocPreview).not.toHaveBeenCalled();
     expect(document.querySelector('[data-testid="memory-center-panel"]')).not.toBeNull();
 
@@ -360,6 +360,80 @@ describe('MemoryCenterPanel stacking & Escape hierarchy', () => {
     expect(opcOverlay!.classList.contains('is-yielded')).toBe(false);
     // Unsaved edits in SessionSettingsDialog survive the entire jump round-trip.
     expect((document.querySelector('.session-settings-overlay input') as HTMLInputElement).value).toBe('Unsaved Custom Label');
+  });
+
+  it('scopes yields to already-mounted callers: later-opened Settings/OPC and re-targeted Settings start visible', async () => {
+    applyOrgUnitsSnapshot({
+      units: [
+        { id: 'ou-1', parentId: null, kind: 'group', name: 'Office', icon: null, sortOrder: 0, headServerId: null, headSessionKey: null, createdAt: 1, updatedAt: 1 },
+      ],
+      bindings: [],
+      version: 1,
+    }, { accountUserId: 'u1' });
+
+    // 1. Topbar jump with ZERO caller dialogs mounted: later-opened Settings & OPC must start visible.
+    render(<MemoryCenterPanel />);
+    await act(async () => {
+      openMemoryCenterPanel({ tab: 'history', serverId: 'srv-1', projectKey: 'repo/app' });
+    });
+    await act(async () => {
+      jumpFromMemoryCenterToLegacyHistory({
+        closeMemoryCenter: closeMemoryCenterPanel,
+        openLegacyHistory: vi.fn(),
+      });
+    });
+    expect(hasAnyYieldedOverlay()).toBe(false);
+
+    const lateSettings = renderSessionSettings(vi.fn());
+    const lateSettingsOverlay = document.querySelector('.session-settings-overlay') as HTMLElement;
+    expect(lateSettingsOverlay.classList.contains('is-yielded')).toBe(false);
+    expect(lateSettingsOverlay.getAttribute('aria-hidden')).toBeNull();
+
+    // 2. Yield the now-open Settings dialog, then open OPC -> Settings stays yielded, OPC starts visible!
+    await act(async () => {
+      openMemoryCenterPanel({ tab: 'history', serverId: 'srv-1', projectKey: 'repo/app' });
+    });
+    await act(async () => {
+      jumpFromMemoryCenterToLegacyHistory({
+        closeMemoryCenter: closeMemoryCenterPanel,
+        openLegacyHistory: vi.fn(),
+      });
+    });
+    expect(lateSettingsOverlay.classList.contains('is-yielded')).toBe(true);
+
+    render(
+      <OpcHubModal
+        accountUserId="u1"
+        selectedServerId="srv-1"
+        onOpenAdvancedManager={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    const lateOpcOverlay = document.querySelector('[data-testid="opc-hub-modal"]') as HTMLElement;
+    expect(lateOpcOverlay.classList.contains('is-yielded')).toBe(false);
+    expect(lateOpcOverlay.getAttribute('aria-hidden')).toBeNull();
+
+    // 3. Re-targeting an already-mounted yielded SessionSettingsDialog clears its yield so the new session is visible.
+    lateSettings.rerender(
+      <SessionSettingsDialog
+        serverId="srv-1"
+        sessionName="deck_other_brain"
+        label="Other"
+        description=""
+        cwd="/work/other"
+        type="claude-code"
+        surface="session"
+        projectKey="repo/other"
+        accountUserId="u1"
+        ws={null}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(lateSettingsOverlay.classList.contains('is-yielded')).toBe(false);
+    });
+    expect(lateSettingsOverlay.getAttribute('aria-hidden')).toBeNull();
   });
 
   it('keeps .session-settings-overlay.is-yielded and .opc-hub-backdrop.is-yielded hidden without breaking pointer pass-through', () => {

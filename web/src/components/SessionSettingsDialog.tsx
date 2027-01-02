@@ -1541,7 +1541,7 @@ export function SessionSettingsDialog({
   const orgModalState = useOrgUnitsModalState();
   const orgUnitsState = useOrgUnitsSnapshot(accountUserId ? { accountUserId } : undefined, { autoFetch: false });
   const memoryCenterOpen = useMemoryCenterOpen();
-  const overlayYielded = useOverlayYielded();
+  const overlayYielded = useOverlayYielded(`${serverId}:${sessionName}:${subSessionId ?? ''}:${surface}`);
   const hasChildDialog = poolSessionDialogOpen || orgModalState.managerOpen || orgModalState.quickInitOpen || memoryCenterOpen;
 
   useEffect(() => {
