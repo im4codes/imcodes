@@ -2,6 +2,8 @@
  * Pure-Node `.tar.gz` backup exporter for Mini-Apps (POSIX ustar + node:zlib).
  * Zero external tar/zip binaries required. Creates consistent snapshots for
  * SQLite files under `data/` using `node:sqlite` (`backup()` / `VACUUM INTO`).
+ * Strictly validates output destinations so backups can never traverse symlinks
+ * into app state or overwrite app files, manifests, registries, or existing files.
  */
 import { randomBytes } from 'node:crypto';
 import {
@@ -12,14 +14,14 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
-  renameSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import {
   MINI_APPS_FILES,
@@ -33,12 +35,18 @@ import { assertNoSymlinkEscape, type MiniAppStore } from './store.js';
 const require = createRequire(import.meta.url);
 const SQLITE_EXT_RE = /\.(sqlite|sqlite3|db)$/i;
 const SQLITE_SIDECAR_RE = /\.(sqlite|sqlite3|db)-(wal|shm|journal)$/i;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 interface TarEntry {
   relPath: string;
   mode: number;
   mtimeSec: number;
   data: Buffer;
+}
+
+function isInsideOrEqual(baseReal: string, candidate: string): boolean {
+  const rel = relative(baseReal, candidate);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
 function writeOctal(target: Buffer, offset: number, length: number, value: number): void {
@@ -69,12 +77,12 @@ function encodeTarHeader(entry: TarEntry): Buffer {
   const { name, prefix } = splitTarPath(entry.relPath);
   header.write(name, 0, Math.min(100, Buffer.byteLength(name, 'utf8')), 'utf8');
   writeOctal(header, 100, 8, entry.mode & 0o777);
-  writeOctal(header, 108, 8, 0); // uid
-  writeOctal(header, 116, 8, 0); // gid
+  writeOctal(header, 108, 8, 0);
+  writeOctal(header, 116, 8, 0);
   writeOctal(header, 124, 12, entry.data.length);
   writeOctal(header, 136, 12, entry.mtimeSec);
-  header.fill(0x20, 148, 156); // checksum placeholder
-  header[156] = 0x30; // '0' regular file
+  header.fill(0x20, 148, 156);
+  header[156] = 0x30;
   header.write('ustar\0', 257, 6, 'ascii');
   header.write('00', 263, 2, 'ascii');
   if (prefix) {
@@ -99,7 +107,7 @@ export function buildUstarTarGz(entries: TarEntry[]): Buffer {
       if (pad > 0) blocks.push(Buffer.alloc(pad, 0));
     }
   }
-  blocks.push(Buffer.alloc(1024, 0)); // EOF marker
+  blocks.push(Buffer.alloc(1024, 0));
   return gzipSync(Buffer.concat(blocks));
 }
 
@@ -119,6 +127,71 @@ async function snapshotSqliteFile(sourcePath: string, destinationPath: string): 
   }
 }
 
+function resolveSafeBackupOutputPath(
+  appsRootReal: string,
+  defaultBackupsDir: string,
+  appId: string,
+  now: number,
+  rawOutputPath?: string,
+): string {
+  if (rawOutputPath === undefined) {
+    return assertNoSymlinkEscape(
+      defaultBackupsDir,
+      join(defaultBackupsDir, `${appId}-${now}-${randomBytes(3).toString('hex')}.tar.gz`),
+    );
+  }
+  if (typeof rawOutputPath !== 'string' || !rawOutputPath.trim() || CONTROL_CHAR_RE.test(rawOutputPath)) {
+    throw new MiniAppError('invalid_path', 'Backup outputPath must be a non-empty valid path');
+  }
+  const resolvedOutput = resolve(rawOutputPath);
+
+  // Refuse overwriting any existing file, directory, or symlink (including dangling symlinks).
+  try {
+    lstatSync(resolvedOutput);
+    throw new MiniAppError('backup_failed', `Refusing to overwrite existing path at backup destination: ${rawOutputPath}`);
+  } catch (err) {
+    if (err instanceof MiniAppError) throw err;
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
+
+  // If the destination is inside appsRootReal, it MUST be strictly inside `.backups/` with no symlink escapes.
+  if (isInsideOrEqual(appsRootReal, resolvedOutput)) {
+    if (!isInsideOrEqual(defaultBackupsDir, resolvedOutput) || resolvedOutput === defaultBackupsDir) {
+      throw new MiniAppError('invalid_path', 'Backup destination inside apps root must be under .backups/');
+    }
+    return assertNoSymlinkEscape(defaultBackupsDir, resolvedOutput);
+  }
+
+  // External destination: reject symlinked leaf parent and verify realpath of nearest existing
+  // ancestor does not resolve into appsRootReal outside `.backups/`.
+  const parentDir = dirname(resolvedOutput);
+  if (existsSync(parentDir)) {
+    const parentStat = lstatSync(parentDir);
+    if (parentStat.isSymbolicLink()) {
+      throw new MiniAppError('symlink_escape', 'Backup destination parent directory must not be a symlink');
+    }
+    if (!parentStat.isDirectory()) {
+      throw new MiniAppError('invalid_path', 'Backup destination parent is not a directory');
+    }
+  }
+
+  let ancestor = parentDir;
+  while (true) {
+    if (existsSync(ancestor)) {
+      const ancestorReal = realpathSync(ancestor);
+      if (isInsideOrEqual(appsRootReal, ancestorReal) && !isInsideOrEqual(defaultBackupsDir, ancestorReal)) {
+        throw new MiniAppError('symlink_escape', 'Backup destination resolves into protected mini-apps directory');
+      }
+      break;
+    }
+    const next = dirname(ancestor);
+    if (next === ancestor) break;
+    ancestor = next;
+  }
+
+  return resolvedOutput;
+}
+
 export interface ExportMiniAppBackupOptions {
   store: MiniAppStore;
   appId: string;
@@ -134,13 +207,8 @@ export async function exportMiniAppBackup(
   const rootReal = store.ensureAppsRootReal();
 
   const defaultBackupsDir = assertNoSymlinkEscape(rootReal, join(rootReal, MINI_APPS_FILES.BACKUPS_DIR));
-  const archivePath = options.outputPath
-    ? options.outputPath
-    : join(defaultBackupsDir, `${appId}-${now}-${randomBytes(3).toString('hex')}.tar.gz`);
-
-  // Validate backup path never points inside logs or escapes unpredictably via symlink.
+  const archivePath = resolveSafeBackupOutputPath(rootReal, defaultBackupsDir, appId, now, options.outputPath);
   const archiveParent = dirname(archivePath);
-  mkdirSync(archiveParent, { recursive: true });
 
   const stagingDir = mkdtempSync(join(tmpdir(), 'imcodes-miniapp-bak-'));
   try {
@@ -151,7 +219,6 @@ export async function exportMiniAppBackup(
     const sqliteSnapshots: string[] = [];
     let skippedSymlinks = 0;
 
-    // Track SQLite DBs found under data/ so their WAL/SHM/journal sidecars are skipped.
     const snapshottedBasePaths = new Set<string>();
     const candidateFiles: Array<{ relPath: string; absPath: string; mtimeSec: number; mode: number; size: number }> = [];
 
@@ -230,19 +297,15 @@ export async function exportMiniAppBackup(
       );
     }
 
-    const tmpArchive = join(archiveParent, `.tmp-bak-${process.pid}-${randomBytes(4).toString('hex')}.tar.gz`);
-    try {
-      writeFileSync(tmpArchive, archiveBuf);
-      if (process.platform !== 'win32') {
-        try { chmodSync(tmpArchive, 0o600); } catch { /* best effort */ }
-      }
-      renameSync(tmpArchive, archivePath);
-    } catch (err) {
-      if (existsSync(tmpArchive)) {
-        try { rmSync(tmpArchive, { force: true }); } catch { /* ignore */ }
-      }
-      throw err;
+    mkdirSync(archiveParent, { recursive: true });
+    if (isInsideOrEqual(rootReal, archivePath)) {
+      assertNoSymlinkEscape(defaultBackupsDir, archivePath);
+    } else if (lstatSync(archiveParent).isSymbolicLink()) {
+      throw new MiniAppError('symlink_escape', 'Backup destination parent directory must not be a symlink');
     }
+
+    // Kernel O_CREAT | O_EXCL (`wx`) guarantees we never follow a leaf symlink or overwrite an existing file.
+    writeFileSync(archivePath, archiveBuf, { flag: 'wx', mode: 0o600 });
 
     const finalSize = statSync(archivePath).size;
     return {

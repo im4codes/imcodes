@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -9,27 +10,36 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { execFile } from 'node:child_process';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   MiniAppError,
   type MiniAppPortChangeEvent,
 } from '../../../shared/mini-apps.js';
+import { probeMiniAppHealth } from '../../../src/daemon/mini-apps/health-probe.js';
 import {
   MiniAppLogRotator,
   readMiniAppLogTail,
 } from '../../../src/daemon/mini-apps/log-rotator.js';
 import {
+  MiniAppPortAllocator,
+  MiniAppStore,
+  MiniAppSupervisor,
   MiniAppsRuntimeManager,
   buildStarterTemplateFiles,
 } from '../../../src/daemon/mini-apps/index.js';
+import { probeLoopbackPortFree } from '../../../src/daemon/mini-apps/port-allocator.js';
 import { buildMiniAppChildEnv } from '../../../src/daemon/mini-apps/supervisor.js';
 import { suppressSqliteExperimentalWarning } from '../../../src/util/suppress-sqlite-warning.js';
+
+const execFileP = promisify(execFile);
 
 const require = createRequire(import.meta.url);
 
@@ -645,5 +655,296 @@ describe('Mini-Apps Runtime (Phase 1A)', () => {
     expect(manager.supervisor.getAppStatus('flaky-app').restartCountInWindow).toBe(1);
     await new Promise((r) => setTimeout(r, 320));
     expect(manager.supervisor.getAppStatus('flaky-app').restartCountInWindow).toBe(0);
+  });
+
+  it('closes Round 1 P0s: atomic port allocation, rollback, restart/stop/uninstall ordering, strict host/range, and hard deadlines', async () => {
+    // P0-8: non-loopback hosts and out-of-range ports fail immediately at construction/call time.
+    expect(() => new MiniAppsRuntimeManager({ host: '0.0.0.0' })).toThrow(MiniAppError);
+    expect(() => new MiniAppsRuntimeManager({ minPort: 18399, maxPort: 18405 })).toThrow(MiniAppError);
+    expect(() => new MiniAppsRuntimeManager({ minPort: 18995, maxPort: 19000 })).toThrow(MiniAppError);
+    const dummyStore = new MiniAppStore();
+    expect(() => new MiniAppPortAllocator({ store: dummyStore, host: '::' })).toThrow(MiniAppError);
+    const dummyAlloc = new MiniAppPortAllocator({ store: dummyStore, minPort: 18990, maxPort: 18992 });
+    expect(() => new MiniAppSupervisor({ store: dummyStore, portAllocator: dummyAlloc, host: '192.168.1.10' })).toThrow(MiniAppError);
+    expect(() => buildMiniAppChildEnv({ appId: 'ab', appDir: '/x', dataDir: '/x/d', port: 18400, host: '0.0.0.0' })).toThrow(MiniAppError);
+    expect((await probeMiniAppHealth(18400, '/api/health', { host: '0.0.0.0' })).ok).toBe(false);
+    expect((await probeMiniAppHealth(18400, '/health check')).ok).toBe(false);
+
+    // P0-1: concurrent creates in a 2-port range MUST get distinct ports, and 3rd fails port_exhausted.
+    const portEvents: MiniAppPortChangeEvent[] = [];
+    let pBase = -1;
+    for (let cand = 18750; cand <= 18980; cand += 2) {
+      const probes: net.Server[] = [];
+      let ok = true;
+      for (let off = 0; off < 2; off += 1) {
+        try { probes.push((await reserveLoopbackPort(cand + off)).server); } catch { ok = false; break; }
+      }
+      for (const s of probes) await closeServer(s);
+      if (ok) { pBase = cand; break; }
+    }
+    expect(pBase).toBeGreaterThanOrEqual(18400);
+
+    manager = new MiniAppsRuntimeManager({
+      minPort: pBase,
+      maxPort: pBase + 1,
+      startupTimeoutMs: 5_000,
+      healthPollIntervalMs: 50,
+      stopGraceMs: 400,
+      shutdownGraceMs: 400,
+      onPortChanged: (ev) => portEvents.push(ev),
+    });
+
+    const [uno, dos] = await Promise.all([
+      manager.createApp({ id: 'uno', name: 'Uno', port: pBase }),
+      manager.createApp({ id: 'dos', name: 'Dos', port: pBase }),
+    ]);
+    expect(uno.manifest.port).not.toBe(dos.manifest.port);
+    expect(new Set([uno.manifest.port, dos.manifest.port])).toEqual(new Set([pBase, pBase + 1]));
+    // Bumped create emitted port-change exactly once.
+    expect(portEvents).toHaveLength(1);
+    expect(portEvents[0]).toMatchObject({ previousPort: pBase });
+
+    await expect(manager.createApp({ id: 'tres', name: 'Tres' })).rejects.toMatchObject({ code: 'port_exhausted' });
+    expect(existsSync(join(tempHome, 'apps', 'tres'))).toBe(false);
+
+    // updateApp refuses duplicate reserved port.
+    await expect(manager.updateApp('dos', { port: uno.manifest.port })).rejects.toMatchObject({ code: 'port_conflict' });
+    expect((await manager.getApp('dos')).manifest.port).toBe(dos.manifest.port);
+
+    // Second-write failure rollback: simulate failing registry write during updateApp.
+    const origWriteReg = (manager.store as unknown as { writeRegistryUnlocked: () => void }).writeRegistryUnlocked;
+    const eventsBeforeFail = portEvents.length;
+    (manager.store as unknown as { writeRegistryUnlocked: () => void }).writeRegistryUnlocked = () => {
+      throw new Error('simulated registry write failure');
+    };
+    try {
+      await expect(manager.store.updateApp('dos', { port: dos.manifest.port })).rejects.toThrow('simulated registry write failure');
+      expect((await manager.getApp('dos')).manifest.port).toBe(dos.manifest.port);
+      expect(portEvents).toHaveLength(eventsBeforeFail);
+    } finally {
+      (manager.store as unknown as { writeRegistryUnlocked: () => void }).writeRegistryUnlocked = origWriteReg;
+    }
+
+    // P0-2: restartApp + stopApp issued together MUST end strictly stopped with port freed.
+    await manager.startApp('uno');
+    await Promise.all([manager.restartApp('uno'), manager.stopApp('uno')]);
+    const afterRace = manager.supervisor.getAppStatus('uno');
+    expect(afterRace.state).toBe('stopped');
+    expect(afterRace.pid).toBeNull();
+    expect(await probeLoopbackPortFree(uno.manifest.port!)).toBe(true);
+
+    // P0-2b: concurrent uninstallApp + startApp serializes cleanly without leaving zombie process or dir.
+    await Promise.allSettled([manager.uninstallApp('dos'), manager.startApp('dos')]);
+    expect(existsSync(join(tempHome, 'apps', 'dos'))).toBe(false);
+    expect(manager.supervisor.getAppStatus('dos').pid).toBeNull();
+    expect(await probeLoopbackPortFree(dos.manifest.port!)).toBe(true);
+
+    // P0-3: tampered manifest with unescaped healthPath fails cleanly without leaving child/starting state.
+    const unoDir = manager.store.resolveSafeAppDir('uno', { mustExist: true });
+    const unoManifestPath = join(unoDir, 'app.json');
+    const unoManifest = JSON.parse(readFileSync(unoManifestPath, 'utf8'));
+    writeFileSync(unoManifestPath, JSON.stringify({ ...unoManifest, healthPath: '/health check' }));
+    await expect(manager.startApp('uno')).rejects.toBeInstanceOf(MiniAppError);
+    writeFileSync(unoManifestPath, JSON.stringify(unoManifest));
+
+    // P0-4a: trickling HTTP response MUST fail wall-clock deadline (timeoutMs=75).
+    const trickleServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      let count = 0;
+      const iv = setInterval(() => {
+        count += 1;
+        res.write(count === 1 ? '{"ok":' : count < 20 ? ' ' : 'true}');
+        if (count >= 20) {
+          clearInterval(iv);
+          res.end();
+        }
+      }, 15);
+      res.on('close', () => clearInterval(iv));
+    });
+    await new Promise<void>((resolve) => trickleServer.listen(0, '127.0.0.1', () => resolve()));
+    activeServers.push(trickleServer);
+    const tricklePort = (trickleServer.address() as net.AddressInfo).port;
+    const t0 = Date.now();
+    const trickleProbe = await probeMiniAppHealth(tricklePort, '/api/health', { timeoutMs: 75 });
+    expect(trickleProbe.ok).toBe(false);
+    expect(Date.now() - t0).toBeLessThan(250);
+
+    // P0-4b: stopAllApps cancels an active slow startup probe immediately without hanging.
+    const slowMgr = new MiniAppsRuntimeManager({
+      minPort: pBase,
+      maxPort: pBase + 1,
+      startupTimeoutMs: 15_000,
+      healthPollIntervalMs: 100,
+      healthProbeTimeoutMs: 2_000,
+      shutdownGraceMs: 400,
+    });
+    const slowServerFile = `
+      import http from 'node:http';
+      const srv = http.createServer((_req, res) => {
+        // Never reply to simulate a slow booting app.
+        setTimeout(() => { try { res.end('{}'); } catch {} }, 10_000);
+      });
+      srv.listen(Number(process.env.PORT), '127.0.0.1');
+      process.on('SIGTERM', () => srv.close(() => process.exit(0)));
+    `;
+    const slowApp = await slowMgr.createApp({
+      id: 'slow-boot',
+      name: 'Slow Boot',
+      files: { 'server.mjs': slowServerFile },
+    });
+    const startPromise = slowMgr.startApp('slow-boot').catch((e) => e);
+    await new Promise((r) => setTimeout(r, 150));
+    const stopStart = Date.now();
+    await slowMgr.stopAllApps();
+    const stopElapsed = Date.now() - stopStart;
+    await startPromise;
+    expect(stopElapsed).toBeLessThan(3_000);
+    expect(slowMgr.supervisor.getAppStatus('slow-boot').state).toBe('stopped');
+    expect(slowMgr.supervisor.getAppStatus('slow-boot').pid).toBeNull();
+    expect(await probeLoopbackPortFree(slowApp.manifest.port!)).toBe(true);
+
+    // P0-7: backup rejects existing files, app files, registry, and symlinked parent dirs.
+    const existingOut = join(outsideDir, 'existing.tar.gz');
+    writeFileSync(existingOut, 'keep-me');
+    await expect(manager.exportBackup('uno', existingOut)).rejects.toMatchObject({ code: 'backup_failed' });
+    expect(readFileSync(existingOut, 'utf8')).toBe('keep-me');
+
+    await expect(manager.exportBackup('uno', join(unoDir, 'app.json'))).rejects.toMatchObject({ code: 'backup_failed' });
+    await expect(manager.exportBackup('uno', join(unoDir, 'new-archive.tar.gz'))).rejects.toMatchObject({ code: 'invalid_path' });
+    await expect(manager.exportBackup('uno', join(tempHome, 'apps', 'registry.json'))).rejects.toMatchObject({ code: 'backup_failed' });
+
+    const symParent = join(outsideDir, 'sym-to-app');
+    symlinkSync(unoDir, symParent);
+    await expect(manager.exportBackup('uno', join(symParent, 'escape.tar.gz'))).rejects.toMatchObject({ code: 'symlink_escape' });
+  });
+
+  it('closes Round 1 P0s: symlinked apps root, corrupt SQLite fatal failure, and template internal symlink checks', async () => {
+    // P0-6a: symlinked `<IMCODES_HOME>/apps` must be rejected BEFORE mkdir/chmod/realpath.
+    const symHome = mkdtempSync(join(tmpdir(), 'imcodes-symroot-'));
+    const targetOutside = mkdtempSync(join(tmpdir(), 'imcodes-symtarget-'));
+    chmodSync(targetOutside, 0o755);
+    const prevMode = statSync(targetOutside).mode & 0o777;
+    symlinkSync(targetOutside, join(symHome, 'apps'));
+    const savedHome = process.env.IMCODES_HOME;
+    process.env.IMCODES_HOME = symHome;
+    try {
+      const symStore = new MiniAppStore();
+      expect(() => symStore.ensureAppsRootReal()).toThrow(MiniAppError);
+      expect(statSync(targetOutside).mode & 0o777).toBe(prevMode);
+      expect(readdirSync(targetOutside)).toEqual([]);
+    } finally {
+      process.env.IMCODES_HOME = savedHome;
+      rmSync(symHome, { recursive: true, force: true });
+      rmSync(targetOutside, { recursive: true, force: true });
+    }
+
+    // P0-5a: on Node >= 22.5, a corrupt app.sqlite MUST fail fast (no silent fallback to JSON).
+    const corruptAppDir = mkdtempSync(join(tmpdir(), 'imcodes-corrupt-db-'));
+    try {
+      const files = buildStarterTemplateFiles({ appId: 'corrupt-db', name: 'Corrupt DB' });
+      for (const [rel, content] of Object.entries(files)) {
+        const dest = join(corruptAppDir, rel);
+        mkdirSync(join(dest, '..'), { recursive: true });
+        writeFileSync(dest, content);
+      }
+      mkdirSync(join(corruptAppDir, 'data'), { recursive: true });
+      writeFileSync(join(corruptAppDir, 'data', 'app.sqlite'), 'this-is-not-a-valid-sqlite-database');
+      let failed = false;
+      try {
+        await execFileP(process.execPath, [join(corruptAppDir, 'server.mjs')], {
+          cwd: corruptAppDir,
+          env: { ...process.env, PORT: '18987', HOST: '127.0.0.1' },
+          timeout: 3_000,
+        });
+      } catch (err) {
+        failed = true;
+        expect(String((err as { stderr?: string }).stderr || '')).not.toContain('falling back to atomic JSON storage');
+      }
+      expect(failed).toBe(true);
+      expect(existsSync(join(corruptAppDir, 'data', 'items.json'))).toBe(false);
+
+      // P0-6b: symlinked data/app.sqlite escaping app dir MUST be rejected.
+      const escapedDb = join(outsideDir, 'escaped.sqlite');
+      writeFileSync(escapedDb, '');
+      rmSync(join(corruptAppDir, 'data', 'app.sqlite'));
+      symlinkSync(escapedDb, join(corruptAppDir, 'data', 'app.sqlite'));
+      await expect(execFileP(process.execPath, [join(corruptAppDir, 'server.mjs')], {
+        cwd: corruptAppDir,
+        env: { ...process.env, PORT: '18986', HOST: '127.0.0.1' },
+        timeout: 3_000,
+      })).rejects.toThrow();
+
+      // P0-6c: symlinked static/ escaping app dir MUST be rejected.
+      rmSync(join(corruptAppDir, 'data', 'app.sqlite'));
+      rmSync(join(corruptAppDir, 'static'), { recursive: true, force: true });
+      symlinkSync(outsideDir, join(corruptAppDir, 'static'));
+      await expect(execFileP(process.execPath, [join(corruptAppDir, 'server.mjs')], {
+        cwd: corruptAppDir,
+        env: { ...process.env, PORT: '18985', HOST: '127.0.0.1' },
+        timeout: 3_000,
+      })).rejects.toThrow();
+
+      // P0-5b: simulated pre-22.5 Node without node:sqlite falls back to JSON cleanly,
+      // and preserves corrupt items.json untouched without overwriting it.
+      const jsonAppDir = mkdtempSync(join(tmpdir(), 'imcodes-json-fallback-'));
+      try {
+        for (const [rel, content] of Object.entries(files)) {
+          const dest = join(jsonAppDir, rel);
+          mkdirSync(join(dest, '..'), { recursive: true });
+          writeFileSync(dest, content);
+        }
+        const patchedServer = readFileSync(join(jsonAppDir, 'server.mjs'), 'utf8')
+          .replace("await import('node:sqlite')", "await Promise.reject(Object.assign(new Error('No such built-in module: node:sqlite'), { code: 'ERR_UNKNOWN_BUILTIN_MODULE' }))")
+          .replace('function isNodeWithoutBuiltinSqlite() {', 'function isNodeWithoutBuiltinSqlite() { return true;');
+        writeFileSync(join(jsonAppDir, 'server.mjs'), patchedServer);
+
+        const { spawn } = await import('node:child_process');
+        const jsonChild = spawn(process.execPath, [join(jsonAppDir, 'server.mjs')], {
+          cwd: jsonAppDir,
+          env: { ...process.env, PORT: '18984', HOST: '127.0.0.1' },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        try {
+          const readyDeadline = Date.now() + 3_000;
+          let healthOk = false;
+          while (!healthOk && Date.now() < readyDeadline) {
+            const p = await probeMiniAppHealth(18984, '/api/health', { timeoutMs: 250 });
+            if (p.ok) {
+              expect((p.body as { storage?: string }).storage).toBe('json');
+              healthOk = true;
+            } else {
+              await new Promise((r) => setTimeout(r, 40));
+            }
+          }
+          expect(healthOk).toBe(true);
+          const created = await httpRequest(18984, '/api/items', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: 'JSON Fallback Item' }),
+          });
+          expect(created.status).toBe(201);
+          expect(existsSync(join(jsonAppDir, 'data', 'items.json'))).toBe(true);
+
+          // Corrupt items.json -> subsequent GET/POST MUST fail (500) and preserve exact bytes.
+          writeFileSync(join(jsonAppDir, 'data', 'items.json'), '{corrupt-json');
+          const badGet = await httpRequest(18984, '/api/items');
+          expect(badGet.status).toBe(500);
+          const badPost = await httpRequest(18984, '/api/items', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: 'Must Not Overwrite' }),
+          });
+          expect(badPost.status).toBe(500);
+          expect(readFileSync(join(jsonAppDir, 'data', 'items.json'), 'utf8')).toBe('{corrupt-json');
+        } finally {
+          jsonChild.kill('SIGTERM');
+          await new Promise((r) => jsonChild.once('exit', () => r(undefined)));
+        }
+      } finally {
+        rmSync(jsonAppDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(corruptAppDir, { recursive: true, force: true });
+    }
   });
 });

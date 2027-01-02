@@ -160,9 +160,17 @@ describe('shared/mini-apps contract', () => {
     expect(normalizeMiniAppManifest({ id: 'BAD', name: 'X' }).ok).toBe(false);
     expect(normalizeMiniAppManifest({ id: 'notes-app', name: 'X', port: 1234 }).ok).toBe(false);
     expect(normalizeMiniAppManifest({ id: 'notes-app', name: 'X', entry: '../bad.mjs' }).ok).toBe(false);
+    expect(validateMiniAppHttpPath('/api/health', '/api/health')).toEqual({ ok: true, value: '/api/health' });
+    expect(validateMiniAppHttpPath('/api/health%20check', '/api/health')).toEqual({ ok: true, value: '/api/health%20check' });
     expect(validateMiniAppHttpPath('//evil.com', '/api/health').ok).toBe(false);
     expect(validateMiniAppHttpPath('/api/../secret', '/api/health').ok).toBe(false);
     expect(validateMiniAppHttpPath('/api/health?x=1', '/api/health').ok).toBe(false);
+    expect(validateMiniAppHttpPath('/api/health#frag', '/api/health').ok).toBe(false);
+    expect(validateMiniAppHttpPath('/health check', '/api/health').ok).toBe(false);
+    expect(validateMiniAppHttpPath('/健康检查', '/api/health').ok).toBe(false);
+    expect(validateMiniAppHttpPath('/a\tb', '/api/health').ok).toBe(false);
+    expect(validateMiniAppHttpPath('/bad%ZZ', '/api/health').ok).toBe(false);
+    expect(normalizeMiniAppManifest({ id: 'notes-app', name: 'X', schemaPath: '/schema check' }).ok).toBe(false);
   });
 
   it('accepts only strict loopback origins for CORS', () => {

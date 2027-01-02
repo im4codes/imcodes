@@ -29,7 +29,7 @@ export function buildStarterServerMjs(options: MiniAppTemplateOptions): string {
 
   return `import http from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -40,14 +40,57 @@ const APP_VERSION = '1.0.0';
 const HOST = '127.0.0.1';
 const PORT = Math.max(1, Math.min(65535, Number.parseInt(process.env.PORT || '18400', 10) || 18400));
 const APP_DIR = dirname(fileURLToPath(import.meta.url));
-const STATIC_DIR = join(APP_DIR, 'static');
-const DATA_DIR = process.env.IMCODES_APP_DATA_DIR || join(APP_DIR, 'data');
+const APP_DIR_REAL = realpathSync(APP_DIR);
 const SSE_KEEPALIVE_MS = ${keepaliveMs};
 const MAX_BODY_BYTES = 256 * 1024;
 const ALLOWED_STATUSES = new Set(['open', 'in_progress', 'done']);
 const STARTED_AT = Date.now();
 
+function assertContained(baseReal, targetPath, allowEqual = false) {
+  const resolvedBase = realpathSync(baseReal);
+  const resolvedTarget = resolve(resolvedBase, targetPath);
+  const rel = relative(resolvedBase, resolvedTarget);
+  if (rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error('Path escapes mini-app directory: ' + targetPath);
+  }
+  if (!rel) {
+    if (allowEqual) return resolvedBase;
+    throw new Error('Path must point inside mini-app directory');
+  }
+  let current = resolvedBase;
+  for (const segment of rel.split(/[\\\\/]+/).filter(Boolean)) {
+    current = join(current, segment);
+    let st;
+    try { st = lstatSync(current); } catch (err) {
+      if (err && err.code === 'ENOENT') break;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error('Symlink is not allowed inside mini-app directory: ' + rel);
+    }
+    const currentReal = realpathSync(current);
+    const curRel = relative(resolvedBase, currentReal);
+    if (curRel.startsWith('..') || isAbsolute(curRel)) {
+      throw new Error('Resolved path escapes mini-app directory: ' + rel);
+    }
+  }
+  return resolvedTarget;
+}
+
+const STATIC_DIR = assertContained(APP_DIR_REAL, join(APP_DIR_REAL, 'static'));
+const DATA_DIR = assertContained(
+  APP_DIR_REAL,
+  process.env.IMCODES_APP_DATA_DIR || join(APP_DIR_REAL, 'data'),
+);
 mkdirSync(DATA_DIR, { recursive: true });
+assertContained(APP_DIR_REAL, DATA_DIR);
+
+function isNodeWithoutBuiltinSqlite() {
+  const parts = String(process.versions.node || '0.0').split('.');
+  const major = Number.parseInt(parts[0] || '0', 10);
+  const minor = Number.parseInt(parts[1] || '0', 10);
+  return major < 22 || (major === 22 && minor < 5);
+}
 
 function isSafeLoopbackOrigin(origin) {
   if (typeof origin !== 'string' || !origin || origin === '*' || origin === 'null') return false;
@@ -62,11 +105,35 @@ function isSafeLoopbackOrigin(origin) {
 
 function createStorage() {
   return (async () => {
+    let sqlite = null;
     try {
-      const sqlite = await import('node:sqlite');
-      if (typeof sqlite.DatabaseSync === 'function') {
-        const dbPath = join(DATA_DIR, 'app.sqlite');
-        const db = new sqlite.DatabaseSync(dbPath);
+      sqlite = await import('node:sqlite');
+    } catch (err) {
+      const code = err && err.code;
+      const missingBuiltin =
+        code === 'ERR_UNKNOWN_BUILTIN_MODULE'
+        || code === 'ERR_MODULE_NOT_FOUND'
+        || code === 'MODULE_NOT_FOUND';
+      if (!missingBuiltin || !isNodeWithoutBuiltinSqlite()) {
+        throw err;
+      }
+      process.stderr.write('[mini-app] node:sqlite unavailable on Node ' + process.versions.node + ', falling back to atomic JSON storage\\n');
+    }
+
+    if (sqlite && typeof sqlite.DatabaseSync !== 'function') {
+      if (!isNodeWithoutBuiltinSqlite()) {
+        throw new Error('node:sqlite loaded without DatabaseSync on Node ' + process.versions.node);
+      }
+      sqlite = null;
+    }
+
+    if (sqlite) {
+      const dbPath = assertContained(APP_DIR_REAL, join(DATA_DIR, 'app.sqlite'));
+      assertContained(APP_DIR_REAL, dbPath + '-wal');
+      assertContained(APP_DIR_REAL, dbPath + '-shm');
+      assertContained(APP_DIR_REAL, dbPath + '-journal');
+      const db = new sqlite.DatabaseSync(dbPath);
+      try {
         db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
         db.exec(\`
           CREATE TABLE IF NOT EXISTS items (
@@ -78,77 +145,79 @@ function createStorage() {
             updated_at INTEGER NOT NULL
           )
         \`);
-        const toItem = (row) => ({
-          id: String(row.id),
-          title: String(row.title),
-          note: String(row.note),
-          status: String(row.status),
-          createdAt: Number(row.created_at),
-          updatedAt: Number(row.updated_at),
-        });
-        return {
-          kind: 'sqlite',
-          listItems() {
-            return db.prepare('SELECT id, title, note, status, created_at, updated_at FROM items ORDER BY updated_at DESC, id DESC').all().map(toItem);
-          },
-          createItem(input) {
-            const now = Date.now();
-            const item = {
-              id: 'item_' + randomBytes(6).toString('hex'),
-              title: input.title,
-              note: input.note,
-              status: input.status,
-              createdAt: now,
-              updatedAt: now,
-            };
-            db.prepare('INSERT INTO items (id, title, note, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run(
-              item.id, item.title, item.note, item.status, item.createdAt, item.updatedAt,
-            );
-            return item;
-          },
-          updateItem(id, patch) {
-            const row = db.prepare('SELECT id, title, note, status, created_at, updated_at FROM items WHERE id = ?').get(id);
-            if (!row) return null;
-            const current = toItem(row);
-            const next = {
-              ...current,
-              title: patch.title !== undefined ? patch.title : current.title,
-              note: patch.note !== undefined ? patch.note : current.note,
-              status: patch.status !== undefined ? patch.status : current.status,
-              updatedAt: Date.now(),
-            };
-            db.prepare('UPDATE items SET title = ?, note = ?, status = ?, updated_at = ? WHERE id = ?').run(
-              next.title, next.note, next.status, next.updatedAt, id,
-            );
-            return next;
-          },
-          deleteItem(id) {
-            const result = db.prepare('DELETE FROM items WHERE id = ?').run(id);
-            return Number(result.changes || 0) > 0;
-          },
-          close() {
-            try { db.close(); } catch { /* ignore */ }
-          },
-        };
+      } catch (err) {
+        try { db.close(); } catch { /* ignore */ }
+        throw err;
       }
-    } catch (err) {
-      process.stderr.write('[mini-app] node:sqlite unavailable, falling back to atomic JSON storage: ' + (err?.message || String(err)) + '\\n');
+      const toItem = (row) => ({
+        id: String(row.id),
+        title: String(row.title),
+        note: String(row.note),
+        status: String(row.status),
+        createdAt: Number(row.created_at),
+        updatedAt: Number(row.updated_at),
+      });
+      return {
+        kind: 'sqlite',
+        listItems() {
+          return db.prepare('SELECT id, title, note, status, created_at, updated_at FROM items ORDER BY updated_at DESC, id DESC').all().map(toItem);
+        },
+        createItem(input) {
+          const now = Date.now();
+          const item = {
+            id: 'item_' + randomBytes(6).toString('hex'),
+            title: input.title,
+            note: input.note,
+            status: input.status,
+            createdAt: now,
+            updatedAt: now,
+          };
+          db.prepare('INSERT INTO items (id, title, note, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run(
+            item.id, item.title, item.note, item.status, item.createdAt, item.updatedAt,
+          );
+          return item;
+        },
+        updateItem(id, patch) {
+          const row = db.prepare('SELECT id, title, note, status, created_at, updated_at FROM items WHERE id = ?').get(id);
+          if (!row) return null;
+          const current = toItem(row);
+          const next = {
+            ...current,
+            title: patch.title !== undefined ? patch.title : current.title,
+            note: patch.note !== undefined ? patch.note : current.note,
+            status: patch.status !== undefined ? patch.status : current.status,
+            updatedAt: Date.now(),
+          };
+          db.prepare('UPDATE items SET title = ?, note = ?, status = ?, updated_at = ? WHERE id = ?').run(
+            next.title, next.note, next.status, next.updatedAt, id,
+          );
+          return next;
+        },
+        deleteItem(id) {
+          const result = db.prepare('DELETE FROM items WHERE id = ?').run(id);
+          return Number(result.changes || 0) > 0;
+        },
+        close() {
+          try { db.close(); } catch { /* ignore */ }
+        },
+      };
     }
 
-    const jsonPath = join(DATA_DIR, 'items.json');
+    const jsonPath = assertContained(APP_DIR_REAL, join(DATA_DIR, 'items.json'));
     let seq = 0;
     const readAll = () => {
+      assertContained(APP_DIR_REAL, jsonPath);
       if (!existsSync(jsonPath)) return [];
-      try {
-        const parsed = JSON.parse(readFileSync(jsonPath, 'utf8'));
-        return Array.isArray(parsed) ? parsed : [];
-      } catch {
-        return [];
+      const parsed = JSON.parse(readFileSync(jsonPath, 'utf8'));
+      if (!Array.isArray(parsed)) {
+        throw new Error('Corrupt items.json: expected JSON array');
       }
+      return parsed;
     };
     const writeAll = (items) => {
+      assertContained(APP_DIR_REAL, jsonPath);
       seq += 1;
-      const tmp = join(DATA_DIR, '.items.tmp-' + process.pid + '-' + seq);
+      const tmp = assertContained(APP_DIR_REAL, join(DATA_DIR, '.items.tmp-' + process.pid + '-' + seq));
       try {
         writeFileSync(tmp, JSON.stringify(items, null, 2) + '\\n');
         renameSync(tmp, jsonPath);
@@ -446,19 +515,14 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: 'Invalid path' }, corsHeaders);
         return;
       }
+      assertContained(APP_DIR_REAL, STATIC_DIR);
       const staticReal = realpathSync(STATIC_DIR);
-      const target = resolve(staticReal, rel);
-      const diff = relative(staticReal, target);
-      if (diff.startsWith('..') || isAbsolute(diff) || !existsSync(target)) {
+      const target = assertContained(staticReal, join(staticReal, rel));
+      if (!existsSync(target)) {
         sendJson(res, 404, { error: 'Not found' }, corsHeaders);
         return;
       }
       const targetReal = realpathSync(target);
-      const realDiff = relative(staticReal, targetReal);
-      if (realDiff.startsWith('..') || isAbsolute(realDiff)) {
-        sendJson(res, 403, { error: 'Forbidden' }, corsHeaders);
-        return;
-      }
       const ext = extname(targetReal).toLowerCase();
       const body = readFileSync(targetReal);
       res.writeHead(200, {

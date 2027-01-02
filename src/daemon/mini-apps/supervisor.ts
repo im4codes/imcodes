@@ -1,10 +1,11 @@
 /**
  * Child process supervisor for local Mini-Apps.
- * - Spawns with `process.execPath` and `windowsHide: true` (no black console window on Windows).
- * - Strips daemon secrets/tokens/keys from child environment via strict allowlist + secret regex.
- * - Pipes stdout/stderr through `MiniAppLogRotator` (avoids Windows file-lock rotation bugs).
- * - Polls loopback health, applies exponential backoff auto-restart, caps crash loops, and
- *   resets failure counters after continuous healthy uptime.
+ * - Strictly binds HOST=127.0.0.1 and spawns with `process.execPath` + `windowsHide: true`.
+ * - Strips daemon secrets/tokens/keys via strict allowlist + secret regex.
+ * - Pipes stdout/stderr through `MiniAppLogRotator` (safe on Windows).
+ * - Serializes start, stop, restart, and uninstall per app in a single FIFO queue.
+ * - Uses hard absolute startup deadlines, AbortSignal cancellation, and non-blocking
+ *   immediate process teardown during daemon shutdown.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import {
@@ -22,7 +23,7 @@ import { killProcessTree } from '../../util/kill-process-tree.js';
 import logger from '../../util/logger.js';
 import { probeMiniAppHealth } from './health-probe.js';
 import { MiniAppLogRotator, readMiniAppLogTail } from './log-rotator.js';
-import type { MiniAppPortAllocator } from './port-allocator.js';
+import { assertLoopbackHost, type MiniAppPortAllocator } from './port-allocator.js';
 import type { MiniAppStore } from './store.js';
 
 const SAFE_INHERITED_ENV_KEYS: ReadonlySet<string> = new Set([
@@ -60,6 +61,7 @@ export interface BuildMiniAppChildEnvOptions {
 }
 
 export function buildMiniAppChildEnv(options: BuildMiniAppChildEnvOptions): NodeJS.ProcessEnv {
+  const safeHost = assertLoopbackHost(options.host);
   const inherited = options.inheritedEnv ?? process.env;
   const out: NodeJS.ProcessEnv = {};
 
@@ -78,7 +80,7 @@ export function buildMiniAppChildEnv(options: BuildMiniAppChildEnvOptions): Node
   }
 
   // Authoritative runtime bindings always take precedence over inherited or manifest env.
-  out.HOST = options.host ?? MINI_APPS_LOOPBACK_HOST;
+  out.HOST = safeHost;
   out.PORT = String(options.port);
   out.IMCODES_APP_ID = options.appId;
   out.IMCODES_APP_DIR = options.appDir;
@@ -105,6 +107,7 @@ interface ManagedMiniApp {
   logRotator: MiniAppLogRotator | null;
   retryTimer: ReturnType<typeof setTimeout> | null;
   healthyResetTimer: ReturnType<typeof setTimeout> | null;
+  activeAbort: AbortController | null;
   intentionalStop: boolean;
 }
 
@@ -122,6 +125,7 @@ export interface MiniAppSupervisorOptions {
   healthPollIntervalMs?: number;
   healthProbeTimeoutMs?: number;
   stopGraceMs?: number;
+  shutdownGraceMs?: number;
   restartBackoffStepsMs?: readonly number[];
   maxRestartsInWindow?: number;
   restartWindowMs?: number;
@@ -151,25 +155,37 @@ function defaultManaged(appId: string): ManagedMiniApp {
     logRotator: null,
     retryTimer: null,
     healthyResetTimer: null,
+    activeAbort: null,
     intentionalStop: false,
   };
 }
 
-function sleep(ms: number): Promise<void> {
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    t.unref?.();
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', finish, { once: true });
   });
 }
 
 export class MiniAppSupervisor {
   private readonly store: MiniAppStore;
   private readonly portAllocator: MiniAppPortAllocator;
-  private readonly host: string;
+  private readonly host: typeof MINI_APPS_LOOPBACK_HOST;
   private readonly startupTimeoutMs: number;
   private readonly healthPollIntervalMs: number;
   private readonly healthProbeTimeoutMs: number;
   private readonly stopGraceMs: number;
+  private readonly shutdownGraceMs: number;
   private readonly restartBackoffStepsMs: readonly number[];
   private readonly maxRestartsInWindow: number;
   private readonly restartWindowMs: number;
@@ -185,11 +201,12 @@ export class MiniAppSupervisor {
   constructor(options: MiniAppSupervisorOptions) {
     this.store = options.store;
     this.portAllocator = options.portAllocator;
-    this.host = options.host ?? MINI_APPS_LOOPBACK_HOST;
+    this.host = assertLoopbackHost(options.host);
     this.startupTimeoutMs = options.startupTimeoutMs ?? MINI_APPS_LIMITS.STARTUP_TIMEOUT_MS;
     this.healthPollIntervalMs = options.healthPollIntervalMs ?? MINI_APPS_LIMITS.HEALTH_POLL_INTERVAL_MS;
     this.healthProbeTimeoutMs = options.healthProbeTimeoutMs ?? MINI_APPS_LIMITS.HEALTH_PROBE_TIMEOUT_MS;
     this.stopGraceMs = options.stopGraceMs ?? MINI_APPS_LIMITS.STOP_GRACE_MS;
+    this.shutdownGraceMs = options.shutdownGraceMs ?? 1_500;
     this.restartBackoffStepsMs = options.restartBackoffStepsMs ?? MINI_APPS_LIMITS.RESTART_BACKOFF_STEPS_MS;
     this.maxRestartsInWindow = options.maxRestartsInWindow ?? MINI_APPS_LIMITS.MAX_RESTARTS_IN_WINDOW;
     this.restartWindowMs = options.restartWindowMs ?? MINI_APPS_LIMITS.RESTART_WINDOW_MS;
@@ -219,6 +236,17 @@ export class MiniAppSupervisor {
     return run;
   }
 
+  /**
+   * Run stop followed by `fn` atomically inside the same per-app queue slot
+   * so concurrent start/restart calls cannot interleave before uninstall/cleanup.
+   */
+  async stopAndRunLocked<T>(appId: string, fn: () => Promise<T>): Promise<T> {
+    return this.serialize(appId, async () => {
+      await this.stopAppUnlocked(appId);
+      return await fn();
+    });
+  }
+
   private pruneWindow(managed: ManagedMiniApp, now: number): void {
     const cutoff = now - this.restartWindowMs;
     managed.restartTimestamps = managed.restartTimestamps.filter((ts) => ts >= cutoff);
@@ -233,6 +261,11 @@ export class MiniAppSupervisor {
       clearTimeout(managed.healthyResetTimer);
       managed.healthyResetTimer = null;
     }
+  }
+
+  private closeLogRotator(managed: ManagedMiniApp): void {
+    try { managed.logRotator?.close(); } catch { /* ignore */ }
+    managed.logRotator = null;
   }
 
   private activePortsExcluding(appId: string): Set<number> {
@@ -279,7 +312,7 @@ export class MiniAppSupervisor {
     return snapshot;
   }
 
-  private async terminateChild(child: ChildProcess): Promise<void> {
+  private async terminateChild(child: ChildProcess, graceMs: number = this.stopGraceMs): Promise<void> {
     const exitWait = child.exitCode !== null || child.signalCode !== null
       ? Promise.resolve()
       : new Promise<void>((resolve) => {
@@ -292,12 +325,12 @@ export class MiniAppSupervisor {
             child.off('close', done);
             resolve();
           };
-          const fallbackTimer = setTimeout(done, this.stopGraceMs + 1_500);
+          const fallbackTimer = setTimeout(done, graceMs + 1_500);
           fallbackTimer.unref?.();
           child.once('exit', done);
           child.once('close', done);
         });
-    await killProcessTree(child, { gracefulMs: this.stopGraceMs });
+    await killProcessTree(child, { gracefulMs: graceMs });
     await exitWait;
   }
 
@@ -314,8 +347,7 @@ export class MiniAppSupervisor {
     managed.lastExitCode = code;
     managed.lastExitSignal = signal;
     managed.lastError = reason ?? `Exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
-    try { managed.logRotator?.close(); } catch { /* ignore */ }
-    managed.logRotator = null;
+    this.closeLogRotator(managed);
     if (managed.healthyResetTimer) {
       clearTimeout(managed.healthyResetTimer);
       managed.healthyResetTimer = null;
@@ -372,134 +404,162 @@ export class MiniAppSupervisor {
     managed.retryTimer.unref?.();
   }
 
-  async startApp(appId: string, opts?: { isAutoRestart?: boolean }): Promise<MiniAppRuntimeStatus> {
-    return this.serialize(appId, async () => {
-      if (this.shuttingDown) {
-        throw new MiniAppError('internal_error', 'Mini-apps runtime is shutting down');
+  private async startAppUnlocked(appId: string, opts?: { isAutoRestart?: boolean }): Promise<MiniAppRuntimeStatus> {
+    if (this.shuttingDown) {
+      throw new MiniAppError('internal_error', 'Mini-apps runtime is shutting down');
+    }
+    const managed = this.getOrCreate(appId);
+    if (managed.child && managed.state === 'healthy') {
+      return this.toStatus(managed);
+    }
+
+    if (!opts?.isAutoRestart) {
+      this.clearTimers(managed);
+      managed.nextRetryAt = null;
+      if (managed.state === 'crash_loop_backoff') {
+        managed.restartTimestamps = [];
+        managed.consecutiveFailures = 0;
+        managed.crashLogTail = [];
       }
-      const managed = this.getOrCreate(appId);
-      if (managed.child && managed.state === 'healthy') {
-        return this.toStatus(managed);
-      }
+    } else if (managed.intentionalStop || managed.state === 'crash_loop_backoff') {
+      return this.toStatus(managed);
+    }
 
-      if (!opts?.isAutoRestart) {
-        this.clearTimers(managed);
-        managed.nextRetryAt = null;
-        if (managed.state === 'crash_loop_backoff') {
-          managed.restartTimestamps = [];
-          managed.consecutiveFailures = 0;
-          managed.crashLogTail = [];
-        }
-      } else if (managed.intentionalStop || managed.state === 'crash_loop_backoff') {
-        return this.toStatus(managed);
-      }
+    managed.intentionalStop = false;
 
-      managed.intentionalStop = false;
+    if (managed.child) {
+      const prevChild = managed.child;
+      managed.child = null;
+      await this.terminateChild(prevChild);
+      this.closeLogRotator(managed);
+    }
 
-      if (managed.child) {
-        const prevChild = managed.child;
-        managed.child = null;
-        await this.terminateChild(prevChild);
-        try { managed.logRotator?.close(); } catch { /* ignore */ }
-        managed.logRotator = null;
-      }
+    const manifest = await this.store.getApp(appId);
+    const appDirReal = this.store.resolveSafeAppDir(appId, { mustExist: true });
+    const entryAbsPath = this.store.resolveAppEntryPath(manifest);
+    const dataDir = this.store.resolveAppDataDir(appId, { create: true });
+    this.store.resolveAppLogsDir(appId, { create: true });
 
-      const manifest = await this.store.getApp(appId);
-      const appDirReal = this.store.resolveSafeAppDir(appId, { mustExist: true });
-      const entryAbsPath = this.store.resolveAppEntryPath(manifest);
-      const dataDir = this.store.resolveAppDataDir(appId, { create: true });
-      this.store.resolveAppLogsDir(appId, { create: true });
-
-      const allocation = await this.portAllocator.allocatePort(appId, {
+    const { allocation } = await this.portAllocator.allocateAndCommit(
+      appId,
+      {
         preferredPort: manifest.port,
         excludedPorts: this.activePortsExcluding(appId),
         persist: true,
-      });
-      if (allocation.changed && allocation.previousPort !== undefined) {
-        this.callbacks.onAppPortChanged?.({
-          appId,
-          previousPort: allocation.previousPort,
-          port: allocation.port,
-          timestamp: Date.now(),
-        });
-      }
+      },
+      async (alloc) => {
+        if (alloc.changed) {
+          await this.store.updateApp(appId, { port: alloc.port });
+        }
+      },
+    );
 
-      const logRotator = new MiniAppLogRotator({
-        appDirReal,
-        maxFileBytes: this.logMaxFileBytes,
-        maxFiles: this.logMaxFiles,
-      });
+    if (this.shuttingDown || managed.intentionalStop) {
+      throw new MiniAppError('internal_error', 'Mini-app start aborted');
+    }
 
-      const childEnv = buildMiniAppChildEnv({
-        appId,
-        appDir: appDirReal,
-        dataDir,
-        port: allocation.port,
-        host: this.host,
-        staticEnv: manifest.env,
-      });
+    const logRotator = new MiniAppLogRotator({
+      appDirReal,
+      maxFileBytes: this.logMaxFileBytes,
+      maxFiles: this.logMaxFiles,
+    });
 
-      managed.appDirReal = appDirReal;
-      managed.port = allocation.port;
-      managed.state = 'starting';
-      managed.startedAt = Date.now();
-      managed.lastError = null;
-      managed.logRotator = logRotator;
+    const childEnv = buildMiniAppChildEnv({
+      appId,
+      appDir: appDirReal,
+      dataDir,
+      port: allocation.port,
+      host: this.host,
+      staticEnv: manifest.env,
+    });
 
-      const child = spawn(process.execPath, [entryAbsPath], {
+    const startupAbort = new AbortController();
+    managed.activeAbort = startupAbort;
+    managed.appDirReal = appDirReal;
+    managed.port = allocation.port;
+    managed.state = 'starting';
+    managed.startedAt = Date.now();
+    managed.lastError = null;
+    managed.logRotator = logRotator;
+
+    let child: ChildProcess;
+    try {
+      child = spawn(process.execPath, [entryAbsPath], {
         cwd: appDirReal,
         env: childEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         detached: false,
       });
-      managed.child = child;
-      managed.pid = child.pid ?? null;
+    } catch (err) {
+      managed.activeAbort = null;
+      this.closeLogRotator(managed);
+      managed.pid = null;
+      managed.state = managed.intentionalStop || this.shuttingDown ? 'stopped' : 'unhealthy';
+      managed.lastError = err instanceof Error ? err.message : String(err);
+      this.callbacks.onAppStopped?.(this.toStatus(managed));
+      throw err;
+    }
 
-      let exited = false;
-      const onChunk = (chunk: Buffer) => {
-        try { managed.logRotator?.append(chunk); } catch { /* never crash supervisor on log error */ }
-      };
-      child.stdout?.on('data', onChunk);
-      child.stderr?.on('data', onChunk);
+    managed.child = child;
+    managed.pid = child.pid ?? null;
 
-      let resolveExit: (() => void) | null = null;
-      const exitPromise = new Promise<void>((resolve) => { resolveExit = resolve; });
+    let exited = false;
+    const onChunk = (chunk: Buffer) => {
+      try { managed.logRotator?.append(chunk); } catch { /* never crash supervisor on log error */ }
+    };
+    child.stdout?.on('data', onChunk);
+    child.stderr?.on('data', onChunk);
 
-      child.once('error', (err) => {
-        if (exited) return;
-        exited = true;
-        resolveExit?.();
-        this.handleUnexpectedExit(managed, child, null, null, err.message);
-      });
+    let resolveExit: (() => void) | null = null;
+    const exitPromise = new Promise<void>((resolve) => { resolveExit = resolve; });
 
-      child.once('exit', (code, signal) => {
-        if (exited) return;
-        exited = true;
-        resolveExit?.();
-        this.handleUnexpectedExit(managed, child, code, signal);
-      });
+    child.once('error', (err) => {
+      if (exited) return;
+      exited = true;
+      resolveExit?.();
+      this.handleUnexpectedExit(managed, child, null, null, err.message);
+    });
 
-      const deadline = Date.now() + this.startupTimeoutMs;
-      let healthy = false;
-      let lastProbeError = '';
-      while (!exited && managed.child === child && Date.now() < deadline) {
+    child.once('exit', (code, signal) => {
+      if (exited) return;
+      exited = true;
+      resolveExit?.();
+      this.handleUnexpectedExit(managed, child, code, signal);
+    });
+
+    const deadline = Date.now() + this.startupTimeoutMs;
+    let healthy = false;
+    let lastProbeError = '';
+    try {
+      while (!exited && managed.child === child && !startupAbort.signal.aborted && !managed.intentionalStop && !this.shuttingDown) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
         const probe = await probeMiniAppHealth(allocation.port, manifest.healthPath, {
           host: this.host,
-          timeoutMs: this.healthProbeTimeoutMs,
+          timeoutMs: Math.min(this.healthProbeTimeoutMs, remaining),
+          signal: startupAbort.signal,
         });
-        if (probe.ok) {
+        if (
+          probe.ok
+          && Date.now() <= deadline
+          && !startupAbort.signal.aborted
+          && !managed.intentionalStop
+          && !this.shuttingDown
+          && !exited
+          && managed.child === child
+        ) {
           healthy = true;
           break;
         }
         lastProbeError = probe.error ?? 'health check returned non-2xx';
-        const remaining = deadline - Date.now();
-        if (remaining > 0) {
-          await Promise.race([sleep(Math.min(this.healthPollIntervalMs, remaining)), exitPromise]);
-        }
+        const waitMs = Math.min(this.healthPollIntervalMs, deadline - Date.now());
+        if (waitMs <= 0) break;
+        await Promise.race([abortableSleep(waitMs, startupAbort.signal), exitPromise]);
       }
 
-      if (healthy && managed.child === child && !exited) {
+      if (healthy) {
+        if (managed.activeAbort === startupAbort) managed.activeAbort = null;
         managed.state = 'healthy';
         managed.lastHealthyAt = Date.now();
         managed.nextRetryAt = null;
@@ -519,7 +579,21 @@ export class MiniAppSupervisor {
         return status;
       }
 
+      if (this.shuttingDown || managed.intentionalStop) {
+        if (managed.child === child) {
+          managed.child = null;
+          await this.terminateChild(child, this.shuttingDown ? this.shutdownGraceMs : this.stopGraceMs);
+        }
+        if (managed.activeAbort === startupAbort) managed.activeAbort = null;
+        this.closeLogRotator(managed);
+        managed.pid = null;
+        managed.state = 'stopped';
+        this.callbacks.onAppStopped?.(this.toStatus(managed));
+        throw new MiniAppError('internal_error', `Mini-app ${appId} start aborted`);
+      }
+
       if (exited || managed.child !== child) {
+        if (managed.activeAbort === startupAbort) managed.activeAbort = null;
         throw new MiniAppError(
           'process_exited',
           managed.lastError ?? `Mini-app ${appId} exited before becoming healthy`,
@@ -530,40 +604,63 @@ export class MiniAppSupervisor {
       managed.intentionalStop = true;
       managed.child = null;
       await this.terminateChild(child);
+      if (managed.activeAbort === startupAbort) managed.activeAbort = null;
       managed.pid = null;
       managed.state = 'unhealthy';
       managed.lastError = `Startup health probe timed out after ${this.startupTimeoutMs}ms: ${lastProbeError}`;
-      try { managed.logRotator?.close(); } catch { /* ignore */ }
-      managed.logRotator = null;
+      this.closeLogRotator(managed);
       this.callbacks.onAppStopped?.(this.toStatus(managed));
       throw new MiniAppError('startup_timeout', managed.lastError);
-    });
+    } catch (err) {
+      if (managed.activeAbort === startupAbort) managed.activeAbort = null;
+      startupAbort.abort();
+      if (managed.child === child) {
+        managed.intentionalStop = true;
+        managed.child = null;
+        await this.terminateChild(child, this.shuttingDown ? this.shutdownGraceMs : this.stopGraceMs);
+        managed.pid = null;
+        this.closeLogRotator(managed);
+        managed.state = this.shuttingDown ? 'stopped' : 'unhealthy';
+        managed.lastError = err instanceof Error ? err.message : String(err);
+        this.callbacks.onAppStopped?.(this.toStatus(managed));
+      }
+      throw err;
+    }
+  }
+
+  private async stopAppUnlocked(appId: string): Promise<MiniAppRuntimeStatus> {
+    const managed = this.getOrCreate(appId);
+    managed.intentionalStop = true;
+    managed.activeAbort?.abort();
+    managed.activeAbort = null;
+    this.clearTimers(managed);
+    managed.nextRetryAt = null;
+    const child = managed.child;
+    managed.child = null;
+    if (child) {
+      await this.terminateChild(child, this.shuttingDown ? this.shutdownGraceMs : this.stopGraceMs);
+    }
+    this.closeLogRotator(managed);
+    managed.pid = null;
+    managed.state = 'stopped';
+    const status = this.toStatus(managed);
+    this.callbacks.onAppStopped?.(status);
+    return status;
+  }
+
+  async startApp(appId: string, opts?: { isAutoRestart?: boolean }): Promise<MiniAppRuntimeStatus> {
+    return this.serialize(appId, () => this.startAppUnlocked(appId, opts));
   }
 
   async stopApp(appId: string): Promise<MiniAppRuntimeStatus> {
-    return this.serialize(appId, async () => {
-      const managed = this.getOrCreate(appId);
-      managed.intentionalStop = true;
-      this.clearTimers(managed);
-      managed.nextRetryAt = null;
-      const child = managed.child;
-      managed.child = null;
-      if (child) {
-        await this.terminateChild(child);
-      }
-      try { managed.logRotator?.close(); } catch { /* ignore */ }
-      managed.logRotator = null;
-      managed.pid = null;
-      managed.state = 'stopped';
-      const status = this.toStatus(managed);
-      this.callbacks.onAppStopped?.(status);
-      return status;
-    });
+    return this.serialize(appId, () => this.stopAppUnlocked(appId));
   }
 
   async restartApp(appId: string): Promise<MiniAppRuntimeStatus> {
-    await this.stopApp(appId);
-    return await this.startApp(appId);
+    return this.serialize(appId, async () => {
+      await this.stopAppUnlocked(appId);
+      return await this.startAppUnlocked(appId);
+    });
   }
 
   async startAutoStartApps(): Promise<void> {
@@ -584,8 +681,37 @@ export class MiniAppSupervisor {
 
   async stopAllApps(): Promise<void> {
     this.shuttingDown = true;
-    const ids = [...this.apps.keys()];
-    await Promise.all(ids.map((id) => this.stopApp(id).catch(() => undefined)));
+    // Immediately abort every in-flight startup probe and trigger child termination
+    // without blocking behind queued startup health loops.
+    const immediateKills: Promise<void>[] = [];
+    for (const managed of this.apps.values()) {
+      managed.intentionalStop = true;
+      managed.activeAbort?.abort();
+      managed.activeAbort = null;
+      this.clearTimers(managed);
+      managed.nextRetryAt = null;
+      if (managed.child) {
+        const child = managed.child;
+        managed.child = null;
+        immediateKills.push(this.terminateChild(child, this.shutdownGraceMs));
+      }
+    }
+    await Promise.all(immediateKills);
+
+    const pendingQueues = [...this.queues.values()];
+    if (pendingQueues.length > 0) {
+      await Promise.race([
+        Promise.allSettled(pendingQueues),
+        abortableSleep(this.shutdownGraceMs + 1_000),
+      ]);
+    }
+
+    for (const managed of this.apps.values()) {
+      this.closeLogRotator(managed);
+      managed.pid = null;
+      managed.state = 'stopped';
+      this.callbacks.onAppStopped?.(this.toStatus(managed));
+    }
   }
 
   resetForRestart(): void {
@@ -595,8 +721,10 @@ export class MiniAppSupervisor {
   forgetApp(appId: string): void {
     const managed = this.apps.get(appId);
     if (!managed) return;
+    managed.activeAbort?.abort();
+    managed.activeAbort = null;
     this.clearTimers(managed);
-    try { managed.logRotator?.close(); } catch { /* ignore */ }
+    this.closeLogRotator(managed);
     this.apps.delete(appId);
   }
 }

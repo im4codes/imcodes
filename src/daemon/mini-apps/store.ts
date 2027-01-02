@@ -31,7 +31,7 @@ import {
   type MiniAppRegistry,
   type MiniAppRegistryEntry,
 } from '../../../shared/mini-apps.js';
-import { imcodesStatePath } from '../../util/imcodes-state-dir.js';
+import { imcodesStateDir, imcodesStatePath } from '../../util/imcodes-state-dir.js';
 
 let tempWriteSeq = 0;
 
@@ -149,8 +149,19 @@ export class MiniAppStore {
   }
 
   ensureAppsRootReal(): string {
-    const root = this.getAppsRootDir();
-    mkdirSync(root, { recursive: true });
+    const stateDir = imcodesStateDir();
+    mkdirSync(stateDir, { recursive: true });
+    const stateDirReal = realpathSync(stateDir);
+    const root = assertNoSymlinkEscape(stateDirReal, join(stateDirReal, 'apps'));
+    if (existsSync(root)) {
+      const st = lstatSync(root);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new MiniAppError('symlink_escape', 'Mini-apps root path is not a regular directory');
+      }
+    } else {
+      mkdirSync(root, { recursive: true });
+      assertNoSymlinkEscape(stateDirReal, root);
+    }
     if (process.platform !== 'win32') {
       try { chmodSync(root, 0o700); } catch { /* best effort */ }
     }
@@ -418,18 +429,37 @@ export class MiniAppStore {
         throw new MiniAppError(normalized.code, normalized.error);
       }
       const updated = normalized.value;
-      this.writeManifestUnlocked(updated);
-
       const registry = this.readRegistryUnlocked();
-      registry.apps[appId] = {
-        id: updated.id,
-        name: updated.name,
-        port: updated.port ?? existing.port ?? 0,
-        entry: updated.entry,
-        autoStart: updated.autoStart,
-        updatedAt: updated.updatedAt,
-      };
-      this.writeRegistryUnlocked(registry);
+      if (patch.port !== undefined) {
+        for (const [otherId, entry] of Object.entries(registry.apps)) {
+          if (otherId !== appId && entry.port === updated.port) {
+            throw new MiniAppError(
+              'port_conflict',
+              `Port ${updated.port} is already reserved by mini-app ${otherId}`,
+            );
+          }
+        }
+      }
+
+      const previousEntry = registry.apps[appId];
+      this.writeManifestUnlocked(updated);
+      try {
+        registry.apps[appId] = {
+          id: updated.id,
+          name: updated.name,
+          port: updated.port ?? existing.port ?? 0,
+          entry: updated.entry,
+          autoStart: updated.autoStart,
+          updatedAt: updated.updatedAt,
+        };
+        this.writeRegistryUnlocked(registry);
+      } catch (err) {
+        // Roll back app.json so manifest and registry never diverge.
+        try { this.writeManifestUnlocked(existing); } catch { /* preserve original error */ }
+        if (previousEntry) registry.apps[appId] = previousEntry;
+        else delete registry.apps[appId];
+        throw err;
+      }
       return updated;
     });
   }

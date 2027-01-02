@@ -113,6 +113,9 @@ const APP_ID_RE = /^[a-z0-9][a-z0-9-]{1,47}$/;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SECRET_ENV_KEY_RE = /(_token|_key|_secret|password|credential|^jwt_|^aws_|^imcodes_daemon)/i;
 const WINDOWS_DRIVE_RE = /^[a-zA-Z]:/;
+// Strict printable ASCII HTTP path characters (plus valid %XX percent-encoding).
+// Rejects spaces, whitespace, non-ASCII, query/fragment, and unescaped characters.
+const SAFE_HTTP_PATH_RE = /^\/(?:[A-Za-z0-9\-._~:@!$&'()*+,;=/]|%[0-9A-Fa-f]{2})*$/;
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
@@ -258,12 +261,11 @@ export function validateMiniAppHttpPath(
   if (
     input.length > MINI_APPS_LIMITS.HTTP_PATH_MAX_LEN
     || CONTROL_CHAR_RE.test(input)
-    || !input.startsWith('/')
+    || !SAFE_HTTP_PATH_RE.test(input)
     || input.startsWith('//')
+    || input.includes('//')
     || input.includes('\\')
     || input.includes('..')
-    || input.includes('?')
-    || input.includes('#')
   ) {
     return { ok: false, error: `Invalid HTTP path: ${input}` };
   }

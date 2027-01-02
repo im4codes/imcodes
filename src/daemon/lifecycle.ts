@@ -2816,6 +2816,9 @@ async function performShutdown(exitCode: number): Promise<void> {
       // phase still times out, exit non-zero below; systemd's control-group
       // authority then applies the final bounded SIGKILL to every descendant.
       logger.error({ phase, failure }, 'Daemon shutdown phase failed; forcing bounded process-group cleanup');
+      if (phase === 'mcp') {
+        await shutdownMiniAppsRuntime().catch(() => {});
+      }
       if (phase === 'browser') {
         closeDaemonRemoteDesktop();
         sessionPersistQueue?.stop();

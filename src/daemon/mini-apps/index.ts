@@ -3,6 +3,11 @@
  */
 import {
   MINI_APPS_LIMITS,
+  MINI_APPS_MANIFEST_VERSION,
+  MiniAppError,
+  isValidMiniAppPort,
+  normalizeMiniAppManifest,
+  validateMiniAppRelativeEntryPath,
   type MiniAppBackupResult,
   type MiniAppManifest,
   type MiniAppPortChangeEvent,
@@ -12,7 +17,7 @@ import {
 import { exportMiniAppBackup } from './backup.js';
 import { fetchMiniAppSchema, probeMiniAppHealth } from './health-probe.js';
 import { readMiniAppLogTail } from './log-rotator.js';
-import { MiniAppPortAllocator, type MiniAppPortProbe } from './port-allocator.js';
+import { assertLoopbackHost, MiniAppPortAllocator, type MiniAppPortProbe } from './port-allocator.js';
 import { MiniAppStore, type UpdateMiniAppPatch } from './store.js';
 import {
   MiniAppSupervisor,
@@ -50,23 +55,27 @@ export class MiniAppsRuntimeManager {
   readonly supervisor: MiniAppSupervisor;
 
   constructor(options: MiniAppsRuntimeManagerOptions = {}) {
+    const safeHost = assertLoopbackHost(options.host);
     this.store = new MiniAppStore();
+    const emitPortChanged = (event: MiniAppPortChangeEvent) => {
+      options.onPortChanged?.(event);
+      options.callbacks?.onAppPortChanged?.(event);
+    };
     const callbacks: MiniAppSupervisorCallbacks = {
       ...options.callbacks,
-      onAppPortChanged: (event) => {
-        options.onPortChanged?.(event);
-        options.callbacks?.onAppPortChanged?.(event);
-      },
+      onAppPortChanged: emitPortChanged,
     };
     this.portAllocator = new MiniAppPortAllocator({
       store: this.store,
       minPort: options.minPort,
       maxPort: options.maxPort,
-      host: options.host,
+      host: safeHost,
       probePort: options.probePort,
+      onPortChanged: emitPortChanged,
     });
     this.supervisor = new MiniAppSupervisor({
       ...options,
+      host: safeHost,
       store: this.store,
       portAllocator: this.portAllocator,
       callbacks,
@@ -90,35 +99,64 @@ export class MiniAppsRuntimeManager {
   }
 
   async createApp(params: CreateMiniAppParams): Promise<MiniAppRecord> {
+    // Validate manifest fields and file paths up front before allocating a port.
+    const preflight = normalizeMiniAppManifest({
+      manifestVersion: MINI_APPS_MANIFEST_VERSION,
+      id: params.id,
+      name: params.name,
+      version: params.version,
+      description: params.description,
+      entry: params.entry ?? MINI_APPS_LIMITS.DEFAULT_ENTRY,
+      port: params.port,
+      healthPath: params.healthPath,
+      schemaPath: params.schemaPath,
+      autoStart: params.autoStart ?? false,
+      env: params.env ?? {},
+    });
+    if (!preflight.ok) {
+      throw new MiniAppError(preflight.code, preflight.error);
+    }
+    const files = params.files ?? buildStarterTemplateFiles({
+      appId: params.id,
+      name: params.name,
+      description: params.description,
+    });
+    for (const relPath of Object.keys(files)) {
+      const check = validateMiniAppRelativeEntryPath(relPath);
+      if (!check.ok) {
+        throw new MiniAppError('invalid_path', check.error);
+      }
+    }
+
     const activePorts = new Set<number>();
     for (const status of Object.values(this.supervisor.getRuntimeSnapshot())) {
       if (status.port !== null && status.state !== 'stopped') {
         activePorts.add(status.port);
       }
     }
-    const allocation = await this.portAllocator.allocatePort(params.id, {
-      preferredPort: params.port,
-      excludedPorts: activePorts,
-      persist: false,
-    });
-    const files = params.files ?? buildStarterTemplateFiles({
-      appId: params.id,
-      name: params.name,
-      description: params.description,
-    });
-    const manifest = await this.store.createApp({
-      id: params.id,
-      name: params.name,
-      version: params.version,
-      description: params.description,
-      entry: params.entry,
-      port: allocation.port,
-      healthPath: params.healthPath,
-      schemaPath: params.schemaPath,
-      autoStart: params.autoStart,
-      env: params.env,
-      files,
-    });
+
+    const { value: manifest } = await this.portAllocator.allocateAndCommit(
+      params.id,
+      {
+        preferredPort: params.port,
+        excludedPorts: activePorts,
+        persist: false,
+      },
+      async (allocation) => await this.store.createApp({
+        id: params.id,
+        name: params.name,
+        version: params.version,
+        description: params.description,
+        entry: params.entry,
+        port: allocation.port,
+        healthPath: params.healthPath,
+        schemaPath: params.schemaPath,
+        autoStart: params.autoStart,
+        env: params.env,
+        files,
+      }),
+    );
+
     const runtime = params.startImmediately
       ? await this.supervisor.startApp(manifest.id)
       : this.supervisor.getAppStatus(manifest.id);
@@ -126,7 +164,20 @@ export class MiniAppsRuntimeManager {
   }
 
   async updateApp(appId: string, patch: UpdateMiniAppPatch): Promise<MiniAppManifest> {
-    return await this.store.updateApp(appId, patch);
+    if (patch.port === undefined) {
+      return await this.store.updateApp(appId, patch);
+    }
+    if (!isValidMiniAppPort(patch.port)) {
+      throw new MiniAppError('invalid_manifest', `Port must be within the canonical loopback range`);
+    }
+    return await this.portAllocator.runLocked(async () => {
+      const existing = await this.store.getApp(appId);
+      const updated = await this.store.updateApp(appId, patch);
+      if (existing.port !== undefined && updated.port !== undefined && existing.port !== updated.port) {
+        this.portAllocator.emitPortChanged(appId, existing.port, updated.port);
+      }
+      return updated;
+    });
   }
 
   async startApp(appId: string): Promise<MiniAppRuntimeStatus> {
@@ -155,9 +206,10 @@ export class MiniAppsRuntimeManager {
   }
 
   async uninstallApp(appId: string): Promise<void> {
-    await this.supervisor.stopApp(appId);
-    await this.store.removeAppDir(appId);
-    this.supervisor.forgetApp(appId);
+    await this.supervisor.stopAndRunLocked(appId, async () => {
+      await this.store.removeAppDir(appId);
+      this.supervisor.forgetApp(appId);
+    });
   }
 
   async startAutoStartApps(): Promise<void> {
