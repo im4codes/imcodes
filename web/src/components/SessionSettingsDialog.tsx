@@ -97,7 +97,7 @@ import {
 import { AGY_MODEL_IDS, CLAUDE_CODE_MODEL_IDS, CODEX_MODEL_IDS, CURSOR_HEADLESS_MODEL_IDS, DEFAULT_CLAUDE_CODE_MODEL_ID, mergeModelSuggestions } from '../../../src/shared/models/options.js';
 import { getKnownQwenModelOptions } from '@shared/qwen-models.js';
 import { SessionIdentityTabs } from './SessionIdentityTabs.js';
-import { openMemoryCenterPanel } from './memory-center/memory-center-store.js';
+import { openMemoryCenterPanel, useMemoryCenterOpen } from './memory-center/memory-center-store.js';
 import { useOrgUnitsModalState } from '../stores/org-units-modal-store.js';
 import { useOrgUnitsSnapshot } from '../stores/org-units-store.js';
 import { resolveSessionOrgUnitId } from '@shared/org-units.js';
@@ -1539,7 +1539,8 @@ export function SessionSettingsDialog({
 
   const orgModalState = useOrgUnitsModalState();
   const orgUnitsState = useOrgUnitsSnapshot(accountUserId ? { accountUserId } : undefined, { autoFetch: false });
-  const hasChildDialog = poolSessionDialogOpen || orgModalState.managerOpen || orgModalState.quickInitOpen;
+  const memoryCenterOpen = useMemoryCenterOpen();
+  const hasChildDialog = poolSessionDialogOpen || orgModalState.managerOpen || orgModalState.quickInitOpen || memoryCenterOpen;
 
   useEffect(() => {
     if (nonDeveloperMode && surface === 'supervision') return;

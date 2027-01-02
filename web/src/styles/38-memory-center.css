@@ -1,8 +1,8 @@
 /* Standalone 4-Tab Memory Center Panel & Inline Chat Receipt Capsule (dark base). */
 
 .mc-backdrop {
-  z-index: 1200;
-  padding: 16px;
+  z-index: 2147483647;
+  padding: calc(var(--sat, 0px) + 16px) 16px calc(env(safe-area-inset-bottom, 0px) + 16px);
 }
 
 .mc-dialog {
@@ -675,7 +675,7 @@
 
 @media (max-width: 640px) {
   .mc-backdrop {
-    padding: 8px;
+    padding: calc(var(--sat, 0px) + 8px) 8px calc(env(safe-area-inset-bottom, 0px) + 8px);
   }
 
   .mc-dialog {

@@ -170,3 +170,21 @@ export function useMemoryCenterState(): MemoryCenterState {
   }, []);
   return state;
 }
+
+/**
+ * Minimal open-only selector so parent dialogs (e.g. SessionSettingsDialog)
+ * only re-render when the Memory Center opens or closes, not on tab/filter changes.
+ */
+export function useMemoryCenterOpen(): boolean {
+  ensureCleanupRegistered();
+  const [open, setOpen] = useState<boolean>(currentState.open);
+  useEffect(() => {
+    const sync = () => setOpen(currentState.open);
+    listeners.add(sync);
+    sync();
+    return () => {
+      listeners.delete(sync);
+    };
+  }, []);
+  return open;
+}

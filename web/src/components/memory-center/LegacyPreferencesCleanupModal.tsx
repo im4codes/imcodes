@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import {
@@ -48,6 +48,21 @@ export function LegacyPreferencesCleanupSection({
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [doneSummary, setDoneSummary] = useState<string | null>(null);
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!modalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      const overlays = document.querySelectorAll('.dialog-overlay');
+      if (overlays.length > 0 && overlays[overlays.length - 1] !== overlayRef.current) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!applying) setModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [modalOpen, applying]);
 
   const mutationOpts = useMemo(() => ({
     serverId: cleanServerId || null,
@@ -169,6 +184,7 @@ export function LegacyPreferencesCleanupSection({
 
       {modalOpen && createPortal(
         <div
+          ref={overlayRef}
           class="dialog-overlay session-settings-child-overlay mc-backdrop"
           role="dialog"
           aria-modal="true"
