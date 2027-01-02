@@ -121,6 +121,7 @@ import { timelineStore } from './timeline-store.js';
 import { getDefaultAckOutbox } from './ack-outbox.js';
 import { closeHookServer, drainQueue, startHookServer } from './hook-server.js';
 import { initializeCronRuntime, startCronPreCheckCallbackSweeper, stopCronPreCheckCallbackSweeper } from './cron-executor.js';
+import { initializeMiniAppsRuntime, shutdownMiniAppsRuntime } from './mini-apps/index.js';
 import { initTempFileStore } from '../store/temp-file-store.js';
 import { setupCCHooks } from '../agent/signal.js';
 import type http from 'http';
@@ -2108,6 +2109,9 @@ export async function startup(): Promise<DaemonContext> {
   hookServer = hookResult.server;
   if (serverLink) initializeCronRuntime(serverLink);
   startCronPreCheckCallbackSweeper();
+  void initializeMiniAppsRuntime().startAutoStartApps().catch((e) => {
+    logger.warn({ err: e }, 'Mini-apps auto-start failed');
+  });
   // Rewrite all CC hook scripts with the actual port (may differ from last run)
   await setupCCHooks().catch((e) => logger.warn({ err: e }, 'CC hook setup failed'));
 
@@ -2760,6 +2764,9 @@ async function performShutdown(exitCode: number): Promise<void> {
         hookServer = null;
       }
       stopCronPreCheckCallbackSweeper();
+      await shutdownMiniAppsRuntime().catch((err) => {
+        logger.warn({ err }, 'Mini-apps runtime shutdown failed');
+      });
       await getActiveChannelPluginManager()?.stopAll().catch(() => {});
       setActiveChannelPluginManager(null);
       await getActiveExternalMcpHost()?.stop().catch(() => {});

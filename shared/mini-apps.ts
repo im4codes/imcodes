@@ -1,0 +1,414 @@
+/**
+ * Canonical shared contract for IM.codes local Mini-Apps Runtime.
+ * Shared across daemon, server, and web without duplicating constants or rules.
+ */
+
+export const MINI_APPS_PORT_RANGE = {
+  MIN: 18400,
+  MAX: 18999,
+  COUNT: 600,
+} as const;
+
+export const MINI_APPS_LOOPBACK_HOST = '127.0.0.1' as const;
+export const MINI_APPS_MANIFEST_VERSION = 1 as const;
+export const MINI_APPS_API_PATH = '/api/mini-apps' as const;
+export const MINI_APPS_MCP_TOOL = 'mini_apps_manage' as const;
+export const MINI_APPS_MCP_GROUP = 'mini-apps' as const;
+
+export const MINI_APPS_STATES = [
+  'stopped',
+  'starting',
+  'healthy',
+  'unhealthy',
+  'crash_loop_backoff',
+] as const;
+export type MiniAppState = (typeof MINI_APPS_STATES)[number];
+
+export const MINI_APPS_ERROR_CODES = [
+  'invalid_app_id',
+  'invalid_manifest',
+  'invalid_path',
+  'symlink_escape',
+  'app_exists',
+  'app_not_found',
+  'port_exhausted',
+  'port_conflict',
+  'startup_timeout',
+  'process_exited',
+  'backup_failed',
+  'invalid_env_key',
+  'internal_error',
+] as const;
+export type MiniAppErrorCode = (typeof MINI_APPS_ERROR_CODES)[number];
+
+export const MINI_APPS_WS_MESSAGE_TYPES = {
+  LIST: 'mini_apps.list',
+  GET: 'mini_apps.get',
+  CREATE: 'mini_apps.create',
+  UPDATE: 'mini_apps.update',
+  START: 'mini_apps.start',
+  STOP: 'mini_apps.stop',
+  RESTART: 'mini_apps.restart',
+  LOGS: 'mini_apps.logs',
+  BACKUP: 'mini_apps.backup',
+  UNINSTALL: 'mini_apps.uninstall',
+  EVENT_STATE: 'mini_apps.state',
+  EVENT_PORT_CHANGED: 'mini_apps.port_changed',
+} as const;
+
+export const MINI_APPS_LIMITS = {
+  APP_ID_MIN_LEN: 2,
+  APP_ID_MAX_LEN: 48,
+  NAME_MAX_LEN: 80,
+  DESCRIPTION_MAX_LEN: 280,
+  VERSION_MAX_LEN: 32,
+  HTTP_PATH_MAX_LEN: 128,
+  MAX_STATIC_ENV_ENTRIES: 32,
+  MAX_ENV_KEY_LEN: 64,
+  MAX_ENV_VALUE_LEN: 1024,
+  LOG_MAX_FILE_BYTES: 2 * 1024 * 1024,
+  LOG_MAX_FILES: 3,
+  LOG_DEFAULT_TAIL_LINES: 100,
+  LOG_MAX_TAIL_LINES: 500,
+  LOG_TAIL_MAX_BYTES: 256 * 1024,
+  CRASH_LOG_TAIL_LINES: 50,
+  HEALTH_PROBE_TIMEOUT_MS: 2_000,
+  HEALTH_PROBE_MAX_BYTES: 64 * 1024,
+  HEALTH_POLL_INTERVAL_MS: 250,
+  STARTUP_TIMEOUT_MS: 15_000,
+  STOP_GRACE_MS: 3_000,
+  RESTART_BACKOFF_STEPS_MS: [1_000, 2_000, 4_000, 8_000, 16_000, 30_000] as const,
+  MAX_RESTARTS_IN_WINDOW: 5,
+  RESTART_WINDOW_MS: 300_000,
+  HEALTHY_RESET_MS: 60_000,
+  SSE_KEEPALIVE_INTERVAL_MS: 25_000,
+  BACKUP_MAX_ARCHIVE_BYTES: 256 * 1024 * 1024,
+  BACKUP_MAX_FILES: 10_000,
+  BACKUP_MAX_SINGLE_FILE_BYTES: 128 * 1024 * 1024,
+  DEFAULT_ENTRY: 'server.mjs',
+  DEFAULT_APP_VERSION: '1.0.0',
+  DEFAULT_HEALTH_PATH: '/api/health',
+  DEFAULT_SCHEMA_PATH: '/api/schema',
+} as const;
+
+export const MINI_APPS_RESERVED_ENV_KEYS: ReadonlySet<string> = new Set([
+  'HOST',
+  'PORT',
+  'IMCODES_APP_ID',
+  'IMCODES_APP_DIR',
+  'IMCODES_APP_DATA_DIR',
+  'IMCODES_HOME',
+]);
+
+export const MINI_APPS_FILES = {
+  MANIFEST: 'app.json',
+  REGISTRY: 'registry.json',
+  DATA_DIR: 'data',
+  LOGS_DIR: 'logs',
+  LOG_FILE: 'app.log',
+  BACKUPS_DIR: '.backups',
+} as const;
+
+const APP_ID_RE = /^[a-z0-9][a-z0-9-]{1,47}$/;
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SECRET_ENV_KEY_RE = /(_token|_key|_secret|password|credential|^jwt_|^aws_|^imcodes_daemon)/i;
+const WINDOWS_DRIVE_RE = /^[a-zA-Z]:/;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+export interface MiniAppManifest {
+  manifestVersion: typeof MINI_APPS_MANIFEST_VERSION;
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  entry: string;
+  port?: number;
+  healthPath: string;
+  schemaPath: string;
+  autoStart: boolean;
+  env: Record<string, string>;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MiniAppRegistryEntry {
+  id: string;
+  name: string;
+  port: number;
+  entry: string;
+  autoStart: boolean;
+  updatedAt: number;
+}
+
+export interface MiniAppRegistry {
+  version: typeof MINI_APPS_MANIFEST_VERSION;
+  apps: Record<string, MiniAppRegistryEntry>;
+}
+
+export interface MiniAppRuntimeStatus {
+  id: string;
+  state: MiniAppState;
+  pid: number | null;
+  port: number | null;
+  url: string | null;
+  startedAt: number | null;
+  lastHealthyAt: number | null;
+  lastExitCode: number | null;
+  lastExitSignal: string | null;
+  lastError: string | null;
+  restartCountInWindow: number;
+  nextRetryAt: number | null;
+  crashLogTail: string[];
+}
+
+export interface MiniAppPortChangeEvent {
+  appId: string;
+  previousPort: number;
+  port: number;
+  timestamp: number;
+}
+
+export interface MiniAppHealthResult {
+  ok: boolean;
+  statusCode: number | null;
+  latencyMs: number;
+  body: unknown;
+  error?: string;
+}
+
+export interface MiniAppBackupResult {
+  appId: string;
+  archivePath: string;
+  sizeBytes: number;
+  fileCount: number;
+  sqliteSnapshots: string[];
+  skippedSymlinks: number;
+  createdAt: number;
+}
+
+export interface MiniAppRecord {
+  manifest: MiniAppManifest;
+  runtime: MiniAppRuntimeStatus;
+}
+
+export class MiniAppError extends Error {
+  readonly code: MiniAppErrorCode;
+  constructor(code: MiniAppErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'MiniAppError';
+    this.code = code;
+  }
+}
+
+export function isValidMiniAppId(id: unknown): id is string {
+  return typeof id === 'string' && APP_ID_RE.test(id);
+}
+
+export function isValidMiniAppPort(port: unknown): port is number {
+  return (
+    typeof port === 'number'
+    && Number.isInteger(port)
+    && port >= MINI_APPS_PORT_RANGE.MIN
+    && port <= MINI_APPS_PORT_RANGE.MAX
+  );
+}
+
+export function isSecretMiniAppEnvKey(key: string): boolean {
+  return SECRET_ENV_KEY_RE.test(key);
+}
+
+export function validateMiniAppRelativeEntryPath(
+  input: unknown,
+): { ok: true; value: string } | { ok: false; error: string } {
+  if (typeof input !== 'string') {
+    return { ok: false, error: 'Entry path must be a string' };
+  }
+  if (!input || input.trim() !== input) {
+    return { ok: false, error: 'Entry path must be non-empty without surrounding whitespace' };
+  }
+  if (CONTROL_CHAR_RE.test(input)) {
+    return { ok: false, error: 'Entry path must not contain control characters' };
+  }
+  if (WINDOWS_DRIVE_RE.test(input)) {
+    return { ok: false, error: 'Entry path must not include a Windows drive prefix' };
+  }
+  if (input.startsWith('/') || input.startsWith('\\') || input.includes('\\')) {
+    return { ok: false, error: 'Entry path must be a POSIX relative path' };
+  }
+  const segments = input.split('/');
+  for (const segment of segments) {
+    if (!segment || segment === '.' || segment === '..') {
+      return { ok: false, error: 'Entry path must not contain empty, ".", or ".." segments' };
+    }
+  }
+  return { ok: true, value: segments.join('/') };
+}
+
+export function validateMiniAppHttpPath(
+  input: unknown,
+  fallback: string,
+): { ok: true; value: string } | { ok: false; error: string } {
+  if (input === undefined || input === null || input === '') {
+    return { ok: true, value: fallback };
+  }
+  if (typeof input !== 'string') {
+    return { ok: false, error: 'HTTP path must be a string' };
+  }
+  if (
+    input.length > MINI_APPS_LIMITS.HTTP_PATH_MAX_LEN
+    || CONTROL_CHAR_RE.test(input)
+    || !input.startsWith('/')
+    || input.startsWith('//')
+    || input.includes('\\')
+    || input.includes('..')
+    || input.includes('?')
+    || input.includes('#')
+  ) {
+    return { ok: false, error: `Invalid HTTP path: ${input}` };
+  }
+  return { ok: true, value: input };
+}
+
+export function sanitizeMiniAppStaticEnv(
+  raw: unknown,
+): { env: Record<string, string>; strippedKeys: string[] } {
+  const env: Record<string, string> = {};
+  const strippedKeys: string[] = [];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { env, strippedKeys };
+  }
+  let count = 0;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (
+      !key
+      || key.length > MINI_APPS_LIMITS.MAX_ENV_KEY_LEN
+      || !ENV_KEY_RE.test(key)
+      || MINI_APPS_RESERVED_ENV_KEYS.has(key.toUpperCase())
+      || isSecretMiniAppEnvKey(key)
+    ) {
+      strippedKeys.push(key);
+      continue;
+    }
+    if (typeof value !== 'string' || CONTROL_CHAR_RE.test(value)) {
+      strippedKeys.push(key);
+      continue;
+    }
+    if (count >= MINI_APPS_LIMITS.MAX_STATIC_ENV_ENTRIES) {
+      strippedKeys.push(key);
+      continue;
+    }
+    env[key] = value.slice(0, MINI_APPS_LIMITS.MAX_ENV_VALUE_LEN);
+    count += 1;
+  }
+  return { env, strippedKeys };
+}
+
+export function normalizeMiniAppManifest(
+  raw: unknown,
+  now: number = Date.now(),
+): { ok: true; value: MiniAppManifest } | { ok: false; code: MiniAppErrorCode; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'invalid_manifest', error: 'Manifest must be a JSON object' };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.manifestVersion !== undefined && obj.manifestVersion !== MINI_APPS_MANIFEST_VERSION) {
+    return {
+      ok: false,
+      code: 'invalid_manifest',
+      error: `Unsupported manifestVersion: ${String(obj.manifestVersion)}`,
+    };
+  }
+  if (!isValidMiniAppId(obj.id)) {
+    return {
+      ok: false,
+      code: 'invalid_app_id',
+      error: 'App id must match ^[a-z0-9][a-z0-9-]{1,47}$',
+    };
+  }
+  const rawName = typeof obj.name === 'string' ? obj.name.trim() : '';
+  if (!rawName || rawName.length > MINI_APPS_LIMITS.NAME_MAX_LEN || CONTROL_CHAR_RE.test(rawName)) {
+    return { ok: false, code: 'invalid_manifest', error: 'Manifest name is required (1-80 printable chars)' };
+  }
+  const rawVersion = typeof obj.version === 'string' && obj.version.trim()
+    ? obj.version.trim()
+    : MINI_APPS_LIMITS.DEFAULT_APP_VERSION;
+  if (rawVersion.length > MINI_APPS_LIMITS.VERSION_MAX_LEN || CONTROL_CHAR_RE.test(rawVersion)) {
+    return { ok: false, code: 'invalid_manifest', error: 'Manifest version is invalid' };
+  }
+  const rawDescription = typeof obj.description === 'string' ? obj.description.trim() : '';
+  if (rawDescription.length > MINI_APPS_LIMITS.DESCRIPTION_MAX_LEN) {
+    return { ok: false, code: 'invalid_manifest', error: 'Manifest description exceeds maximum length' };
+  }
+  const entryCheck = validateMiniAppRelativeEntryPath(obj.entry ?? MINI_APPS_LIMITS.DEFAULT_ENTRY);
+  if (!entryCheck.ok) {
+    return { ok: false, code: 'invalid_path', error: entryCheck.error };
+  }
+  let port: number | undefined;
+  if (obj.port !== undefined && obj.port !== null) {
+    if (!isValidMiniAppPort(obj.port)) {
+      return {
+        ok: false,
+        code: 'invalid_manifest',
+        error: `Port must be an integer within ${MINI_APPS_PORT_RANGE.MIN}-${MINI_APPS_PORT_RANGE.MAX}`,
+      };
+    }
+    port = obj.port;
+  }
+  const healthCheck = validateMiniAppHttpPath(obj.healthPath, MINI_APPS_LIMITS.DEFAULT_HEALTH_PATH);
+  if (!healthCheck.ok) {
+    return { ok: false, code: 'invalid_manifest', error: healthCheck.error };
+  }
+  const schemaCheck = validateMiniAppHttpPath(obj.schemaPath, MINI_APPS_LIMITS.DEFAULT_SCHEMA_PATH);
+  if (!schemaCheck.ok) {
+    return { ok: false, code: 'invalid_manifest', error: schemaCheck.error };
+  }
+  const autoStart = typeof obj.autoStart === 'boolean' ? obj.autoStart : false;
+  const { env } = sanitizeMiniAppStaticEnv(obj.env);
+  const createdAt = typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt) && obj.createdAt > 0
+    ? Math.trunc(obj.createdAt)
+    : now;
+  const updatedAt = typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) && obj.updatedAt > 0
+    ? Math.trunc(obj.updatedAt)
+    : createdAt;
+
+  return {
+    ok: true,
+    value: {
+      manifestVersion: MINI_APPS_MANIFEST_VERSION,
+      id: obj.id,
+      name: rawName,
+      version: rawVersion,
+      description: rawDescription,
+      entry: entryCheck.value,
+      ...(port !== undefined ? { port } : {}),
+      healthPath: healthCheck.value,
+      schemaPath: schemaCheck.value,
+      autoStart,
+      env,
+      createdAt,
+      updatedAt,
+    },
+  };
+}
+
+export function isSafeLoopbackOrigin(origin: string | undefined | null): boolean {
+  if (typeof origin !== 'string' || !origin || origin === '*' || origin === 'null') {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (parsed.username !== '' || parsed.password !== '') return false;
+  if (parsed.origin !== origin) return false;
+  const host = parsed.hostname.toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+}
+
+export function buildMiniAppLoopbackUrl(port: number): string {
+  return `http://${MINI_APPS_LOOPBACK_HOST}:${port}`;
+}

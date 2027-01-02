@@ -227,7 +227,7 @@ export async function killProcessTree(
 
   if (process.platform === 'win32') {
     try {
-      await execFileP('taskkill', ['/pid', String(rootPid), '/T', '/F'], { timeout: 5_000 });
+      await execFileP('taskkill', ['/pid', String(rootPid), '/T', '/F'], { timeout: 5_000, windowsHide: true });
     } catch {
       /* already gone or taskkill unavailable */
     }
