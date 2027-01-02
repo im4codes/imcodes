@@ -28,12 +28,13 @@ import {
 } from '../session-identity-refresh.js';
 import { FileBrowser, type FileBrowserPreviewState } from './file-browser-lazy.js';
 import { OrgIdentitySection } from './OrgIdentitySection.js';
+import { SessionIdentityHistoryModal } from './SessionIdentityHistoryModal.js';
 import { openOrgUnitsManager } from '../stores/org-units-modal-store.js';
 
-type Draft = { content: string; initial: string; revision: number; sourceFile: string; loaded: boolean };
+type Draft = { content: string; initial: string; contentHash: string; revision: number; sourceFile: string; loaded: boolean };
 type IdentitySlot = SessionSettingIdentityScope | 'project_local';
 export const LOCAL_PROJECT_RECHECK_INTERVAL_MS = 5_000;
-const emptyDraft = (): Draft => ({ content: '', initial: '', revision: 0, sourceFile: '', loaded: false });
+const emptyDraft = (): Draft => ({ content: '', initial: '', contentHash: '', revision: 0, sourceFile: '', loaded: false });
 const emptyRemoteUpdated = (): Record<IdentitySlot, boolean> => ({
   user: false, project: false, project_local: false, pair: false, session: false,
 });
@@ -110,6 +111,7 @@ export function SessionIdentityTabs({
   const [defaultPairTaskId, setDefaultPairTaskId] = useState('');
   const [manualPairTaskId, setManualPairTaskId] = useState('');
   const [showBrowser, setShowBrowser] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
   const [saving, setSaving] = useState(false);
   const [refreshPending, setRefreshPending] = useState(false);
   const [error, setError] = useState('');
@@ -177,12 +179,12 @@ export function SessionIdentityTabs({
       if (shouldSkipFetch) {
         return [scope, {
           content: scope === SESSION_IDENTITY_SCOPES.SESSION ? pendingSessionIdentity ?? '' : '',
-          initial: '', revision: 0, sourceFile: '', loaded: true,
+          initial: '', contentHash: '', revision: 0, sourceFile: '', loaded: true,
         }, '', undefined] as const;
       }
       const profile = await fetchSessionIdentityProfileDirectFirst(scope, key, accessContext, ws);
       return [scope, {
-        content: profile?.content ?? '', initial: profile?.content ?? '', revision: profile?.revision ?? 0,
+        content: profile?.content ?? '', initial: profile?.content ?? '', contentHash: profile?.contentHash ?? '', revision: profile?.revision ?? 0,
         sourceFile: profile?.sourceFile ?? '', loaded: true,
       }, profile?.scopeKey ?? '', profile?.canonicalProject] as const;
     })).then((entries) => {
@@ -306,6 +308,7 @@ export function SessionIdentityTabs({
       const fetchedDraft: Draft = {
         content: profile?.content ?? '',
         initial: profile?.content ?? '',
+        contentHash: profile?.contentHash ?? '',
         revision: profile?.revision ?? 0,
         sourceFile: profile?.sourceFile ?? '',
         loaded: true,
@@ -327,6 +330,7 @@ export function SessionIdentityTabs({
             prev.loaded
             && prev.content === fetchedDraft.content
             && prev.initial === fetchedDraft.initial
+            && prev.contentHash === fetchedDraft.contentHash
             && prev.revision === fetchedDraft.revision
             && prev.sourceFile === fetchedDraft.sourceFile
           ) {
@@ -349,6 +353,7 @@ export function SessionIdentityTabs({
           current.loaded
           && current.content === fetchedDraft.content
           && current.initial === fetchedDraft.initial
+          && current.contentHash === fetchedDraft.contentHash
           && current.revision === fetchedDraft.revision
           && current.sourceFile === fetchedDraft.sourceFile
         ) {
@@ -410,6 +415,7 @@ export function SessionIdentityTabs({
       setLocalProjectDraft({
         content: profile?.content ?? '',
         initial: profile?.content ?? '',
+        contentHash: profile?.contentHash ?? '',
         revision: profile?.revision ?? 0,
         sourceFile: profile?.sourceFile ?? '',
         loaded: true,
@@ -597,6 +603,7 @@ export function SessionIdentityTabs({
           ...prev,
           pair: {
             content: profile?.content ?? '', initial: profile?.content ?? '',
+            contentHash: profile?.contentHash ?? '',
             revision: profile?.revision ?? 0, sourceFile: profile?.sourceFile ?? '', loaded: true,
           },
         }));
@@ -665,6 +672,7 @@ export function SessionIdentityTabs({
           ...current,
           content: editedDuringSave ? current.content : content,
           initial: nextInitial,
+          contentHash: content ? (profile?.contentHash ?? '') : '',
           revision: nextRevision,
           sourceFile: editedDuringSave ? current.sourceFile : nextSourceFile,
           loaded: true,
@@ -703,6 +711,18 @@ export function SessionIdentityTabs({
       setSaving(false);
     }
   };
+
+  const canViewHistory = (
+    activeScope === SESSION_IDENTITY_SCOPES.USER
+    || activeScope === SESSION_IDENTITY_SCOPES.PROJECT
+    || activeScope === SESSION_IDENTITY_SCOPES.SESSION
+  ) && (activeScope === SESSION_IDENTITY_SCOPES.USER || Boolean(currentKey));
+  const historyLocalOnly = isLocalProjectMode
+    || (activeScope === SESSION_IDENTITY_SCOPES.PROJECT && isCanonicalProject === false);
+
+  useEffect(() => {
+    setShowHistory(false);
+  }, [activeScope, historyLocalOnly, serverId, sessionName]);
 
   const hasOrgBindingTarget = Boolean(
     sessionName?.trim()
@@ -874,6 +894,17 @@ export function SessionIdentityTabs({
         {ws && <button type="button" class="btn btn-secondary" disabled={disabled || saving} onClick={() => setShowBrowser(true)}>
           {t('session.identityChooseFile')}
         </button>}
+        {canViewHistory && (
+          <button
+            type="button"
+            class="btn btn-secondary"
+            data-testid="identity-history-btn"
+            disabled={disabled || saving}
+            onClick={() => setShowHistory(true)}
+          >
+            {t('session.identityHistoryButton')}
+          </button>
+        )}
         <button type="button" class="btn btn-secondary" disabled={disabled || saving || !draft.content}
           onClick={() => updateDraft({ content: '', sourceFile: '' })}>{t('session.identityClear')}</button>
         <button type="button" class="btn btn-primary"
@@ -899,6 +930,57 @@ export function SessionIdentityTabs({
       {draft.sourceFile && <div class="session-settings-muted">{t('session.identitySelectedFile', { path: draft.sourceFile })}</div>}
       {validationError && <div class="session-settings-error">{t('session.identityTooLargeScoped', { limit: sessionIdentityMaxChars(activeScope) })}</div>}
       {error && <div class="session-settings-error">{error}</div>}
+      {showHistory && canViewHistory && (
+        <SessionIdentityHistoryModal
+          scope={activeScope}
+          scopeKey={activeScope === SESSION_IDENTITY_SCOPES.USER ? '' : currentKey}
+          serverId={serverId}
+          localOnly={historyLocalOnly}
+          accountUserId={accountUserId}
+          currentContent={draft.content}
+          savedContent={draft.initial}
+          savedContentHash={draft.contentHash || null}
+          hasUnsavedChanges={draft.loaded && draft.content !== draft.initial}
+          onClose={() => setShowHistory(false)}
+          onRestored={async (result) => {
+            const restoredSlot = activeSlot;
+            const restoredScope = activeScope;
+            const restoredLocal = isLocalProjectMode;
+            fetchSeqRef.current[restoredSlot] += 1;
+            editGenRef.current[restoredSlot] += 1;
+            activeRequestRef.current[restoredSlot] = null;
+            activeForceRefreshRef.current[restoredSlot] = null;
+            pendingRemoteChangeRef.current[restoredSlot] = false;
+            const nextContent = result.deleted ? '' : (result.profile?.content ?? '');
+            const nextDraft: Draft = {
+              content: nextContent,
+              initial: nextContent,
+              contentHash: result.deleted ? '' : (result.profile?.contentHash ?? ''),
+              revision: result.deleted ? 0 : (result.profile?.revision ?? result.revision ?? 0),
+              sourceFile: '',
+              loaded: true,
+            };
+            if (restoredLocal) {
+              setLocalProjectDraft(nextDraft);
+            } else {
+              setDrafts((current) => ({ ...current, [restoredScope]: nextDraft }));
+            }
+            setRemoteUpdatedSlots((prev) => (prev[restoredSlot] ? { ...prev, [restoredSlot]: false } : prev));
+            setError('');
+            if (sessionName && ws) {
+              try {
+                await requestSessionIdentityRefresh(ws, sessionName);
+              } catch {
+                // Restored content is already persisted; ignore live refresh timeouts.
+              }
+            }
+          }}
+          onConflictRefresh={async () => {
+            const dirty = draft.loaded && draft.content !== draft.initial;
+            await refreshSlot(activeSlot, !dirty);
+          }}
+        />
+      )}
       {showBrowser && ws && <FileBrowser
         ws={ws} mode="file-single" layout="modal" initialPath="~" serverId={serverId} sessionName={sessionName}
         scopeToSessionRoot={Boolean(sessionName) && activeScope !== SESSION_IDENTITY_SCOPES.SESSION} readOnly

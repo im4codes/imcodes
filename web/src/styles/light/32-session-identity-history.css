@@ -1,0 +1,194 @@
+/* Light theme overrides for Session Identity History Modal. */
+
+html[data-theme="light"] .id-hist-overlay {
+  background: rgba(15, 23, 42, 0.42);
+}
+
+html[data-theme="light"] .id-hist-modal {
+  background: #ffffff;
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 24px 64px rgba(15, 23, 42, 0.22);
+}
+
+html[data-theme="light"] .id-hist-header {
+  border-bottom-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .id-hist-title {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .id-hist-subtitle {
+  color: #475569;
+}
+
+html[data-theme="light"] .id-hist-badge {
+  background: #f1f5f9;
+  color: #334155;
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+html[data-theme="light"] .id-hist-badge.is-scope {
+  background: #e0f2fe;
+  border-color: #7dd3fc;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .id-hist-badge.is-local {
+  background: #fef3c7;
+  border-color: #fcd34d;
+  color: #92400e;
+}
+
+html[data-theme="light"] .id-hist-badge.is-rev {
+  background: #e0e7ff;
+  border-color: #a5b4fc;
+  color: #3730a3;
+}
+
+html[data-theme="light"] .id-hist-badge.is-web {
+  background: #d1fae5;
+  border-color: #6ee7b7;
+  color: #065f46;
+}
+
+html[data-theme="light"] .id-hist-badge.is-mcp {
+  background: #f3e8ff;
+  border-color: #d8b4fe;
+  color: #6b21a8;
+}
+
+html[data-theme="light"] .id-hist-badge.is-deleted {
+  background: #fee2e2;
+  border-color: #fca5a5;
+  color: #991b1b;
+}
+
+html[data-theme="light"] .id-hist-banner.is-error {
+  background: #fef2f2;
+  border-color: #fca5a5;
+  color: #991b1b;
+}
+
+html[data-theme="light"] .id-hist-banner.is-warn {
+  background: #fffbeb;
+  border-color: #fcd34d;
+  color: #92400e;
+}
+
+html[data-theme="light"] .id-hist-banner.is-ok {
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+  color: #065f46;
+}
+
+html[data-theme="light"] .id-hist-list-pane {
+  border-right-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .id-hist-entry-btn {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.1);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .id-hist-entry-btn:hover {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.22);
+}
+
+html[data-theme="light"] .id-hist-entry-btn.is-selected {
+  background: #e0f2fe;
+  border-color: #0284c7;
+}
+
+html[data-theme="light"] .id-hist-entry-time {
+  color: #475569;
+}
+
+html[data-theme="light"] .id-hist-entry-summary {
+  color: #1e293b;
+}
+
+html[data-theme="light"] .id-hist-detail-toolbar {
+  border-bottom-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .id-hist-detail-tabs {
+  background: #f1f5f9;
+}
+
+html[data-theme="light"] .id-hist-detail-tab {
+  color: #475569;
+}
+
+html[data-theme="light"] .id-hist-detail-tab.is-active {
+  background: #0284c7;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .id-hist-detail-meta {
+  color: #475569;
+}
+
+html[data-theme="light"] .id-hist-detail-summary-box {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.1);
+  color: #1e293b;
+}
+
+html[data-theme="light"] .id-hist-pre,
+html[data-theme="light"] .id-hist-diff-list {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.12);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .id-hist-diff-legend {
+  color: #475569;
+}
+
+html[data-theme="light"] .id-hist-diff-line {
+  color: #1e293b;
+}
+
+html[data-theme="light"] .id-hist-diff-line.is-added {
+  background: #dcfce7;
+  color: #14532d;
+}
+
+html[data-theme="light"] .id-hist-diff-line.is-removed {
+  background: #fee2e2;
+  color: #7f1d1d;
+}
+
+html[data-theme="light"] .id-hist-tombstone-note {
+  background: #fef2f2;
+  border-color: #fca5a5;
+  color: #991b1b;
+}
+
+html[data-theme="light"] .id-hist-placeholder {
+  color: #64748b;
+}
+
+html[data-theme="light"] .id-hist-footer {
+  border-top-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .id-hist-unsaved-confirm {
+  background: #fffbeb;
+  border-color: #fcd34d;
+  color: #92400e;
+}
+
+html[data-theme="light"] .id-hist-footer-note {
+  color: #475569;
+}
+
+@media (max-width: 719px) {
+  html[data-theme="light"] .id-hist-list-pane {
+    border-bottom-color: rgba(15, 23, 42, 0.1);
+  }
+}
