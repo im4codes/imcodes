@@ -9973,14 +9973,14 @@
   },
   "mobile_assistant_sms": {
     "title": "短信收件箱与转发",
-    "desc": "统一过滤来自 Android、iPhone 快捷指令（免配置原生动作）与备用机 Webhook 的短信，并可选自动派发给指定 AI 会话。",
+    "desc": "将短信与手机事件直接转发进 AI 对话，统一过滤噪声并随时查看收件箱。",
     "error_load": "无法加载短信设置。",
     "error_server_upgrade_required": "当前服务端版本不支持短信收件箱，请升级服务端。",
     "enable": "启用",
     "disable": "停用",
     "filter": {
-      "title": "1. 统一智能过滤策略",
-      "desc": "同时生效于 Android 本机同步、iPhone 原生 AppIntent 快捷指令和 iPhone Webhook。",
+      "title": "过滤规则",
+      "desc": "统一作用于 Android 同步、iPhone 快捷指令与备用机 Webhook。",
       "android_synced": "已同步到 Android",
       "mode_label": "过滤模式",
       "mode_blacklist": "黑名单模式（拦截不需要的）",
@@ -10029,13 +10029,14 @@
       "deny_apps": "应用黑名单（Android）",
       "deny_apps_placeholder": "如 某营销应用包名",
       "reason_deny_app": "命中应用黑名单，已拦截。",
-      "tester_app_placeholder": "示例应用名或包名（可选）"
+      "tester_app_placeholder": "示例应用名或包名（可选）",
+      "advanced_toggle": "更多过滤条件（应用名单 / 另一侧名单）"
     },
     "iphone": {
-      "title": "2. 纯 iPhone 接入（无需 Mac）",
-      "desc": "主力机推荐使用 IM.codes App 内置快捷指令动作（零 URL/JSON）；未装 App 的备用机使用 Webhook。",
+      "title": "接入指南",
+      "desc": "主力 iPhone 直接调用原生动作，备用机可使用 Webhook 接入。",
       "recommended_badge": "推荐",
-      "option_a_title": "方案 A — 已装 IM.codes App 的 iPhone（免填 URL / JSON）",
+      "option_a_title": "已装 IM.codes App 的 iPhone（免填 URL）",
       "option_a_desc": "无需复制任何密钥、地址或 JSON 模板。",
       "option_a_step1": "打开苹果「快捷指令」→「自动化」→ 点右上角 + → 选择「信息」。",
       "option_a_step2": "发件人留空（或指定号码），勾选「立即运行」，点击下一步。",
@@ -10095,12 +10096,14 @@
       "pull_step1": "在「快捷指令 → 自动化」中新建定时 / 专注模式 / CarPlay 自动化，并开启「立即运行」。",
       "pull_step2": "添加「IM.codes：拉取待执行动作」，遍历返回列表并按 actionType 分发（快捷指令、短信、导航、链接等）。",
       "pull_step3": "每步完成后调用「IM.codes：回传动作结果」，让本页执行历史实时更新。",
-      "pull_sms_tip": "iOS 实用技巧：在苹果自带「发送信息」动作中关闭「运行时显示」，快捷指令即可免人工确认静默发短信。"
+      "pull_sms_tip": "iOS 实用技巧：在苹果自带「发送信息」动作中关闭「运行时显示」，快捷指令即可免人工确认静默发短信。",
+      "guide_6_summary": "查看 6 个快捷指令动作、自动化拉取队列与发送短信提示。",
+      "webhook_tutorial_toggle": "配置步骤与 JSON 示例"
     },
     "rules": {
-      "title": "3. 可选自动派发规则",
-      "desc": "将匹配条件的短信自动发送给指定 AI 会话；留空则仅静默入库，供 AI 或定时任务通过 mobile_sms_read 按需读取。",
-      "add_rule": "新增规则",
+      "title": "转发到对话",
+      "desc": "将收到的短信或事件自动转发到指定 AI 会话；不建规则也会静默入库供 mobile_sms_read 按需读取。",
+      "add_rule": "新增转发规则",
       "edit_title": "编辑短信规则",
       "empty": "暂无自动派发规则。新短信仍会保存在下方收件箱中，供 AI 按需读取。",
       "name_label": "规则名称",
@@ -10132,10 +10135,11 @@
       "app_filter": "来源应用 / 包名（可选）",
       "app_placeholder": "如 支付宝, Gmail",
       "title_chip": "标题：{{value}}",
-      "app_chip": "应用：{{value}}"
+      "app_chip": "应用：{{value}}",
+      "conditions_toggle": "匹配条件（可选，留空则转发全部）"
     },
     "inbox": {
-      "title": "4. 近期短信收件箱",
+      "title": "近期收件箱",
       "desc": "支持关键词检索、单条删除以及一键清空。",
       "search_placeholder": "搜索发件人、短信内容或文件名…",
       "refresh": "刷新",
@@ -10161,6 +10165,13 @@
       "app_notification": "应用通知",
       "shortcut_event": "快捷指令",
       "webhook": "Webhook"
+    },
+    "tabs": {
+      "aria_label": "短信与事件功能标签",
+      "rules": "转发到对话",
+      "inbox": "收件箱",
+      "filter": "过滤规则",
+      "setup": "接入指南"
     }
   },
   "memoryCenter": {

@@ -251,8 +251,8 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
     await waitFor(() => expect(getByTestId('mas-inbox-download-error')).toBeTruthy());
   });
 
-  it('keeps both Pure iPhone Option A and Option B guide steps wired to localized keys', () => {
-    const { getByTestId } = render(
+  it('collapses all 3 setup tutorial disclosures by default and reveals exact localized steps on expand', () => {
+    const { getByTestId, queryByTestId } = render(
       <MobileAssistantSmsIphoneSection
         webhooks={[]}
         onCreate={async () => { throw new Error('unused'); }}
@@ -262,10 +262,22 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
         onMessageReceived={() => {}}
       />,
     );
+    // All 3 verbose tutorial blocks are collapsed by default.
+    expect(getByTestId('mas-iphone-option-a-toggle').getAttribute('aria-expanded')).toBe('false');
+    expect(getByTestId('mas-shortcuts-guide-toggle').getAttribute('aria-expanded')).toBe('false');
+    expect(getByTestId('mas-webhook-tutorial-toggle').getAttribute('aria-expanded')).toBe('false');
+    expect(queryByTestId('mas-iphone-option-a')).toBeNull();
+    expect(queryByTestId('mas-shortcuts-6-guide')).toBeNull();
+    expect(queryByTestId('mas-webhook-tutorial-body')).toBeNull();
+
+    // Primary "+ Add Webhook" button is directly accessible without opening tutorials.
+    expect(getByTestId('mas-webhook-add-btn')).toBeTruthy();
+
+    // Expand each disclosure and verify localized content renders.
+    fireEvent.click(getByTestId('mas-iphone-option-a-toggle'));
     expect(getByTestId('mas-iphone-option-a').textContent).toContain('mobile_assistant_sms.iphone.option_a_step3');
-    expect(getByTestId('mas-iphone-option-b').textContent).toContain('mobile_assistant_sms.iphone.option_b_step3');
-    expect(getByTestId('mas-iphone-option-b').textContent).toContain('mobile_assistant_sms.iphone.option_b_step4');
-    // All 6 iOS Super-Assistant actions & Pull-to-Run template + "Show When Run" off tip.
+
+    fireEvent.click(getByTestId('mas-shortcuts-guide-toggle'));
     expect(getByTestId('mas-shortcuts-6-guide')).toBeTruthy();
     expect(getByTestId('mas-guide-send-message')).toBeTruthy();
     expect(getByTestId('mas-guide-send-file')).toBeTruthy();
@@ -275,6 +287,10 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
     expect(getByTestId('mas-guide-open-target')).toBeTruthy();
     expect(getByTestId('mas-shortcuts-pull-guide')).toBeTruthy();
     expect(getByTestId('mas-shortcuts-send-sms-tip')).toBeTruthy();
+
+    fireEvent.click(getByTestId('mas-webhook-tutorial-toggle'));
+    expect(getByTestId('mas-iphone-option-b').textContent).toContain('mobile_assistant_sms.iphone.option_b_step3');
+    expect(getByTestId('mas-iphone-option-b').textContent).toContain('mobile_assistant_sms.iphone.option_b_step4');
   });
 
   it('renders multi-source inbox category badges, title, appName, Android notification source, and category filter pills', () => {
@@ -318,7 +334,7 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
     expect(onCategoryChange).toHaveBeenCalledWith(MOBILE_ASSISTANT_EVENT_CATEGORY.TRANSACTION);
   });
 
-  it('supports allowApps/denyApps in filter section, suppresses empty whitelist warning when allowApps is set, and tests DENY_APP', async () => {
+  it('shows active-mode filter fields directly, collapses secondary/app lists & tester, keeps empty whitelist warning visible, and tests DENY_APP', async () => {
     const onSave = vi.fn(async () => {});
     const { getByTestId, queryByTestId } = render(
       <MobileAssistantSmsFilterSection
@@ -339,14 +355,26 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
       />,
     );
 
-    // Initially empty whitelist shows warning.
+    // Compact mode summary & empty-whitelist warning are directly visible.
+    expect(getByTestId('mas-mode-summary').textContent).toContain('mobile_assistant_sms.filter.mode_whitelist_desc');
     expect(getByTestId('mas-whitelist-empty-warning')).toBeTruthy();
 
-    // Test denyApp in local filter tester.
+    // Primary whitelist inputs are directly visible; secondary/app lists & tester are collapsed.
+    expect(getByTestId('mas-allow-senders-input')).toBeTruthy();
+    expect(getByTestId('mas-allow-keywords-input')).toBeTruthy();
+    expect(queryByTestId('mas-filter-advanced-body')).toBeNull();
+    expect(queryByTestId('mas-filter-tester')).toBeNull();
+    // Secondary badge shows existing denyApps count (1).
+    expect(getByTestId('mas-filter-advanced-toggle').textContent).toContain('1');
+
+    // Expand local filter tester and verify DENY_APP evaluation.
+    fireEvent.click(getByTestId('mas-filter-tester-toggle'));
     fireEvent.input(getByTestId('mas-test-app-input'), { target: { value: 'com.spam.ads' } });
     expect(getByTestId('mas-test-result').textContent).toContain('mobile_assistant_sms.filter.reason_deny_app');
 
-    // Adding an allowApp clears the whitelist-empty warning and persists on save.
+    // Expand advanced filters to add an allowApp; warning clears immediately and saves cleanly.
+    fireEvent.click(getByTestId('mas-filter-advanced-toggle'));
+    expect(getByTestId('mas-deny-senders-input')).toBeTruthy();
     fireEvent.input(getByTestId('mas-allow-apps-input'), { target: { value: 'com.tencent.mm' } });
     fireEvent.click(getByTestId('mas-allow-apps-add-btn'));
     expect(queryByTestId('mas-whitelist-empty-warning')).toBeNull();
@@ -359,7 +387,7 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
     });
   });
 
-  it('supports rule categories, titleContains, and appContains while reusing AgentSessionPicker', async () => {
+  it('orders rule modal core fields first, collapses optional match conditions on create, and auto-expands when editing a filtered rule', async () => {
     const onCreate = vi.fn(async (input) => ({
       id: 'rule-new',
       userId: 'u-1',
@@ -382,29 +410,52 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
       updatedAt: 1,
     }));
 
-    const { getByTestId } = render(
+    const { getByTestId, queryByTestId } = render(
       <MobileAssistantSmsRulesSection
-        rules={[{
-          id: 'r-1',
-          userId: 'u-1',
-          name: 'Pay alert',
-          enabled: true,
-          deviceId: null,
-          webhookId: null,
-          categories: [MOBILE_ASSISTANT_EVENT_CATEGORY.TRANSACTION, MOBILE_ASSISTANT_EVENT_CATEGORY.EMAIL],
-          titleContains: 'Invoice',
-          appContains: 'Alipay',
-          senderContains: null,
-          bodyContains: null,
-          skipOtp: true,
-          targetServerId: 'srv-1',
-          targetSessionName: 'deck_proj_brain',
-          prompt: 'Log payment',
-          triggerCount: 2,
-          lastTriggeredAt: null,
-          createdAt: 1,
-          updatedAt: 1,
-        }]}
+        rules={[
+          {
+            id: 'r-1',
+            userId: 'u-1',
+            name: 'Pay alert',
+            enabled: true,
+            deviceId: null,
+            webhookId: null,
+            categories: [MOBILE_ASSISTANT_EVENT_CATEGORY.TRANSACTION, MOBILE_ASSISTANT_EVENT_CATEGORY.EMAIL],
+            titleContains: 'Invoice',
+            appContains: 'Alipay',
+            senderContains: null,
+            bodyContains: null,
+            skipOtp: true,
+            targetServerId: 'srv-1',
+            targetSessionName: 'deck_proj_brain',
+            prompt: 'Log payment',
+            triggerCount: 2,
+            lastTriggeredAt: null,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+          {
+            id: 'r-all',
+            userId: 'u-1',
+            name: 'Forward all',
+            enabled: true,
+            deviceId: null,
+            webhookId: null,
+            categories: null,
+            titleContains: null,
+            appContains: null,
+            senderContains: null,
+            bodyContains: null,
+            skipOtp: true,
+            targetServerId: 'srv-1',
+            targetSessionName: 'deck_proj_brain',
+            prompt: 'Triage everything',
+            triggerCount: 0,
+            lastTriggeredAt: null,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ]}
         devices={[]}
         webhooks={[]}
         availableSessions={[{
@@ -428,23 +479,48 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
     expect(row.textContent).toContain('mobile_assistant_sms.rules.title_chip');
     expect(row.textContent).toContain('mobile_assistant_sms.rules.app_chip');
 
-    fireEvent.click(getByTestId('mas-rule-add-btn'));
-    expect(getByTestId('mas-rule-modal')).toBeTruthy();
-    // Session selection uses AgentSessionPickerTrigger, never a native <select>.
-    expect(getByTestId('mas-rule-session-trigger')).toBeTruthy();
+    // Editing a rule with existing conditions auto-expands the disclosure and preserves name.
+    const editBtn = Array.from(row.querySelectorAll('button')).find((b) => b.textContent === 'mobile_assistant_geofences.edit')!;
+    fireEvent.click(editBtn);
+    expect(getByTestId('mas-rule-conditions-toggle').getAttribute('aria-expanded')).toBe('true');
+    expect((getByTestId('mas-rule-name-input') as HTMLInputElement).value).toBe('Pay alert');
+    expect(getByTestId('mas-rule-conditions-toggle').textContent).toContain('4');
+    fireEvent.click(getByTestId('mas-rule-modal').querySelector('.mag-close-btn')!);
 
-    fireEvent.input(getByTestId('mas-rule-name-input'), { target: { value: 'Bank notice' } });
+    // Editing a forward-all rule keeps optional conditions collapsed.
+    const allRow = getByTestId('mas-rule-row-r-all');
+    const editAllBtn = Array.from(allRow.querySelectorAll('button')).find((b) => b.textContent === 'mobile_assistant_geofences.edit')!;
+    fireEvent.click(editAllBtn);
+    expect(getByTestId('mas-rule-conditions-toggle').getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(getByTestId('mas-rule-modal').querySelector('.mag-close-btn')!);
+
+    // New rule modal opens with conditions collapsed and core fields ordered FIRST.
+    fireEvent.click(getByTestId('mas-rule-add-btn'));
+    const modal = getByTestId('mas-rule-modal');
+    expect(getByTestId('mas-rule-conditions-toggle').getAttribute('aria-expanded')).toBe('false');
+    expect(queryByTestId('mas-rule-conditions-body')).toBeNull();
+    const nameEl = getByTestId('mas-rule-name-input');
+    const sessionEl = getByTestId('mas-rule-session-trigger');
+    const promptEl = getByTestId('mas-rule-prompt-input');
+    const condToggleEl = getByTestId('mas-rule-conditions-toggle');
+    expect(nameEl.compareDocumentPosition(sessionEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(sessionEl.compareDocumentPosition(promptEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(promptEl.compareDocumentPosition(condToggleEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    fireEvent.input(nameEl, { target: { value: 'Bank notice' } });
+    fireEvent.input(promptEl, { target: { value: 'Summarize statement' } });
+
+    fireEvent.click(sessionEl);
+    await waitFor(() => expect(getByTestId('mas-rule-session-picker-option-srv-1-deck_proj_brain')).toBeTruthy());
+    fireEvent.click(getByTestId('mas-rule-session-picker-option-srv-1-deck_proj_brain'));
+
+    fireEvent.click(condToggleEl);
     fireEvent.click(getByTestId('mas-rule-cat-email'));
     fireEvent.click(getByTestId('mas-rule-cat-transaction'));
     fireEvent.input(getByTestId('mas-rule-title-input'), { target: { value: 'Statement' } });
     fireEvent.input(getByTestId('mas-rule-app-input'), { target: { value: 'Mail' } });
-    fireEvent.input(getByTestId('mas-rule-prompt-input'), { target: { value: 'Summarize statement' } });
 
-    fireEvent.click(getByTestId('mas-rule-session-trigger'));
-    await waitFor(() => expect(getByTestId('mas-rule-session-picker-option-srv-1-deck_proj_brain')).toBeTruthy());
-    fireEvent.click(getByTestId('mas-rule-session-picker-option-srv-1-deck_proj_brain'));
-
-    fireEvent.click(getByTestId('mas-rule-save-btn'));
+    fireEvent.click(modal.querySelector('[data-testid="mas-rule-save-btn"]')!);
     await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
     expect(onCreate.mock.calls[0]?.[0]).toMatchObject({
       name: 'Bank notice',
@@ -533,6 +609,21 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
     });
 
     const { getByTestId, queryByTestId } = render(<MobileAssistantSmsCard />);
+    await waitFor(() => expect(getByTestId('mas-tablist')).toBeTruthy());
+
+    // Default active tab is "rules" (Forward to Chat); other panels are hidden.
+    expect(getByTestId('mas-tab-rules').getAttribute('aria-selected')).toBe('true');
+    expect(getByTestId('mas-panel-rules').hidden).toBe(false);
+    expect(getByTestId('mas-panel-inbox').hidden).toBe(true);
+    expect(getByTestId('mas-panel-filter').hidden).toBe(true);
+    expect(getByTestId('mas-panel-setup').hidden).toBe(true);
+    expect(getByTestId('mas-tab-count-inbox').textContent).toBe('1');
+
+    // Keyboard ArrowRight switches to inbox tab cleanly.
+    fireEvent.keyDown(getByTestId('mas-tab-rules'), { key: 'ArrowRight' });
+    expect(getByTestId('mas-tab-inbox').getAttribute('aria-selected')).toBe('true');
+    expect(getByTestId('mas-panel-inbox').hidden).toBe(false);
+    expect(getByTestId('mas-panel-rules').hidden).toBe(true);
     await waitFor(() => expect(getByTestId('mas-inbox-row-m-sms-1')).toBeTruthy());
 
     // Switch to email -> fails: stale SMS row MUST be hidden and retry banner shown.
@@ -551,5 +642,14 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(getByTestId('mas-inbox-row-m-tx-1')).toBeTruthy();
     expect(queryByTestId('mas-inbox-row-m-email-1')).toBeNull();
+
+    // Unsaved draft edits in Filter tab survive switching away and back.
+    fireEvent.click(getByTestId('mas-tab-filter'));
+    expect(getByTestId('mas-panel-filter').hidden).toBe(false);
+    fireEvent.input(getByTestId('mas-deny-senders-input'), { target: { value: '10690001' } });
+    fireEvent.click(getByTestId('mas-tab-rules'));
+    expect(getByTestId('mas-panel-rules').hidden).toBe(false);
+    fireEvent.click(getByTestId('mas-tab-filter'));
+    expect((getByTestId('mas-deny-senders-input') as HTMLTextAreaElement).value).toBe('10690001');
   });
 });

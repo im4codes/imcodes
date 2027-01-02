@@ -17,6 +17,7 @@ import {
   type UpdateSmsWebhookInput,
 } from '../api/mobile-assistant-sms.js';
 import { extractApiErrorMessage } from '../util/channel-plugins-ui.js';
+import { MasDisclosure } from './MasDisclosure.js';
 
 export interface MobileAssistantSmsIphoneSectionProps {
   webhooks: MobileAssistantSmsWebhook[];
@@ -67,6 +68,9 @@ export function MobileAssistantSmsIphoneSection({
   const [copiedJson, setCopiedJson] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testOutcome, setTestOutcome] = useState<SmsWebhookTestResult | null>(null);
+  const [optionAOpen, setOptionAOpen] = useState(false);
+  const [shortcutsGuideOpen, setShortcutsGuideOpen] = useState(false);
+  const [webhookTutorialOpen, setWebhookTutorialOpen] = useState(false);
 
   const openCreateForm = () => {
     setEditing(null);
@@ -251,23 +255,38 @@ export function MobileAssistantSmsIphoneSection({
         </div>
       </div>
 
-      {/* Option A: Recommended native AppIntent path (zero URL/JSON) */}
-      <div class="mas-path-card is-recommended" data-testid="mas-iphone-option-a">
-        <div class="mas-path-head">
-          <h4 class="mas-path-title">{t('mobile_assistant_sms.iphone.option_a_title')}</h4>
-          <span class="mas-badge is-ok">{t('mobile_assistant_sms.iphone.recommended_badge')}</span>
-        </div>
-        <p class="mas-help">{t('mobile_assistant_sms.iphone.option_a_desc')}</p>
+      {/* Option A: Recommended native AppIntent path (zero URL/JSON) — collapsed by default */}
+      <MasDisclosure
+        id="mas-iphone-option-a-disclosure"
+        open={optionAOpen}
+        onToggle={() => setOptionAOpen((prev) => !prev)}
+        tone="recommended"
+        title={t('mobile_assistant_sms.iphone.option_a_title')}
+        summary={t('mobile_assistant_sms.iphone.option_a_desc')}
+        badge={t('mobile_assistant_sms.iphone.recommended_badge')}
+        badgeTone="ok"
+        testId="mas-iphone-option-a-toggle"
+        bodyTestId="mas-iphone-option-a"
+      >
         <ol class="mas-steps">
           <li>{t('mobile_assistant_sms.iphone.option_a_step1')}</li>
           <li>{t('mobile_assistant_sms.iphone.option_a_step2')}</li>
           <li>{t('mobile_assistant_sms.iphone.option_a_step3')}</li>
         </ol>
         <p class="mas-help is-emphasis">{t('mobile_assistant_sms.iphone.option_a_filter_note')}</p>
+      </MasDisclosure>
 
-        {/* All 6 iOS Super-Assistant actions & Pull-to-Run queue guide */}
-        <div class="maa-shortcuts-guide" data-testid="mas-shortcuts-6-guide">
-          <h5 class="maa-subhead">{t('mobile_assistant_sms.iphone.guide_6_title')}</h5>
+      {/* All 6 iOS Super-Assistant actions & Pull-to-Run queue guide — collapsed by default */}
+      <MasDisclosure
+        id="mas-shortcuts-guide-disclosure"
+        open={shortcutsGuideOpen}
+        onToggle={() => setShortcutsGuideOpen((prev) => !prev)}
+        title={t('mobile_assistant_sms.iphone.guide_6_title')}
+        summary={t('mobile_assistant_sms.iphone.guide_6_summary')}
+        testId="mas-shortcuts-guide-toggle"
+        bodyTestId="mas-shortcuts-6-guide"
+      >
+        <div class="maa-shortcuts-guide mas-disclosure-tight">
           <div class="maa-guide-grid">
             <div class="maa-guide-item" data-testid="mas-guide-send-message">
               <strong>{t('mobile_assistant_sms.iphone.guide_1_title')}</strong>
@@ -307,7 +326,7 @@ export function MobileAssistantSmsIphoneSection({
             </p>
           </div>
         </div>
-      </div>
+      </MasDisclosure>
 
       {/* Option B: Spare iPhone without IM.codes App / Generic Webhook */}
       <div class="mas-path-card" data-testid="mas-iphone-option-b">
@@ -326,26 +345,35 @@ export function MobileAssistantSmsIphoneSection({
           </button>
         </div>
 
-        <ol class="mas-steps">
-          <li>{t('mobile_assistant_sms.iphone.option_b_step1')}</li>
-          <li>{t('mobile_assistant_sms.iphone.option_b_step2')}</li>
-          <li>{t('mobile_assistant_sms.iphone.option_b_step3')}</li>
-          <li>{t('mobile_assistant_sms.iphone.option_b_step4')}</li>
-        </ol>
+        <MasDisclosure
+          id="mas-webhook-tutorial-disclosure"
+          open={webhookTutorialOpen}
+          onToggle={() => setWebhookTutorialOpen((prev) => !prev)}
+          title={t('mobile_assistant_sms.iphone.webhook_tutorial_toggle')}
+          testId="mas-webhook-tutorial-toggle"
+          bodyTestId="mas-webhook-tutorial-body"
+        >
+          <ol class="mas-steps">
+            <li>{t('mobile_assistant_sms.iphone.option_b_step1')}</li>
+            <li>{t('mobile_assistant_sms.iphone.option_b_step2')}</li>
+            <li>{t('mobile_assistant_sms.iphone.option_b_step3')}</li>
+            <li>{t('mobile_assistant_sms.iphone.option_b_step4')}</li>
+          </ol>
 
-        <div class="mas-template-box">
-          <div class="mas-template-head">
-            <span class="mas-label">{t('mobile_assistant_sms.iphone.json_template_label')}</span>
-            <button
-              type="button"
-              class="settings-btn-secondary mas-btn-compact"
-              onClick={() => void copyText(sampleJsonTemplate, 'json')}
-            >
-              {copiedJson ? t('mobile_assistant_sms.iphone.copied') : t('mobile_assistant_sms.iphone.copy_json')}
-            </button>
+          <div class="mas-template-box">
+            <div class="mas-template-head">
+              <span class="mas-label">{t('mobile_assistant_sms.iphone.json_template_label')}</span>
+              <button
+                type="button"
+                class="settings-btn-secondary mas-btn-compact"
+                onClick={() => void copyText(sampleJsonTemplate, 'json')}
+              >
+                {copiedJson ? t('mobile_assistant_sms.iphone.copied') : t('mobile_assistant_sms.iphone.copy_json')}
+              </button>
+            </div>
+            <pre class="mas-code" data-testid="mas-webhook-json-template">{sampleJsonTemplate}</pre>
           </div>
-          <pre class="mas-code" data-testid="mas-webhook-json-template">{sampleJsonTemplate}</pre>
-        </div>
+        </MasDisclosure>
 
         {error && (
           <div class="mas-banner is-err" role="alert" data-testid="mas-webhook-error">

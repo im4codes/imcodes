@@ -49,6 +49,19 @@ export interface MobileAssistantSmsCardProps {
   serverNamesById?: Record<string, string> | null;
 }
 
+export type MobileAssistantSmsTab = 'rules' | 'inbox' | 'filter' | 'setup';
+
+const SMS_TAB_ORDER: readonly MobileAssistantSmsTab[] = ['rules', 'inbox', 'filter', 'setup'];
+
+function countActiveFilterEntries(config: MobileAssistantSmsFilterConfig): number {
+  return config.allowSenders.length
+    + config.allowKeywords.length
+    + config.denySenders.length
+    + config.denyKeywords.length
+    + (config.allowApps?.length ?? 0)
+    + (config.denyApps?.length ?? 0);
+}
+
 function isSmsNotFoundError(err: unknown): boolean {
   if (err instanceof ApiError) {
     return err.status === 404
@@ -80,6 +93,7 @@ export function MobileAssistantSmsCard({
   const [savingFilter, setSavingFilter] = useState(false);
   const [filterNotice, setFilterNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [androidSynced, setAndroidSynced] = useState(false);
+  const [activeTab, setActiveTab] = useState<MobileAssistantSmsTab>('rules');
 
   const serverNamesRef = useRef(serverNamesById);
   serverNamesRef.current = serverNamesById;
@@ -246,6 +260,30 @@ export function MobileAssistantSmsCard({
     setMessages([]);
   };
 
+  const filterEntryCount = countActiveFilterEntries(filterConfig);
+
+  const handleTabKeyDown = (e: KeyboardEvent, current: MobileAssistantSmsTab) => {
+    const idx = SMS_TAB_ORDER.indexOf(current);
+    if (idx < 0) return;
+    let nextIdx: number | null = null;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % SMS_TAB_ORDER.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + SMS_TAB_ORDER.length) % SMS_TAB_ORDER.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = SMS_TAB_ORDER.length - 1;
+    if (nextIdx === null) return;
+    e.preventDefault();
+    const nextTab = SMS_TAB_ORDER[nextIdx]!;
+    setActiveTab(nextTab);
+    document.getElementById(`mas-tab-${nextTab}`)?.focus();
+  };
+
+  const tabCounts: Record<MobileAssistantSmsTab, number> = {
+    rules: rules.length,
+    inbox: messages.length,
+    filter: filterEntryCount,
+    setup: webhooks.length,
+  };
+
   return (
     <div class="settings-card mas-card" data-testid="mobile-assistant-sms-card">
       <div class="la-card-head">
@@ -264,50 +302,118 @@ export function MobileAssistantSmsCard({
       {loading ? (
         <p class="mas-muted">{t('common.loading')}</p>
       ) : (
-        <div class="mas-sections">
-          <MobileAssistantSmsFilterSection
-            config={filterConfig}
-            saving={savingFilter}
-            notice={filterNotice}
-            androidSynced={androidSynced}
-            onSave={handleSaveFilter}
-          />
+        <div class="mas-tabbed">
+          <div
+            class="mas-tablist"
+            role="tablist"
+            aria-label={t('mobile_assistant_sms.tabs.aria_label')}
+            data-testid="mas-tablist"
+          >
+            {SMS_TAB_ORDER.map((tab) => {
+              const selected = activeTab === tab;
+              const count = tabCounts[tab];
+              return (
+                <button
+                  key={tab}
+                  id={`mas-tab-${tab}`}
+                  type="button"
+                  role="tab"
+                  class={`mas-tab-btn${selected ? ' is-active' : ''}`}
+                  aria-selected={selected}
+                  aria-controls={`mas-panel-${tab}`}
+                  tabIndex={selected ? 0 : -1}
+                  data-testid={`mas-tab-${tab}`}
+                  onClick={() => setActiveTab(tab)}
+                  onKeyDown={(e) => handleTabKeyDown(e, tab)}
+                >
+                  <span class="mas-tab-label">{t(`mobile_assistant_sms.tabs.${tab}`)}</span>
+                  {count > 0 && (
+                    <span class="mas-tab-count" data-testid={`mas-tab-count-${tab}`}>{count}</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
 
-          <MobileAssistantSmsIphoneSection
-            webhooks={webhooks}
-            onCreate={handleCreateWebhook}
-            onUpdate={handleUpdateWebhook}
-            onRotate={handleRotateWebhook}
-            onDelete={handleDeleteWebhook}
-            onMessageReceived={() => void refreshMessages(searchQuery, selectedCategory)}
-          />
+          <div
+            id="mas-panel-rules"
+            role="tabpanel"
+            aria-labelledby="mas-tab-rules"
+            hidden={activeTab !== 'rules'}
+            class="mas-tabpanel"
+            data-testid="mas-panel-rules"
+          >
+            <MobileAssistantSmsRulesSection
+              rules={rules}
+              devices={devices}
+              webhooks={webhooks}
+              availableSessions={availableSessions}
+              serverNamesById={serverNamesById}
+              activeServerId={activeServerId}
+              activeSessionName={activeSessionName}
+              onCreate={handleCreateRule}
+              onUpdate={handleUpdateRule}
+              onDelete={handleDeleteRule}
+            />
+          </div>
 
-          <MobileAssistantSmsRulesSection
-            rules={rules}
-            devices={devices}
-            webhooks={webhooks}
-            availableSessions={availableSessions}
-            serverNamesById={serverNamesById}
-            activeServerId={activeServerId}
-            activeSessionName={activeSessionName}
-            onCreate={handleCreateRule}
-            onUpdate={handleUpdateRule}
-            onDelete={handleDeleteRule}
-          />
+          <div
+            id="mas-panel-inbox"
+            role="tabpanel"
+            aria-labelledby="mas-tab-inbox"
+            hidden={activeTab !== 'inbox'}
+            class="mas-tabpanel"
+            data-testid="mas-panel-inbox"
+          >
+            <MobileAssistantSmsInboxSection
+              messages={messages}
+              loading={inboxLoading}
+              loadError={inboxError}
+              categoryMismatch={selectedCategory !== appliedCategory}
+              searchQuery={searchQuery}
+              selectedCategory={selectedCategory}
+              onSearchChange={handleSearchChange}
+              onCategoryChange={handleCategoryChange}
+              onRefresh={() => void refreshMessages(searchQuery, selectedCategory)}
+              onDelete={handleDeleteMessage}
+              onClearAll={handleClearMessages}
+            />
+          </div>
 
-          <MobileAssistantSmsInboxSection
-            messages={messages}
-            loading={inboxLoading}
-            loadError={inboxError}
-            categoryMismatch={selectedCategory !== appliedCategory}
-            searchQuery={searchQuery}
-            selectedCategory={selectedCategory}
-            onSearchChange={handleSearchChange}
-            onCategoryChange={handleCategoryChange}
-            onRefresh={() => void refreshMessages(searchQuery, selectedCategory)}
-            onDelete={handleDeleteMessage}
-            onClearAll={handleClearMessages}
-          />
+          <div
+            id="mas-panel-filter"
+            role="tabpanel"
+            aria-labelledby="mas-tab-filter"
+            hidden={activeTab !== 'filter'}
+            class="mas-tabpanel"
+            data-testid="mas-panel-filter"
+          >
+            <MobileAssistantSmsFilterSection
+              config={filterConfig}
+              saving={savingFilter}
+              notice={filterNotice}
+              androidSynced={androidSynced}
+              onSave={handleSaveFilter}
+            />
+          </div>
+
+          <div
+            id="mas-panel-setup"
+            role="tabpanel"
+            aria-labelledby="mas-tab-setup"
+            hidden={activeTab !== 'setup'}
+            class="mas-tabpanel"
+            data-testid="mas-panel-setup"
+          >
+            <MobileAssistantSmsIphoneSection
+              webhooks={webhooks}
+              onCreate={handleCreateWebhook}
+              onUpdate={handleUpdateWebhook}
+              onRotate={handleRotateWebhook}
+              onDelete={handleDeleteWebhook}
+              onMessageReceived={() => void refreshMessages(searchQuery, selectedCategory)}
+            />
+          </div>
         </div>
       )}
     </div>

@@ -9973,14 +9973,14 @@
   },
   "mobile_assistant_sms": {
     "title": "SMS Inbox & Forwarding",
-    "desc": "Filter incoming messages from Android, iPhone Shortcuts (native app), or spare-iPhone webhooks, and optionally forward matches to an AI session.",
+    "desc": "Forward incoming SMS and phone events into AI chats, filter noise, or inspect the inbox.",
     "error_load": "Could not load SMS settings.",
     "error_server_upgrade_required": "SMS inbox requires a newer server version.",
     "enable": "Enable",
     "disable": "Disable",
     "filter": {
-      "title": "1. Smart Filter Policy",
-      "desc": "Applies uniformly to Android on-device sync, iPhone AppIntent Shortcuts, and iPhone webhooks.",
+      "title": "Filter Rules",
+      "desc": "Applied uniformly to Android sync, iPhone Shortcuts, and webhooks.",
       "android_synced": "Synced to Android",
       "mode_label": "Filter mode",
       "mode_blacklist": "Blacklist (Drop unwanted)",
@@ -10029,13 +10029,14 @@
       "deny_apps": "Blocked apps (Android)",
       "deny_apps_placeholder": "e.g. com.promo.app",
       "reason_deny_app": "Blocked by blocked apps list.",
-      "tester_app_placeholder": "Sample app or package (optional)"
+      "tester_app_placeholder": "Sample app or package (optional)",
+      "advanced_toggle": "More filters (apps & other list)"
     },
     "iphone": {
-      "title": "2. Pure iPhone Setup (No Mac Required)",
-      "desc": "Choose the native IM.codes action for your main iPhone, or a webhook URL for a spare iPhone without the app.",
+      "title": "Setup Guide",
+      "desc": "Connect iPhone Shortcuts directly or set up a webhook for spare devices.",
       "recommended_badge": "Recommended",
-      "option_a_title": "Option A — iPhone with IM.codes App (Zero URL / JSON)",
+      "option_a_title": "iPhone with IM.codes App (Zero URL)",
       "option_a_desc": "No tokens, URLs, or JSON payloads required.",
       "option_a_step1": "Open Apple Shortcuts → Automation → tap + → choose Message.",
       "option_a_step2": "Leave Sender blank (or choose specific senders), select Run Immediately, and tap Next.",
@@ -10095,12 +10096,14 @@
       "pull_step1": "Create a Time of Day / Focus / CarPlay automation in Shortcuts with Run Immediately enabled.",
       "pull_step2": "Add \"IM.codes: Claim Pending Actions\", loop over returned items, and branch on actionType (shortcut, SMS, nav, URL, etc.).",
       "pull_step3": "Call \"IM.codes: Report Action Result\" after each step so IM.codes updates the history status cleanly.",
-      "pull_sms_tip": "iOS Tip: On Apple's built-in \"Send Message\" action, turn OFF \"Show When Run\" so Shortcuts sends SMS automatically without manual confirmation."
+      "pull_sms_tip": "iOS Tip: On Apple's built-in \"Send Message\" action, turn OFF \"Show When Run\" so Shortcuts sends SMS automatically without manual confirmation.",
+      "guide_6_summary": "Send text, files, voice, events, pull queue & deep-link templates.",
+      "webhook_tutorial_toggle": "Setup steps & JSON sample"
     },
     "rules": {
-      "title": "3. Optional Auto-Dispatch Rules",
-      "desc": "Automatically send matching SMS into a chosen AI session. Leave empty to store messages silently for AI or cron to read via mobile_sms_read.",
-      "add_rule": "Add Rule",
+      "title": "Forward to Chat",
+      "desc": "Auto-forward messages to a chosen AI session. Without rules, messages are still saved quietly for mobile_sms_read.",
+      "add_rule": "Add Forward Rule",
       "edit_title": "Edit SMS Rule",
       "empty": "No auto-dispatch rules yet. Incoming SMS are still saved to your inbox below for on-demand AI reads.",
       "name_label": "Rule name",
@@ -10132,10 +10135,11 @@
       "app_filter": "App / Package contains (optional)",
       "app_placeholder": "e.g. Gmail, Bank",
       "title_chip": "Title: {{value}}",
-      "app_chip": "App: {{value}}"
+      "app_chip": "App: {{value}}",
+      "conditions_toggle": "Match conditions (optional, leave empty to forward all)"
     },
     "inbox": {
-      "title": "4. Recent SMS Inbox",
+      "title": "Recent Inbox",
       "desc": "Inspect, search, delete individual messages, or clear the inbox at any time.",
       "search_placeholder": "Search sender, message text, or filename…",
       "refresh": "Refresh",
@@ -10161,6 +10165,13 @@
       "app_notification": "App Notification",
       "shortcut_event": "Shortcut",
       "webhook": "Webhook"
+    },
+    "tabs": {
+      "aria_label": "SMS & Events sections",
+      "rules": "Forward to Chat",
+      "inbox": "Inbox",
+      "filter": "Filters",
+      "setup": "Setup"
     }
   },
   "memoryCenter": {

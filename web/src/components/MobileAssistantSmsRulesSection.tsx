@@ -18,6 +18,7 @@ import {
   AgentSessionPickerTrigger,
   hasOpenAgentSessionPicker,
 } from './AgentSessionPicker.js';
+import { MasDisclosure } from './MasDisclosure.js';
 
 export interface MobileAssistantSmsRulesSectionProps {
   rules: MobileAssistantSmsRule[];
@@ -63,6 +64,7 @@ export function MobileAssistantSmsRulesSection({
   const [editorError, setEditorError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [conditionsOpen, setConditionsOpen] = useState(false);
 
   useEffect(() => {
     if (!editorOpen) return;
@@ -105,14 +107,25 @@ export function MobileAssistantSmsRulesSection({
     setPrompt('');
     setEnabled(true);
     setEditorError(null);
+    setConditionsOpen(false);
     setEditorOpen(true);
   };
 
   const openEdit = (rule: MobileAssistantSmsRule) => {
     setEditing(rule);
     setName(rule.name);
-    setSourceScope(rule.deviceId ? `dev:${rule.deviceId}` : rule.webhookId ? `wh:${rule.webhookId}` : '');
-    setSelectedCategories(Array.isArray(rule.categories) ? [...rule.categories] : []);
+    const scope = rule.deviceId ? `dev:${rule.deviceId}` : rule.webhookId ? `wh:${rule.webhookId}` : '';
+    const cats = Array.isArray(rule.categories) ? [...rule.categories] : [];
+    const hasMatchConditions = Boolean(
+      scope
+      || cats.length > 0
+      || (rule.titleContains && rule.titleContains.trim())
+      || (rule.appContains && rule.appContains.trim())
+      || (rule.senderContains && rule.senderContains.trim())
+      || (rule.bodyContains && rule.bodyContains.trim()),
+    );
+    setSourceScope(scope);
+    setSelectedCategories(cats);
     setTitleContains(rule.titleContains ?? '');
     setAppContains(rule.appContains ?? '');
     setSenderContains(rule.senderContains ?? '');
@@ -129,6 +142,7 @@ export function MobileAssistantSmsRulesSection({
     setPrompt(rule.prompt);
     setEnabled(rule.enabled);
     setEditorError(null);
+    setConditionsOpen(hasMatchConditions);
     setEditorOpen(true);
   };
 
@@ -201,6 +215,14 @@ export function MobileAssistantSmsRulesSection({
     }
   };
 
+  const activeConditionCount =
+    (sourceScope ? 1 : 0)
+    + selectedCategories.length
+    + (parseSmsMatchTokens(titleContains).length > 0 ? 1 : 0)
+    + (parseSmsMatchTokens(appContains).length > 0 ? 1 : 0)
+    + (parsedSenderTokens.length > 0 ? 1 : 0)
+    + (parsedBodyTokens.length > 0 ? 1 : 0);
+
   const modalNode = editorOpen ? (
     <div
       class="mag-modal-backdrop"
@@ -210,7 +232,7 @@ export function MobileAssistantSmsRulesSection({
       }}
     >
       <div class="mag-modal-card mas-modal-card" role="dialog" aria-modal="true" aria-labelledby="mas-rule-modal-title">
-        <div class="mag-modal-head">
+        <div class="mag-modal-header">
           <h3 id="mas-rule-modal-title" class="mag-modal-title">
             {editing ? t('mobile_assistant_sms.rules.edit_title') : t('mobile_assistant_sms.rules.add_rule')}
           </h3>
@@ -231,129 +253,6 @@ export function MobileAssistantSmsRulesSection({
               value={name}
               onInput={(e) => setName((e.currentTarget as HTMLInputElement).value)}
             />
-          </div>
-
-          <div class="mas-field">
-            <label class="mas-label" for="mas-rule-source">{t('mobile_assistant_sms.rules.source_label')}</label>
-            <select
-              id="mas-rule-source"
-              class="mas-input"
-              data-testid="mas-rule-source-select"
-              value={sourceScope}
-              onInput={(e) => setSourceScope((e.currentTarget as HTMLSelectElement).value)}
-              onChange={(e) => setSourceScope((e.currentTarget as HTMLSelectElement).value)}
-            >
-              <option value="">{t('mobile_assistant_sms.rules.source_any')}</option>
-              {devices.map((d) => (
-                <option key={`dev:${d.deviceId}`} value={`dev:${d.deviceId}`}>
-                  {d.deviceName} ({d.platform})
-                </option>
-              ))}
-              {webhooks.map((wh) => (
-                <option key={`wh:${wh.id}`} value={`wh:${wh.id}`}>
-                  {t('mobile_assistant_sms.inbox.source_webhook')}: {wh.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div class="mas-field">
-            <span class="mas-label">{t('mobile_assistant_sms.rules.categories_label')}</span>
-            <div class="maa-pill-row" role="group" aria-label={t('mobile_assistant_sms.rules.categories_label')} data-testid="mas-rule-categories">
-              {MOBILE_ASSISTANT_EVENT_CATEGORY_LIST.map((cat) => {
-                const active = selectedCategories.includes(cat);
-                return (
-                  <button
-                    key={cat}
-                    type="button"
-                    class={`maa-filter-pill${active ? ' is-active' : ''}`}
-                    data-testid={`mas-rule-cat-${cat}`}
-                    aria-pressed={active}
-                    onClick={() => {
-                      setSelectedCategories((prev) => (
-                        prev.includes(cat) ? prev.filter((item) => item !== cat) : [...prev, cat]
-                      ));
-                    }}
-                  >
-                    {t(`mobile_assistant_sms.categories.${cat}`)}
-                  </button>
-                );
-              })}
-            </div>
-            <span class="mas-help">{t('mobile_assistant_sms.rules.categories_hint')}</span>
-          </div>
-
-          <p class="mas-help">{t('mobile_assistant_sms.filter.separator_hint')}</p>
-
-          <div class="mas-grid-2">
-            <div class="mas-field">
-              <label class="mas-label" for="mas-rule-title-contains">{t('mobile_assistant_sms.rules.title_filter')}</label>
-              <textarea
-                id="mas-rule-title-contains"
-                rows={1}
-                class="mas-input mas-token-textarea"
-                data-testid="mas-rule-title-input"
-                maxLength={MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS}
-                placeholder={t('mobile_assistant_sms.rules.title_placeholder')}
-                value={titleContains}
-                onInput={(e) => setTitleContains((e.currentTarget as HTMLTextAreaElement).value)}
-              />
-            </div>
-            <div class="mas-field">
-              <label class="mas-label" for="mas-rule-app-contains">{t('mobile_assistant_sms.rules.app_filter')}</label>
-              <textarea
-                id="mas-rule-app-contains"
-                rows={1}
-                class="mas-input mas-token-textarea"
-                data-testid="mas-rule-app-input"
-                maxLength={MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS}
-                placeholder={t('mobile_assistant_sms.rules.app_placeholder')}
-                value={appContains}
-                onInput={(e) => setAppContains((e.currentTarget as HTMLTextAreaElement).value)}
-              />
-            </div>
-          </div>
-
-          <div class="mas-field">
-            <label class="mas-label" for="mas-rule-sender">{t('mobile_assistant_sms.rules.sender_filter')}</label>
-            <textarea
-              id="mas-rule-sender"
-              rows={1}
-              class="mas-input mas-token-textarea"
-              data-testid="mas-rule-sender-input"
-              maxLength={MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS}
-              placeholder={t('mobile_assistant_sms.rules.sender_placeholder')}
-              value={senderContains}
-              onInput={(e) => setSenderContains((e.currentTarget as HTMLTextAreaElement).value)}
-            />
-            {parsedSenderTokens.length > 0 && (
-              <div class="mas-chip-list" data-testid="mas-rule-sender-chips">
-                {parsedSenderTokens.map((tok) => (
-                  <span key={tok} class="mas-chip is-static">{tok}</span>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div class="mas-field">
-            <label class="mas-label" for="mas-rule-body">{t('mobile_assistant_sms.rules.body_filter')}</label>
-            <textarea
-              id="mas-rule-body"
-              rows={1}
-              class="mas-input mas-token-textarea"
-              data-testid="mas-rule-body-input"
-              maxLength={MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS}
-              placeholder={t('mobile_assistant_sms.rules.body_placeholder')}
-              value={bodyContains}
-              onInput={(e) => setBodyContains((e.currentTarget as HTMLTextAreaElement).value)}
-            />
-            {parsedBodyTokens.length > 0 && (
-              <div class="mas-chip-list" data-testid="mas-rule-body-chips">
-                {parsedBodyTokens.map((tok) => (
-                  <span key={tok} class="mas-chip is-static">{tok}</span>
-                ))}
-              </div>
-            )}
           </div>
 
           <div class="mas-field">
@@ -382,7 +281,147 @@ export function MobileAssistantSmsRulesSection({
             />
           </div>
 
-          <div class="mas-check-group">
+          <label class="mas-check-row">
+            <input
+              type="checkbox"
+              checked={enabled}
+              onChange={(e) => setEnabled((e.currentTarget as HTMLInputElement).checked)}
+            />
+            <span>{t('mobile_assistant_sms.rules.enabled_label')}</span>
+          </label>
+
+          <MasDisclosure
+            id="mas-rule-conditions"
+            open={conditionsOpen}
+            onToggle={() => setConditionsOpen((prev) => !prev)}
+            title={t('mobile_assistant_sms.rules.conditions_toggle')}
+            badge={activeConditionCount > 0 ? String(activeConditionCount) : undefined}
+            testId="mas-rule-conditions-toggle"
+            bodyTestId="mas-rule-conditions-body"
+          >
+            <div class="mas-field">
+              <label class="mas-label" for="mas-rule-source">{t('mobile_assistant_sms.rules.source_label')}</label>
+              <select
+                id="mas-rule-source"
+                class="mas-input"
+                data-testid="mas-rule-source-select"
+                value={sourceScope}
+                onInput={(e) => setSourceScope((e.currentTarget as HTMLSelectElement).value)}
+                onChange={(e) => setSourceScope((e.currentTarget as HTMLSelectElement).value)}
+              >
+                <option value="">{t('mobile_assistant_sms.rules.source_any')}</option>
+                {devices.map((d) => (
+                  <option key={`dev:${d.deviceId}`} value={`dev:${d.deviceId}`}>
+                    {d.deviceName} ({d.platform})
+                  </option>
+                ))}
+                {webhooks.map((wh) => (
+                  <option key={`wh:${wh.id}`} value={`wh:${wh.id}`}>
+                    {t('mobile_assistant_sms.inbox.source_webhook')}: {wh.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div class="mas-field">
+              <span class="mas-label">{t('mobile_assistant_sms.rules.categories_label')}</span>
+              <div class="maa-pill-row" role="group" aria-label={t('mobile_assistant_sms.rules.categories_label')} data-testid="mas-rule-categories">
+                {MOBILE_ASSISTANT_EVENT_CATEGORY_LIST.map((cat) => {
+                  const active = selectedCategories.includes(cat);
+                  return (
+                    <button
+                      key={cat}
+                      type="button"
+                      class={`maa-filter-pill${active ? ' is-active' : ''}`}
+                      data-testid={`mas-rule-cat-${cat}`}
+                      aria-pressed={active}
+                      onClick={() => {
+                        setSelectedCategories((prev) => (
+                          prev.includes(cat) ? prev.filter((item) => item !== cat) : [...prev, cat]
+                        ));
+                      }}
+                    >
+                      {t(`mobile_assistant_sms.categories.${cat}`)}
+                    </button>
+                  );
+                })}
+              </div>
+              <span class="mas-help">{t('mobile_assistant_sms.rules.categories_hint')}</span>
+            </div>
+
+            <p class="mas-help">{t('mobile_assistant_sms.filter.separator_hint')}</p>
+
+            <div class="mas-grid-2">
+              <div class="mas-field">
+                <label class="mas-label" for="mas-rule-title-contains">{t('mobile_assistant_sms.rules.title_filter')}</label>
+                <textarea
+                  id="mas-rule-title-contains"
+                  rows={1}
+                  class="mas-input mas-token-textarea"
+                  data-testid="mas-rule-title-input"
+                  maxLength={MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS}
+                  placeholder={t('mobile_assistant_sms.rules.title_placeholder')}
+                  value={titleContains}
+                  onInput={(e) => setTitleContains((e.currentTarget as HTMLTextAreaElement).value)}
+                />
+              </div>
+              <div class="mas-field">
+                <label class="mas-label" for="mas-rule-app-contains">{t('mobile_assistant_sms.rules.app_filter')}</label>
+                <textarea
+                  id="mas-rule-app-contains"
+                  rows={1}
+                  class="mas-input mas-token-textarea"
+                  data-testid="mas-rule-app-input"
+                  maxLength={MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS}
+                  placeholder={t('mobile_assistant_sms.rules.app_placeholder')}
+                  value={appContains}
+                  onInput={(e) => setAppContains((e.currentTarget as HTMLTextAreaElement).value)}
+                />
+              </div>
+            </div>
+
+            <div class="mas-field">
+              <label class="mas-label" for="mas-rule-sender">{t('mobile_assistant_sms.rules.sender_filter')}</label>
+              <textarea
+                id="mas-rule-sender"
+                rows={1}
+                class="mas-input mas-token-textarea"
+                data-testid="mas-rule-sender-input"
+                maxLength={MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS}
+                placeholder={t('mobile_assistant_sms.rules.sender_placeholder')}
+                value={senderContains}
+                onInput={(e) => setSenderContains((e.currentTarget as HTMLTextAreaElement).value)}
+              />
+              {parsedSenderTokens.length > 0 && (
+                <div class="mas-chip-list" data-testid="mas-rule-sender-chips">
+                  {parsedSenderTokens.map((tok) => (
+                    <span key={tok} class="mas-chip is-static">{tok}</span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div class="mas-field">
+              <label class="mas-label" for="mas-rule-body">{t('mobile_assistant_sms.rules.body_filter')}</label>
+              <textarea
+                id="mas-rule-body"
+                rows={1}
+                class="mas-input mas-token-textarea"
+                data-testid="mas-rule-body-input"
+                maxLength={MOBILE_ASSISTANT_SMS_LIMITS.MAX_FILTER_CHARS}
+                placeholder={t('mobile_assistant_sms.rules.body_placeholder')}
+                value={bodyContains}
+                onInput={(e) => setBodyContains((e.currentTarget as HTMLTextAreaElement).value)}
+              />
+              {parsedBodyTokens.length > 0 && (
+                <div class="mas-chip-list" data-testid="mas-rule-body-chips">
+                  {parsedBodyTokens.map((tok) => (
+                    <span key={tok} class="mas-chip is-static">{tok}</span>
+                  ))}
+                </div>
+              )}
+            </div>
+
             <label class="mas-check-row">
               <input
                 type="checkbox"
@@ -391,15 +430,7 @@ export function MobileAssistantSmsRulesSection({
               />
               <span>{t('mobile_assistant_sms.rules.skip_otp')}</span>
             </label>
-            <label class="mas-check-row">
-              <input
-                type="checkbox"
-                checked={enabled}
-                onChange={(e) => setEnabled((e.currentTarget as HTMLInputElement).checked)}
-              />
-              <span>{t('mobile_assistant_sms.rules.enabled_label')}</span>
-            </label>
-          </div>
+          </MasDisclosure>
 
           {editorError && (
             <div class="mas-banner is-err" role="alert" data-testid="mas-rule-editor-error">

@@ -9973,14 +9973,14 @@
   },
   "mobile_assistant_sms": {
     "title": "Bandeja y reenvío de SMS",
-    "desc": "Filtra SMS de Android, Atajos de iPhone (app nativa) o webhooks de iPhone secundario, con reglas opcionales hacia sesiones AI.",
+    "desc": "Reenvía SMS y eventos al chat de IA, filtra ruido y revisa la bandeja.",
     "error_load": "No se pudo cargar la configuración de SMS.",
     "error_server_upgrade_required": "La bandeja de SMS requiere una versión más reciente del servidor.",
     "enable": "Activar",
     "disable": "Desactivar",
     "filter": {
-      "title": "1. Política de filtro inteligente",
-      "desc": "Se aplica a Android, AppIntent de iPhone y webhooks.",
+      "title": "Reglas de filtro",
+      "desc": "Se aplica por igual a Android, atajos de iPhone y webhooks.",
       "android_synced": "Sincronizado con Android",
       "mode_label": "Modo de filtro",
       "mode_blacklist": "Lista negra (descartar no deseados)",
@@ -10029,13 +10029,14 @@
       "deny_apps": "Apps bloqueadas (Android)",
       "deny_apps_placeholder": "p. ej. com.promo.app",
       "reason_deny_app": "Bloqueado por la lista de apps bloqueadas.",
-      "tester_app_placeholder": "App o paquete de ejemplo (opcional)"
+      "tester_app_placeholder": "App o paquete de ejemplo (opcional)",
+      "advanced_toggle": "Más filtros (apps y otra lista)"
     },
     "iphone": {
-      "title": "2. Configuración iPhone (sin Mac)",
-      "desc": "Usa la acción nativa en tu iPhone principal o un webhook para un iPhone secundario sin la app.",
+      "title": "Guía de conexión",
+      "desc": "Conecta Atajos de iPhone o usa un webhook para equipos secundarios.",
       "recommended_badge": "Recomendado",
-      "option_a_title": "Opción A — iPhone con app IM.codes (sin URL ni JSON)",
+      "option_a_title": "iPhone con IM.codes App (sin URL)",
       "option_a_desc": "Sin tokens, URLs ni plantillas JSON.",
       "option_a_step1": "Abre Atajos → Automatización → + → Mensaje.",
       "option_a_step2": "Deja Remitente vacío (o elige algunos), marca Ejecutar inmediatamente y pulsa Siguiente.",
@@ -10095,12 +10096,14 @@
       "pull_step1": "Crea una automatización horaria / Enfoque / CarPlay con Ejecutar inmediatamente.",
       "pull_step2": "Añade \"IM.codes: Obtener acciones pendientes\", recorre los elementos y ramifica por actionType.",
       "pull_step3": "Llama a \"IM.codes: Informar resultado\" tras cada paso para actualizar el historial.",
-      "pull_sms_tip": "Consejo iOS: desactiva \"Mostrar al ejecutar\" en la acción integrada Enviar mensaje para enviar SMS sin confirmación manual."
+      "pull_sms_tip": "Consejo iOS: desactiva \"Mostrar al ejecutar\" en la acción integrada Enviar mensaje para enviar SMS sin confirmación manual.",
+      "guide_6_summary": "6 acciones rápidas, cola Pull-to-Run y consejo de envío de SMS.",
+      "webhook_tutorial_toggle": "Pasos y ejemplo JSON"
     },
     "rules": {
-      "title": "3. Reglas opcionales de despacho",
-      "desc": "Envía SMS coincidentes a una sesión AI o déjalo vacío para lectura con mobile_sms_read.",
-      "add_rule": "Añadir regla",
+      "title": "Reenviar al chat",
+      "desc": "Envía mensajes automáticamente a una sesión de IA; sin reglas se guardan en silencio para mobile_sms_read.",
+      "add_rule": "Nueva regla",
       "edit_title": "Editar regla SMS",
       "empty": "Sin reglas automáticas. Los SMS se siguen guardando en la bandeja.",
       "name_label": "Nombre",
@@ -10132,10 +10135,11 @@
       "app_filter": "App / Paquete contiene (opcional)",
       "app_placeholder": "p. ej. Gmail, Banco",
       "title_chip": "Título: {{value}}",
-      "app_chip": "App: {{value}}"
+      "app_chip": "App: {{value}}",
+      "conditions_toggle": "Condiciones (opcional, vacío reenvía todo)"
     },
     "inbox": {
-      "title": "4. Bandeja reciente de SMS",
+      "title": "Bandeja reciente",
       "desc": "Busca, borra mensajes individuales o vacía toda la bandeja.",
       "search_placeholder": "Buscar remitente, texto o nombre de archivo…",
       "refresh": "Actualizar",
@@ -10161,6 +10165,13 @@
       "app_notification": "Notificación",
       "shortcut_event": "Atajo",
       "webhook": "Webhook"
+    },
+    "tabs": {
+      "aria_label": "Secciones de SMS y eventos",
+      "rules": "Al chat",
+      "inbox": "Bandeja",
+      "filter": "Filtros",
+      "setup": "Guía"
     }
   },
   "memoryCenter": {

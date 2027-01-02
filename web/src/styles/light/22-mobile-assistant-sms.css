@@ -1,3 +1,69 @@
+html[data-theme="light"] .mas-tablist {
+  background: rgba(15, 23, 42, 0.05);
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .mas-tab-btn {
+  color: #475569;
+}
+
+html[data-theme="light"] .mas-tab-btn:hover {
+  color: #0f172a;
+  background: rgba(15, 23, 42, 0.04);
+}
+
+html[data-theme="light"] .mas-tab-btn.is-active {
+  background: #ffffff;
+  border-color: rgba(37, 99, 235, 0.45);
+  color: #1d4ed8;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+html[data-theme="light"] .mas-tab-count {
+  background: rgba(15, 23, 42, 0.08);
+  color: #334155;
+}
+
+html[data-theme="light"] .mas-tab-btn.is-active .mas-tab-count {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+}
+
+html[data-theme="light"] .mas-disclosure {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .mas-disclosure.is-recommended {
+  background: rgba(22, 163, 74, 0.05);
+  border-color: rgba(22, 163, 74, 0.36);
+}
+
+html[data-theme="light"] .mas-disclosure-trigger:hover {
+  background: rgba(15, 23, 42, 0.025);
+}
+
+html[data-theme="light"] .mas-disclosure-body {
+  border-top-color: rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .mas-mode-switch-compact {
+  background: rgba(15, 23, 42, 0.05);
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .mas-mode-btn.is-compact {
+  background: transparent;
+  border-color: transparent;
+  color: #475569;
+}
+
+html[data-theme="light"] .mas-mode-btn.is-compact.is-active {
+  background: #ffffff;
+  border-color: rgba(37, 99, 235, 0.48);
+  color: #1d4ed8;
+}
+
 html[data-theme="light"] .mas-section {
   background: rgba(15, 23, 42, 0.02);
   border-color: rgba(15, 23, 42, 0.1);

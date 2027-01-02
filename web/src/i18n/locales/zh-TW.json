@@ -9973,14 +9973,14 @@
   },
   "mobile_assistant_sms": {
     "title": "簡訊收件匣與轉發",
-    "desc": "統一過濾來自 Android、iPhone 捷徑（免設定原生動作）與備用機 Webhook 的簡訊，並可選擇自動派發給指定 AI 工作階段。",
+    "desc": "將簡訊與手機事件直接轉發進 AI 對話，統一過濾雜訊並隨時查看收件匣。",
     "error_load": "無法載入簡訊設定。",
     "error_server_upgrade_required": "目前伺服器版本不支援簡訊收件匣，請升級伺服器。",
     "enable": "啟用",
     "disable": "停用",
     "filter": {
-      "title": "1. 統一智慧過濾策略",
-      "desc": "同時生效於 Android 本機同步、iPhone 原生 AppIntent 捷徑與 iPhone Webhook。",
+      "title": "過濾規則",
+      "desc": "統一套用於 Android 同步、iPhone 捷徑與備用機 Webhook。",
       "android_synced": "已同步至 Android",
       "mode_label": "過濾模式",
       "mode_blacklist": "黑名單模式（攔截不需要的）",
@@ -10029,13 +10029,14 @@
       "deny_apps": "應用黑名單（Android）",
       "deny_apps_placeholder": "例如 廣告應用套件名稱",
       "reason_deny_app": "命中應用黑名單，已攔截。",
-      "tester_app_placeholder": "範例應用名稱或套件名稱（選填）"
+      "tester_app_placeholder": "範例應用名稱或套件名稱（選填）",
+      "advanced_toggle": "更多過濾條件（應用程式名單 / 另一側名單）"
     },
     "iphone": {
-      "title": "2. 純 iPhone 接入（免 Mac）",
-      "desc": "主力機推薦使用 IM.codes App 內建捷徑動作（零 URL/JSON）；未安裝 App 的備用機使用 Webhook。",
+      "title": "接入指南",
+      "desc": "主力 iPhone 直接呼叫原生動作，備用機可使用 Webhook 接入。",
       "recommended_badge": "推薦",
-      "option_a_title": "方案 A — 已裝 IM.codes App 的 iPhone（免填 URL / JSON）",
+      "option_a_title": "已裝 IM.codes App 的 iPhone（免填 URL）",
       "option_a_desc": "免複製任何金鑰、網址或 JSON 範本。",
       "option_a_step1": "開啟 Apple「捷徑」→「自動化」→ 點 + → 選擇「訊息」。",
       "option_a_step2": "寄件人留空（或指定號碼），選取「立即執行」後點下一步。",
@@ -10095,12 +10096,14 @@
       "pull_step1": "在「捷徑 → 自動化」建立排程 / 專注模式 / CarPlay 自動化並開啟「立即執行」。",
       "pull_step2": "加入「IM.codes：拉取待執行動作」，走訪清單並依 actionType 分派。",
       "pull_step3": "每步完成後呼叫「IM.codes：回報動作結果」，即時更新執行歷史。",
-      "pull_sms_tip": "iOS 小技巧：在蘋果內建「傳送訊息」動作關閉「執行時顯示」，即可免人工確認直接發送簡訊。"
+      "pull_sms_tip": "iOS 小技巧：在蘋果內建「傳送訊息」動作關閉「執行時顯示」，即可免人工確認直接發送簡訊。",
+      "guide_6_summary": "檢視 6 個捷徑動作、自動化拉取佇列與傳送簡訊提示。",
+      "webhook_tutorial_toggle": "設定步驟與 JSON 範例"
     },
     "rules": {
-      "title": "3. 選填自動派發規則",
-      "desc": "將符合條件的簡訊自動送至指定 AI 工作階段；留空則僅靜默保存供 AI 透過 mobile_sms_read 讀取。",
-      "add_rule": "新增規則",
+      "title": "轉發到對話",
+      "desc": "將收到的簡訊或事件自動轉發到指定 AI 工作階段；未建規則仍會靜默入庫供 mobile_sms_read 按需讀取。",
+      "add_rule": "新增轉發規則",
       "edit_title": "編輯簡訊規則",
       "empty": "尚無自動派發規則。新簡訊仍會保存於下方收件匣。",
       "name_label": "規則名稱",
@@ -10132,10 +10135,11 @@
       "app_filter": "來源應用 / 套件名稱（選填）",
       "app_placeholder": "例如 Gmail, 銀行 App",
       "title_chip": "標題：{{value}}",
-      "app_chip": "應用：{{value}}"
+      "app_chip": "應用：{{value}}",
+      "conditions_toggle": "符合條件（選填，留空則轉發全部）"
     },
     "inbox": {
-      "title": "4. 近期簡訊收件匣",
+      "title": "近期收件匣",
       "desc": "支援搜尋、單則刪除與清空全部。",
       "search_placeholder": "搜尋寄件人、內容或檔名…",
       "refresh": "重新整理",
@@ -10161,6 +10165,13 @@
       "app_notification": "應用通知",
       "shortcut_event": "捷徑",
       "webhook": "Webhook"
+    },
+    "tabs": {
+      "aria_label": "簡訊與事件功能分頁",
+      "rules": "轉發到對話",
+      "inbox": "收件匣",
+      "filter": "過濾規則",
+      "setup": "接入指南"
     }
   },
   "memoryCenter": {

@@ -9973,14 +9973,14 @@
   },
   "mobile_assistant_sms": {
     "title": "SMS 받은편지함 및 전달",
-    "desc": "Android, iPhone 단축어(기본 앱), 보조 iPhone Webhook의 SMS를 통합 필터링하고 필요 시 AI 세션으로 자동 전달합니다.",
+    "desc": "SMS와 휴대폰 이벤트를 AI 채팅으로 바로 전달하고 필터링 및 수신함을 확인합니다.",
     "error_load": "SMS 설정을 불러올 수 없습니다.",
     "error_server_upgrade_required": "SMS 받은편지함은 최신 서버 버전이 필요합니다.",
     "enable": "사용",
     "disable": "중지",
     "filter": {
-      "title": "1. 스마트 필터 정책",
-      "desc": "Android 동기화, iPhone AppIntent, Webhook에 공통 적용됩니다.",
+      "title": "필터 규칙",
+      "desc": "Android 동기화, iPhone 단축어, 웹훅에 공통 적용됩니다.",
       "android_synced": "Android 동기화됨",
       "mode_label": "필터 모드",
       "mode_blacklist": "블랙리스트 (원치 않는 문자 차단)",
@@ -10029,13 +10029,14 @@
       "deny_apps": "차단 앱 (Android)",
       "deny_apps_placeholder": "예: com.promo.app",
       "reason_deny_app": "차단 앱 목록에 의해 차단되었습니다.",
-      "tester_app_placeholder": "예시 앱 또는 패키지명 (선택)"
+      "tester_app_placeholder": "예시 앱 또는 패키지명 (선택)",
+      "advanced_toggle": "추가 필터 (앱 목록 / 반대 목록)"
     },
     "iphone": {
-      "title": "2. iPhone 단독 설정 (Mac 불필요)",
-      "desc": "메인 iPhone은 앱 내장 동작, 앱 없는 보조폰은 Webhook을 사용하세요.",
+      "title": "연결 안내",
+      "desc": "주 사용 iPhone은 기본 동작으로, 보조 기기는 웹훅으로 연결합니다.",
       "recommended_badge": "권장",
-      "option_a_title": "옵션 A — IM.codes 앱 설치된 iPhone (URL/JSON 불필요)",
+      "option_a_title": "IM.codes 앱 설치된 iPhone (URL 불필요)",
       "option_a_desc": "토큰, URL, JSON 설정이 필요 없습니다.",
       "option_a_step1": "단축어 → 자동화 → + → 메시지 선택.",
       "option_a_step2": "보낸 사람을 비우고 즉시 실행 선택 후 다음.",
@@ -10095,12 +10096,14 @@
       "pull_step1": "단축어 → 자동화에서 시간/집중 모드/CarPlay 자동화를 「즉시 실행」으로 만드세요.",
       "pull_step2": "「IM.codes: 대기 동작 가져오기」를 추가해 actionType별로 분기 실행하세요.",
       "pull_step3": "각 단계 후 「IM.codes: 동작 결과 보고」를 호출해 기록을 갱신하세요.",
-      "pull_sms_tip": "iOS 팁: 기본 「메시지 보내기」 동작에서 「실행 시 보기」를 끄면 수동 확인 없이 SMS를 자동 발송합니다."
+      "pull_sms_tip": "iOS 팁: 기본 「메시지 보내기」 동작에서 「실행 시 보기」를 끄면 수동 확인 없이 SMS를 자동 발송합니다.",
+      "guide_6_summary": "6가지 단축어 동작, 풀 큐 템플릿 및 SMS 발송 팁.",
+      "webhook_tutorial_toggle": "설정 단계 및 JSON 예시"
     },
     "rules": {
-      "title": "3. 선택형 자동 전달 규칙",
-      "desc": "일치하는 SMS를 AI 세션으로 자동 전달합니다. 비워 두어도 mobile_sms_read로 읽을 수 있습니다.",
-      "add_rule": "규칙 추가",
+      "title": "채팅으로 전달",
+      "desc": "수신 메시지를 지정한 AI 세션으로 자동 전달합니다. 규칙이 없어도 mobile_sms_read용으로 조용히 저장됩니다.",
+      "add_rule": "전달 규칙 추가",
       "edit_title": "규칙 편집",
       "empty": "자동 전달 규칙이 없습니다.",
       "name_label": "규칙 이름",
@@ -10132,10 +10135,11 @@
       "app_filter": "앱 / 패키지 포함 (선택)",
       "app_placeholder": "예: Gmail, 은행",
       "title_chip": "제목: {{value}}",
-      "app_chip": "앱: {{value}}"
+      "app_chip": "앱: {{value}}",
+      "conditions_toggle": "일치 조건 (선택, 비우면 모두 전달)"
     },
     "inbox": {
-      "title": "4. 최근 SMS 받은편지함",
+      "title": "최근 수신함",
       "desc": "검색, 개별 삭제 및 전체 비우기를 지원합니다.",
       "search_placeholder": "발신자, 내용 또는 파일명 검색…",
       "refresh": "새로고침",
@@ -10161,6 +10165,13 @@
       "app_notification": "앱 알림",
       "shortcut_event": "단축어",
       "webhook": "Webhook"
+    },
+    "tabs": {
+      "aria_label": "SMS 및 이벤트 탭",
+      "rules": "채팅 전달",
+      "inbox": "수신함",
+      "filter": "필터",
+      "setup": "연결 안내"
     }
   },
   "memoryCenter": {

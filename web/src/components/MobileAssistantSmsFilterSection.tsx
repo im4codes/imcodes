@@ -9,6 +9,7 @@ import {
   type MobileAssistantSmsFilterConfig,
   type MobileAssistantSmsFilterMode,
 } from '@shared/mobile-assistant-sms.js';
+import { MasDisclosure } from './MasDisclosure.js';
 
 type ListFieldKey = 'allowSenders' | 'allowKeywords' | 'denySenders' | 'denyKeywords' | 'allowApps' | 'denyApps';
 
@@ -79,6 +80,8 @@ export function MobileAssistantSmsFilterSection({
   const [testSender, setTestSender] = useState('');
   const [testBody, setTestBody] = useState('');
   const [testApp, setTestApp] = useState('');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [testerOpen, setTesterOpen] = useState(false);
 
   // Keep draft aligned when server finishes initial/subsequent load.
   const [syncedSignature, setSyncedSignature] = useState(() => JSON.stringify(config));
@@ -224,6 +227,13 @@ export function MobileAssistantSmsFilterSection({
     );
   };
 
+  const isBlacklist = draft.filterMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST;
+  const secondaryCount = (isBlacklist
+    ? effectiveDraft.allowSenders.length + effectiveDraft.allowKeywords.length
+    : effectiveDraft.denySenders.length + effectiveDraft.denyKeywords.length)
+    + (effectiveDraft.allowApps?.length ?? 0)
+    + (effectiveDraft.denyApps?.length ?? 0);
+
   return (
     <section class="mas-section" data-testid="mas-filter-section">
       <div class="mas-section-head">
@@ -238,29 +248,34 @@ export function MobileAssistantSmsFilterSection({
         )}
       </div>
 
-      <div class="mas-mode-switch" role="group" aria-label={t('mobile_assistant_sms.filter.mode_label')}>
-        <button
-          type="button"
-          class={`mas-mode-btn ${draft.filterMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST ? 'is-active' : ''}`}
-          data-testid="mas-mode-blacklist"
-          aria-pressed={draft.filterMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST}
-          disabled={saving}
-          onClick={() => setMode(MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST)}
-        >
-          <strong>{t('mobile_assistant_sms.filter.mode_blacklist')}</strong>
-          <span>{t('mobile_assistant_sms.filter.mode_blacklist_desc')}</span>
-        </button>
-        <button
-          type="button"
-          class={`mas-mode-btn ${draft.filterMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST ? 'is-active' : ''}`}
-          data-testid="mas-mode-whitelist"
-          aria-pressed={draft.filterMode === MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST}
-          disabled={saving}
-          onClick={() => setMode(MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST)}
-        >
-          <strong>{t('mobile_assistant_sms.filter.mode_whitelist')}</strong>
-          <span>{t('mobile_assistant_sms.filter.mode_whitelist_desc')}</span>
-        </button>
+      <div class="mas-mode-block">
+        <div class="mas-mode-switch mas-mode-switch-compact" role="group" aria-label={t('mobile_assistant_sms.filter.mode_label')}>
+          <button
+            type="button"
+            class={`mas-mode-btn is-compact ${isBlacklist ? 'is-active' : ''}`}
+            data-testid="mas-mode-blacklist"
+            aria-pressed={isBlacklist}
+            disabled={saving}
+            onClick={() => setMode(MOBILE_ASSISTANT_SMS_FILTER_MODE.BLACKLIST)}
+          >
+            {t('mobile_assistant_sms.filter.mode_blacklist')}
+          </button>
+          <button
+            type="button"
+            class={`mas-mode-btn is-compact ${!isBlacklist ? 'is-active' : ''}`}
+            data-testid="mas-mode-whitelist"
+            aria-pressed={!isBlacklist}
+            disabled={saving}
+            onClick={() => setMode(MOBILE_ASSISTANT_SMS_FILTER_MODE.WHITELIST)}
+          >
+            {t('mobile_assistant_sms.filter.mode_whitelist')}
+          </button>
+        </div>
+        <p class="mas-help mas-mode-summary" data-testid="mas-mode-summary">
+          {isBlacklist
+            ? t('mobile_assistant_sms.filter.mode_blacklist_desc')
+            : t('mobile_assistant_sms.filter.mode_whitelist_desc')}
+        </p>
       </div>
 
       {isWhitelistEmpty && (
@@ -269,7 +284,7 @@ export function MobileAssistantSmsFilterSection({
         </div>
       )}
 
-      <div class="mas-toggle-row">
+      <div class="mas-toggle-row mas-toggle-row-compact">
         <div class="mas-toggle-info">
           <span class="mas-toggle-title">{t('mobile_assistant_sms.filter.block_otp')}</span>
           <span class="mas-help">{t('mobile_assistant_sms.filter.block_otp_hint')}</span>
@@ -289,86 +304,185 @@ export function MobileAssistantSmsFilterSection({
         </label>
       </div>
 
-      <p class="mas-help">{t('mobile_assistant_sms.filter.separator_hint')}</p>
+      {isBlacklist ? (
+        <>
+          <div class="mas-preset-row" data-testid="mas-preset-chips">
+            <span class="mas-preset-label">{t('mobile_assistant_sms.filter.presets_label')}</span>
+            <button
+              type="button"
+              class="mas-preset-btn is-deny"
+              data-testid="mas-preset-ads"
+              disabled={saving}
+              onClick={() => applyPreset('denyKeywords', t('mobile_assistant_sms.filter.preset_ads_tokens'))}
+            >
+              + {t('mobile_assistant_sms.filter.preset_ads')}
+            </button>
+          </div>
+          <div class="mas-grid-2">
+            {renderTokenEditor(
+              'denySenders',
+              'mobile_assistant_sms.filter.deny_senders',
+              'mobile_assistant_sms.filter.deny_senders_placeholder',
+              'deny-senders',
+            )}
+            {renderTokenEditor(
+              'denyKeywords',
+              'mobile_assistant_sms.filter.deny_keywords',
+              'mobile_assistant_sms.filter.deny_keywords_placeholder',
+              'deny-keywords',
+            )}
+          </div>
+        </>
+      ) : (
+        <>
+          <div class="mas-preset-row" data-testid="mas-preset-chips">
+            <span class="mas-preset-label">{t('mobile_assistant_sms.filter.presets_label')}</span>
+            <button
+              type="button"
+              class="mas-preset-btn"
+              data-testid="mas-preset-bank"
+              disabled={saving}
+              onClick={() => applyPreset('allowKeywords', t('mobile_assistant_sms.filter.preset_bank_tokens'))}
+            >
+              + {t('mobile_assistant_sms.filter.preset_bank')}
+            </button>
+            <button
+              type="button"
+              class="mas-preset-btn"
+              data-testid="mas-preset-parcel"
+              disabled={saving}
+              onClick={() => applyPreset('allowKeywords', t('mobile_assistant_sms.filter.preset_parcel_tokens'))}
+            >
+              + {t('mobile_assistant_sms.filter.preset_parcel')}
+            </button>
+            <button
+              type="button"
+              class="mas-preset-btn"
+              data-testid="mas-preset-travel"
+              disabled={saving}
+              onClick={() => applyPreset('allowKeywords', t('mobile_assistant_sms.filter.preset_travel_tokens'))}
+            >
+              + {t('mobile_assistant_sms.filter.preset_travel')}
+            </button>
+          </div>
+          <div class="mas-grid-2">
+            {renderTokenEditor(
+              'allowSenders',
+              'mobile_assistant_sms.filter.allow_senders',
+              'mobile_assistant_sms.filter.allow_senders_placeholder',
+              'allow-senders',
+            )}
+            {renderTokenEditor(
+              'allowKeywords',
+              'mobile_assistant_sms.filter.allow_keywords',
+              'mobile_assistant_sms.filter.allow_keywords_placeholder',
+              'allow-keywords',
+            )}
+          </div>
+        </>
+      )}
 
-      <div class="mas-preset-row" data-testid="mas-preset-chips">
-        <span class="mas-preset-label">{t('mobile_assistant_sms.filter.presets_label')}</span>
-        <button
-          type="button"
-          class="mas-preset-btn"
-          data-testid="mas-preset-bank"
-          disabled={saving}
-          onClick={() => applyPreset('allowKeywords', t('mobile_assistant_sms.filter.preset_bank_tokens'))}
-        >
-          + {t('mobile_assistant_sms.filter.preset_bank')}
-        </button>
-        <button
-          type="button"
-          class="mas-preset-btn"
-          data-testid="mas-preset-parcel"
-          disabled={saving}
-          onClick={() => applyPreset('allowKeywords', t('mobile_assistant_sms.filter.preset_parcel_tokens'))}
-        >
-          + {t('mobile_assistant_sms.filter.preset_parcel')}
-        </button>
-        <button
-          type="button"
-          class="mas-preset-btn"
-          data-testid="mas-preset-travel"
-          disabled={saving}
-          onClick={() => applyPreset('allowKeywords', t('mobile_assistant_sms.filter.preset_travel_tokens'))}
-        >
-          + {t('mobile_assistant_sms.filter.preset_travel')}
-        </button>
-        <button
-          type="button"
-          class="mas-preset-btn is-deny"
-          data-testid="mas-preset-ads"
-          disabled={saving}
-          onClick={() => applyPreset('denyKeywords', t('mobile_assistant_sms.filter.preset_ads_tokens'))}
-        >
-          + {t('mobile_assistant_sms.filter.preset_ads')}
-        </button>
-      </div>
-
-      <div class="mas-grid-2">
-        {renderTokenEditor(
-          'allowSenders',
-          'mobile_assistant_sms.filter.allow_senders',
-          'mobile_assistant_sms.filter.allow_senders_placeholder',
-          'allow-senders',
+      <MasDisclosure
+        id="mas-filter-advanced"
+        open={advancedOpen}
+        onToggle={() => setAdvancedOpen((prev) => !prev)}
+        title={t('mobile_assistant_sms.filter.advanced_toggle')}
+        badge={secondaryCount > 0 ? String(secondaryCount) : undefined}
+        testId="mas-filter-advanced-toggle"
+        bodyTestId="mas-filter-advanced-body"
+      >
+        <p class="mas-help">{t('mobile_assistant_sms.filter.separator_hint')}</p>
+        {isBlacklist ? (
+          <div class="mas-preset-row">
+            <span class="mas-preset-label">{t('mobile_assistant_sms.filter.presets_label')}</span>
+            <button
+              type="button"
+              class="mas-preset-btn"
+              data-testid="mas-preset-bank"
+              disabled={saving}
+              onClick={() => applyPreset('allowKeywords', t('mobile_assistant_sms.filter.preset_bank_tokens'))}
+            >
+              + {t('mobile_assistant_sms.filter.preset_bank')}
+            </button>
+            <button
+              type="button"
+              class="mas-preset-btn"
+              data-testid="mas-preset-parcel"
+              disabled={saving}
+              onClick={() => applyPreset('allowKeywords', t('mobile_assistant_sms.filter.preset_parcel_tokens'))}
+            >
+              + {t('mobile_assistant_sms.filter.preset_parcel')}
+            </button>
+            <button
+              type="button"
+              class="mas-preset-btn"
+              data-testid="mas-preset-travel"
+              disabled={saving}
+              onClick={() => applyPreset('allowKeywords', t('mobile_assistant_sms.filter.preset_travel_tokens'))}
+            >
+              + {t('mobile_assistant_sms.filter.preset_travel')}
+            </button>
+          </div>
+        ) : (
+          <div class="mas-preset-row">
+            <span class="mas-preset-label">{t('mobile_assistant_sms.filter.presets_label')}</span>
+            <button
+              type="button"
+              class="mas-preset-btn is-deny"
+              data-testid="mas-preset-ads"
+              disabled={saving}
+              onClick={() => applyPreset('denyKeywords', t('mobile_assistant_sms.filter.preset_ads_tokens'))}
+            >
+              + {t('mobile_assistant_sms.filter.preset_ads')}
+            </button>
+          </div>
         )}
-        {renderTokenEditor(
-          'allowKeywords',
-          'mobile_assistant_sms.filter.allow_keywords',
-          'mobile_assistant_sms.filter.allow_keywords_placeholder',
-          'allow-keywords',
-        )}
-        {renderTokenEditor(
-          'denySenders',
-          'mobile_assistant_sms.filter.deny_senders',
-          'mobile_assistant_sms.filter.deny_senders_placeholder',
-          'deny-senders',
-        )}
-        {renderTokenEditor(
-          'denyKeywords',
-          'mobile_assistant_sms.filter.deny_keywords',
-          'mobile_assistant_sms.filter.deny_keywords_placeholder',
-          'deny-keywords',
-        )}
-        {renderTokenEditor(
-          'allowApps',
-          'mobile_assistant_sms.filter.allow_apps',
-          'mobile_assistant_sms.filter.allow_apps_placeholder',
-          'allow-apps',
-        )}
-        {renderTokenEditor(
-          'denyApps',
-          'mobile_assistant_sms.filter.deny_apps',
-          'mobile_assistant_sms.filter.deny_apps_placeholder',
-          'deny-apps',
-        )}
-      </div>
+        <div class="mas-grid-2">
+          {isBlacklist ? (
+            <>
+              {renderTokenEditor(
+                'allowSenders',
+                'mobile_assistant_sms.filter.allow_senders',
+                'mobile_assistant_sms.filter.allow_senders_placeholder',
+                'allow-senders',
+              )}
+              {renderTokenEditor(
+                'allowKeywords',
+                'mobile_assistant_sms.filter.allow_keywords',
+                'mobile_assistant_sms.filter.allow_keywords_placeholder',
+                'allow-keywords',
+              )}
+            </>
+          ) : (
+            <>
+              {renderTokenEditor(
+                'denySenders',
+                'mobile_assistant_sms.filter.deny_senders',
+                'mobile_assistant_sms.filter.deny_senders_placeholder',
+                'deny-senders',
+              )}
+              {renderTokenEditor(
+                'denyKeywords',
+                'mobile_assistant_sms.filter.deny_keywords',
+                'mobile_assistant_sms.filter.deny_keywords_placeholder',
+                'deny-keywords',
+              )}
+            </>
+          )}
+          {renderTokenEditor(
+            'allowApps',
+            'mobile_assistant_sms.filter.allow_apps',
+            'mobile_assistant_sms.filter.allow_apps_placeholder',
+            'allow-apps',
+          )}
+          {renderTokenEditor(
+            'denyApps',
+            'mobile_assistant_sms.filter.deny_apps',
+            'mobile_assistant_sms.filter.deny_apps_placeholder',
+            'deny-apps',
+          )}
+        </div>
+      </MasDisclosure>
 
       <div class="mas-save-bar">
         <button
@@ -390,11 +504,15 @@ export function MobileAssistantSmsFilterSection({
         )}
       </div>
 
-      <div class="mas-tester" data-testid="mas-filter-tester">
-        <div class="mas-tester-head">
-          <span class="mas-label">{t('mobile_assistant_sms.filter.tester_title')}</span>
-          <span class="mas-help">{t('mobile_assistant_sms.filter.tester_desc')}</span>
-        </div>
+      <MasDisclosure
+        id="mas-filter-tester-disclosure"
+        open={testerOpen}
+        onToggle={() => setTesterOpen((prev) => !prev)}
+        title={t('mobile_assistant_sms.filter.tester_title')}
+        summary={t('mobile_assistant_sms.filter.tester_desc')}
+        testId="mas-filter-tester-toggle"
+        bodyTestId="mas-filter-tester"
+      >
         <div class="mas-grid-2">
           <input
             type="text"
@@ -434,7 +552,7 @@ export function MobileAssistantSmsFilterSection({
             <span>{t(reasonLabelKey(testResult.reason))}</span>
           </div>
         )}
-      </div>
+      </MasDisclosure>
     </section>
   );
 }

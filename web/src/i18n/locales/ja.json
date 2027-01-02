@@ -9973,14 +9973,14 @@
   },
   "mobile_assistant_sms": {
     "title": "SMS 受信箱と転送",
-    "desc": "Android・iPhone ショートカット・サブ機 Webhook の SMS を一括フィルタし、必要に応じて AI セッションへ自動転送できます。",
+    "desc": "SMS やスマホ通知を AI チャットへ直接転送し、ノイズを除外して受信箱を確認できます。",
     "error_load": "SMS 設定を読み込めませんでした。",
     "error_server_upgrade_required": "SMS 受信箱には新しいサーバーが必要です。",
     "enable": "有効化",
     "disable": "無効化",
     "filter": {
-      "title": "1. スマートフィルタ",
-      "desc": "Android 同期、iPhone AppIntent、Webhook すべてに適用されます。",
+      "title": "フィルタルール",
+      "desc": "Android 同期、iPhone ショートカット、Webhook に共通適用されます。",
       "android_synced": "Android に同期済み",
       "mode_label": "フィルタモード",
       "mode_blacklist": "ブラックリスト（不要な SMS を除外）",
@@ -10029,13 +10029,14 @@
       "deny_apps": "拒否アプリ（Android）",
       "deny_apps_placeholder": "例: com.promo.app",
       "reason_deny_app": "拒否アプリリストによりブロックされました。",
-      "tester_app_placeholder": "アプリ名またはパッケージ（任意）"
+      "tester_app_placeholder": "アプリ名またはパッケージ（任意）",
+      "advanced_toggle": "詳細フィルタ（アプリ / 反対側リスト）"
     },
     "iphone": {
-      "title": "2. iPhone 単体設定（Mac 不要）",
-      "desc": "メイン機はネイティブアクション、アプリ未導入のサブ機は Webhook を使用します。",
+      "title": "接続ガイド",
+      "desc": "iPhone はネイティブ操作、予備端末は Webhook で接続します。",
       "recommended_badge": "推奨",
-      "option_a_title": "方法 A — IM.codes アプリあり（URL / JSON 不要）",
+      "option_a_title": "IM.codes App 導入済み iPhone（URL 不要）",
       "option_a_desc": "トークンや JSON の設定は不要です。",
       "option_a_step1": "「ショートカット」→「オートメーション」→ + →「メッセージ」。",
       "option_a_step2": "送信元を空欄にし「すぐに実行」を選択して次へ。",
@@ -10095,12 +10096,14 @@
       "pull_step1": "「ショートカット → オートメーション」で時刻・集中モード・CarPlay 等を「すぐに実行」で作成。",
       "pull_step2": "「IM.codes：保留アクションを取得」を追加し、actionType ごとに分岐実行。",
       "pull_step3": "各処理後に「IM.codes：実行結果を報告」を呼び出して履歴を更新。",
-      "pull_sms_tip": "iOS のコツ：標準の「メッセージを送信」アクションで「実行時に表示」をオフにすると、手動確認なしで SMS を自動送信できます。"
+      "pull_sms_tip": "iOS のコツ：標準の「メッセージを送信」アクションで「実行時に表示」をオフにすると、手動確認なしで SMS を自動送信できます。",
+      "guide_6_summary": "6 つのショートカット操作、プル取得テンプレート、SMS ヒント。",
+      "webhook_tutorial_toggle": "設定手順と JSON 例"
     },
     "rules": {
-      "title": "3. 任意の自動転送ルール",
-      "desc": "条件に合う SMS を AI セッションへ自動送信します。空のままでも mobile_sms_read で読み取れます。",
-      "add_rule": "ルールを追加",
+      "title": "チャット転送",
+      "desc": "一致したメッセージを指定の AI セッションへ自動転送します。未設定でも mobile_sms_read 用に保存されます。",
+      "add_rule": "転送ルールを追加",
       "edit_title": "ルールを編集",
       "empty": "自動転送ルールはありません。",
       "name_label": "ルール名",
@@ -10132,10 +10135,11 @@
       "app_filter": "アプリ / パッケージに含む（任意）",
       "app_placeholder": "例: Gmail, 銀行",
       "title_chip": "タイトル：{{value}}",
-      "app_chip": "アプリ：{{value}}"
+      "app_chip": "アプリ：{{value}}",
+      "conditions_toggle": "一致条件（任意・空欄ならすべて転送）"
     },
     "inbox": {
-      "title": "4. 最近の SMS 受信箱",
+      "title": "最近の受信箱",
       "desc": "検索・個別削除・一括消去が可能です。",
       "search_placeholder": "送信元・本文・ファイル名を検索…",
       "refresh": "更新",
@@ -10161,6 +10165,13 @@
       "app_notification": "アプリ通知",
       "shortcut_event": "ショートカット",
       "webhook": "Webhook"
+    },
+    "tabs": {
+      "aria_label": "SMS とイベントのタブ",
+      "rules": "チャット転送",
+      "inbox": "受信箱",
+      "filter": "フィルタ",
+      "setup": "接続ガイド"
     }
   },
   "memoryCenter": {

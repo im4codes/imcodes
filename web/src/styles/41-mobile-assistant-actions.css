@@ -339,8 +339,8 @@
 
   .mas-card .mas-token-textarea,
   .maa-card .mas-token-textarea {
-    min-height: 64px;
-    line-height: 1.45;
+    min-height: 36px;
+    line-height: 1.4;
   }
 
   .mas-card .mas-msg-top {
