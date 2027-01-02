@@ -533,4 +533,193 @@ describe('ChatView — auto-follow stability counterexamples', () => {
       }
     }
   });
+
+  it('protects default visible=false->true and preserveScrollOnReveal pending onScrollBottomFn from stale mid-list scroll', async () => {
+    // (a) preserveScrollOnReveal=false (default reveal path)
+    const defaultView = render(
+      <ChatView events={makeEvents(40) as never} loading={false} hasOlderHistory={false} sessionId="deck_autofollow_reveal_default" visible={true} preserveScrollOnReveal={false} />,
+    );
+    const defaultEl = defaultView.container.querySelector('.chat-view') as HTMLDivElement;
+    const defaultG = attachGeometry(defaultEl, { scrollTop: 0, scrollHeight: 13_000, clientHeight: 600, clientWidth: 375 });
+    await waitFor(() => expect(defaultG.scrollTop).toBe(12_400));
+    await flushFramesAndMicrotasks();
+
+    act(() => {
+      defaultView.rerender(
+        <ChatView events={makeEvents(40) as never} loading={false} hasOlderHistory={false} sessionId="deck_autofollow_reveal_default" visible={false} preserveScrollOnReveal={false} />,
+      );
+    });
+    defaultG.scrollHeight = 18_600;
+    act(() => {
+      defaultView.rerender(
+        <ChatView events={makeEvents(140) as never} loading={false} hasOlderHistory={false} sessionId="deck_autofollow_reveal_default" visible={true} preserveScrollOnReveal={false} />,
+      );
+    });
+    await flushFramesAndMicrotasks();
+    expect(defaultG.scrollTop).toBe(18_000);
+    defaultG.scrollTop = 12_400;
+    fireEvent.scroll(defaultEl);
+    await flushFramesAndMicrotasks();
+    expect(defaultView.container.querySelector('.chat-scroll-btn')).toBeNull();
+    expect(defaultG.scrollTop).toBe(18_000);
+    cleanup();
+
+    // (b) preserveScrollOnReveal=true with pending onScrollBottomFn while hidden
+    let scrollBottomFn: (() => void) | undefined;
+    const pendingView = render(
+      <ChatView
+        events={makeEvents(40) as never}
+        loading={false}
+        hasOlderHistory={false}
+        sessionId="deck_autofollow_reveal_pending"
+        visible={true}
+        preserveScrollOnReveal={true}
+        onScrollBottomFn={(fn) => { scrollBottomFn = fn; }}
+      />,
+    );
+    const pendingEl = pendingView.container.querySelector('.chat-view') as HTMLDivElement;
+    const pendingG = attachGeometry(pendingEl, { scrollTop: 0, scrollHeight: 13_000, clientHeight: 600, clientWidth: 375 });
+    await waitFor(() => expect(pendingG.scrollTop).toBe(12_400));
+    await flushFramesAndMicrotasks();
+
+    act(() => {
+      pendingView.rerender(
+        <ChatView
+          events={makeEvents(40) as never}
+          loading={false}
+          hasOlderHistory={false}
+          sessionId="deck_autofollow_reveal_pending"
+          visible={false}
+          preserveScrollOnReveal={true}
+          onScrollBottomFn={(fn) => { scrollBottomFn = fn; }}
+        />,
+      );
+    });
+    act(() => { scrollBottomFn?.(); });
+    pendingG.scrollHeight = 18_600;
+    act(() => {
+      pendingView.rerender(
+        <ChatView
+          events={makeEvents(140) as never}
+          loading={false}
+          hasOlderHistory={false}
+          sessionId="deck_autofollow_reveal_pending"
+          visible={true}
+          preserveScrollOnReveal={true}
+          onScrollBottomFn={(fn) => { scrollBottomFn = fn; }}
+        />,
+      );
+    });
+    await flushFramesAndMicrotasks();
+    expect(pendingG.scrollTop).toBe(18_000);
+    pendingG.scrollTop = 12_400;
+    fireEvent.scroll(pendingEl);
+    await flushFramesAndMicrotasks();
+    expect(pendingView.container.querySelector('.chat-scroll-btn')).toBeNull();
+    expect(pendingG.scrollTop).toBe(18_000);
+  });
+
+  it('keeps auto-follow when horizontal swipe or small thumb bounce triggers minor upward scroll before touchend', async () => {
+    const view = render(
+      <ChatView events={makeEvents(40) as never} loading={false} hasOlderHistory={false} sessionId="deck_autofollow_touch_drift" />,
+    );
+    const el = view.container.querySelector('.chat-view') as HTMLDivElement;
+    const g = attachGeometry(el, { scrollTop: 0, scrollHeight: 13_000, clientHeight: 600, clientWidth: 375 });
+    await waitFor(() => expect(g.scrollTop).toBe(12_400));
+    await flushFramesAndMicrotasks();
+    await act(async () => { await new Promise((r) => setTimeout(r, 1_600)); });
+
+    // 1) Horizontal swipe dx=90/dy=12 with -4px actual scroll drift before touchend.
+    fireEvent.touchStart(el, { touches: [{ clientX: 100, clientY: 400 }] });
+    fireEvent.touchMove(el, { touches: [{ clientX: 190, clientY: 412 }] });
+    g.scrollTop = 12_396;
+    fireEvent.scroll(el);
+    fireEvent.touchEnd(el, { touches: [] });
+    await act(async () => { await new Promise((r) => setTimeout(r, 500)); });
+    g.scrollHeight = 13_500;
+    act(() => {
+      view.rerender(<ChatView events={makeEvents(42) as never} loading={false} hasOlderHistory={false} sessionId="deck_autofollow_touch_drift" />);
+    });
+    await flushFramesAndMicrotasks();
+    expect(view.container.querySelector('.chat-scroll-btn')).toBeNull();
+    expect(g.scrollTop).toBe(12_900);
+
+    // 2) Downward pull 500->260 then +9px thumb bounce with -9px actual scroll drift before touchend.
+    fireEvent.touchStart(el, { touches: [{ clientX: 120, clientY: 500 }] });
+    fireEvent.touchMove(el, { touches: [{ clientX: 120, clientY: 260 }] });
+    fireEvent.touchMove(el, { touches: [{ clientX: 120, clientY: 269 }] });
+    g.scrollTop = 12_891;
+    fireEvent.scroll(el);
+    fireEvent.touchEnd(el, { touches: [] });
+    await act(async () => { await new Promise((r) => setTimeout(r, 500)); });
+    g.scrollHeight = 14_000;
+    act(() => {
+      view.rerender(<ChatView events={makeEvents(44) as never} loading={false} hasOlderHistory={false} sessionId="deck_autofollow_touch_drift" />);
+    });
+    await flushFramesAndMicrotasks();
+    expect(view.container.querySelector('.chat-scroll-btn')).toBeNull();
+    expect(g.scrollTop).toBe(13_400);
+  });
+
+  it('honors same-frame ArrowUp 40px right after synchronous foreground resume bottom pin', async () => {
+    const view = render(
+      <ChatView events={makeEvents(40) as never} loading={false} hasOlderHistory={false} sessionId="deck_autofollow_resume_arrowup" />,
+    );
+    const el = view.container.querySelector('.chat-view') as HTMLDivElement;
+    const g = attachGeometry(el, { scrollTop: 0, scrollHeight: 13_000, clientHeight: 600, clientWidth: 375 });
+    await waitFor(() => expect(g.scrollTop).toBe(12_400));
+    await flushFramesAndMicrotasks();
+    await act(async () => { await new Promise((r) => setTimeout(r, 1_600)); });
+
+    // Background grows list from 13,000 -> 14,000, foreground resume synchronously pins to 13,400.
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    g.scrollHeight = 14_000;
+    g.scrollTop = 12_400;
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(g.scrollTop).toBe(13_400);
+
+    // Same-frame ArrowUp scrolling 40px upward must NOT be swallowed by the programmatic pin guard.
+    fireEvent.keyDown(el, { key: 'ArrowUp' });
+    g.scrollTop = 13_360;
+    fireEvent.scroll(el);
+    expect(view.container.querySelector('.chat-scroll-btn')).not.toBeNull();
+
+    // Subsequent growth 500ms later must keep reader at 13,360.
+    await act(async () => { await new Promise((r) => setTimeout(r, 500)); });
+    g.scrollHeight = 14_500;
+    act(() => {
+      view.rerender(<ChatView events={makeEvents(42) as never} loading={false} hasOlderHistory={false} sessionId="deck_autofollow_resume_arrowup" />);
+    });
+    await flushFramesAndMicrotasks();
+    expect(view.container.querySelector('.chat-scroll-btn')).not.toBeNull();
+    expect(g.scrollTop).toBe(13_360);
+    cleanup();
+
+    // Positive control: pure synthetic scroll at the exact post-resume bottom (no keyDown)
+    // is swallowed without disengaging follow.
+    const ctrlView = render(
+      <ChatView events={makeEvents(40) as never} loading={false} hasOlderHistory={false} sessionId="deck_autofollow_resume_ctrl" />,
+    );
+    const ctrlEl = ctrlView.container.querySelector('.chat-view') as HTMLDivElement;
+    const ctrlG = attachGeometry(ctrlEl, { scrollTop: 0, scrollHeight: 13_000, clientHeight: 600, clientWidth: 375 });
+    await waitFor(() => expect(ctrlG.scrollTop).toBe(12_400));
+    await flushFramesAndMicrotasks();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    ctrlG.scrollHeight = 14_000;
+    ctrlG.scrollTop = 12_400;
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(ctrlG.scrollTop).toBe(13_400);
+    fireEvent.scroll(ctrlEl);
+    ctrlG.scrollHeight = 14_500;
+    act(() => {
+      ctrlView.rerender(<ChatView events={makeEvents(42) as never} loading={false} hasOlderHistory={false} sessionId="deck_autofollow_resume_ctrl" />);
+    });
+    await flushFramesAndMicrotasks();
+    expect(ctrlView.container.querySelector('.chat-scroll-btn')).toBeNull();
+    expect(ctrlG.scrollTop).toBe(13_900);
+  });
 });

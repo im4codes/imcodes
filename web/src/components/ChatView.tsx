@@ -225,6 +225,8 @@ import {
   PASSIVE_FOLLOW_TRANSITION_MS,
   shouldIgnorePointerScrollbarIntent,
   shouldSuppressBannerToggleRepin,
+  shouldSwallowProgrammaticPinScroll,
+  type TouchMoveDirection,
 } from '../chat-scroll-follow-guard.js';
 import {
   extractUnreadHeadBoundaryIds,
@@ -3685,8 +3687,9 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, visi
         cancelPendingResume?.();
         cancelPendingResume = null;
         if (followCanPin && root && root.scrollHeight > root.clientHeight) {
-          onProgrammaticScrollRef.current?.();
+          onProgrammaticScrollRef.current?.('pin');
           root.scrollTop = root.scrollHeight;
+          onProgrammaticScrollRef.current?.('pin', root.scrollTop);
           scrollTopRef.current = root.scrollTop;
           wasAtBottomRef.current = true;
         }
@@ -5095,6 +5098,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const touchStartYRef = useRef(0);
   const touchMinYRef = useRef(0);
   const touchScrollUpActiveRef = useRef(false);
+  const touchGestureClassRef = useRef<TouchMoveDirection>('none');
   const touchNavSuppressedRef = useRef(false);
   // Epoch ms of the last "LAST SENT" pin-banner show/hide. The banner is a
   // flow sibling of `.chat-view`, so toggling it resizes the scroll area by
@@ -5108,9 +5112,20 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const viewportTransitionUntilRef = useRef(0);
   const passiveTransitionUntilRef = useRef(0);
   const userScrollIntentSeqRef = useRef(0);
+  const programmaticIgnoreCountRef = useRef(0);
+  const programmaticIgnoreUntilRef = useRef(0);
+  const programmaticPinExpectedTopRef = useRef<number | null>(null);
+  const programmaticReaderTargetRef = useRef<{ expectedTop: number; until: number } | null>(null);
+  const clearProgrammaticScrollGuards = () => {
+    programmaticIgnoreCountRef.current = 0;
+    programmaticIgnoreUntilRef.current = 0;
+    programmaticPinExpectedTopRef.current = null;
+    programmaticReaderTargetRef.current = null;
+  };
   const invalidateKeyboardTransition = () => {
     viewportTransitionUntilRef.current = 0;
     passiveTransitionUntilRef.current = 0;
+    clearProgrammaticScrollGuards();
     userScrollIntentSeqRef.current += 1;
   };
   const suppressLoadOlderUntilRef = useRef(Date.now() + 1200);
@@ -5123,9 +5138,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // follow state to flip in ways the user did not request. The guard ignores
   // exactly ONE synthetic scroll event after a programmatic write, with a
   // 200 ms watchdog so a missed/throttled event never swallows real input.
-  const programmaticIgnoreCountRef = useRef(0);
-  const programmaticIgnoreUntilRef = useRef(0);
-  const programmaticReaderTargetRef = useRef<{ expectedTop: number; until: number } | null>(null);
   // ── New-message counter while paused ──────────────────────────────────────
   // When the user has scrolled up and follow is paused, the floating "↓"
   // button surfaces an unread count so the paused state stays observable.
@@ -7505,8 +7517,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       programmaticReaderTargetRef.current = { expectedTop, until: now + 200 };
       return;
     }
-    // Bounded one-shot: skip exactly one upcoming synthetic scroll event.
+    // Bounded one-shot: skip exactly one upcoming synthetic scroll event whose
+    // position matches the bottom pin target (distance <= 1 or expectedTop +/- 1px).
     programmaticIgnoreCountRef.current = 1;
+    programmaticPinExpectedTopRef.current = typeof expectedTop === 'number' ? expectedTop : null;
     // Watchdog: if the synthetic event is throttled or never fires, release
     // the guard after 200ms so legitimate user input never gets swallowed.
     programmaticIgnoreUntilRef.current = now + 200;
@@ -7603,6 +7617,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     if (!preserveActiveTouch) {
       touchingChatRef.current = false;
       touchScrollUpActiveRef.current = false;
+      touchGestureClassRef.current = 'none';
       touchNavSuppressedRef.current = false;
       virtualResetTouchStateRef.current?.();
     }
@@ -7674,6 +7689,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     el.scrollTop = clampToBottom && el.clientHeight > 0
       ? Math.max(0, el.scrollHeight - el.clientHeight)
       : el.scrollHeight;
+    programmaticPinExpectedTopRef.current = el.scrollTop;
     lastScrollTopRef.current = el.scrollTop;
     lastScrollHeightRef.current = el.scrollHeight;
     lastClientHeightRef.current = el.clientHeight;
@@ -8536,6 +8552,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         resetFollowRefsForSwitch(false);
         resetFollowUiStateForSwitch();
       }
+      // Arm a unified short passive transition window after all becameVisible resets
+      // and scrollToBottom(true) calls (which clear the window) so lagged mid-list
+      // WebKit scroll events never disengage auto-follow across default, preserve=true
+      // pending, or preserve=true non-pending reveal paths.
+      if (autoScrollRef.current && canPassiveBottomFollow() && !touchMomentumActiveRef.current && !hasActiveLocateSmooth()) {
+        passiveTransitionUntilRef.current = Date.now() + PASSIVE_FOLLOW_TRANSITION_MS;
+      }
+    }
+    if (becameVisible && hasPendingVisibleScroll && !preview && !hasActiveExplicitLocate() && autoScrollRef.current && canPassiveBottomFollow() && !touchMomentumActiveRef.current && !hasActiveLocateSmooth()) {
+      passiveTransitionUntilRef.current = Date.now() + PASSIVE_FOLLOW_TRANSITION_MS;
     }
     if (lastVisibleTs === 0) {
       // Clearing events to empty (e.g. server switch / refresh reset) must arm
@@ -8897,6 +8923,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       touchStartYRef.current = 0;
       touchMinYRef.current = 0;
       touchScrollUpActiveRef.current = false;
+      touchGestureClassRef.current = 'none';
       return;
     }
     if (e.touches.length === 1) {
@@ -8909,6 +8936,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       touchStartYRef.current = y;
       touchMinYRef.current = y;
       touchScrollUpActiveRef.current = false;
+      touchGestureClassRef.current = 'none';
     }
   };
   const handleTouchMove = (e: TouchEvent) => {
@@ -8930,6 +8958,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       currentY: y,
       hadScrollUp: touchScrollUpActiveRef.current,
     });
+    touchGestureClassRef.current = direction;
     if (direction === 'horizontal') return;
     if (y < touchMinYRef.current) {
       touchMinYRef.current = y;
@@ -8954,6 +8983,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const didScroll = touchDidScrollRef.current;
       touchingChatRef.current = false;
       touchScrollUpActiveRef.current = false;
+      touchGestureClassRef.current = 'none';
       touchNavSuppressedRef.current = false;
       touchDidScrollRef.current = false;
       if (!preview && didScroll) {
@@ -9050,20 +9080,24 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el || !visibleRef.current || el.clientHeight <= 0) return;
-    if (touchingChatRef.current && !preview) {
+    if (touchingChatRef.current && !preview && touchGestureClassRef.current !== 'horizontal') {
       touchDidScrollRef.current = true;
       touchMomentumActiveRef.current = true;
     } else if (touchMomentumActiveRef.current && !preview) {
       armTouchMomentumFallback();
     }
-    // Programmatic-scroll guard: if a recent `scrollToBottom(...)` call
-    // marked an upcoming synthetic event AND the resulting scrollTop is
-    // actually at the bottom (i.e. our write succeeded), swallow exactly
-    // one event. Position-aware so iOS layout shifts that reset scrollTop
-    // to 0 still reach the transient-top-jump recovery branch below.
+    const nowForGuard = Date.now();
+    const hasExplicitUserScrollUpEarly = hasActiveUserScrollIntent();
+    // Programmatic-scroll guard: swallow exactly one synthetic scroll event
+    // when it matches the written target and no explicit user upward intent is active.
     const readerProgrammatic = programmaticReaderTargetRef.current;
     if (readerProgrammatic) {
-      if (Date.now() < readerProgrammatic.until && Math.abs(el.scrollTop - readerProgrammatic.expectedTop) <= 1) {
+      if (
+        !hasExplicitUserScrollUpEarly
+        && !touchScrollUpActiveRef.current
+        && nowForGuard < readerProgrammatic.until
+        && Math.abs(el.scrollTop - readerProgrammatic.expectedTop) <= 1
+      ) {
         programmaticReaderTargetRef.current = null;
         lastScrollTopRef.current = el.scrollTop;
         lastScrollHeightRef.current = el.scrollHeight;
@@ -9075,20 +9109,29 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       }
       programmaticReaderTargetRef.current = null;
     }
-    if (
-      programmaticIgnoreCountRef.current > 0
-      && Date.now() < programmaticIgnoreUntilRef.current
-      && el.scrollHeight - el.scrollTop - el.clientHeight < 50
-    ) {
+    if (shouldSwallowProgrammaticPinScroll({
+      ignoreCount: programmaticIgnoreCountRef.current,
+      ignoreUntil: programmaticIgnoreUntilRef.current,
+      nowMs: nowForGuard,
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      expectedTop: programmaticPinExpectedTopRef.current,
+      hasExplicitUserScrollUp: hasExplicitUserScrollUpEarly,
+      touchScrollUpActive: touchScrollUpActiveRef.current,
+      pointerScrollActive: pointerScrollActiveRef.current,
+    })) {
       programmaticIgnoreCountRef.current -= 1;
+      programmaticPinExpectedTopRef.current = null;
       return;
     }
     programmaticIgnoreCountRef.current = 0;
+    programmaticPinExpectedTopRef.current = null;
     const scrollTop = el.scrollTop;
     const scrollHeight = el.scrollHeight;
     const clientHeight = el.clientHeight;
     const wasAutoFollowing = autoScrollRef.current;
-    const hasExplicitUserScrollUp = hasActiveUserScrollIntent();
+    const hasExplicitUserScrollUp = hasExplicitUserScrollUpEarly;
     const touchBusy = isTouchInteracting();
     const touchOrMomentumBusy = isTouchOrMomentumActive();
     const locateSmoothBusy = hasActiveLocateSmooth();
@@ -9125,6 +9168,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         touchInteracting: touchBusy,
         touchMomentumActive: touchOrMomentumBusy,
         touchScrollUpActive: touchScrollUpActiveRef.current,
+        touchGestureClass: touchGestureClassRef.current,
         pointerScrollActive: pointerScrollActiveRef.current,
         locateSmoothActive: locateSmoothBusy,
         anchorLocked,
@@ -9248,8 +9292,17 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (!canPassiveBottomFollow() || touchMomentumActiveRef.current || hasActiveLocateSmooth()) return;
       passiveTransitionUntilRef.current = Date.now() + PASSIVE_FOLLOW_TRANSITION_MS;
       const el = scrollRef.current;
-      if (el && isFollowingViewportLagging(el.scrollHeight, el.scrollTop, el.clientHeight, 2)) {
-        pinScrollToBottomNow(el, true);
+      if (el) {
+        if (isFollowingViewportLagging(el.scrollHeight, el.scrollTop, el.clientHeight, 2)) {
+          pinScrollToBottomNow(el, true);
+        } else {
+          // Child VirtualizedViewItems.resume() may have already pinned el.scrollTop
+          // in the same visibilitychange dispatch; sync ChatView's tracking refs so
+          // a same-frame ArrowUp is compared against the real post-resume position.
+          lastScrollTopRef.current = el.scrollTop;
+          lastScrollHeightRef.current = el.scrollHeight;
+          lastClientHeightRef.current = el.clientHeight;
+        }
       }
     };
     document.addEventListener('visibilitychange', onVisibilityOrPageShow);

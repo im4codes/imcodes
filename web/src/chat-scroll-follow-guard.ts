@@ -84,6 +84,7 @@ export interface FollowingScrollInput {
   touchInteracting: boolean;
   touchMomentumActive: boolean;
   touchScrollUpActive: boolean;
+  touchGestureClass?: TouchMoveDirection;
   pointerScrollActive: boolean;
   locateSmoothActive: boolean;
   anchorLocked: boolean;
@@ -97,20 +98,21 @@ export interface FollowingScrollInput {
  * Decide how `handleScroll` should react while auto-follow is currently on.
  *
  * Invariant: never disengage auto-follow unless the user actually scrolled
- * upward (either via an explicit gesture/key/scrollbar drag, or by a real
- * upward `scrollTop` move exceeding `disengageThreshold` on completely stable
- * geometry outside any passive transition window).
+ * upward (either via an explicit upward gesture/key/scrollbar drag, or by a
+ * real upward `scrollTop` move exceeding `disengageThreshold` outside any
+ * horizontal pan or passive transition window).
  */
 export function classifyFollowingScrollEvent(input: FollowingScrollInput): FollowingScrollAction {
   const distance = input.scrollHeight - input.scrollTop - input.clientHeight;
   const movedUpStrict = input.scrollTop < input.lastScrollTop;
   const movedUp = input.scrollTop < input.lastScrollTop - 1;
+  const explicitUpward = (
+    input.hasExplicitUserScrollUp
+    || input.touchScrollUpActive
+    || input.pointerScrollActive
+  );
 
-  if (
-    (input.hasExplicitUserScrollUp || input.touchInteracting || input.touchScrollUpActive || input.pointerScrollActive)
-    && movedUpStrict
-    && distance > 1
-  ) {
+  if (explicitUpward && movedUpStrict && distance > 1) {
     return 'disengage';
   }
 
@@ -151,8 +153,10 @@ export function classifyFollowingScrollEvent(input: FollowingScrollInput): Follo
     }
   }
 
+  const isHorizontalTouch = input.touchInteracting && input.touchGestureClass === 'horizontal';
+  const allowTouchFallbackDisengage = !input.touchInteracting || !isHorizontalTouch;
   if (
-    !input.touchInteracting
+    allowTouchFallbackDisengage
     && !input.touchMomentumActive
     && !input.locateSmoothActive
     && !input.anchorLocked
@@ -163,6 +167,37 @@ export function classifyFollowingScrollEvent(input: FollowingScrollInput): Follo
   }
 
   return 'keep';
+}
+
+export interface ProgrammaticPinScrollGuardInput {
+  ignoreCount: number;
+  ignoreUntil: number;
+  nowMs: number;
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  expectedTop: number | null;
+  hasExplicitUserScrollUp: boolean;
+  touchScrollUpActive: boolean;
+  pointerScrollActive: boolean;
+}
+
+/**
+ * Only swallow a synthetic scroll event triggered by a programmatic bottom pin
+ * when there is no explicit user upward intent AND the reported scrollTop is
+ * actually at the bottom (or matches the recorded pin target within 1px).
+ */
+export function shouldSwallowProgrammaticPinScroll(input: ProgrammaticPinScrollGuardInput): boolean {
+  if (input.ignoreCount <= 0 || input.nowMs >= input.ignoreUntil) return false;
+  if (input.hasExplicitUserScrollUp || input.touchScrollUpActive || input.pointerScrollActive) {
+    return false;
+  }
+  const distance = input.scrollHeight - input.scrollTop - input.clientHeight;
+  if (distance <= 1) return true;
+  if (input.expectedTop !== null && Math.abs(input.scrollTop - input.expectedTop) <= 1) {
+    return true;
+  }
+  return false;
 }
 
 export interface BannerToggleRepinInput {

@@ -8,6 +8,7 @@ import {
   isFollowingViewportLagging,
   shouldIgnorePointerScrollbarIntent,
   shouldSuppressBannerToggleRepin,
+  shouldSwallowProgrammaticPinScroll,
   type FollowingScrollInput,
 } from '../src/chat-scroll-follow-guard.js';
 
@@ -185,7 +186,7 @@ describe('chat-scroll-follow-guard', () => {
       }))).toBe('disengage');
     });
 
-    it('keeps gesture untouched during bottom rubber-band or active touch without upward drag', () => {
+    it('keeps gesture untouched during bottom rubber-band, horizontal pan, or small touch bounce', () => {
       expect(classifyFollowingScrollEvent(baseFollowInput({
         scrollTop: 1_040,
         lastScrollTop: 1_000,
@@ -196,6 +197,26 @@ describe('chat-scroll-follow-guard', () => {
         touchInteracting: true,
       }))).toBe('keep');
       expect(classifyFollowingScrollEvent(baseFollowInput({
+        scrollTop: 996,
+        lastScrollTop: 1_000,
+        scrollHeight: 1_200,
+        lastScrollHeight: 1_200,
+        clientHeight: 200,
+        lastClientHeight: 200,
+        touchInteracting: true,
+        touchGestureClass: 'horizontal',
+      }))).toBe('keep');
+      expect(classifyFollowingScrollEvent(baseFollowInput({
+        scrollTop: 991,
+        lastScrollTop: 1_000,
+        scrollHeight: 1_200,
+        lastScrollHeight: 1_200,
+        clientHeight: 200,
+        lastClientHeight: 200,
+        touchInteracting: true,
+        touchGestureClass: 'scroll-down',
+      }))).toBe('keep');
+      expect(classifyFollowingScrollEvent(baseFollowInput({
         scrollTop: 950,
         lastScrollTop: 1_000,
         scrollHeight: 1_200,
@@ -204,6 +225,17 @@ describe('chat-scroll-follow-guard', () => {
         lastClientHeight: 200,
         touchMomentumActive: true,
       }))).toBe('keep');
+      // Large native upward scroll with touchstart only (no touchmove) still disengages.
+      expect(classifyFollowingScrollEvent(baseFollowInput({
+        scrollTop: 700,
+        lastScrollTop: 1_000,
+        scrollHeight: 1_200,
+        lastScrollHeight: 1_200,
+        clientHeight: 200,
+        lastClientHeight: 200,
+        touchInteracting: true,
+        touchGestureClass: 'none',
+      }))).toBe('disengage');
     });
 
     it('handles viewport shrink and growth without disengaging auto-follow', () => {
@@ -261,6 +293,47 @@ describe('chat-scroll-follow-guard', () => {
         scrollTop: 1_000,
         lastScrollTop: 1_000,
       })).toBe(true);
+    });
+  });
+
+  describe('shouldSwallowProgrammaticPinScroll', () => {
+    it('swallows only matching synthetic bottom pin events with no user upward intent', () => {
+      expect(shouldSwallowProgrammaticPinScroll({
+        ignoreCount: 1,
+        ignoreUntil: 2_000,
+        nowMs: 1_900,
+        scrollTop: 13_400,
+        scrollHeight: 14_000,
+        clientHeight: 600,
+        expectedTop: 13_400,
+        hasExplicitUserScrollUp: false,
+        touchScrollUpActive: false,
+        pointerScrollActive: false,
+      })).toBe(true);
+      expect(shouldSwallowProgrammaticPinScroll({
+        ignoreCount: 1,
+        ignoreUntil: 2_000,
+        nowMs: 1_900,
+        scrollTop: 13_360,
+        scrollHeight: 14_000,
+        clientHeight: 600,
+        expectedTop: 13_400,
+        hasExplicitUserScrollUp: false,
+        touchScrollUpActive: false,
+        pointerScrollActive: false,
+      })).toBe(false);
+      expect(shouldSwallowProgrammaticPinScroll({
+        ignoreCount: 1,
+        ignoreUntil: 2_000,
+        nowMs: 1_900,
+        scrollTop: 13_399,
+        scrollHeight: 14_000,
+        clientHeight: 600,
+        expectedTop: 13_400,
+        hasExplicitUserScrollUp: true,
+        touchScrollUpActive: false,
+        pointerScrollActive: false,
+      })).toBe(false);
     });
   });
 
