@@ -1409,7 +1409,9 @@
     "identityHistoryConflictRefreshFailed": "发生冲突后未能加载最新已保存版本。请先点击刷新并确认最新内容后再重试恢复。",
     "identityHistoryConflictRemoteHeading": "服务器最新已保存版本（v{{revision}}）——确认恢复后将被替换",
     "identityHistoryRemoteDeleted": "（服务器端已删除 / 为空）",
-    "identityHistoryDiffLegendRemote": "对比服务器最新已保存版本 (-) 与所选版本 (+)"
+    "identityHistoryDiffLegendRemote": "对比服务器最新已保存版本 (-) 与所选版本 (+)",
+    "send_target_unavailable": "目标会话不可用，内容已保留。",
+    "send_failed_disconnected": "连接不可用，消息未发出，内容已保留。"
   },
   "ccPreset": {
     "toolbarButton": "BYOK",
@@ -2250,7 +2252,8 @@
     "auto_dictate_decline": "不用了",
     "auto_dictate_enabled_toast": "自动听写已开启",
     "auto_dictate_disabled_toast": "自动听写已关闭",
-    "send_failed_generic": "发送失败，语音文字已保留，请重试。"
+    "send_failed_generic": "发送失败，语音文字已保留，请重试。",
+    "dictation_draft_found": "发现 {{time}} 未发送的语音草稿（{{count}} 字）"
   },
   "p2p": {
     "final_original_request_reminder": "在完成讨论综合后，务必直接落实并完整回应用户的原始请求，不要只停留在讨论总结。\n用户的原始请求是：\"{{request}}\"",

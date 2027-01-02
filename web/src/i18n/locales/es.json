@@ -1409,7 +1409,9 @@
     "identityHistoryConflictRefreshFailed": "No se pudo cargar la última versión guardada tras el conflicto. Pulsa Actualizar antes de reintentar.",
     "identityHistoryConflictRemoteHeading": "Última versión guardada en el servidor (v{{revision}}) — se reemplazará al restaurar",
     "identityHistoryRemoteDeleted": "(Eliminada / vacía en el servidor)",
-    "identityHistoryDiffLegendRemote": "Comparando la última versión guardada remota (-) con la versión seleccionada (+)"
+    "identityHistoryDiffLegendRemote": "Comparando la última versión guardada remota (-) con la versión seleccionada (+)",
+    "send_target_unavailable": "La sesión de destino no está disponible. Tu mensaje se ha conservado.",
+    "send_failed_disconnected": "Conexión no disponible: no se pudo enviar el mensaje. Tu texto se ha conservado."
   },
   "ccPreset": {
     "toolbarButton": "BYOK",
@@ -2250,7 +2252,8 @@
     "auto_dictate_decline": "Ahora no",
     "auto_dictate_enabled_toast": "Dictado automático activado",
     "auto_dictate_disabled_toast": "Dictado automático desactivado",
-    "send_failed_generic": "No se pudo enviar el mensaje. Tu texto sigue aquí; inténtalo de nuevo."
+    "send_failed_generic": "No se pudo enviar el mensaje. Tu texto sigue aquí; inténtalo de nuevo.",
+    "dictation_draft_found": "Borrador de voz sin enviar de {{time}} ({{count}} caracteres)"
   },
   "p2p": {
     "final_original_request_reminder": "No te quedes solo en el resumen de la discusión. Después de sintetizarla, asegúrate de responder y ejecutar directamente la solicitud original del usuario.\nLa solicitud original del usuario es: \"{{request}}\"",

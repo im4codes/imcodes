@@ -345,4 +345,118 @@ describe('VoiceOverlay send feedback, stop-drain resilience, and crash-safe dict
     expect(readVoiceDictationDraft('srv-1:origin')?.text).toBe('origin words');
     expect(readVoiceDictationDraft('srv-1:other')).toBeNull();
   });
+
+  it('auto-recovers dictation appended over an existing draft baseline on reload and hands it back on close', async () => {
+    const scope = 'srv-1:append-base';
+    const onDismissWithDraft = vi.fn(() => true);
+    const { unmount } = render(
+      <VoiceOverlay
+        open
+        initialText="old draft"
+        draftScope={scope}
+        onSend={() => 'accepted'}
+        onDismissWithDraft={onDismissWithDraft}
+        onClose={vi.fn()}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    act(() => {
+      voiceApi.partialHandler?.('appended words');
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    expect(readVoiceDictationDraft(scope)).toMatchObject({
+      text: 'old draft appended words',
+      baseText: 'old draft',
+    });
+    unmount();
+
+    // Reload left pre-dictation baseline in composer; opening overlay must auto-recover full text.
+    render(
+      <VoiceOverlay
+        open
+        initialText="old draft"
+        draftScope={scope}
+        onSend={() => 'accepted'}
+        onDismissWithDraft={onDismissWithDraft}
+        onClose={vi.fn()}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    expect(getTextarea().value).toBe('old draft appended words');
+
+    fireEvent.click(screen.getByLabelText('common.close'));
+    expect(onDismissWithDraft).toHaveBeenCalledWith('old draft appended words');
+    expect(readVoiceDictationDraft(scope)).toBeNull();
+  });
+
+  it('offers recovery without deleting a conflicting draft when composer changed to different text', async () => {
+    const scope = 'srv-1:conflict-base';
+    writeVoiceDictationDraft({
+      scope,
+      text: 'old draft appended words',
+      baseText: 'old draft',
+      source: 'overlay',
+    });
+    const onDismissWithDraft = vi.fn(() => true);
+    const { unmount } = render(
+      <VoiceOverlay
+        open
+        initialText="newer unrelated draft"
+        draftScope={scope}
+        onSend={() => 'accepted'}
+        onDismissWithDraft={onDismissWithDraft}
+        onClose={vi.fn()}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    expect(getTextarea().value).toBe('newer unrelated draft');
+    expect(screen.getByTestId('voice-dictation-recovery')).toBeTruthy();
+
+    // Closing unchanged must NOT wipe the conflicting draft backup.
+    fireEvent.click(screen.getByLabelText('common.close'));
+    expect(readVoiceDictationDraft(scope)?.text).toBe('old draft appended words');
+    unmount();
+
+    // Reopening and clicking Restore recovers the saved dictation.
+    render(
+      <VoiceOverlay
+        open
+        initialText="newer unrelated draft"
+        draftScope={scope}
+        onSend={() => 'accepted'}
+        onDismissWithDraft={onDismissWithDraft}
+        onClose={vi.fn()}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    fireEvent.click(screen.getByTestId('voice-dictation-restore-btn'));
+    expect(getTextarea().value).toBe('old draft appended words');
+    expect(screen.queryByTestId('voice-dictation-recovery')).toBeNull();
+  });
+
+  it('persists hold-to-talk handoff dictation immediately and hands it back on close when initialDraftBaseText differs', async () => {
+    const scope = 'srv-1:hold-handoff';
+    const onDismissWithDraft = vi.fn(() => true);
+    render(
+      <VoiceOverlay
+        open
+        initialText="prefix spoken text"
+        initialDraftBaseText="prefix"
+        autoStartListening={false}
+        draftScope={scope}
+        onSend={() => 'accepted'}
+        onDismissWithDraft={onDismissWithDraft}
+        onClose={vi.fn()}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(readVoiceDictationDraft(scope)).toMatchObject({
+      text: 'prefix spoken text',
+      baseText: 'prefix',
+    });
+
+    fireEvent.click(screen.getByLabelText('common.close'));
+    expect(onDismissWithDraft).toHaveBeenCalledWith('prefix spoken text');
+    expect(readVoiceDictationDraft(scope)).toBeNull();
+  });
 });

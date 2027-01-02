@@ -18,6 +18,8 @@ export interface VoiceDictationDraft {
   version: 1;
   scope: string;
   text: string;
+  /** Pre-dictation composer draft baseline so reloads can tell whether sessionStorage is stale. */
+  baseText?: string;
   source: VoiceDictationDraftSource;
   updatedAt: number;
 }
@@ -60,12 +62,18 @@ function parseDraft(raw: string, expectedScope?: string): VoiceDictationDraft | 
   ) {
     return null;
   }
+  const baseText = typeof draft.baseText === 'string'
+    ? (draft.baseText.length > DICTATION_DRAFT_MAX_CHARS
+      ? draft.baseText.slice(0, DICTATION_DRAFT_MAX_CHARS)
+      : draft.baseText)
+    : undefined;
   return {
     version: 1,
     scope: draft.scope,
     text: draft.text.length > DICTATION_DRAFT_MAX_CHARS
       ? draft.text.slice(0, DICTATION_DRAFT_MAX_CHARS)
       : draft.text,
+    ...(baseText !== undefined ? { baseText } : {}),
     source: draft.source,
     updatedAt: draft.updatedAt,
   };
@@ -130,6 +138,7 @@ export function writeVoiceDictationDraft(
   input: {
     scope: string | null | undefined;
     text: string;
+    baseText?: string;
     source: VoiceDictationDraftSource;
   },
   storage: Storage | null = defaultStorage(),
@@ -148,10 +157,16 @@ export function writeVoiceDictationDraft(
   const boundedText = input.text.length > DICTATION_DRAFT_MAX_CHARS
     ? input.text.slice(0, DICTATION_DRAFT_MAX_CHARS)
     : input.text;
+  const boundedBaseText = input.baseText !== undefined
+    ? (input.baseText.length > DICTATION_DRAFT_MAX_CHARS
+      ? input.baseText.slice(0, DICTATION_DRAFT_MAX_CHARS)
+      : input.baseText)
+    : undefined;
   const payload = JSON.stringify({
     version: 1,
     scope: input.scope,
     text: boundedText,
+    ...(boundedBaseText !== undefined ? { baseText: boundedBaseText } : {}),
     source: input.source,
     updatedAt: now,
   } satisfies VoiceDictationDraft);

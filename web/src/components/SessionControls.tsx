@@ -4323,9 +4323,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, { includeResize: false }), []);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const voiceOverlayInitialSnapshotRef = useRef('');
+  const inlineDictationBaseTextRef = useRef('');
   const inlineDictationLastSaveAtRef = useRef(0);
   const inlineDictationLastSavedTextRef = useRef('');
   const [voiceOverlayInitialText, setVoiceOverlayInitialText] = useState<string | null>(null);
+  const [voiceOverlayInitialBaseText, setVoiceOverlayInitialBaseText] = useState<string | null>(null);
   const [voiceOverlayAutoStart, setVoiceOverlayAutoStart] = useState(true);
   const [inlineVoiceActive, setInlineVoiceActive] = useState(false);
   const [inlineVoiceExpanded, setInlineVoiceExpanded] = useState(false);
@@ -6500,17 +6502,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useEffect(() => {
     if (!draftKey || !divRef.current) return;
     const saved = safeSessionStorageGetItem(draftKey);
-    const crashRecovered = !saved && voiceNotepadDraftScope
-      ? readVoiceDictationDraft(voiceNotepadDraftScope)?.text ?? null
-      : null;
-    const restored = saved || crashRecovered;
+    const dictationDraft = voiceNotepadDraftScope ? readVoiceDictationDraft(voiceNotepadDraftScope) : null;
+    const shouldAutoRecoverDictation = Boolean(
+      dictationDraft
+      && dictationDraft.text !== saved
+      && (
+        !saved
+        || (dictationDraft.baseText !== undefined && dictationDraft.baseText === saved)
+      ),
+    );
+    const restored = shouldAutoRecoverDictation ? dictationDraft!.text : saved;
     if (restored) {
       writeComposerManualText(divRef.current, restored);
       setHasText(!!restored.trim());
       publishComposerText(restored);
       draftRef.current = restored;
-      if (!saved && crashRecovered) {
-        safeSessionStorageSetItem(draftKey, crashRecovered);
+      if (shouldAutoRecoverDictation) {
+        safeSessionStorageSetItem(draftKey, restored);
       }
     } else {
       setInlineVoiceExpanded(false);
@@ -10732,6 +10740,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     if (!scopedWs && !serverId) {
       // Truly unreachable: neither a matching WebSocket nor a serverId for HTTP/outbox delivery.
+      showSendWarning(t('session.send_failed_disconnected'));
       return null;
     }
     // Single-flight FIFO: when disconnected or when this scope already has a
@@ -10857,7 +10866,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       onDispatched?: (transport: 'ws' | 'http') => void;
     },
   ): 'accepted' | 'rejected' => {
-    if (!activeSession) return 'rejected';
+    if (!activeSession) {
+      showSendWarning(t('session.send_target_unavailable'));
+      return 'rejected';
+    }
     const uploadWarning = options?.programmaticDelegation ? null : getUploadSendWarning();
     if (uploadWarning) {
       showSendWarning(uploadWarning);
@@ -10927,7 +10939,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     };
     if (effectiveRuntimeType === 'transport' && !isP2pSend && !isDelegationSend && payload.text.trim() === '/stop') {
       showStopFeedback();
-      if (!cancelActiveTransportTurn()) return 'rejected';
+      if (!cancelActiveTransportTurn()) {
+        showSendWarning(t('session.stop_queue_unconfirmed'));
+        return 'rejected';
+      }
       if (options?.clearComposer) clearComposerState({ preserveMountedSkills: Boolean(payload.preservesMountedSkills) });
       return 'accepted';
     }
@@ -10965,8 +10980,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           // still references an alias loses its value.
           ...buildAliasSendExtra(payload.text, aliasAll),
         });
-        if (!mutationCommandId) return 'rejected';
-      } catch {
+        if (!mutationCommandId) {
+          showSendWarning(t('session.send_failed_disconnected'));
+          return 'rejected';
+        }
+      } catch (err) {
+        showSendWarning(formatSessionSendErrorMessage(err) || t('session.send_failed_disconnected'));
         return 'rejected';
       }
       if (previousEntry) {
@@ -11004,11 +11023,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           options?.onDispatched?.(t);
         },
         directFailureReporting: options?.programmaticDelegation,
-      })) return 'rejected';
+      })) {
+        if (!lastSendWarningRef.current) showSendWarning(t('session.send_failed_disconnected'));
+        return 'rejected';
+      }
     } catch (err) {
       if (options?.programmaticDelegation || isTerminalSessionSendError(err)) {
         localFailure = formatSessionSendErrorMessage(err);
-        if (shouldShowAsQueued) showSendWarning(localFailure);
+        if (!options?.programmaticDelegation) showSendWarning(localFailure);
       } else {
         enqueueReconnectOutboxEntry({
           scope: {
@@ -11426,7 +11448,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     },
   ): 'accepted' | 'pending' | 'rejected' => {
     closeQuickSuggestions();
-    if (!payload) return 'rejected';
+    if (!payload) {
+      showSendWarning(t('session.send_target_unavailable'));
+      return 'rejected';
+    }
     const validationError = getSendValidationError(payload);
     if (validationError) {
       showSendWarning(validationError);
@@ -11561,7 +11586,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         currentEditing !== inlineDictationLastSavedTextRef.current
         && nowMs - inlineDictationLastSaveAtRef.current >= DICTATION_DRAFT_SAVE_INTERVAL_MS
       ) {
-        if (writeVoiceDictationDraft({ scope: inlineScope, text: currentEditing, source: 'inline' }, undefined, nowMs)) {
+        if (writeVoiceDictationDraft({
+          scope: inlineScope,
+          text: currentEditing,
+          baseText: inlineDictationBaseTextRef.current,
+          source: 'inline',
+        }, undefined, nowMs)) {
           inlineDictationLastSavedTextRef.current = currentEditing;
           inlineDictationLastSaveAtRef.current = nowMs;
         }
@@ -11649,7 +11679,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       } else {
         if (wasActive && voiceNotepadDraftScopeRef.current) {
           const nowMs = Date.now();
-          if (writeVoiceDictationDraft({ scope: voiceNotepadDraftScopeRef.current, text: stoppedText, source: 'inline' }, undefined, nowMs)) {
+          if (writeVoiceDictationDraft({
+            scope: voiceNotepadDraftScopeRef.current,
+            text: stoppedText,
+            baseText: inlineDictationBaseTextRef.current,
+            source: 'inline',
+          }, undefined, nowMs)) {
             inlineDictationLastSavedTextRef.current = stoppedText;
             inlineDictationLastSaveAtRef.current = nowMs;
           }
@@ -12121,6 +12156,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         }
         setVoiceOpen(false);
         setVoiceOverlayInitialText(null);
+        setVoiceOverlayInitialBaseText(null);
         setVoiceOverlayAutoStart(true);
       },
       onConfirmedRejected: (reason) => {
@@ -12128,6 +12164,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         options?.onRejected?.(reason);
       },
       onCanceled: () => {
+        clearSendWarning();
         reopenWithText();
         options?.onPendingCanceled?.();
       },
@@ -12136,7 +12173,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       options?.onRejected?.(lastSendWarningRef.current ?? undefined);
     }
     return outcome;
-  }, [buildSendPayload, requestSend]);
+  }, [buildSendPayload, clearSendWarning, requestSend]);
 
   const handleVoiceOverlaySend = useCallback(
     (voiceText: string) => handleVoiceSend(voiceText, { reopenOverlay: true }),
@@ -12154,6 +12191,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     draftRef.current = pendingText;
     if (draftKey) safeSessionStorageSetItem(draftKey, pendingText);
     setVoiceOverlayInitialText(pendingText);
+    setVoiceOverlayInitialBaseText(null);
     setVoiceOverlayAutoStart(false);
     setVoiceOpen(false);
   }, [draftKey, publishComposerText]);
@@ -12189,7 +12227,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       const text = readComposerElementText(el, { preserveEditingLines: true });
       if (!text.trim()) return;
       const nowMs = Date.now();
-      if (writeVoiceDictationDraft({ scope, text, source: 'inline' }, undefined, nowMs)) {
+      if (writeVoiceDictationDraft({
+        scope,
+        text,
+        baseText: inlineDictationBaseTextRef.current,
+        source: 'inline',
+      }, undefined, nowMs)) {
         inlineDictationLastSavedTextRef.current = text;
         inlineDictationLastSaveAtRef.current = nowMs;
       }
@@ -12212,11 +12255,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!hasVoiceNotepadDraft && VoiceInput.isAvailable()) {
       primeVoiceInputGesture({ deferAudioPause: false, projectKey: resolvedVoiceHotwordProjectKey });
     }
+    clearSendWarning();
     voiceOverlayInitialSnapshotRef.current = divRef.current ? readComposerElementText(divRef.current) : '';
     setVoiceOverlayInitialText(null);
+    setVoiceOverlayInitialBaseText(null);
     setVoiceOverlayAutoStart(true);
     setVoiceOpen(true);
-  }, [clearDeferredPrimeCancel, hasVoiceNotepadDraft, resolvedVoiceHotwordProjectKey]);
+  }, [clearDeferredPrimeCancel, clearSendWarning, hasVoiceNotepadDraft, resolvedVoiceHotwordProjectKey]);
 
   const pulseInlineRecognizing = useCallback(() => {
     setInlineVoiceRecognizing(true);
@@ -12300,6 +12345,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
     }
     const fullText = readComposerElementText(el, { preserveEditingLines: true });
+    inlineDictationBaseTextRef.current = fullText;
     const start = existingSel ? Math.min(existingSel.start, fullText.length) : fullText.length;
     const end = existingSel ? Math.min(existingSel.end, fullText.length) : fullText.length;
     const prefix = fullText.slice(0, start);
@@ -13639,8 +13685,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             didPrimeVoiceGestureRef.current = false;
             cancelVoiceInputGesturePrime();
           }
-          voiceOverlayInitialSnapshotRef.current = divRef.current ? readComposerElementText(divRef.current) : '';
+          clearSendWarning();
+          const handoffScope = voiceNotepadDraftScopeRef.current;
+          if (handoffScope && combined.trim() && combined !== tx.baseText) {
+            writeVoiceDictationDraft({
+              scope: handoffScope,
+              text: combined,
+              baseText: tx.baseText,
+              source: 'overlay',
+            });
+          }
+          voiceOverlayInitialSnapshotRef.current = tx.baseText;
           setVoiceOverlayInitialText(combined);
+          setVoiceOverlayInitialBaseText(tx.baseText);
           setVoiceOverlayAutoStart(false);
           setVoiceOpen(true);
           return;
@@ -22041,8 +22098,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     <VoiceOverlay
       open={voiceOpen}
       onClose={() => {
+        clearSendWarning();
         setVoiceOpen(false);
         setVoiceOverlayInitialText(null);
+        setVoiceOverlayInitialBaseText(null);
         setVoiceOverlayAutoStart(true);
       }}
       onSend={handleVoiceOverlaySend}
@@ -22067,6 +22126,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         : undefined}
       autoStartListening={voiceOverlayAutoStart}
       initialText={voiceOverlayInitialText !== null ? voiceOverlayInitialText : (divRef.current ? readComposerElementText(divRef.current) : '')}
+      initialDraftBaseText={voiceOverlayInitialBaseText}
     />
     {p2pConfigOpen && (
       <P2pConfigPanel

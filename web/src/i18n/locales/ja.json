@@ -1409,7 +1409,9 @@
     "identityHistoryConflictRefreshFailed": "競合後に最新の保存済みバージョンを取得できませんでした。再試行する前に「更新」を押してください。",
     "identityHistoryConflictRemoteHeading": "サーバーの最新保存済みバージョン (v{{revision}}) — 復元時に置き換えられます",
     "identityHistoryRemoteDeleted": "（サーバー上で削除済み / 空）",
-    "identityHistoryDiffLegendRemote": "サーバーの最新保存済みバージョン (-) と選択バージョン (+) の比較"
+    "identityHistoryDiffLegendRemote": "サーバーの最新保存済みバージョン (-) と選択バージョン (+) の比較",
+    "send_target_unavailable": "対象セッションを利用できません。メッセージは保持されています。",
+    "send_failed_disconnected": "接続できないため送信できませんでした。テキストは保持されています。"
   },
   "ccPreset": {
     "toolbarButton": "BYOK",
@@ -2250,7 +2252,8 @@
     "auto_dictate_decline": "不要",
     "auto_dictate_enabled_toast": "自動音声入力がオンになりました",
     "auto_dictate_disabled_toast": "自動音声入力がオフになりました",
-    "send_failed_generic": "送信できませんでした。テキストは保持されています。もう一度お試しください。"
+    "send_failed_generic": "送信できませんでした。テキストは保持されています。もう一度お試しください。",
+    "dictation_draft_found": "{{time}} の未送信の音声下書き（{{count}} 文字）"
   },
   "p2p": {
     "final_original_request_reminder": "議論の要約だけで終わらせず、議論を統合した後は必ず元のユーザー依頼に直接対応してください。\n元のユーザー依頼: \"{{request}}\"",

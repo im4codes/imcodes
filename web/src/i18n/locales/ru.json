@@ -1409,7 +1409,9 @@
     "identityHistoryConflictRefreshFailed": "Не удалось загрузить последнюю сохранённую версию после конфликта. Нажмите «Обновить» перед повтором.",
     "identityHistoryConflictRemoteHeading": "Последняя версия на сервере (v{{revision}}) — будет заменена при восстановлении",
     "identityHistoryRemoteDeleted": "(Удалено / пусто на сервере)",
-    "identityHistoryDiffLegendRemote": "Сравнение последней версии на сервере (-) с выбранной версией (+)"
+    "identityHistoryDiffLegendRemote": "Сравнение последней версии на сервере (-) с выбранной версией (+)",
+    "send_target_unavailable": "Целевая сессия недоступна. Сообщение сохранено.",
+    "send_failed_disconnected": "Нет соединения — сообщение не отправлено. Текст сохранён."
   },
   "ccPreset": {
     "toolbarButton": "BYOK",
@@ -2250,7 +2252,8 @@
     "auto_dictate_decline": "Нет, спасибо",
     "auto_dictate_enabled_toast": "Автодиктовка включена",
     "auto_dictate_disabled_toast": "Автодиктовка выключена",
-    "send_failed_generic": "Не удалось отправить сообщение. Текст сохранён — попробуйте снова."
+    "send_failed_generic": "Не удалось отправить сообщение. Текст сохранён — попробуйте снова.",
+    "dictation_draft_found": "Неотправленный голосовой черновик от {{time}} ({{count}} симв.)"
   },
   "p2p": {
     "final_original_request_reminder": "Не ограничивайся только сводкой обсуждения. После синтеза обсуждения обязательно напрямую выполни и полностью ответь на исходный запрос пользователя.\nИсходный запрос пользователя: \"{{request}}\"",

@@ -1409,7 +1409,9 @@
     "identityHistoryConflictRefreshFailed": "Could not load the latest saved version after a conflict. Click Refresh before retrying restore.",
     "identityHistoryConflictRemoteHeading": "Latest saved version on server (v{{revision}}) — will be replaced if you restore",
     "identityHistoryRemoteDeleted": "(Deleted / empty on server)",
-    "identityHistoryDiffLegendRemote": "Comparing latest saved remote version (-) with selected version (+)"
+    "identityHistoryDiffLegendRemote": "Comparing latest saved remote version (-) with selected version (+)",
+    "send_target_unavailable": "Target session is unavailable. Your message was kept.",
+    "send_failed_disconnected": "Connection unavailable — couldn't send message. Your text was kept."
   },
   "ccPreset": {
     "toolbarButton": "BYOK",
@@ -2250,7 +2252,8 @@
     "auto_dictate_decline": "No thanks",
     "auto_dictate_enabled_toast": "Auto-dictation enabled",
     "auto_dictate_disabled_toast": "Auto-dictation disabled",
-    "send_failed_generic": "Couldn't send message. Your text is still here — please try again."
+    "send_failed_generic": "Couldn't send message. Your text is still here — please try again.",
+    "dictation_draft_found": "Unsent voice draft from {{time}} ({{count}} characters)"
   },
   "p2p": {
     "final_original_request_reminder": "After synthesizing the discussion, directly address and fulfill the user's original request instead of stopping at a discussion summary.\nThe original user request is: \"{{request}}\"",

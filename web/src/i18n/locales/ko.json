@@ -1409,7 +1409,9 @@
     "identityHistoryConflictRefreshFailed": "충돌 후 최신 저장 버전을 불러오지 못했습니다. 다시 복원하기 전에 새로고침을 눌러주세요.",
     "identityHistoryConflictRemoteHeading": "서버의 최신 저장 버전 (v{{revision}}) — 복원 시 대체됩니다",
     "identityHistoryRemoteDeleted": "(서버에서 삭제됨 / 비어 있음)",
-    "identityHistoryDiffLegendRemote": "서버 최신 저장 버전 (-)과 선택한 버전 (+) 비교"
+    "identityHistoryDiffLegendRemote": "서버 최신 저장 버전 (-)과 선택한 버전 (+) 비교",
+    "send_target_unavailable": "대상 세션을 사용할 수 없습니다. 메시지는 유지되었습니다.",
+    "send_failed_disconnected": "연결할 수 없어 메시지를 보내지 못했습니다. 텍스트는 유지되었습니다."
   },
   "ccPreset": {
     "toolbarButton": "BYOK",
@@ -2250,7 +2252,8 @@
     "auto_dictate_decline": "아니요",
     "auto_dictate_enabled_toast": "자동 받아쓰기가 켜졌습니다",
     "auto_dictate_disabled_toast": "자동 받아쓰기가 꺼졌습니다",
-    "send_failed_generic": "전송하지 못했습니다. 텍스트는 유지되어 있습니다. 다시 시도해 주세요."
+    "send_failed_generic": "전송하지 못했습니다. 텍스트는 유지되어 있습니다. 다시 시도해 주세요.",
+    "dictation_draft_found": "{{time}}의 미전송 음성 초안 ({{count}}자)"
   },
   "p2p": {
     "final_original_request_reminder": "토론 요약으로 끝내지 말고, 논의를 종합한 뒤에는 반드시 원래 사용자 요청을 직접 완전히 처리하세요.\n원래 사용자 요청: \"{{request}}\"",

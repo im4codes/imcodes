@@ -3231,4 +3231,153 @@ describe('SessionControls (attachments & uploads)', () => {
     deleteVoiceDictationDraft('srv-inc:session:sess-inc');
   });
 
+  it('recovers appended dictation on normal reload when sessionStorage still holds the pre-dictation baseline, and keeps conflicting drafts intact', async () => {
+    const {
+      writeVoiceDictationDraft,
+      readVoiceDictationDraft,
+      deleteVoiceDictationDraft,
+    } = await import('../../src/voice-dictation-draft.js');
+    localStorage.clear();
+    sessionStorage.clear();
+
+    // Case 1: sessionStorage still has the pre-dictation baseline -> auto-recover full text.
+    const baseScope = 'srv-base:session:sess-base';
+    sessionStorage.setItem(`rcc_draft_${baseScope}`, 'existing draft');
+    writeVoiceDictationDraft({
+      scope: baseScope,
+      text: 'existing draft appended speech',
+      baseText: 'existing draft',
+      source: 'overlay',
+    });
+    const view1 = render(
+      <SessionControls
+        ws={makeWs() as any}
+        activeSession={makeSession({ name: 'sess-base' })}
+        quickData={makeQuickData() as any}
+        serverId="srv-base"
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('textbox').textContent).toBe('existing draft appended speech');
+    });
+    expect(sessionStorage.getItem(`rcc_draft_${baseScope}`)).toBe('existing draft appended speech');
+    view1.unmount();
+
+    // Case 2: sessionStorage has a newer unrelated draft -> keep it and preserve backup for manual recovery.
+    const conflictScope = 'srv-conf:session:sess-conf';
+    sessionStorage.setItem(`rcc_draft_${conflictScope}`, 'newer manual draft');
+    writeVoiceDictationDraft({
+      scope: conflictScope,
+      text: 'old draft appended speech',
+      baseText: 'old draft',
+      source: 'overlay',
+    });
+    const view2 = render(
+      <SessionControls
+        ws={makeWs() as any}
+        activeSession={makeSession({ name: 'sess-conf' })}
+        quickData={makeQuickData() as any}
+        serverId="srv-conf"
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('textbox').textContent).toBe('newer manual draft');
+    });
+    expect(readVoiceDictationDraft(conflictScope)?.text).toBe('old draft appended speech');
+    view2.unmount();
+
+    deleteVoiceDictationDraft(baseScope);
+    deleteVoiceDictationDraft(conflictScope);
+  });
+
+  it('surfaces specific disconnected and terminal send errors in VoiceOverlay and clears stale sendWarning on ordinary reopen', async () => {
+    const ws = {
+      ...makeWs(),
+      sendChecked: vi.fn(() => false),
+    };
+    const { rerender } = render(
+      <SessionControls
+        ws={ws as any}
+        connected={true}
+        serverId="srv-err"
+        activeSession={makeSession({
+          name: 'sess-err',
+          agentType: 'qwen',
+          runtimeType: 'transport',
+          state: 'running',
+          transportPendingMessages: ['queued text'],
+          transportPendingMessageEntries: [{ clientMessageId: 'q-1', text: 'queued text' }],
+        })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+
+    // Open VoiceOverlay first, trigger editing the queued message, then send while WS sendChecked returns false.
+    fireEvent.click(screen.getByTitle('voice_input'));
+    fireEvent.click(screen.getByRole('button', { name: /edit/i }));
+    const overlayProps1 = (voiceOverlayMock.props as any);
+    expect(overlayProps1.open).toBe(true);
+    let outcome: string = '';
+    await act(async () => {
+      outcome = overlayProps1.onSend('edited queued');
+      await Promise.resolve();
+    });
+    expect(outcome).toBe('rejected');
+    expect(String(overlayProps1.getLastSendWarning?.())).toContain('send_failed_disconnected');
+    await waitFor(() => {
+      expect(String((voiceOverlayMock.props as any).sendWarning)).toContain('send_failed_disconnected');
+    });
+
+    // Closing with × clears parent sendWarning so immediately reopening does not show the stale alert.
+    fireEvent.click(screen.getByText('voice-overlay-close'));
+    await waitFor(() => {
+      expect((voiceOverlayMock.props as any).open).toBe(false);
+      expect((voiceOverlayMock.props as any).sendWarning).toBeNull();
+    });
+    const inputEl = screen.getByRole('textbox') as HTMLDivElement;
+    inputEl.textContent = '';
+    fireEvent.input(inputEl);
+    inputEl.blur();
+    fireEvent.blur(inputEl);
+    await waitFor(() => {
+      expect(screen.getByTitle('voice_input').getAttribute('data-voice-intent')).toBe('overlay');
+    });
+    fireEvent.click(screen.getByTitle('voice_input'));
+    await waitFor(() => {
+      expect((voiceOverlayMock.props as any).open).toBe(true);
+      expect((voiceOverlayMock.props as any).sendWarning).toBeNull();
+    });
+
+    // Also verify non-queued terminal send error surfaces formatted error text in VoiceOverlay.
+    const throwTerminal = () => {
+      throw new Error('Message too large');
+    };
+    const throwingWs = {
+      ...makeWs(),
+      sendSessionCommand: vi.fn(throwTerminal),
+      sendSessionCommandUrgent: vi.fn(throwTerminal),
+      sendInput: vi.fn(throwTerminal),
+    };
+    rerender(
+      <SessionControls
+        ws={throwingWs as any}
+        connected={true}
+        serverId="srv-err"
+        activeSession={makeSession({ name: 'sess-err-2', runtimeType: 'process', state: 'idle' })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    const overlayProps2 = (voiceOverlayMock.props as any);
+    let termOutcome: string = '';
+    await act(async () => {
+      termOutcome = overlayProps2.onSend('terminal fail');
+      await Promise.resolve();
+    });
+    expect(termOutcome).toBe('rejected');
+    expect(String(overlayProps2.getLastSendWarning?.())).toContain('Message too large');
+    await waitFor(() => {
+      expect(String((voiceOverlayMock.props as any).sendWarning)).toContain('Message too large');
+    });
+  });
+
 });

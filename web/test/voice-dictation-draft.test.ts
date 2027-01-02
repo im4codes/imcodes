@@ -136,6 +136,34 @@ describe('voice-dictation-draft', () => {
     expect(pruneExpiredVoiceDictationDrafts(quotaStorage, now + DICTATION_DRAFT_TTL_MS + 10)).toBe(1);
   });
 
+  it('round-trips optional baseText and bounds it consistently', () => {
+    const storage = createMemoryStorage();
+    const now = 1_700_000_000_000;
+    const longBase = 'b'.repeat(DICTATION_DRAFT_MAX_CHARS + 200);
+    expect(writeVoiceDictationDraft({
+      scope: 'srv-1:base',
+      text: 'existing appended',
+      baseText: 'existing',
+      source: 'overlay',
+    }, storage, now)).toBe(true);
+    expect(readVoiceDictationDraft('srv-1:base', storage, now)).toEqual({
+      version: 1,
+      scope: 'srv-1:base',
+      text: 'existing appended',
+      baseText: 'existing',
+      source: 'overlay',
+      updatedAt: now,
+    });
+
+    expect(writeVoiceDictationDraft({
+      scope: 'srv-1:big-base',
+      text: 'hello',
+      baseText: longBase,
+      source: 'inline',
+    }, storage, now)).toBe(true);
+    expect(readVoiceDictationDraft('srv-1:big-base', storage, now)?.baseText?.length).toBe(DICTATION_DRAFT_MAX_CHARS);
+  });
+
   it('ignores malformed JSON or mismatched scope entries', () => {
     const storage = createMemoryStorage();
     storage.setItem(voiceDictationDraftKey('srv-1:bad'), '{not json');

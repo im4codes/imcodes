@@ -1409,7 +1409,9 @@
     "identityHistoryConflictRefreshFailed": "發生衝突後未能載入最新已儲存版本。請先點擊重新整理並確認最新內容後再重試還原。",
     "identityHistoryConflictRemoteHeading": "伺服器最新已儲存版本（v{{revision}}）——確認還原後將被取代",
     "identityHistoryRemoteDeleted": "（伺服器端已刪除 / 為空）",
-    "identityHistoryDiffLegendRemote": "比較伺服器最新已儲存版本 (-) 與所選版本 (+)"
+    "identityHistoryDiffLegendRemote": "比較伺服器最新已儲存版本 (-) 與所選版本 (+)",
+    "send_target_unavailable": "目標會話不可用，內容已保留。",
+    "send_failed_disconnected": "連線不可用，訊息未送出，內容已保留。"
   },
   "ccPreset": {
     "toolbarButton": "BYOK",
@@ -2250,7 +2252,8 @@
     "auto_dictate_decline": "不用了",
     "auto_dictate_enabled_toast": "自動聽寫已開啟",
     "auto_dictate_disabled_toast": "自動聽寫已關閉",
-    "send_failed_generic": "傳送失敗，語音文字已保留，請重試。"
+    "send_failed_generic": "傳送失敗，語音文字已保留，請重試。",
+    "dictation_draft_found": "發現 {{time}} 未傳送的語音草稿（{{count}} 字）"
   },
   "p2p": {
     "final_original_request_reminder": "在完成討論綜合後，務必直接落實並完整回應使用者的原始請求，不要只停留在討論總結。\n使用者的原始請求是：「{{request}}」",
