@@ -21,6 +21,7 @@ import {
   type AdvisoryCouncilSlotConfig,
   type AdvisoryCouncilSlotIdentitySnapshot,
 } from '@shared/advisory-council.js';
+import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import { sanitizeQuickCollabAlias } from '@shared/quick-collab-agents.js';
 import {
   adoptAdvisoryCouncilSubSession,
@@ -30,11 +31,19 @@ import {
   fetchAdvisoryCouncilConfig,
 } from '../api/advisory-council.js';
 import type { AdvisoryCouncilPickerMember } from '../hooks/useAdvisoryCouncilMentions.js';
+import { useAgentAvailability } from '../hooks/useAgentAvailability.js';
+import {
+  buildSelectableOrgAgentTypes,
+  isAgentAvailabilityEntryUsable,
+} from '../hooks/useOrgUnitQuickLaunch.js';
+import { useTransportModelsForAgents } from '../hooks/useTransportModels.js';
 import type { WsClient } from '../ws-client.js';
 import {
   AdvisoryCouncilIdentityEditor,
   pruneSlotIdentitiesForSlots,
 } from './AdvisoryCouncilIdentityEditor.js';
+import { CouncilAdvisorModelPicker } from './CouncilAdvisorModelPicker.js';
+import { buildAvailableCouncilModels } from './opc/opc-council-models.js';
 
 export interface CouncilIdentityTarget {
   sessionName: string;
@@ -53,6 +62,7 @@ export interface QuickCollabCouncilTabProps {
   onRefreshQuickCollab?: () => Promise<unknown>;
   onMentionCouncil?: () => void;
   onMentionAdvisor?: (target: { targetServerId: string; targetSessionKey: string; effectiveAlias: string }) => void;
+  onJump?: (target: CollabJumpTarget) => void;
   onEditIdentity?: (target: CouncilIdentityTarget) => void;
   onCloseModal: () => void;
 }
@@ -148,12 +158,14 @@ export function QuickCollabCouncilTab({
   hostServerId,
   hostSessionKey,
   relayOrigin = null,
+  ws = null,
   config,
   councilMembers,
   onConfigUpdated,
   onRefreshQuickCollab,
   onMentionCouncil,
   onMentionAdvisor,
+  onJump,
   onEditIdentity,
   onCloseModal,
 }: QuickCollabCouncilTabProps) {
@@ -164,6 +176,7 @@ export function QuickCollabCouncilTab({
   const [daemonOffline, setDaemonOffline] = useState(false);
   const [search, setSearch] = useState('');
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [expandedModelSlotId, setExpandedModelSlotId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const reqSeqRef = useRef(0);
@@ -212,6 +225,40 @@ export function QuickCollabCouncilTab({
   const activeCount = slots.length;
   const isFull = activeCount >= ADVISORY_COUNCIL_MAX_ADVISORS;
 
+  const hasModelProbeWs = Boolean(ws && activeCount > 0);
+  const availabilityState = useAgentAvailability(ws, { enabled: hasModelProbeWs });
+  const usableAgentIds = useMemo(() => {
+    if (!hasModelProbeWs || availabilityState.detecting || availabilityState.probeFailed || !availabilityState.availability) {
+      return [];
+    }
+    return buildSelectableOrgAgentTypes()
+      .filter((a) => isAgentAvailabilityEntryUsable(availabilityState.availability?.[a.id]))
+      .map((a) => a.id);
+  }, [availabilityState.availability, availabilityState.detecting, availabilityState.probeFailed, hasModelProbeWs]);
+  const dynamicCatalogs = useTransportModelsForAgents(ws, usableAgentIds, hostServerId);
+  const modelCatalog = useMemo(
+    () => buildAvailableCouncilModels({
+      availability: hasModelProbeWs && !availabilityState.detecting && !availabilityState.probeFailed
+        ? availabilityState.availability
+        : null,
+      availabilityDetecting: hasModelProbeWs && availabilityState.detecting,
+      availabilityFailed: hasModelProbeWs && availabilityState.probeFailed,
+      hasHostConnection: Boolean(ws),
+      targetWs: ws,
+      targetServerId: hostServerId,
+      dynamicCatalogs,
+    }),
+    [
+      availabilityState.availability,
+      availabilityState.detecting,
+      availabilityState.probeFailed,
+      dynamicCatalogs,
+      hasModelProbeWs,
+      hostServerId,
+      ws,
+    ],
+  );
+
   const memberBySession = useMemo(() => {
     const map = new Map<string, AdvisoryCouncilPickerMember>();
     for (const m of councilMembers) map.set(m.sessionKey, m);
@@ -233,10 +280,12 @@ export function QuickCollabCouncilTab({
   const slotBindingsKey = (config?.slots ?? []).map((s) => `${s.slotId}:${s.sessionName ?? ''}`).join('|');
   useEffect(() => {
     setSlotIdentities((prev) => pruneSlotIdentitiesForSlots(prev, config?.slots ?? []));
+    setExpandedModelSlotId((prev) => (prev && (config?.slots ?? []).some((s) => s.slotId === prev) ? prev : null));
   }, [slotBindingsKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleApplyTemplate = async (templateId: string) => {
     setBusyKey(`tpl:${templateId}`);
+    setExpandedModelSlotId(null);
     setErrorMsg(null);
     setNoticeMsg(null);
     try {
@@ -339,9 +388,62 @@ export function QuickCollabCouncilTab({
         onConfigUpdated(res.config);
       }
       setNoticeMsg(t('advisoryCouncil.modal.detachedNotice', { name: formatAdvisorDisplayName(slot, t) }));
+      setExpandedModelSlotId((prev) => (prev === slot.slotId ? null : prev));
       void loadAdoptable({ silent: true });
       void onRefreshQuickCollab?.();
     } catch (err) {
+      setErrorMsg(mapCouncilError(err, t));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSwitchAdvisorModel = async (
+    slot: AdvisoryCouncilSlotConfig,
+    next: { agentType: string; model: string; label: string },
+  ) => {
+    if (busyKey !== null) return;
+    const reqSeq = ++configSeqRef.current;
+    const updatedSlots: AdvisoryCouncilSlotConfig[] = slots.map((s) => (
+      s.slotId === slot.slotId
+        ? { ...s, agentType: next.agentType, model: next.model }
+        : s
+    ));
+    setBusyKey(`model:${slot.slotId}`);
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const res = await applyAdvisoryCouncilConfig(
+        hostServerId,
+        {
+          sessionName: hostSessionKey,
+          templateId: config?.templateId ?? null,
+          slots: updatedSlots,
+        },
+        relayOrigin,
+      );
+      if (configSeqRef.current !== reqSeq) return;
+      if (res?.ok === false) {
+        setErrorMsg(mapCouncilError({ code: res.error, message: res.message }, t));
+        return;
+      }
+      if (res?.slotIdentities) {
+        setSlotIdentities(pruneSlotIdentitiesForSlots(res.slotIdentities, res.config?.slots ?? updatedSlots));
+      } else if (res?.config) {
+        setSlotIdentities((prev) => pruneSlotIdentitiesForSlots(prev, res.config!.slots));
+      }
+      if (res?.config) {
+        onConfigUpdated(res.config);
+      }
+      setExpandedModelSlotId(null);
+      setNoticeMsg(t('advisoryCouncil.modal.modelSwitchedNotice', {
+        name: formatAdvisorDisplayName(slot, t),
+        model: next.label,
+      }));
+      void loadAdoptable({ silent: true });
+      void onRefreshQuickCollab?.();
+    } catch (err) {
+      if (configSeqRef.current !== reqSeq) return;
       setErrorMsg(mapCouncilError(err, t));
     } finally {
       setBusyKey(null);
@@ -461,28 +563,64 @@ export function QuickCollabCouncilTab({
               // Never expose raw internal `deck_sub_*` session IDs in visible advisor subtitles.
               const subtitle = [slot.agentType, slot.model].filter(Boolean).join(' · ');
               const isBusy = busyKey === `detach:${slot.slotId}`;
+              const isModelBusy = busyKey === `model:${slot.slotId}`;
+              const isModelExpanded = expandedModelSlotId === slot.slotId;
               return (
                 <div
                   key={slot.slotId}
-                  class="quick-collab-pinned-row council-modal-advisor-row"
+                  class={`quick-collab-pinned-row council-modal-advisor-row${isModelExpanded ? ' is-model-expanded' : ''}`}
                   data-testid={`council-modal-advisor-${slot.slotId}`}
                   data-session-key={sessionKey || undefined}
                 >
-                  <span
-                    class={`quick-collab-dot${isOnline ? ' is-online' : ''}`}
-                    title={isOnline ? t('quick_collab.online') : t('quick_collab.offline')}
-                  />
-                  <div class="quick-collab-pinned-info">
-                    <div class="council-modal-advisor-name-line">
-                      <span class="quick-collab-pinned-alias">{localizedName}</span>
-                      <span class="advisory-council-role-tag">{t('advisoryCouncil.modal.advisorBadge')}</span>
-                      {slot.adopted && (
-                        <span class="council-modal-adopted-badge">{t('advisoryCouncil.modal.adoptedBadge')}</span>
-                      )}
+                  <div class="council-modal-advisor-main">
+                    <span
+                      class={`quick-collab-dot${isOnline ? ' is-online' : ''}`}
+                      title={isOnline ? t('quick_collab.online') : t('quick_collab.offline')}
+                    />
+                    <div class="quick-collab-pinned-info">
+                      <div class="council-modal-advisor-name-line">
+                        <span class="quick-collab-pinned-alias">{localizedName}</span>
+                        <span class="advisory-council-role-tag">{t('advisoryCouncil.modal.advisorBadge')}</span>
+                        {slot.adopted && (
+                          <span class="council-modal-adopted-badge">{t('advisoryCouncil.modal.adoptedBadge')}</span>
+                        )}
+                      </div>
+                      {subtitle && <div class="quick-collab-pinned-sub">{subtitle}</div>}
                     </div>
-                    {subtitle && <div class="quick-collab-pinned-sub">{subtitle}</div>}
                   </div>
-                  <div class="quick-collab-pinned-actions">
+                  <div class="quick-collab-pinned-actions council-modal-advisor-actions">
+                    {sessionKey && onJump && (
+                      <button
+                        type="button"
+                        class="quick-collab-btn is-primary"
+                        disabled={busyKey !== null}
+                        data-testid={`council-modal-open-chat-${slot.slotId}`}
+                        onClick={() => {
+                          onJump({
+                            serverId: hostServerId,
+                            sessionName: sessionKey,
+                            requireOnline: true,
+                          });
+                          onCloseModal();
+                        }}
+                      >
+                        {t('advisoryCouncil.modal.openChatButton')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      class={`quick-collab-btn${isModelExpanded ? ' is-active' : ''}`}
+                      disabled={busyKey !== null}
+                      aria-expanded={isModelExpanded}
+                      data-testid={`council-modal-switch-model-${slot.slotId}`}
+                      onClick={() => {
+                        setErrorMsg(null);
+                        setNoticeMsg(null);
+                        setExpandedModelSlotId((prev) => (prev === slot.slotId ? null : slot.slotId));
+                      }}
+                    >
+                      {t('advisoryCouncil.modal.switchModelButton')}
+                    </button>
                     {sessionKey && onMentionAdvisor && (
                       <button
                         type="button"
@@ -528,6 +666,16 @@ export function QuickCollabCouncilTab({
                       {t('advisoryCouncil.modal.detachButton')}
                     </button>
                   </div>
+                  {isModelExpanded && (
+                    <CouncilAdvisorModelPicker
+                      slot={slot}
+                      availableModels={modelCatalog.availableModels}
+                      availabilityStatus={modelCatalog.availabilityStatus}
+                      busy={isModelBusy}
+                      onApply={(next) => void handleSwitchAdvisorModel(slot, next)}
+                      onCancel={() => setExpandedModelSlotId(null)}
+                    />
+                  )}
                 </div>
               );
             })}

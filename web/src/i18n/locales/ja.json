@@ -9555,7 +9555,15 @@
       "presetsSectionTitle": "参謀団テンプレートをワンクリック適用（切替／自動編成）",
       "presetsSectionHint": "クリックするとこのウィンドウの参謀席を自動作成・調整します（既存席を極力再利用）。@参謀団 で全員へ一斉送信できます。",
       "applyingTemplate": "テンプレートに従って参謀席を調整中…",
-      "presetsIdleHint": "上のテンプレートを選ぶと役割構成を確認し、自動で参謀団を編成できます。"
+      "presetsIdleHint": "上のテンプレートを選ぶと役割構成を確認し、自動で参謀団を編成できます。",
+      "openChatButton": "チャットを開く",
+      "switchModelButton": "モデル切替",
+      "modelPickerLabel": "参謀モデルを選択",
+      "modelPickerCurrentSuffix": "（現在）",
+      "modelPickerApply": "適用",
+      "modelPickerEmpty": "現在利用可能なログイン済みモデルはありません。",
+      "modelPickerUnavailable": "ホストがオフラインのため、モデル一覧を読み込めません。",
+      "modelSwitchedNotice": "{{name}} のモデルを {{model}} に切り替えました。"
     },
     "identity": {
       "sharedTitle": "参謀団の共通アイデンティティ",

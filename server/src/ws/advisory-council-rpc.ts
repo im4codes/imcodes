@@ -271,13 +271,13 @@ export async function persistAdvisoryCouncilConfigOnServer(
   }> => {
     const updated = await tx.queryOne<{ name: string }>(
       `UPDATE sessions
-          SET advisory_council_json = $3,
-              transport_config = jsonb_set(COALESCE(transport_config, '{}'::jsonb), '{advisoryCouncil}', $3::jsonb, true)
+          SET advisory_council_json = $3::text,
+              transport_config = jsonb_set(COALESCE(transport_config, '{}'::jsonb), '{advisoryCouncil}', $4::jsonb, true)
         WHERE server_id = $1
           AND name = $2
-          AND COALESCE((transport_config->'advisoryCouncil'->>'updatedAt')::bigint, 0) <= $4
+          AND COALESCE((transport_config->'advisoryCouncil'->>'updatedAt')::bigint, 0) <= $5
         RETURNING name`,
-      [serverId, sessionName, serialized, Math.max(0, Math.floor(config.updatedAt))],
+      [serverId, sessionName, serialized, serialized, Math.max(0, Math.floor(config.updatedAt))],
     );
     if (!updated) {
       // Distinguish missing session row from a newer already-persisted snapshot.

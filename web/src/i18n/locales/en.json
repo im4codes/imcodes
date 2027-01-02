@@ -9555,7 +9555,15 @@
       "presetsSectionTitle": "One-Click Council Templates (switch / auto-build)",
       "presetsSectionHint": "Click a preset to auto-create or adjust advisors for this window (existing seats are reused). Use @Council to message all advisors.",
       "applyingTemplate": "Adjusting advisory council seats from template…",
-      "presetsIdleHint": "Select any preset above to view its role lineup and build the council automatically."
+      "presetsIdleHint": "Select any preset above to view its role lineup and build the council automatically.",
+      "openChatButton": "Open chat",
+      "switchModelButton": "Switch model",
+      "modelPickerLabel": "Select advisor model",
+      "modelPickerCurrentSuffix": "(current)",
+      "modelPickerApply": "Apply",
+      "modelPickerEmpty": "No logged-in models available right now.",
+      "modelPickerUnavailable": "Host is offline; unable to load live model list.",
+      "modelSwitchedNotice": "Switched {{name}} to {{model}}."
     },
     "identity": {
       "sharedTitle": "Shared Council Identity",

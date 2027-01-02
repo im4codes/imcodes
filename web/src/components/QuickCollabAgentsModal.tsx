@@ -524,6 +524,7 @@ export function QuickCollabAgentsModal({
               onRefreshQuickCollab={onRefreshAgents}
               onMentionCouncil={onMentionCouncil}
               onMentionAdvisor={onMention}
+              onJump={onJump}
               onEditIdentity={setCouncilIdentityTarget}
               onCloseModal={onClose}
             />

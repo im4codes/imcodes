@@ -111,7 +111,7 @@ function createFakeCouncilDb() {
       const row = sessions.get(`${params[0]}/${params[1]}`);
       return (row ? { advisory_council_json: row.advisory_council_json, transport_config: row.transport_config } : null) as T | null;
     }
-    if (s.startsWith('UPDATE sessions SET advisory_council_json = $3, transport_config = jsonb_set(')) {
+    if (s.startsWith('UPDATE sessions SET advisory_council_json = $3::text, transport_config = jsonb_set(')) {
       if (failNextSessionUpdate) {
         failNextSessionUpdate = false;
         throw new Error('simulated db write failure');
@@ -120,9 +120,9 @@ function createFakeCouncilDb() {
       const row = sessions.get(key);
       if (!row) return null;
       const existingUpdatedAt = Number((row.transport_config?.advisoryCouncil as { updatedAt?: number } | undefined)?.updatedAt ?? 0);
-      const incomingUpdatedAt = Number(params[3]);
+      const incomingUpdatedAt = Number(params[4]);
       if (existingUpdatedAt > incomingUpdatedAt) return null;
-      const parsed = JSON.parse(String(params[2]));
+      const parsed = JSON.parse(String(params[3]));
       row.advisory_council_json = String(params[2]);
       // Simulate atomic jsonb_set preserving all other concurrent keys.
       row.transport_config = { ...row.transport_config, advisoryCouncil: parsed };

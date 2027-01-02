@@ -9555,7 +9555,15 @@
       "presetsSectionTitle": "자문단 템플릿 원클릭 적용 (전환 / 자동 구성)",
       "presetsSectionHint": "템플릿을 클릭하면 이 창의 자문 좌석을 자동 생성·조정합니다(기존 좌석 최대한 재사용). @자문단 으로 전체 전송할 수 있습니다.",
       "applyingTemplate": "템플릿에 따라 자문 좌석을 조정하는 중…",
-      "presetsIdleHint": "위 템플릿을 선택하면 역할 구성을 보고 자문단을 자동으로 구성할 수 있습니다."
+      "presetsIdleHint": "위 템플릿을 선택하면 역할 구성을 보고 자문단을 자동으로 구성할 수 있습니다.",
+      "openChatButton": "대화 열기",
+      "switchModelButton": "모델 변경",
+      "modelPickerLabel": "참모 모델 선택",
+      "modelPickerCurrentSuffix": "(현재)",
+      "modelPickerApply": "적용",
+      "modelPickerEmpty": "현재 사용 가능한 로그인 모델이 없습니다.",
+      "modelPickerUnavailable": "호스트가 오프라인이어서 모델 목록을 불러올 수 없습니다.",
+      "modelSwitchedNotice": "{{name}} 모델을 {{model}}(으)로 변경했습니다."
     },
     "identity": {
       "sharedTitle": "참모단 공통 정체성",

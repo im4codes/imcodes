@@ -42,14 +42,14 @@ function createFakeDb() {
     if (s.startsWith('SELECT name FROM sessions WHERE server_id = $1 AND name = $2')) {
       return (sessions.has(`${params[0]}/${params[1]}`) ? { name: String(params[1]) } : null) as T | null;
     }
-    if (s.startsWith('UPDATE sessions SET advisory_council_json = $3')) {
+    if (s.startsWith('UPDATE sessions SET advisory_council_json = $3::text')) {
       const key = `${params[0]}/${params[1]}`;
       const row = sessions.get(key);
       if (!row) return null;
       const existingUpdatedAt = Number((row.transport_config?.advisoryCouncil as { updatedAt?: number } | undefined)?.updatedAt ?? 0);
-      if (existingUpdatedAt > Number(params[3])) return null;
+      if (existingUpdatedAt > Number(params[4])) return null;
       row.advisory_council_json = String(params[2]);
-      row.transport_config = { ...row.transport_config, advisoryCouncil: JSON.parse(String(params[2])) };
+      row.transport_config = { ...row.transport_config, advisoryCouncil: JSON.parse(String(params[3])) };
       return { name: String(params[1]) } as T;
     }
     return activeUserAnswer(sql) as T | null;

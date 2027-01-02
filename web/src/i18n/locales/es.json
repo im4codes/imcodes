@@ -9555,7 +9555,15 @@
       "presetsSectionTitle": "Plantillas del Consejo (cambiar / armar automáticamente)",
       "presetsSectionHint": "Haz clic en una plantilla para crear o ajustar asesores de esta ventana (se reutilizan los existentes). Usa @Consejo para escribir a todos.",
       "applyingTemplate": "Ajustando asesores según la plantilla…",
-      "presetsIdleHint": "Elige cualquier plantilla arriba para ver su composición y armar el consejo automáticamente."
+      "presetsIdleHint": "Elige cualquier plantilla arriba para ver su composición y armar el consejo automáticamente.",
+      "openChatButton": "Abrir chat",
+      "switchModelButton": "Cambiar modelo",
+      "modelPickerLabel": "Seleccionar modelo del asesor",
+      "modelPickerCurrentSuffix": "(actual)",
+      "modelPickerApply": "Aplicar",
+      "modelPickerEmpty": "No hay modelos con sesión iniciada disponibles ahora.",
+      "modelPickerUnavailable": "Host desconectado; no se puede cargar la lista de modelos en vivo.",
+      "modelSwitchedNotice": "Se cambió {{name}} a {{model}}."
     },
     "identity": {
       "sharedTitle": "Identidad compartida del Consejo",

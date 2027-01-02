@@ -379,3 +379,31 @@ html[data-theme="light"] .quick-collab-dept-badge {
   border-color: rgba(5, 150, 105, 0.3);
   color: #065f46;
 }
+
+html[data-theme="light"] .council-modal-advisor-actions .quick-collab-btn.is-active {
+  border-color: #4f46e5;
+  background: rgba(79, 70, 229, 0.12);
+  color: #3730a3;
+}
+
+html[data-theme="light"] .council-advisor-model-picker {
+  border-color: rgba(100, 116, 139, 0.24);
+  background: rgba(241, 245, 249, 0.92);
+}
+
+html[data-theme="light"] .council-advisor-model-select {
+  border-color: rgba(100, 116, 139, 0.34);
+  background: #ffffff;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .council-advisor-model-hint {
+  color: #475569;
+}
+
+html[data-theme="light"] .council-advisor-model-picker-actions .quick-collab-btn.is-primary:disabled {
+  opacity: 1;
+  border-color: rgba(100, 116, 139, 0.32);
+  background: #e2e8f0;
+  color: #475569;
+}

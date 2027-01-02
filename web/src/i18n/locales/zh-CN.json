@@ -9555,7 +9555,15 @@
       "presetsSectionTitle": "一键套用参谋团模板（点击切换/自动组建）",
       "presetsSectionHint": "点击模板会自动为当前窗口创建或调整参谋席位（尽可能复用已有参谋）；输入 @参谋团 可群发给全部参谋。",
       "applyingTemplate": "正在按模板调整参谋席位…",
-      "presetsIdleHint": "点击上方任意模板，即可自动组建对应席位的参谋团并查看职责分工。"
+      "presetsIdleHint": "点击上方任意模板，即可自动组建对应席位的参谋团并查看职责分工。",
+      "openChatButton": "打开对话",
+      "switchModelButton": "切换模型",
+      "modelPickerLabel": "选择参谋模型",
+      "modelPickerCurrentSuffix": "（当前）",
+      "modelPickerApply": "应用",
+      "modelPickerEmpty": "暂无可用已登录模型。",
+      "modelPickerUnavailable": "主机离线，无法加载实时模型列表。",
+      "modelSwitchedNotice": "已将 {{name}} 切换为 {{model}}。"
     },
     "identity": {
       "sharedTitle": "参谋团统一身份（全团共享）",

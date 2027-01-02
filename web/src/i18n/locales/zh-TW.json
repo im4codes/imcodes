@@ -9555,7 +9555,15 @@
       "presetsSectionTitle": "一鍵套用參謀團範本（點擊切換／自動組建）",
       "presetsSectionHint": "點擊範本會自動為目前視窗建立或調整參謀席位（盡可能重用既有參謀）；輸入 @參謀團 可群發給所有參謀。",
       "applyingTemplate": "正在依範本調整參謀席位…",
-      "presetsIdleHint": "點擊上方任一範本，即可自動組建對應席位的參謀團並檢視職責分工。"
+      "presetsIdleHint": "點擊上方任一範本，即可自動組建對應席位的參謀團並檢視職責分工。",
+      "openChatButton": "打開對話",
+      "switchModelButton": "切換模型",
+      "modelPickerLabel": "選擇參謀模型",
+      "modelPickerCurrentSuffix": "（目前）",
+      "modelPickerApply": "套用",
+      "modelPickerEmpty": "目前無可用的已登入模型。",
+      "modelPickerUnavailable": "主機離線，無法載入即時模型清單。",
+      "modelSwitchedNotice": "已將 {{name}} 切換為 {{model}}。"
     },
     "identity": {
       "sharedTitle": "參謀團統一身分（全團共用）",

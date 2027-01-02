@@ -887,6 +887,90 @@
   opacity: 0.68;
 }
 
+.council-modal-advisor-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.council-modal-advisor-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.council-modal-advisor-main > .quick-collab-dot {
+  flex-shrink: 0;
+}
+
+.council-modal-advisor-main > .quick-collab-pinned-info {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.council-modal-advisor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.council-modal-advisor-actions .quick-collab-btn.is-active {
+  border-color: rgba(129, 140, 248, 0.85);
+  background: rgba(79, 70, 229, 0.28);
+  color: #e0e7ff;
+}
+
+.council-advisor-model-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(15, 23, 42, 0.5);
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.council-advisor-model-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.council-advisor-model-select {
+  flex: 1 1 200px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.34);
+  background: rgba(15, 23, 42, 0.72);
+  color: #e2e8f0;
+  font-size: 12px;
+  box-sizing: border-box;
+}
+
+.council-advisor-model-picker-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.council-advisor-model-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: #94a3b8;
+}
+
 @media (max-width: 480px) {
   .quick-collab-top-tabs {
     padding: 6px 10px 0;
@@ -897,11 +981,23 @@
     font-size: 12.5px;
   }
 
-  .council-modal-advisor-row,
   .council-modal-adopt-row,
-  .quick-collab-pinned-row {
+  .quick-collab-pinned-row:not(.council-modal-advisor-row) {
     flex-wrap: wrap;
     align-items: flex-start;
+  }
+
+  .quick-collab-pinned-row.council-modal-advisor-row > .council-modal-advisor-actions {
+    justify-content: flex-start;
+  }
+
+  .council-advisor-model-select {
+    flex: 1 1 100%;
+  }
+
+  .council-advisor-model-picker-actions {
+    width: 100%;
+    justify-content: flex-end;
   }
 
   .quick-collab-pinned-row > .quick-collab-dot {
