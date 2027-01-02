@@ -42,6 +42,7 @@ vi.mock('../src/api.js', () => ({
   apiFetch: vi.fn(async () => ({ ok: true, bookmarks: [], revision: 0 })),
   getExpectedUserId: () => 'user-1',
   onUserPrefChanged: () => () => {},
+  subscribeAuthIdentityChange: () => () => {},
 }));
 
 const PORT_HISTORY_KEY = 'imcodes_local_preview_port_history';

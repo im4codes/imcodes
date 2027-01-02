@@ -11469,7 +11469,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   ): 'accepted' | 'pending' | 'rejected' => {
     closeQuickSuggestions();
     if (!payload) {
-      showSendWarning(t('session.send_target_unavailable'));
+      if (!activeSession) {
+        showSendWarning(t('session.send_target_unavailable'));
+      }
       return 'rejected';
     }
     const validationError = getSendValidationError(payload);
@@ -11501,7 +11503,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return 'pending';
     }
     return finalizeSend(payload, options);
-  }, [clearSendWarning, closeQuickSuggestions, finalizeSend, getSendValidationError, getUploadSendWarning, mountedSkillsContextKey, showSendWarning, skipComboSendConfirm, t]);
+  }, [activeSession, clearSendWarning, closeQuickSuggestions, finalizeSend, getSendValidationError, getUploadSendWarning, mountedSkillsContextKey, showSendWarning, skipComboSendConfirm, t]);
 
   const setVoiceInputModelLoadingHandler = useCallback(
     (cb: ((loading: boolean, variant?: string) => void) | null) => {

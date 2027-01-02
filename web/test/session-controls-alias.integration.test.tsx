@@ -155,7 +155,29 @@ describe('SessionControls alias send (real useAliases, apiFetch mocked)', () => 
     await waitFor(() => {
       const html = (editor.ownerDocument.body.textContent ?? '');
       expect(html).toContain('alias.error.list_unavailable');
+      expect(html).not.toContain('session.send_target_unavailable');
     });
+  });
+
+  it('does not show target-unavailable warning on empty submit with active session, and shows it when activeSession is missing', async () => {
+    sessionStorage.clear();
+    apiFetchMock.mockResolvedValue({ aliases: [] });
+    const { ws, editor, container } = renderControls();
+    await waitFor(() => expect(apiFetchMock).toHaveBeenCalled());
+
+    fireEvent.keyDown(editor, { key: 'Enter' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
+    expect(container.ownerDocument.body.textContent ?? '').not.toContain('session.send_target_unavailable');
+
+    cleanup();
+    const { ws: noSessWs, editor: noSessEditor } = renderControls({ activeSession: null });
+    typeInto(noSessEditor, 'hello without session');
+    fireEvent.keyDown(noSessEditor, { key: 'Enter' });
+    await waitFor(() => {
+      expect(noSessEditor.ownerDocument.body.textContent ?? '').toContain('session.send_target_unavailable');
+    });
+    expect(noSessWs.sendSessionCommandUrgent).not.toHaveBeenCalled();
   });
 
   it('a plain (marker-free) send is never blocked even if the list failed to load', async () => {

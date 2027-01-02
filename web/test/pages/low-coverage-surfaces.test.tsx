@@ -449,16 +449,38 @@ describe('low-coverage page and component surfaces', () => {
     expect((document.querySelector('.voice-overlay-text') as HTMLTextAreaElement).value).toBe('retry this');
   });
 
-  it('VoiceOverlay keeps the transcript open while parent confirmation is pending', async () => {
+  it('VoiceOverlay defers to parent confirmation by closing when pending and calling onPendingClose when provided', async () => {
     const onSend = vi.fn(() => 'pending' as const);
     const onClose = vi.fn();
-    render(<VoiceOverlay open initialText="confirm this" onSend={onSend} onClose={onClose} />);
+    const { unmount } = render(<VoiceOverlay open initialText="confirm this" onSend={onSend} onClose={onClose} />);
 
     fireEvent.click(screen.getByText('voice.send'));
 
     await waitFor(() => expect(onSend).toHaveBeenCalledWith('confirm this'));
-    expect(onClose).not.toHaveBeenCalled();
-    expect((document.querySelector('.voice-overlay-text') as HTMLTextAreaElement).value).toBe('confirm this');
+    expect(onClose).toHaveBeenCalledTimes(1);
+    unmount();
+
+    const onPendingClose = vi.fn();
+    const onCloseWithHandler = vi.fn();
+    render(
+      <VoiceOverlay
+        open
+        initialText="confirm with handler"
+        initialDraftBaseText=""
+        draftScope="srv-low:pending-confirm"
+        onSend={onSend}
+        onPendingClose={onPendingClose}
+        onClose={onCloseWithHandler}
+      />,
+    );
+
+    fireEvent.click(screen.getByText('voice.send'));
+
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith('confirm with handler'));
+    expect(onPendingClose).toHaveBeenCalledWith('confirm with handler');
+    expect(onCloseWithHandler).not.toHaveBeenCalled();
+    expect(localStorage.getItem('imcodes_voice_dictation_draft_v1:srv-low:pending-confirm')).toContain('confirm with handler');
+    localStorage.removeItem('imcodes_voice_dictation_draft_v1:srv-low:pending-confirm');
   });
 
   it('VoiceOverlay restarts on the first tap after native listening stops itself', async () => {
