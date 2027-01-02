@@ -874,7 +874,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
                 self?.warmRestoreUserScriptWebView = targetWebView
             },
             onProcessTerminated: { [weak self] in
-                DispatchQueue.main.async {
+                let notifyAndLog = {
+                    // Post synchronously on main so StreamingSpeechPlugin aborts any in-flight
+                    // capture and invalidates queued inference before webView.reload() starts.
                     NotificationCenter.default.post(
                         name: StreamingSpeechPlugin.webContentProcessDidTerminateNotification,
                         object: nil
@@ -901,6 +903,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
                     } else {
                         self.awaitingContentAfterTermination = true
                     }
+                }
+                if Thread.isMainThread {
+                    notifyAndLog()
+                } else {
+                    DispatchQueue.main.sync(execute: notifyAndLog)
                 }
             }
         )

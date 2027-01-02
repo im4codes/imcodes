@@ -149,10 +149,10 @@ final class Qwen3ASRMemoryCeilingAndSegmentTrimTests: XCTestCase {
         XCTAssertTrue(pluginSource.contains("selector: #selector(handleWebContentProcessDidTerminate(_:))"))
         XCTAssertTrue(pluginSource.contains("name: Self.webContentProcessDidTerminateNotification"))
         XCTAssertTrue(pluginSource.contains("func tearDownOrphanedCaptureOnWebContentTerminated()"))
-        XCTAssertTrue(pluginSource.contains("endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false)"))
+        XCTAssertTrue(pluginSource.contains("coordinator.abortCapture("))
         XCTAssertTrue(pluginSource.contains("stopRawPcmCaptureOnMain(nil, deactivateSession: true, flush: false, forceTeardown: true, allowWarmHold: false)"))
         XCTAssertTrue(pluginSource.contains("recognizer?.model.clearAudioSegmentCache()"))
-        XCTAssertTrue(pluginSource.contains("onSegmentCommit: {\n                        decoder.onSegmentCommit()\n                    }") || pluginSource.contains("decoder.onSegmentCommit()"))
+        XCTAssertTrue(pluginSource.contains("decoder.onSegmentCommit()"))
 
         let appDelegateURL = packageRootURL()
             .deletingLastPathComponent()
@@ -161,8 +161,205 @@ final class Qwen3ASRMemoryCeilingAndSegmentTrimTests: XCTestCase {
             .appendingPathComponent("ios/App/App/AppDelegate.swift")
         let appDelegateSource = try String(contentsOf: appDelegateURL, encoding: .utf8)
         XCTAssertTrue(appDelegateSource.contains("StreamingSpeechPlugin.webContentProcessDidTerminateNotification"))
+        XCTAssertTrue(appDelegateSource.contains("if Thread.isMainThread"))
         XCTAssertTrue(appDelegateSource.contains("phys_footprint="))
         XCTAssertTrue(appDelegateSource.contains("task_vm_info_data_t()"))
+    }
+
+    func testDefaultPrewarmRespectsRemoteRawPcmOwnershipAndReChecksOnWorker() {
+        // Default prewarm (audioOnly omitted/false) MUST NOT load local MLX when raw PCM is active/pending.
+        XCTAssertFalse(SpeechCoordinator.LocalRecognizerOwnershipPolicy.shouldPrewarmLocalRecognizer(
+            audioOnly: false,
+            isBackgrounded: false,
+            modelAvailable: true,
+            hasActiveLocalCapture: false,
+            isRawPcmActiveOrPending: true
+        ))
+        // audioOnly: true skips MLX warmup even when completely idle.
+        XCTAssertFalse(SpeechCoordinator.LocalRecognizerOwnershipPolicy.shouldPrewarmLocalRecognizer(
+            audioOnly: true,
+            isBackgrounded: false,
+            modelAvailable: true,
+            hasActiveLocalCapture: false,
+            isRawPcmActiveOrPending: false
+        ))
+        // Normal idle foreground local voice still allows default prewarm.
+        XCTAssertTrue(SpeechCoordinator.LocalRecognizerOwnershipPolicy.shouldPrewarmLocalRecognizer(
+            audioOnly: false,
+            isBackgrounded: false,
+            modelAvailable: true,
+            hasActiveLocalCapture: false,
+            isRawPcmActiveOrPending: false
+        ))
+
+        // Worker re-check prevents loading if raw PCM started between enqueue and worker execution.
+        var rawPcmNowActive = true
+        var modelLoadCount = 0
+        let ranWhenBusy = SpeechCoordinator.LocalRecognizerOwnershipPolicy.runPrewarmIfEligible(
+            canWarmup: { !rawPcmNowActive },
+            loadRecognizer: { modelLoadCount += 1 }
+        )
+        XCTAssertFalse(ranWhenBusy)
+        XCTAssertEqual(modelLoadCount, 0)
+
+        rawPcmNowActive = false
+        let ranWhenIdle = SpeechCoordinator.LocalRecognizerOwnershipPolicy.runPrewarmIfEligible(
+            canWarmup: { !rawPcmNowActive },
+            loadRecognizer: { modelLoadCount += 1 }
+        )
+        XCTAssertTrue(ranWhenIdle)
+        XCTAssertEqual(modelLoadCount, 1)
+    }
+
+    func testSwitchingFromLocalAsrToRemoteRawPcmReleasesModelAfterStopCompletes() {
+        let worker = DispatchQueue(label: "test.speech.switch.worker")
+        let emitQueue = DispatchQueue(label: "test.speech.switch.emit")
+        let coordinator = SpeechCoordinator(worker: worker, emitQueue: emitQueue) { _ in }
+
+        var metalClearCount = 0
+        let gate = MetalCacheClearGate(canExecuteMetalNow: { true }, runMetalClear: { metalClearCount += 1 })
+        let store = SharedSpeechRecognizerStore(bundleResourceURL: nil, metalCacheClearGate: gate)
+        var releaseCount = 0
+
+        let readyExp = expectation(description: "local ASR started")
+        _ = coordinator.beginStart(
+            warmupSamples: 0,
+            makeDecode: {
+                SpeechCoordinator.Decoder(decode: { _, _, _ in ("local", [1]) })
+            },
+            onStartReady: { readyExp.fulfill() },
+            onSetupFailureTeardown: {}
+        )
+        worker.sync {}
+        XCTAssertTrue(coordinator.hasActiveCapture)
+
+        // While local ASR is still active, unload is deferred (does not rip out model mid-stop).
+        XCTAssertFalse(store.releaseIdleRecognizerIfPossible(
+            hasActiveCapture: coordinator.hasActiveCapture,
+            hasActiveExternalStream: false,
+            clearPluginRecognizer: { releaseCount += 1 },
+            canRunMetal: { true }
+        ))
+        XCTAssertEqual(releaseCount, 0)
+        XCTAssertEqual(metalClearCount, 0)
+
+        // Sequencing release onto endCapture's completion guarantees release runs once stoppedEmittedOwner is set.
+        let stopExp = expectation(description: "local ASR stopped and unloaded")
+        coordinator.endCapture(
+            stopCompletion: { _ in
+                let unloaded = store.releaseIdleRecognizerIfPossible(
+                    hasActiveCapture: coordinator.hasActiveCapture,
+                    hasActiveExternalStream: false,
+                    clearPluginRecognizer: { releaseCount += 1 },
+                    canRunMetal: { true }
+                )
+                XCTAssertTrue(unloaded)
+                stopExp.fulfill()
+            },
+            stopAudio: {}
+        )
+        wait(for: [readyExp, stopExp], timeout: 5.0)
+        XCTAssertFalse(coordinator.hasActiveCapture)
+        XCTAssertEqual(releaseCount, 1)
+        XCTAssertEqual(metalClearCount, 1)
+    }
+
+    func testAbortCaptureOnWebContentTerminationDiscardsTailAndAllowsNextCapture() {
+        let worker = DispatchQueue(label: "test.speech.abort.worker")
+        let emitQueue = DispatchQueue(label: "test.speech.abort.emit")
+        let eventsLock = NSLock()
+        var events: [SpeechCoordinator.Event] = []
+        let coordinator = SpeechCoordinator(worker: worker, emitQueue: emitQueue) { event in
+            eventsLock.lock()
+            events.append(event)
+            eventsLock.unlock()
+        }
+
+        let decodeLock = NSLock()
+        var decodeCalls = 0
+        var stopAudioCount = 0
+        var cleanupCount = 0
+
+        // 1. Active capture with buffered speech + tail audio: abortCapture must skip final decode and stale events.
+        let owner1 = coordinator.beginStart(
+            warmupSamples: 0,
+            makeDecode: {
+                SpeechCoordinator.Decoder(decode: { _, _, _ in
+                    decodeLock.lock()
+                    decodeCalls += 1
+                    decodeLock.unlock()
+                    return ("stale text", [1, 2])
+                })
+            },
+            onStartReady: {},
+            onSetupFailureTeardown: {}
+        )
+        worker.sync {}
+        let tailSamples = [Float](repeating: 0.25, count: SpeechWindow.stride)
+        let acceptedBeforeAbort = coordinator.admitAndOffer(
+            owner: owner1,
+            onOverloadTeardown: {},
+            produce: { .samples(tailSamples) }
+        )
+        XCTAssertTrue(acceptedBeforeAbort)
+        coordinator.abortCapture(
+            stopAudio: { stopAudioCount += 1 },
+            onAbortCleanup: { cleanupCount += 1 }
+        )
+
+        // Samples arriving after termination must be rejected immediately.
+        let acceptedAfterAbort = coordinator.admitAndOffer(
+            owner: owner1,
+            onOverloadTeardown: {},
+            produce: { .samples(tailSamples) }
+        )
+        XCTAssertFalse(acceptedAfterAbort)
+        worker.sync {}
+        emitQueue.sync {}
+
+        XCTAssertEqual(stopAudioCount, 1)
+        XCTAssertEqual(cleanupCount, 1)
+        XCTAssertEqual(decodeCalls, 0)
+        XCTAssertFalse(coordinator.hasActiveCapture)
+        eventsLock.lock()
+        let emittedAfterAbort = events
+        eventsLock.unlock()
+        XCTAssertTrue(emittedAfterAbort.isEmpty, "Unexpected stale events after abortCapture: \(emittedAfterAbort)")
+
+        // 2. Queued makeDecode setup must abort before running if WebContent terminates while worker is busy.
+        let gateSem = DispatchSemaphore(value: 0)
+        worker.async { _ = gateSem.wait(timeout: .now() + 5.0) }
+        var queuedSetupRan = false
+        _ = coordinator.beginStart(
+            warmupSamples: 0,
+            makeDecode: {
+                queuedSetupRan = true
+                return SpeechCoordinator.Decoder(decode: { _, _, _ in ("should not run", [3]) })
+            },
+            onStartReady: {},
+            onSetupFailureTeardown: {}
+        )
+        coordinator.abortCapture(stopAudio: {})
+        gateSem.signal()
+        worker.sync {}
+        emitQueue.sync {}
+        XCTAssertFalse(queuedSetupRan)
+
+        // 3. Reloaded page can immediately start a new capture cleanly.
+        var nextSetupRan = false
+        _ = coordinator.beginStart(
+            warmupSamples: 0,
+            makeDecode: {
+                nextSetupRan = true
+                return SpeechCoordinator.Decoder(decode: { _, _, _ in ("fresh", [4]) })
+            },
+            onStartReady: {},
+            onSetupFailureTeardown: {}
+        )
+        worker.sync {}
+        XCTAssertTrue(nextSetupRan)
+        XCTAssertTrue(coordinator.hasActiveCapture)
+        coordinator.abortCapture(stopAudio: {})
     }
 
     func testRemoteVoicePrewarmAudioOnlyAndIdleRecognizerReleaseGuards() throws {
@@ -218,8 +415,10 @@ final class Qwen3ASRMemoryCeilingAndSegmentTrimTests: XCTestCase {
         let pluginURL = packageRootURL().appendingPathComponent("Sources/StreamingSpeechPlugin/StreamingSpeechPlugin.swift")
         let pluginSource = try String(contentsOf: pluginURL, encoding: .utf8)
         XCTAssertTrue(pluginSource.contains("let audioOnly = call.getBool(\"audioOnly\") ?? false"))
-        XCTAssertTrue(pluginSource.contains("if !audioOnly && !backgrounded && self.modelAvailable"))
-        XCTAssertTrue(pluginSource.contains("self.releaseIdleLocalRecognizerForRemoteVoice()"))
+        XCTAssertTrue(pluginSource.contains("SpeechCoordinator.LocalRecognizerOwnershipPolicy.shouldPrewarmLocalRecognizer("))
+        XCTAssertTrue(pluginSource.contains("self.releaseIdleLocalRecognizerForRemoteVoice(forAttemptId: attemptId)"))
+        XCTAssertFalse(pluginSource.contains("self.releaseIdleLocalRecognizerForRemoteVoice()"))
+        XCTAssertTrue(pluginSource.contains("onFinished: { [weak self] in"))
     }
 
     private func packageRootURL() -> URL {

@@ -2464,6 +2464,33 @@ final class SpeechCoordinator {
         }
     }
 
+    /// Policy deciding whether default/legacy local-model prewarm may load MLX weights.
+    enum LocalRecognizerOwnershipPolicy {
+        static func shouldPrewarmLocalRecognizer(
+            audioOnly: Bool,
+            isBackgrounded: Bool,
+            modelAvailable: Bool,
+            hasActiveLocalCapture: Bool,
+            isRawPcmActiveOrPending: Bool
+        ) -> Bool {
+            !audioOnly
+                && !isBackgrounded
+                && modelAvailable
+                && !hasActiveLocalCapture
+                && !isRawPcmActiveOrPending
+        }
+
+        @discardableResult
+        static func runPrewarmIfEligible(
+            canWarmup: () -> Bool,
+            loadRecognizer: () -> Void
+        ) -> Bool {
+            guard canWarmup() else { return false }
+            loadRecognizer()
+            return true
+        }
+    }
+
     private func deliverStopOutcome(
         owner: UInt64,
         finalText: String? = nil,
@@ -2702,6 +2729,62 @@ final class SpeechCoordinator {
     func isBackgroundedNow() -> Bool {
         lock.lock(); defer { lock.unlock() }
         return isAppBackgrounded
+    }
+
+    /// Immediately abort an orphaned capture (e.g. WKWebView WebContent termination)
+    /// without running final tail inference or emitting stale events.
+    func abortCapture(
+        stopAudio: () -> Void,
+        onAbortCleanup: @escaping () -> Void = {}
+    ) {
+        lock.lock()
+        let owner = eventOwner
+        let wasStartPending = startPendingOwner == owner
+        generation &+= 1
+        eventOwner = 0
+        inboxOwner = 0
+        decoderOwner = 0
+        activeDecoder = nil
+        _ = inbox.take()
+        var cancelledCallbacks: [(String?) -> Void] = []
+        if owner != 0 {
+            abortedOwner = owner
+            stopInitiatedOwners.insert(owner)
+            pendingStopCaptureError.removeValue(forKey: owner)
+            cancelledCallbacks = pendingStopCallbacks.removeValue(forKey: owner) ?? []
+            settledStopErrors.removeValue(forKey: owner)
+            if drainInterruptedOwner == owner {
+                drainInterruptedOwner = 0
+            }
+            if reportedErrorOwner == owner {
+                reportedErrorOwner = 0
+            }
+            if stoppedEmittedOwner == owner {
+                stoppedEmittedOwner = 0
+            }
+        }
+        if wasStartPending || owner == 0 {
+            startPendingOwner = 0
+            startReadyCallback = nil
+        }
+        lock.broadcast()
+        lock.unlock()
+
+        // Tear down audio hardware outside the lock so removeTap/engine.stop cannot deadlock.
+        stopAudio()
+        if !cancelledCallbacks.isEmpty {
+            emitQueue.async {
+                for callback in cancelledCallbacks {
+                    callback("WebContent process terminated")
+                }
+            }
+        }
+
+        // Discard buffered window samples and run caller cache cleanup on worker.
+        worker.async { [weak self] in
+            self?.window = SpeechWindow()
+            onAbortCleanup()
+        }
     }
 
     func endCapture(
@@ -3209,6 +3292,26 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     // Resident recognizer model kept across sessions on worker; Metal state is guarded for foreground use.
     private var recognizer: SpeechRecognizer?
     private let metalCacheClearGate: MetalCacheClearGate = .shared
+    private let rawPcmAttemptLock = NSLock()
+    private var latestRawPcmAttemptId: UInt64 = 0
+
+    /// Thread-safe ownership check covering both pending and active remote raw-PCM sessions.
+    private var isRawPcmActiveOrPending: Bool {
+        rawPcmStartController.hasPendingStart || rawPcmStream.activeOwner != 0
+    }
+
+    private func nextRawPcmAttemptId() -> UInt64 {
+        rawPcmAttemptLock.lock()
+        defer { rawPcmAttemptLock.unlock() }
+        latestRawPcmAttemptId &+= 1
+        return latestRawPcmAttemptId
+    }
+
+    private func isCurrentRawPcmAttempt(_ attemptId: UInt64) -> Bool {
+        rawPcmAttemptLock.lock()
+        defer { rawPcmAttemptLock.unlock() }
+        return latestRawPcmAttemptId == attemptId
+    }
 
     public override func load() {
         coordinator.setBackgrounded(UIApplication.shared.applicationState == .background)
@@ -3230,20 +3333,27 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
 
     private func warmUpRecognizerOnWorkerIfIdle() {
         coordinator.worker.async { [weak self] in
-            guard let self = self,
-                  !self.coordinator.isBackgroundedNow(),
-                  !self.coordinator.hasActiveCapture,
-                  let recognizer = self.ensureRecognizer() else { return }
+            guard let self = self else { return }
+            let canWarmup: () -> Bool = { [weak self] in
+                guard let self = self else { return false }
+                return !self.coordinator.isBackgroundedNow()
+                    && !self.coordinator.hasActiveCapture
+                    && !self.isRawPcmActiveOrPending
+            }
+            var loadedRecognizer: SpeechRecognizer?
+            let ran = SpeechCoordinator.LocalRecognizerOwnershipPolicy.runPrewarmIfEligible(
+                canWarmup: canWarmup,
+                loadRecognizer: { loadedRecognizer = self.ensureRecognizer() }
+            )
+            guard ran, let recognizer = loadedRecognizer else { return }
             recognizer.warmupMetalIfNeeded(
                 metalCacheClearGate: self.metalCacheClearGate,
                 canSynchronizeMetal: { [weak self] in
                     guard let self = self else { return false }
                     return !self.coordinator.isBackgroundedNow()
-                }
-            ) { [weak self] in
-                guard let self = self else { return false }
-                return !self.coordinator.isBackgroundedNow() && !self.coordinator.hasActiveCapture
-            }
+                },
+                shouldContinue: canWarmup
+            )
         }
     }
     @objc private func didReceiveMemoryWarning(_ notification: Notification) {
@@ -3298,21 +3408,50 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
 
     /// Tear down any orphaned ASR or raw-PCM capture left running across a WKWebView reload
-    /// and schedule foreground-safe Metal cache cleanup.
+    /// using the dedicated abort path (no final tail inference or stale event emission),
+    /// then schedule foreground-safe Metal cache cleanup.
     private func tearDownOrphanedCaptureOnWebContentTerminated() {
         dispatchPrecondition(condition: .onQueue(.main))
         let hasAsr = activeMainOwner != 0 || startingCall != nil || coordinator.hasActiveCapture
         let hasRaw = isRawPcmCaptureActive || rawPcmStartController.hasPendingStart
-        logSpeechEvent("web_content_terminated_teardown asr=\(hasAsr) raw=\(hasRaw) owner=\(activeMainOwner)")
+        let capturedAsrOwner = activeMainOwner
+        let capturedMetricsEpoch = currentAudioOwnerEpochSnapshot()
+        logSpeechEvent("web_content_terminated_teardown asr=\(hasAsr) raw=\(hasRaw) owner=\(capturedAsrOwner)")
         if hasAsr {
             settleStartingCall(errorMessage: "WebContent process terminated")
-            endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false)
+            activeMainOwner = 0
         }
-        if hasRaw {
-            stopRawPcmCaptureOnMain(nil, deactivateSession: true, flush: false, forceTeardown: true, allowWarmHold: false)
+        if !hasRaw {
+            SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
         }
-        if !hasAsr {
-            coordinator.worker.async { [weak self] in
+        coordinator.abortCapture(
+            stopAudio: {
+                guard hasAsr else { return }
+                audioQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    guard AudioCaptureTeardownPolicy.shouldStopCaptureAudioForAsr(
+                        capturedAsrOwner: capturedAsrOwner,
+                        sessionOwner: self.sessionHardwareOwnerOnAudioQueue,
+                        activeAsrTapOwner: self.activeAsrTapOwner,
+                        activeRawPcmTapOwner: self.activeRawPcmTapOwner,
+                        isRawPcmCaptureActive: self.isRawPcmCaptureActive,
+                        hasPendingRawPcmStart: self.rawPcmStartController.hasPendingStart,
+                        pendingTtsHandoffEpoch: self.pendingTtsHandoffEpochSnapshot(),
+                        capturedMetricsEpoch: capturedMetricsEpoch,
+                        sessionHardwareEpoch: self.sessionHardwareOwnerEpochOnAudioQueue
+                    ) else {
+                        return
+                    }
+                    self.clearPendingTtsHandoff(ifEpochAtMost: capturedMetricsEpoch)
+                    self.stopCaptureAudioOnAudioQueue(
+                        deactivateSession: true,
+                        forceTeardown: true,
+                        allowWarmHold: false,
+                        metricsEpoch: capturedMetricsEpoch
+                    )
+                }
+            },
+            onAbortCleanup: { [weak self] in
                 self?.recognizer?.model.clearInferenceCaches()
                 let gate = self?.metalCacheClearGate ?? MetalCacheClearGate.shared
                 gate.clearOrDefer { [weak self] in
@@ -3320,6 +3459,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     return !self.coordinator.isBackgroundedNow()
                 }
             }
+        )
+        if hasRaw {
+            stopRawPcmCaptureOnMain(nil, deactivateSession: true, flush: false, forceTeardown: true, allowWarmHold: false)
         }
     }
     deinit {
@@ -3477,7 +3619,13 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         DispatchQueue.main.async {
             let backgrounded = UIApplication.shared.applicationState == .background
             self.coordinator.setBackgrounded(backgrounded)
-            if !audioOnly && !backgrounded && self.modelAvailable {
+            if SpeechCoordinator.LocalRecognizerOwnershipPolicy.shouldPrewarmLocalRecognizer(
+                audioOnly: audioOnly,
+                isBackgrounded: backgrounded,
+                modelAvailable: self.modelAvailable,
+                hasActiveLocalCapture: self.coordinator.hasActiveCapture,
+                isRawPcmActiveOrPending: self.isRawPcmActiveOrPending
+            ) {
                 self.warmUpRecognizerOnWorkerIfIdle()
             }
             self.audioQueue.async { [weak self] in
@@ -3488,10 +3636,15 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
 
     /// Release any idle resident local Qwen3-ASR MLX model when remote voice raw PCM capture
-    /// begins so the app holds 0 MB local GPU model residency while recording remotely.
-    private func releaseIdleLocalRecognizerForRemoteVoice() {
+    /// begins (or immediately after a superseded local ASR capture finishes stopping) so the
+    /// app holds 0 MB local GPU model residency while recording remotely.
+    private func releaseIdleLocalRecognizerForRemoteVoice(forAttemptId attemptId: UInt64) {
         coordinator.worker.async { [weak self] in
             guard let self = self else { return }
+            guard self.isCurrentRawPcmAttempt(attemptId),
+                  self.isRawPcmActiveOrPending else {
+                return
+            }
             let captureActive = self.coordinator.hasActiveCapture
             let watchStreamActive = WatchAsrBridge.shared.hasActiveExternalStream
             SharedSpeechRecognizerStore.shared.releaseIdleRecognizerIfPossible(
@@ -4003,7 +4156,6 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 code: "phone_mic_busy"
             )
             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(true)
-            self.releaseIdleLocalRecognizerForRemoteVoice()
             let metricsEpoch = self.advanceAudioOwnerEpoch()
             if preemptedTtsWithoutDeactivate {
                 self.markPendingTtsHandoff(epoch: metricsEpoch)
@@ -4483,10 +4635,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     preemptedTtsWithoutDeactivate = true
                 }
             }
-            if self.activeMainOwner != 0 || self.startingCall != nil || self.coordinator.hasActiveCapture {
-                self.settleStartingCall(errorMessage: "Offline speech superseded by raw PCM capture")
-                self.endCapture(nil, deactivateSession: false, forceTeardown: true)
-            }
+            let attemptId = self.nextRawPcmAttemptId()
+            let hadActiveLocalAsr = self.activeMainOwner != 0 || self.startingCall != nil || self.coordinator.hasActiveCapture
             if self.isRawPcmCaptureActive || self.rawPcmStartController.hasPendingStart {
                 self.stopRawPcmCaptureOnMain(nil, deactivateSession: false, flush: false, forceTeardown: true)
             }
@@ -4495,7 +4645,6 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 code: "phone_mic_busy"
             )
             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(true)
-            self.releaseIdleLocalRecognizerForRemoteVoice()
             let metricsEpoch = self.advanceAudioOwnerEpoch()
             if preemptedTtsWithoutDeactivate {
                 self.markPendingTtsHandoff(epoch: metricsEpoch)
@@ -4505,6 +4654,21 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             let (startToken, superseded) = startController.beginStart(call)
             self.logSpeechEvent("raw_pcm_start epoch=\(metricsEpoch) allowPrompt=\(allowPrompt) supersededPending=\(superseded != nil)")
             superseded?.reject("Raw PCM capture superseded by new session")
+            if hadActiveLocalAsr {
+                self.settleStartingCall(errorMessage: "Offline speech superseded by raw PCM capture")
+                // Sequence the MLX unload strictly after the prior local ASR finishes stopping
+                // (when coordinator.hasActiveCapture has transitioned to false).
+                self.endCapture(
+                    nil,
+                    deactivateSession: false,
+                    forceTeardown: true,
+                    onFinished: { [weak self] in
+                        self?.releaseIdleLocalRecognizerForRemoteVoice(forAttemptId: attemptId)
+                    }
+                )
+            } else {
+                self.releaseIdleLocalRecognizerForRemoteVoice(forAttemptId: attemptId)
+            }
 
             let startOnAudioQueue = { [weak self] (permissionPromptMs: Double?) in
                 guard let self = self else {
@@ -5565,9 +5729,11 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         deactivateSession: Bool = true,
         forceTeardown: Bool = false,
         allowWarmHold: Bool = true,
-        expectedOwner: UInt64? = nil
+        expectedOwner: UInt64? = nil,
+        onFinished: (() -> Void)? = nil
     ) {
         if let expectedOwner, activeMainOwner != 0, activeMainOwner != expectedOwner {
+            onFinished?()
             return
         }
         cancelWarmupWatchdog()
@@ -5585,13 +5751,17 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         if !isRawPcmCaptureActive && !rawPcmStartController.hasPendingStart {
             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
         }
-        coordinator.endCapture(
-            stopCompletion: call.map { c in
-                { errorMsg in
-                    if let errorMsg = errorMsg { c.reject(errorMsg) }
-                    else { c.resolve() }
+        let completion: ((String?) -> Void)? = (call != nil || onFinished != nil)
+            ? { errorMsg in
+                if let call {
+                    if let errorMsg = errorMsg { call.reject(errorMsg) }
+                    else { call.resolve() }
                 }
-            },
+                onFinished?()
+            }
+            : nil
+        coordinator.endCapture(
+            stopCompletion: completion,
             stopAudio: {
                 audioQueue.async { [weak self] in
                     guard let self = self else { return }
