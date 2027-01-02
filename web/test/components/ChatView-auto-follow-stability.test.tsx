@@ -722,4 +722,60 @@ describe('ChatView — auto-follow stability counterexamples', () => {
     expect(ctrlView.container.querySelector('.chat-scroll-btn')).toBeNull();
     expect(ctrlG.scrollTop).toBe(13_900);
   });
+
+  it('disengages on large native upward scroll with touchStart only (no touchMove) and stays put after touchEnd', async () => {
+    const view = render(
+      <ChatView events={makeEvents(40) as never} loading={false} hasOlderHistory={false} sessionId="deck_autofollow_touchstart_only" />,
+    );
+    const el = view.container.querySelector('.chat-view') as HTMLDivElement;
+    const g = attachGeometry(el, { scrollTop: 0, scrollHeight: 13_000, clientHeight: 600, clientWidth: 375 });
+    await waitFor(() => expect(g.scrollTop).toBe(12_400));
+    await flushFramesAndMicrotasks();
+    await act(async () => { await new Promise((r) => setTimeout(r, 1_600)); });
+
+    // Native upward scroll exceeding disengageThreshold (300 > 180) without a prior touchmove.
+    fireEvent.touchStart(el, { touches: [{ clientX: 180, clientY: 400 }] });
+    g.scrollTop = 12_100;
+    fireEvent.scroll(el);
+    fireEvent.touchEnd(el, { touches: [] });
+
+    await act(async () => { await new Promise((r) => setTimeout(r, 500)); });
+    expect(view.container.querySelector('.chat-scroll-btn')).not.toBeNull();
+    expect(g.scrollTop).toBe(12_100);
+
+    // Subsequent messages + 500px height growth must keep the reader at 12,100.
+    g.scrollHeight = 13_500;
+    act(() => {
+      view.rerender(<ChatView events={makeEvents(42) as never} loading={false} hasOlderHistory={false} sessionId="deck_autofollow_touchstart_only" />);
+    });
+    await flushFramesAndMicrotasks();
+    expect(view.container.querySelector('.chat-scroll-btn')).not.toBeNull();
+    expect(g.scrollTop).toBe(12_100);
+    cleanup();
+
+    // Companion control: explicit vertical touchMove also disengages and stays at 12,100.
+    const ctrlView = render(
+      <ChatView events={makeEvents(40) as never} loading={false} hasOlderHistory={false} sessionId="deck_autofollow_touchstart_ctrl" />,
+    );
+    const ctrlEl = ctrlView.container.querySelector('.chat-view') as HTMLDivElement;
+    const ctrlG = attachGeometry(ctrlEl, { scrollTop: 0, scrollHeight: 13_000, clientHeight: 600, clientWidth: 375 });
+    await waitFor(() => expect(ctrlG.scrollTop).toBe(12_400));
+    await flushFramesAndMicrotasks();
+    await act(async () => { await new Promise((r) => setTimeout(r, 1_600)); });
+
+    fireEvent.touchStart(ctrlEl, { touches: [{ clientX: 180, clientY: 400 }] });
+    fireEvent.touchMove(ctrlEl, { touches: [{ clientX: 180, clientY: 424 }] });
+    ctrlG.scrollTop = 12_100;
+    fireEvent.scroll(ctrlEl);
+    fireEvent.touchEnd(ctrlEl, { touches: [] });
+
+    await act(async () => { await new Promise((r) => setTimeout(r, 500)); });
+    ctrlG.scrollHeight = 13_500;
+    act(() => {
+      ctrlView.rerender(<ChatView events={makeEvents(42) as never} loading={false} hasOlderHistory={false} sessionId="deck_autofollow_touchstart_ctrl" />);
+    });
+    await flushFramesAndMicrotasks();
+    expect(ctrlView.container.querySelector('.chat-scroll-btn')).not.toBeNull();
+    expect(ctrlG.scrollTop).toBe(12_100);
+  });
 });

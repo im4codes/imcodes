@@ -9133,7 +9133,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const wasAutoFollowing = autoScrollRef.current;
     const hasExplicitUserScrollUp = hasExplicitUserScrollUpEarly;
     const touchBusy = isTouchInteracting();
-    const touchOrMomentumBusy = isTouchOrMomentumActive();
+    // Separate live finger contact from post-touchend inertia so a large native
+    // upward scroll with touchstart only (no touchmove) is not masked by the
+    // momentum flag that handleScroll itself sets while touching.
+    const postTouchMomentumActive = !touchBusy && touchMomentumActiveRef.current;
     const locateSmoothBusy = hasActiveLocateSmooth();
     const distance = scrollHeight - scrollTop - clientHeight;
     if (activeLocateSmoothRef.current) {
@@ -9166,7 +9169,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         disengageThreshold,
         hasExplicitUserScrollUp,
         touchInteracting: touchBusy,
-        touchMomentumActive: touchOrMomentumBusy,
+        touchMomentumActive: postTouchMomentumActive,
         touchScrollUpActive: touchScrollUpActiveRef.current,
         touchGestureClass: touchGestureClassRef.current,
         pointerScrollActive: pointerScrollActiveRef.current,

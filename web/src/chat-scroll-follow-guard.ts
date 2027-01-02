@@ -130,19 +130,19 @@ export function classifyFollowingScrollEvent(input: FollowingScrollInput): Follo
     && !input.anchorLocked
   );
 
+  const geometryChanged = input.scrollHeight !== input.lastScrollHeight
+    || (input.lastClientHeight > 0 && input.clientHeight !== input.lastClientHeight);
+  const passiveShift = geometryChanged
+    || input.pendingGrowthRepin
+    || input.awaitingInitialPin
+    || input.inPassiveTransitionWindow;
+
   if (canAutoRecover) {
     const spuriousTopReset = input.scrollHeight > input.clientHeight
       && (input.scrollTop === 0 || (input.scrollTop < 100 && input.lastScrollTop > 100));
     if (spuriousTopReset) {
       return 'repin-sync';
     }
-
-    const geometryChanged = input.scrollHeight !== input.lastScrollHeight
-      || (input.lastClientHeight > 0 && input.clientHeight !== input.lastClientHeight);
-    const passiveShift = geometryChanged
-      || input.pendingGrowthRepin
-      || input.awaitingInitialPin
-      || input.inPassiveTransitionWindow;
 
     if (!input.preview && (passiveShift || !movedUp)) {
       return input.inPassiveTransitionWindow ? 'repin-sync' : 'repin';
@@ -154,7 +154,11 @@ export function classifyFollowingScrollEvent(input: FollowingScrollInput): Follo
   }
 
   const isHorizontalTouch = input.touchInteracting && input.touchGestureClass === 'horizontal';
-  const allowTouchFallbackDisengage = !input.touchInteracting || !isHorizontalTouch;
+  // While a finger is held down without a touchmove classification yet, only disengage
+  // on a large upward displacement across stable geometry outside passive transitions.
+  // Post-touchend inertia (`!touchInteracting && touchMomentumActive`) stays protected.
+  const allowTouchFallbackDisengage = !input.touchInteracting
+    || (!isHorizontalTouch && !passiveShift);
   if (
     allowTouchFallbackDisengage
     && !input.touchMomentumActive

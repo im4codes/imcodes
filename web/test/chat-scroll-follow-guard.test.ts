@@ -225,7 +225,8 @@ describe('chat-scroll-follow-guard', () => {
         lastClientHeight: 200,
         touchMomentumActive: true,
       }))).toBe('keep');
-      // Large native upward scroll with touchstart only (no touchmove) still disengages.
+      // Large native upward scroll with touchstart only (no touchmove) on stable
+      // geometry still disengages (post-touchend inertia flag is false while touching).
       expect(classifyFollowingScrollEvent(baseFollowInput({
         scrollTop: 700,
         lastScrollTop: 1_000,
@@ -234,8 +235,33 @@ describe('chat-scroll-follow-guard', () => {
         clientHeight: 200,
         lastClientHeight: 200,
         touchInteracting: true,
+        touchMomentumActive: false,
         touchGestureClass: 'none',
       }))).toBe('disengage');
+      // Same touchstart-only state while geometry changed or in transition window stays protected.
+      expect(classifyFollowingScrollEvent(baseFollowInput({
+        scrollTop: 700,
+        lastScrollTop: 1_000,
+        scrollHeight: 1_400,
+        lastScrollHeight: 1_200,
+        clientHeight: 200,
+        lastClientHeight: 200,
+        touchInteracting: true,
+        touchMomentumActive: false,
+        touchGestureClass: 'none',
+      }))).toBe('keep');
+      expect(classifyFollowingScrollEvent(baseFollowInput({
+        scrollTop: 700,
+        lastScrollTop: 1_000,
+        scrollHeight: 1_200,
+        lastScrollHeight: 1_200,
+        clientHeight: 200,
+        lastClientHeight: 200,
+        touchInteracting: true,
+        touchMomentumActive: false,
+        touchGestureClass: 'none',
+        inPassiveTransitionWindow: true,
+      }))).toBe('keep');
     });
 
     it('handles viewport shrink and growth without disengaging auto-follow', () => {
