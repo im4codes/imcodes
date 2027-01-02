@@ -474,7 +474,7 @@ describe("cursor/copilot transport restore", { timeout: 10_000 }, () => {
 
   it("a restored session gets its identity from the identity store (it is not in the stored record)", async () => {
     const { putLocalSessionIdentityProfile, removeLocalSessionIdentityProfileQuiet } = await import("../../src/daemon/session-identity-local-store.js");
-    await putLocalSessionIdentityProfile({ scope: "user", scopeKey: "", content: "Restore-time user identity.", source: "mcp" });
+    await putLocalSessionIdentityProfile({ scope: "user", scopeKey: "", content: "Restore-time user identity.", source: "web", skipReport: true });
     try {
       mocks.store.set("deck_cursor_identity_brain", {
         name: "deck_cursor_identity_brain",

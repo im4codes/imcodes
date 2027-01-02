@@ -1506,7 +1506,7 @@ describe('sdk transport flow e2e', () => {
       expect(afterRestart).toContain('Inline identity v1: be terse.');
       expect(JSON.stringify(mocks.store.get(sessionName))).not.toContain('Inline identity v1');
 
-      await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: identityKey(sessionName), content: 'Edited identity v2: be verbose.', source: 'mcp' });
+      await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: identityKey(sessionName), content: 'Edited identity v2: be verbose.', source: 'web', skipReport: true });
       await restartAndWait(serverLink, sessionName, { type: 'session.restart', agentType: 'claude-code-sdk' });
       const afterEdit = await promptAfterSend(serverLink, sessionName, 'cmd-identity-restart-3');
       expect(afterEdit).toContain('Edited identity v2: be verbose.');
@@ -1520,7 +1520,7 @@ describe('sdk transport flow e2e', () => {
       await startMain(serverLink, 'identity refresh', { identityPrompt: 'Refresh identity v1.' });
       expect(await promptAfterSend(serverLink, sessionName, 'cmd-identity-refresh-1')).toContain('Refresh identity v1.');
 
-      await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: identityKey(sessionName), content: 'Refresh identity v2.', source: 'mcp' });
+      await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: identityKey(sessionName), content: 'Refresh identity v2.', source: 'web', skipReport: true });
       handleWebCommand({ type: 'session.identity.refresh', sessionName, commandId: 'identity-refresh-cmd' }, serverLink);
       await waitForCondition(() => serverLink.send.mock.calls.some((call: any[]) => call[0]?.commandId === 'identity-refresh-cmd' && call[0]?.status === 'ok'));
       const next = await promptAfterSend(serverLink, sessionName, 'cmd-identity-refresh-2');
@@ -1533,7 +1533,7 @@ describe('sdk transport flow e2e', () => {
     it('a session started WITHOUT an identity still gets the user-scope identity in its first prompt', async () => {
       const serverLink = { send: vi.fn() } as any;
       track('user', '');
-      await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'User-wide identity: answer in Chinese.', source: 'mcp' });
+      await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'User-wide identity: answer in Chinese.', source: 'web', skipReport: true });
       const sessionName = await startMain(serverLink, 'identity user scope');
       expect(await promptAfterSend(serverLink, sessionName, 'cmd-identity-user-1')).toContain('User-wide identity: answer in Chinese.');
       expect(JSON.stringify(mocks.store.get(sessionName))).not.toContain('User-wide identity');
@@ -1551,14 +1551,14 @@ describe('sdk transport flow e2e', () => {
       const serverLink = { send: vi.fn() } as any;
       const sessionName = 'deck_sub_identity_sub';
       track('session', identityKey(sessionName));
-      await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: identityKey(sessionName), content: 'Sub-session identity v1.', source: 'mcp' });
+      await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: identityKey(sessionName), content: 'Sub-session identity v1.', source: 'web', skipReport: true });
       handleWebCommand({ type: 'subsession.start', id: 'identity_sub', sessionType: 'claude-code-sdk', cwd: '/tmp/identity-sub-e2e', parentSession: 'deck_parent_brain' }, serverLink);
       await flushAsync();
       await waitForCondition(() => !!mocks.store.get(sessionName));
       expect(await promptAfterSend(serverLink, sessionName, 'cmd-identity-sub-1')).toContain('Sub-session identity v1.');
       expect(JSON.stringify(mocks.store.get(sessionName))).not.toContain('Sub-session identity');
 
-      await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: identityKey(sessionName), content: 'Sub-session identity v2.', source: 'mcp' });
+      await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: identityKey(sessionName), content: 'Sub-session identity v2.', source: 'web', skipReport: true });
       await restartAndWait(serverLink, sessionName, { type: 'subsession.restart' });
       const afterRestart = await promptAfterSend(serverLink, sessionName, 'cmd-identity-sub-2');
       expect(afterRestart).toContain('Sub-session identity v2.');

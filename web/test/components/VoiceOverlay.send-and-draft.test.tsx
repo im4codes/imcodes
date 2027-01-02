@@ -565,12 +565,17 @@ describe('VoiceOverlay send feedback, stop-drain resilience, and crash-safe dict
       source: 'overlay',
     });
     const activeKey = voiceDictationDraftKey(scope);
-    const origSetItem = localStorage.setItem.bind(localStorage);
-    const setItemSpy = vi.spyOn(localStorage, 'setItem').mockImplementation((k: string, v: string) => {
+    const storageProto = Object.getPrototypeOf(localStorage);
+    const spyTarget = storageProto && Object.prototype.hasOwnProperty.call(storageProto, 'setItem')
+      ? storageProto
+      : localStorage;
+    const origSetItem = spyTarget.setItem;
+    const setItemSpy = vi.spyOn(spyTarget, 'setItem').mockImplementation(function (this: Storage, k: string, v: string) {
       if (k === activeKey) {
         throw new DOMException('Quota exceeded', 'QuotaExceededError');
       }
-      origSetItem(k, v);
+      const receiver = spyTarget === localStorage ? localStorage : this;
+      return origSetItem.call(receiver, k, v);
     });
     try {
       const { unmount } = render(
@@ -584,6 +589,7 @@ describe('VoiceOverlay send feedback, stop-drain resilience, and crash-safe dict
       );
       await vi.advanceTimersByTimeAsync(150);
       fireEvent.click(screen.getByTestId('voice-dictation-restore-btn'));
+      expect(setItemSpy).toHaveBeenCalledWith(activeKey, expect.any(String));
       expect(getTextarea().value).toBe('unsent current');
       expect(readVoiceDictationRecoveryDraft(scope)?.text).toBe('preserved backup');
       expect(screen.getByTestId('voice-dictation-recovery')).toBeTruthy();
