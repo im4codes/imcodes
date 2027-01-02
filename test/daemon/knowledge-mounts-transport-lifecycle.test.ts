@@ -139,11 +139,11 @@ describe('TransportSessionRuntime knowledge mount boundaries & retry budget', ()
     } as never);
     const send = provider.send as ReturnType<typeof vi.fn>;
 
-    // Boundary 1: session_start — Important memory consumes 9_400 tokens (leaving 600 < 2_000).
+    // Boundary 1: session_start — Important memory leaves 600 tokens (< 2_000) under the combined ceiling.
     // Initial L0 fetch fails (timeout -> ok: false).
     mockResolveImportantPrefix.mockReturnValueOnce({
       prefixText: '<important-memories>\n- big\n</important-memories>',
-      usedTokens: 9_400,
+      usedTokens: COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS - 600,
       budgetTokens: COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS,
     });
     mockResolveKnowledgePrefix.mockResolvedValueOnce({
@@ -159,7 +159,7 @@ describe('TransportSessionRuntime knowledge mount boundaries & retry budget', ()
     expect(mockResolveKnowledgePrefix.mock.calls[0]![0].maxTokens).toBe(600);
     provider.completeTurn('ok 1');
 
-    // Retry on turn 2: MUST subtract the 9_400 important-memory tokens sent on turn 1 (maxTokens === 600, NOT 2_000!).
+    // Retry on turn 2: MUST subtract the important-memory tokens sent on turn 1 (maxTokens === 600, NOT 2_000!).
     mockResolveKnowledgePrefix.mockResolvedValueOnce({
       prefixText: '<knowledge-docs>\n- DocRetry.md\n</knowledge-docs>',
       usedTokens: 40,

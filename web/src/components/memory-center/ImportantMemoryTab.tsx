@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { useTranslation } from 'react-i18next';
 import {
   COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS,
+  IMPORTANT_MEMORY_ALWAYS_FLOOR_TOKENS,
   IMPORTANT_MEMORY_CATEGORIES,
   IMPORTANT_MEMORY_SCOPE_TYPES,
   IMPORTANT_MEMORY_TIERS,
+  computeEffectiveAlwaysBudget,
   estimateImportantMemoryItemTokens,
   estimateMemoryTokens,
   exportImportantMemoriesMarkdown,
@@ -14,7 +16,7 @@ import {
   type ImportantMemorySimilarityHint,
   type ImportantMemoryTier,
 } from '@shared/important-memory.js';
-import { SESSION_IDENTITY_SCOPES } from '@shared/session-identity.js';
+import { SESSION_IDENTITY_SCOPES, sessionIdentitySessionKey } from '@shared/session-identity.js';
 import { resolveOrgUnitAncestorChain, resolveSessionOrgUnitId } from '@shared/org-units.js';
 import { fetchSessionIdentityProfile } from '../../api.js';
 import { saveBlobViaDownloadAnchor } from '../../browser-download.js';
@@ -169,21 +171,27 @@ export function ImportantMemoryTab({
       setFetchedIdentityTokens(0);
       return;
     }
+    const cleanSessionName = sessionName?.trim() || '';
     let cancelled = false;
     const accessCtx = {
       serverId: cleanServerId,
+      ...(cleanSessionName ? { sessionName: cleanSessionName } : {}),
       ...(accountUserId ? { accountUserId } : {}),
     };
     const requests: Array<Promise<{ content?: string } | null>> = [];
     if (!sharedSession) {
-      requests.push(fetchSessionIdentityProfile(SESSION_IDENTITY_SCOPES.USER, 'global', accessCtx).catch(() => null));
+      requests.push(fetchSessionIdentityProfile(SESSION_IDENTITY_SCOPES.USER, '', accessCtx).catch(() => null));
     }
     const effectiveProject = canonicalProjectKey?.trim() || selectedProjectKey.trim();
     if (effectiveProject) {
       requests.push(fetchSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, effectiveProject, accessCtx).catch(() => null));
     }
-    if (sessionName?.trim()) {
-      requests.push(fetchSessionIdentityProfile(SESSION_IDENTITY_SCOPES.SESSION, sessionName.trim(), accessCtx).catch(() => null));
+    if (cleanSessionName) {
+      requests.push(fetchSessionIdentityProfile(
+        SESSION_IDENTITY_SCOPES.SESSION,
+        sessionIdentitySessionKey(cleanServerId, cleanSessionName),
+        accessCtx,
+      ).catch(() => null));
     }
     if (requests.length === 0) {
       setFetchedIdentityTokens(0);
@@ -393,10 +401,15 @@ export function ImportantMemoryTab({
     onConsumeFocusMemoryId?.();
   }, [focusMemoryId, items, onConsumeFocusMemoryId]);
 
+  const safeIdentityTokens = Math.max(0, effectiveIdentityTokens);
   const alwaysTokens = unfilteredAlwaysTokens;
-  const combinedUsedTokens = Math.max(0, effectiveIdentityTokens) + alwaysTokens;
-
-  const budgetPct = Math.min(100, Math.round((combinedUsedTokens / COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS) * 100));
+  const effectiveAlwaysBudget = computeEffectiveAlwaysBudget(safeIdentityTokens);
+  const combinedUsedTokens = safeIdentityTokens + alwaysTokens;
+  const alwaysBudgetPct = effectiveAlwaysBudget > 0
+    ? Math.min(100, Math.round((alwaysTokens / effectiveAlwaysBudget) * 100))
+    : 100;
+  const isFloorGuaranteed = effectiveAlwaysBudget === IMPORTANT_MEMORY_ALWAYS_FLOOR_TOKENS
+    && safeIdentityTokens + IMPORTANT_MEMORY_ALWAYS_FLOOR_TOKENS > COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS;
 
   const grouped = useMemo(() => {
     const map = new Map<string, ImportantMemoryRecord[]>();
@@ -670,16 +683,33 @@ export function ImportantMemoryTab({
 
       <div class="mc-budget-bar" data-testid="mc-budget-bar">
         <div class="mc-budget-meta">
-          <span>{t('memoryCenter.budgetLabel')}</span>
-          <span class="mc-budget-value">
+          <span>{t('memoryCenter.budgetAlwaysLabel')}</span>
+          <span class="mc-budget-value" data-testid="mc-budget-always-value">
             {t('memoryCenter.budgetUsage', {
-              used: combinedUsedTokens.toLocaleString(),
-              max: COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS.toLocaleString(),
+              used: alwaysTokens.toLocaleString(),
+              max: effectiveAlwaysBudget.toLocaleString(),
             })}
           </span>
         </div>
         <div class="mc-budget-track">
-          <div class={`mc-budget-fill${budgetPct >= 85 ? ' is-warn' : ''}`} style={{ width: `${budgetPct}%` }} />
+          <div class={`mc-budget-fill${alwaysBudgetPct >= 85 ? ' is-warn' : ''}`} style={{ width: `${alwaysBudgetPct}%` }} />
+        </div>
+        <div class="mc-budget-breakdown" data-testid="mc-budget-breakdown">
+          <span>
+            {t('memoryCenter.budgetBreakdown', {
+              identity: safeIdentityTokens.toLocaleString(),
+              memory: alwaysTokens.toLocaleString(),
+              total: combinedUsedTokens.toLocaleString(),
+              combinedMax: COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS.toLocaleString(),
+            })}
+          </span>
+          {isFloorGuaranteed && (
+            <span class="mc-budget-floor-badge" data-testid="mc-budget-floor-badge">
+              {t('memoryCenter.budgetFloorBadge', {
+                floor: IMPORTANT_MEMORY_ALWAYS_FLOOR_TOKENS.toLocaleString(),
+              })}
+            </span>
+          )}
         </div>
       </div>
 

@@ -76,11 +76,29 @@ describe('daemon important-memory consolidator, correlation & zero-delta compact
     vi.useRealTimers();
   });
 
-  it('triggers on dirtyCount >= 8, scope soft threshold, or combined 5500 soft threshold', () => {
+  it('triggers on dirtyCount >= 8, scope soft threshold, or pool always 5500 soft threshold without misfiring on large identity', () => {
     const small = [makeRecord({ id: 'm1', content: 'short' })];
+    // Legacy server fallback (no poolAlwaysTokens, no identityTokens).
     expect(shouldTriggerCompactionForScope('project', small, 7, { combinedAlwaysTokens: 5400 })).toBe(false);
-    expect(shouldTriggerCompactionForScope('project', small, 8)).toBe(true);
     expect(shouldTriggerCompactionForScope('project', small, 1, { combinedAlwaysTokens: 5700 })).toBe(true);
+    // Large identity (14k tokens) with small Always Memory pool (923 tokens) MUST NOT misfire!
+    expect(shouldTriggerCompactionForScope('project', small, 1, {
+      identityTokens: 14_039,
+      poolAlwaysTokens: 923,
+      combinedAlwaysTokens: 14_962,
+    })).toBe(false);
+    // Legacy fallback with identityTokens present subtracts identityTokens properly.
+    expect(shouldTriggerCompactionForScope('project', small, 1, {
+      identityTokens: 14_039,
+      combinedAlwaysTokens: 14_962,
+    })).toBe(false);
+    // Genuine large Always Memory pool (> 5,500) still triggers.
+    expect(shouldTriggerCompactionForScope('project', small, 1, {
+      identityTokens: 14_039,
+      poolAlwaysTokens: 5_600,
+      combinedAlwaysTokens: 19_639,
+    })).toBe(true);
+    expect(shouldTriggerCompactionForScope('project', small, 8)).toBe(true);
     expect(shouldTriggerCompactionForScope('project', [makeRecord({ id: 'm2', content: 'A'.repeat(12_000) })], 1)).toBe(true);
   });
 
@@ -293,7 +311,7 @@ describe('daemon important-memory consolidator, correlation & zero-delta compact
     expect(sentPayloads[1]?.errorCode).toBe('unknown_op');
   });
 
-  it('merges cross-batch duplicates (#1 and #101) and commits all-keep when combined budget exceeds 10k hard cap', async () => {
+  it('merges cross-batch duplicates (#1 and #101) and commits all-keep only when pool exceeds effective always floor/cap', async () => {
     const items: ImportantMemoryRecord[] = [];
     for (let i = 0; i < 105; i += 1) {
       if (i === 0 || i === 100) {
@@ -308,7 +326,7 @@ describe('daemon important-memory consolidator, correlation & zero-delta compact
       if (url.includes('/compaction/acquire-lease')) {
         return new Response(JSON.stringify({
           leased: true, leaseOwner: 'w1', leaseExpiresAt: Date.now() + 90_000, baseRevision: 1, dirtyCount: 8,
-          items, identityTokens: 9_800, combinedAlwaysTokens: 12_000,
+          items, identityTokens: 25_000, poolAlwaysTokens: 4_500, combinedAlwaysTokens: 29_500,
         }), { status: 200 });
       }
       if (url.includes('/compaction/commit')) {
@@ -333,14 +351,14 @@ describe('daemon important-memory consolidator, correlation & zero-delta compact
     expect(res.status).toBe('committed');
     expect(committedActions.some((a) => a.type === 'merge' && a.sourceIds.includes('dup_0') && a.sourceIds.includes('dup_100'))).toBe(true);
 
-    // All-keep over 10k hard cap MUST STILL commit (never skip!)
+    // All-keep over the 4,000 guaranteed floor (pool=4,500, identity=30,000) MUST STILL commit (never skip!)
     const keepOnlyItem = makeRecord({ id: 'k_only', title: 'Keep', content: 'No merge needed' });
     let keepCommitted = false;
     const hardCapFetch = vi.fn(async (url: string) => {
       if (url.includes('/compaction/acquire-lease')) {
         return new Response(JSON.stringify({
           leased: true, leaseOwner: 'w2', leaseExpiresAt: Date.now() + 90_000, baseRevision: 2, dirtyCount: 0,
-          items: [keepOnlyItem], identityTokens: 9_900, combinedAlwaysTokens: 11_500,
+          items: [keepOnlyItem], identityTokens: 30_000, poolAlwaysTokens: 4_500, combinedAlwaysTokens: 34_500,
         }), { status: 200 });
       }
       if (url.includes('/compaction/commit')) {
@@ -361,6 +379,30 @@ describe('daemon important-memory consolidator, correlation & zero-delta compact
     expect(hcRes.status).toBe('committed');
     expect(keepCommitted).toBe(true);
     expect(commitCount).toBe(1);
+
+    // Within the 4,000 guaranteed floor (pool=3,500, identity=30,000) MUST skip cleanly (no false demotion loop!)
+    let floorSkipCommitted = false;
+    const floorFetch = vi.fn(async (url: string) => {
+      if (url.includes('/compaction/acquire-lease')) {
+        return new Response(JSON.stringify({
+          leased: true, leaseOwner: 'w3', leaseExpiresAt: Date.now() + 90_000, baseRevision: 3, dirtyCount: 0,
+          items: [keepOnlyItem], identityTokens: 30_000, poolAlwaysTokens: 3_500, combinedAlwaysTokens: 33_500,
+        }), { status: 200 });
+      }
+      if (url.includes('/compaction/commit')) {
+        floorSkipCommitted = true;
+        return new Response('{}', { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+    const floorConsolidator = new ImportantMemoryConsolidator({
+      dbPath, workerId: 'w3', fetchImpl: floorFetch as unknown as typeof fetch,
+      promptRunner: async () => null,
+      resolveEndpoint: async () => ({ workerUrl: 'https://srv.test', serverId: 'srv1', token: 'tok', ownerUserId: 'u1' }),
+    });
+    const floorRes = await floorConsolidator.runNow('project', 'example/app', 'auto');
+    expect(floorRes.status).toBe('skipped_below_threshold');
+    expect(floorSkipCommitted).toBe(false);
   });
 
   it('emits ZERO <memory-delta> for pure semantic-preserving compaction and refreshes SQLite cache silently', async () => {

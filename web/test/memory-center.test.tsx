@@ -284,7 +284,9 @@ describe('MemoryCenterPanel & MemoryReceiptCapsule', () => {
 
     const { findByTestId, getByLabelText, getByTestId: getPanelTestId } = render(<MemoryCenterPanel />);
     const budgetBar = await findByTestId('mc-budget-bar');
-    expect(budgetBar.textContent).not.toContain('"used":0');
+    await waitFor(() => {
+      expect(budgetBar.textContent).not.toContain('"used":"0"');
+    });
     const tierFilter = getByLabelText('memoryCenter.tierFilterAria') as HTMLSelectElement;
     expect(tierFilter).toBeTruthy();
     tierFilter.value = 'on_demand';
@@ -293,8 +295,8 @@ describe('MemoryCenterPanel & MemoryReceiptCapsule', () => {
     await waitFor(() => {
       expect(capturedRequests.some((r) => r.url.includes('tier=on_demand'))).toBe(true);
       expect(capturedRequests.filter((r) => r.method === 'GET' && !r.url.includes('tier=')).length).toBeGreaterThanOrEqual(2);
+      expect(getPanelTestId('mc-budget-bar').textContent).not.toContain('"used":"0"');
     });
-    expect(getPanelTestId('mc-budget-bar').textContent).not.toContain('"used":0');
   });
 
   it('classifies active participants, outgoing sharers, and child sessions of shared parents as shared while keeping control permissions intact', () => {
@@ -379,10 +381,17 @@ describe('MemoryCenterPanel & MemoryReceiptCapsule', () => {
 
     const { findByTestId } = render(<MemoryCenterPanel />);
     const budgetBar = await findByTestId('mc-budget-bar');
+    const breakdown = await findByTestId('mc-budget-breakdown');
+    const alwaysValue = await findByTestId('mc-budget-always-value');
     await waitFor(() => {
-      // Must include 7,000 identity tokens PLUS the always item from page 2.
+      // Must include 7,000 identity tokens PLUS the always item from page 2 in breakdown,
+      // while Always Memory bar tracks its own 7,500 budget cleanly.
       expect(capturedRequests.some((r) => r.url.includes('offset=200'))).toBe(true);
-      expect(budgetBar.textContent).toMatch(/7,0\d\d/);
+      expect(breakdown.textContent).toContain('"identity":"7,000"');
+      expect(breakdown.textContent).toMatch(/"total":"7,0\d\d"/);
+      expect(breakdown.textContent).toContain('"combinedMax":"25,000"');
+      expect(alwaysValue.textContent).toContain('"max":"7,500"');
+      expect(budgetBar.querySelector('[data-testid="mc-budget-floor-badge"]')).toBeNull();
     });
     const orgSelect = await findByTestId('mc-org-unit-select') as HTMLSelectElement;
     expect(orgSelect.value).toBe('ou-child');
@@ -473,9 +482,92 @@ describe('MemoryCenterPanel & MemoryReceiptCapsule', () => {
       accountUserId: 'u1',
     });
     const { findByTestId } = render(<MemoryCenterPanel />);
-    const bar = await findByTestId('mc-budget-bar');
+    const breakdown = await findByTestId('mc-budget-breakdown');
+    const alwaysValue = await findByTestId('mc-budget-always-value');
     await waitFor(() => {
-      expect(bar.textContent).not.toContain('"used":"0"');
+      expect(alwaysValue.textContent).toContain('"used":"0"');
+      expect(alwaysValue.textContent).toContain('"max":"7,500"');
+      expect(breakdown.textContent).not.toContain('"identity":"0"');
+      expect(breakdown.textContent).not.toContain('"total":"0"');
+      expect(breakdown.textContent).toContain('"combinedMax":"25,000"');
     });
+  });
+
+  it('fetches USER identity with canonical empty key and SESSION identity with sessionIdentitySessionKey, skips USER in shared sessions, and shows floor badge on huge identities', async () => {
+    const { configureExpectedUserId } = await import('../src/api.js');
+    configureExpectedUserId('u1');
+    const identityRequests: URL[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes('/identity?')) {
+        const parsed = new URL(u, 'http://localhost');
+        identityRequests.push(parsed);
+        const scope = parsed.searchParams.get('scope');
+        const scopeKey = parsed.searchParams.get('scopeKey') ?? '';
+        const makeProfileResp = (content: string) => new Response(JSON.stringify({
+          profile: { scope, scopeKey, content, contentHash: 'h', revision: 1, updatedAt: 1, source: 'web' },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        if (scope === 'user' && scopeKey === '') {
+          return makeProfileResp('中'.repeat(284));
+        }
+        if (scope === 'project' && scopeKey === 'repo/canonical') {
+          return makeProfileResp('规'.repeat(1_000));
+        }
+        if (scope === 'session' && scopeKey === sessionIdentitySessionKey('srv-1', 'deck_video_studio_brain')) {
+          return makeProfileResp('话'.repeat(183));
+        }
+        return makeProfileResp('');
+      }
+      return new Response(JSON.stringify({ memories: [], hasMore: false, nextOffset: null }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }));
+
+    try {
+      openMemoryCenterPanel({
+        tab: 'important',
+        scopeType: 'project',
+        projectKey: 'repo/canonical',
+        canonicalProjectKey: 'repo/canonical',
+        sessionName: 'deck_video_studio_brain',
+        serverId: 'srv-1',
+        accountUserId: 'u1',
+        sharedSession: false,
+      });
+      const first = render(<MemoryCenterPanel />);
+      await waitFor(() => {
+        const userReq = identityRequests.find((r) => r.searchParams.get('scope') === 'user');
+        const sessionReq = identityRequests.find((r) => r.searchParams.get('scope') === 'session');
+        expect(userReq?.pathname).toBe('/api/server/srv-1/sessions/deck_video_studio_brain/identity');
+        expect(userReq?.searchParams.get('scopeKey')).toBe('');
+        expect(sessionReq?.pathname).toBe('/api/server/srv-1/sessions/deck_video_studio_brain/identity');
+        expect(sessionReq?.searchParams.get('scopeKey')).toBe(sessionIdentitySessionKey('srv-1', 'deck_video_studio_brain'));
+        expect(first.getByTestId('mc-budget-breakdown').textContent).toContain('"identity":"1,467"');
+      });
+      first.unmount();
+
+      // Shared session MUST skip USER identity fetch and show the 4,000 guaranteed floor badge when identityTokens is huge.
+      identityRequests.length = 0;
+      openMemoryCenterPanel({
+        tab: 'important',
+        scopeType: 'project',
+        projectKey: 'repo/canonical',
+        sessionName: 'deck_video_studio_brain',
+        serverId: 'srv-1',
+        accountUserId: 'u1',
+        sharedSession: true,
+        identityTokens: 25_000,
+      });
+      const second = render(<MemoryCenterPanel />);
+      await waitFor(() => {
+        expect(second.getByTestId('mc-budget-always-value').textContent).toContain('"max":"4,000"');
+        expect(second.getByTestId('mc-budget-floor-badge').textContent).toContain('"floor":"4,000"');
+        expect(identityRequests.some((r) => r.searchParams.get('scope') === 'user')).toBe(false);
+      });
+      second.unmount();
+    } finally {
+      configureExpectedUserId(null);
+    }
   });
 });

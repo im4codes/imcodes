@@ -1,4 +1,4 @@
-import { COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS, IMPORTANT_MEMORY_API_PATH, type ImportantMemoryRecord, type ImportantMemoryScopeType, type ImportantMemoryTier } from '@shared/important-memory.js';
+import { IMPORTANT_MEMORY_API_PATH, isAlwaysMemoryPoolOverBudget, type ImportantMemoryRecord, type ImportantMemoryScopeType, type ImportantMemoryTier } from '@shared/important-memory.js';
 import {
   IMPORTANT_MEMORY_COMPACTION_ACTION_TYPES,
   IMPORTANT_MEMORY_COMPACTION_MAX_ACTIONS,
@@ -423,7 +423,11 @@ export async function runManualCompactionViaServer(
         hasDeferred = false;
       }
       const hasMutation = safeActions.some((a) => a.type !== IMPORTANT_MEMORY_COMPACTION_ACTION_TYPES.KEEP);
-      const overHardCap = (lease.combinedAlwaysTokens ?? 0) > COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS;
+      const overHardCap = isAlwaysMemoryPoolOverBudget({
+        poolAlwaysTokens: lease.poolAlwaysTokens,
+        combinedAlwaysTokens: lease.combinedAlwaysTokens,
+        identityTokens: lease.identityTokens,
+      });
       if (!hasMutation && !overHardCap) {
         if (committedAny) break;
         return { status: 'skipped_no_change', mergedCount: 0, supersededCount: 0, conflictCount: 0, tokensSaved: 0 };

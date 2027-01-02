@@ -69,6 +69,15 @@ html[data-theme="light"] .mc-budget-track {
   background: rgba(15, 23, 42, 0.1);
 }
 
+html[data-theme="light"] .mc-budget-breakdown {
+  color: #475569;
+}
+
+html[data-theme="light"] .mc-budget-floor-badge {
+  background: rgba(5, 150, 105, 0.12);
+  color: #047857;
+}
+
 html[data-theme="light"] .mc-search-input,
 html[data-theme="light"] .mc-select,
 html[data-theme="light"] .mc-input,

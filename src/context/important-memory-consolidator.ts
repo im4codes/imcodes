@@ -17,11 +17,12 @@
 
 import { randomUUID } from 'node:crypto';
 import {
-  COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS,
   IMPORTANT_MEMORY_API_PATH,
   IMPORTANT_MEMORY_COMBINED_SOFT_TOKENS,
   IMPORTANT_MEMORY_SCOPE_SOFT_TOKENS,
   estimateImportantMemoryItemTokens,
+  isAlwaysMemoryPoolOverBudget,
+  resolvePoolAlwaysTokens,
   type ImportantMemoryRecord,
   type ImportantMemoryScopeType,
 } from '../../shared/important-memory.js';
@@ -168,7 +169,13 @@ export function shouldTriggerCompactionForScope(
   scopeType: ImportantMemoryScopeType,
   items: readonly ImportantMemoryRecord[],
   dirtyCount: number,
-  options?: { dirtyThreshold?: number; combinedAlwaysTokens?: number; now?: number },
+  options?: {
+    dirtyThreshold?: number;
+    poolAlwaysTokens?: number;
+    combinedAlwaysTokens?: number;
+    identityTokens?: number;
+    now?: number;
+  },
 ): boolean {
   const dirtyThreshold = options?.dirtyThreshold ?? IMPORTANT_MEMORY_COMPACTION_DIRTY_THRESHOLD;
   if (dirtyCount >= dirtyThreshold) return true;
@@ -177,7 +184,17 @@ export function shouldTriggerCompactionForScope(
     .filter((i) => i.status === 'active' && i.tier === 'always' && (i.expiresAt === null || i.expiresAt > now))
     .reduce((sum, i) => sum + estimateImportantMemoryItemTokens(i), 0);
   if (scopeAlwaysTokens > IMPORTANT_MEMORY_SCOPE_SOFT_TOKENS[scopeType]) return true;
-  if ((options?.combinedAlwaysTokens ?? 0) > IMPORTANT_MEMORY_COMBINED_SOFT_TOKENS) return true;
+  const poolAlwaysTokens = resolvePoolAlwaysTokens({
+    poolAlwaysTokens: options?.poolAlwaysTokens,
+    combinedAlwaysTokens: options?.combinedAlwaysTokens,
+    identityTokens: options?.identityTokens,
+  });
+  if (poolAlwaysTokens > IMPORTANT_MEMORY_COMBINED_SOFT_TOKENS) return true;
+  if (isAlwaysMemoryPoolOverBudget({
+    poolAlwaysTokens: options?.poolAlwaysTokens,
+    combinedAlwaysTokens: options?.combinedAlwaysTokens,
+    identityTokens: options?.identityTokens,
+  })) return true;
   return false;
 }
 
@@ -449,6 +466,12 @@ export class ImportantMemoryConsolidator {
       const baseRevision = leaseRes.data.baseRevision;
       const dirtyCount = leaseRes.data.dirtyCount ?? 0;
       const combinedAlwaysTokens = leaseRes.data.combinedAlwaysTokens ?? 0;
+      const identityTokens = leaseRes.data.identityTokens ?? 0;
+      const poolAlwaysTokens = resolvePoolAlwaysTokens({
+        poolAlwaysTokens: leaseRes.data.poolAlwaysTokens,
+        combinedAlwaysTokens,
+        identityTokens,
+      });
 
       if (items.length === 0) {
         await this.safeReleaseLease(endpoint, scopeType, scopeId, sharedSession);
@@ -460,7 +483,9 @@ export class ImportantMemoryConsolidator {
         && trigger === IMPORTANT_MEMORY_COMPACTION_TRIGGERS.AUTO
         && !shouldTriggerCompactionForScope(scopeType, items, dirtyCount, {
           dirtyThreshold: this.dirtyThreshold,
+          poolAlwaysTokens,
           combinedAlwaysTokens,
+          identityTokens,
         })
       ) {
         await this.safeReleaseLease(endpoint, scopeType, scopeId, sharedSession);
@@ -470,9 +495,13 @@ export class ImportantMemoryConsolidator {
 
       const { actions, hasDeferredMutations } = await this.planInBatches(scopeType, scopeId, items);
       const hasMutation = actions.some((a) => a.type !== IMPORTANT_MEMORY_COMPACTION_ACTION_TYPES.KEEP);
-      const overHardCap = combinedAlwaysTokens > COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS;
-      // Do NOT skip commit when over the 10k combined hard cap: an all-keep commit
-      // lets the server execute unlocked oldest/lowest-hit auto-demotion!
+      const overHardCap = isAlwaysMemoryPoolOverBudget({
+        poolAlwaysTokens,
+        combinedAlwaysTokens,
+        identityTokens,
+      });
+      // Do NOT skip commit when over the effective Always Important Memory budget cap:
+      // an all-keep commit lets the server execute unlocked oldest/lowest-hit auto-demotion!
       if (!hasMutation && !overHardCap && (skipThresholdCheck || trigger === IMPORTANT_MEMORY_COMPACTION_TRIGGERS.AUTO)) {
         await this.safeReleaseLease(endpoint, scopeType, scopeId, sharedSession);
         leaseHeld = false;

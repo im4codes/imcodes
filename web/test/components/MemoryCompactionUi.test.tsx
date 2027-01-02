@@ -311,5 +311,45 @@ describe('MemoryCompactionUi', () => {
     expect(commits).toBe(2);
     expect(summary.mergedCount).toBe(201);
     expect(pool).toHaveLength(201);
+
+    // 4. All-keep lease within guaranteed 4,000 floor despite 30,000 identity MUST skip_no_change,
+    // while poolAlwaysTokens > 4,000 MUST commit so server auto-demotes unlocked overflow.
+    const singleItem = [makeItem({ id: 'floor_1', title: 'Floor', content: 'Value', tier: 'always', updatedAt: 1_000 })];
+    let floorCommits = 0;
+    apiFetchMock.mockReset();
+    apiFetchMock.mockImplementation(async (url: string) => {
+      if (url.includes('/compaction/run?')) {
+        throw new ApiError(409, JSON.stringify({ ok: false, errorCode: 'daemon_offline' }));
+      }
+      if (url.includes('/compaction/acquire-lease')) {
+        return { leased: true, leaseOwner: 'web', leaseExpiresAt: Date.now() + 90_000, baseRevision: 10, items: singleItem, identityTokens: 30_000, poolAlwaysTokens: 3_500, combinedAlwaysTokens: 33_500 };
+      }
+      if (url.includes('/compaction/commit')) {
+        floorCommits += 1;
+        return { ok: true, newRevision: 11, run: { id: 'wr_floor', tokensBefore: 100, tokensAfter: 100 }, demotedIds: [] };
+      }
+      return { ok: true };
+    });
+    const skippedRes = await runManualCompactionViaServer('project', 'example/app', { serverId: 'srv1' });
+    expect(skippedRes.status).toBe('skipped_no_change');
+    expect(floorCommits).toBe(0);
+
+    apiFetchMock.mockReset();
+    apiFetchMock.mockImplementation(async (url: string) => {
+      if (url.includes('/compaction/run?')) {
+        throw new ApiError(409, JSON.stringify({ ok: false, errorCode: 'daemon_offline' }));
+      }
+      if (url.includes('/compaction/acquire-lease')) {
+        return { leased: true, leaseOwner: 'web', leaseExpiresAt: Date.now() + 90_000, baseRevision: 10, items: singleItem, identityTokens: 30_000, poolAlwaysTokens: 4_500, combinedAlwaysTokens: 34_500 };
+      }
+      if (url.includes('/compaction/commit')) {
+        floorCommits += 1;
+        return { ok: true, newRevision: 11, run: { id: 'wr_over', tokensBefore: 4500, tokensAfter: 0 }, demotedIds: ['floor_1'] };
+      }
+      return { ok: true };
+    });
+    const overRes = await runManualCompactionViaServer('project', 'example/app', { serverId: 'srv1' });
+    expect(overRes.status).toBe('committed');
+    expect(floorCommits).toBe(1);
   });
 });

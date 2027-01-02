@@ -17,11 +17,11 @@ import {
   resolveEffectiveOrgUnitAncestorIds,
 } from './important-memory-budget.js';
 import {
-  COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS,
   IMPORTANT_MEMORY_MAX_CONTENT_CHARS,
   IMPORTANT_MEMORY_MAX_TITLE_CHARS,
   IMPORTANT_MEMORY_STATUSES,
   IMPORTANT_MEMORY_TIERS,
+  computeEffectiveAlwaysBudget,
   estimateImportantMemoryItemTokens,
   isImportantMemoryScopeType,
   normalizeImportantMemoryCategory,
@@ -343,6 +343,7 @@ export async function acquireCompactionLease(
       dirtyCount: Number(lockedScope.dirty_count ?? 0),
       items: rows.map(mapMemoryRow),
       identityTokens,
+      poolAlwaysTokens,
       combinedAlwaysTokens,
     };
   });
@@ -703,8 +704,9 @@ export async function commitCompactionRun(
         }
       }
 
-      // Enforce combined 10k hard cap post-compaction: auto-demote oldest, lowest-hit,
-      // unlocked `always` rows ONLY (never `locked === true` rows!).
+      // Enforce effective Always Important Memory budget cap (with independent floor)
+      // post-compaction: auto-demote oldest, lowest-hit, unlocked `always` rows ONLY
+      // (never `locked === true` rows, and never below the guaranteed floor!).
       const updatedActiveRaw = await tx.query<RawMemoryRow>(
         `SELECT * FROM important_memories
           WHERE user_id = $1 AND scope_type = $2 AND scope_id = $3 AND status = 'active'`,
@@ -730,13 +732,14 @@ export async function commitCompactionRun(
         input.sharedSession === true,
         now,
       );
-      let combinedAlways = effectiveIdentityTokens + poolAlwaysTokens;
-      if (combinedAlways > COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS) {
+      const alwaysBudgetCap = computeEffectiveAlwaysBudget(effectiveIdentityTokens);
+      let remainingPoolAlways = poolAlwaysTokens;
+      if (remainingPoolAlways > alwaysBudgetCap) {
         const candidates = updatedActive
           .filter((r) => !r.locked && effectiveAlwaysIds.has(r.id))
           .sort((a, b) => (a.hitCount - b.hitCount) || ((a.lastHitAt ?? a.updatedAt) - (b.lastHitAt ?? b.updatedAt)) || (a.updatedAt - b.updatedAt));
         for (const cand of candidates) {
-          if (combinedAlways <= COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS) break;
+          if (remainingPoolAlways <= alwaysBudgetCap) break;
           const demoted = await tx.queryOne<RawMemoryRow>(
             `UPDATE important_memories
                 SET tier = 'on_demand', updated_at = $3
@@ -747,7 +750,7 @@ export async function commitCompactionRun(
           if (!demoted) continue;
           const postRow = mapMemoryRow(demoted);
           demotedIds.push(cand.id);
-          combinedAlways -= estimateImportantMemoryItemTokens(cand);
+          remainingPoolAlways -= estimateImportantMemoryItemTokens(cand);
           if (afterIds.includes(cand.id)) {
             // Update snapshot for a newly created row that was immediately demoted to fit cap.
             const snapIdx = afterSnapshots.findIndex((s) => s.id === cand.id);

@@ -199,6 +199,31 @@
   background: #f59e0b;
 }
 
+.mc-budget-breakdown {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: rgba(226, 232, 240, 0.68);
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+}
+
+.mc-budget-floor-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+  white-space: nowrap;
+}
+
 .mc-filters {
   display: flex;
   flex-wrap: wrap;

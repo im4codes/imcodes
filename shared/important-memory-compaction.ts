@@ -213,6 +213,8 @@ export interface AcquireLeaseResponse {
   baseRevision: number;
   dirtyCount?: number;
   items?: ImportantMemoryRecord[];
+  /** Always-injected Important Memory token estimate excluding Identity tokens. */
+  poolAlwaysTokens?: number;
   /** Combined always-injected token estimate across inherited scopes for soft-threshold gating. */
   combinedAlwaysTokens?: number;
   /** Identity token estimate bound to this scope for hard-cap enforcement. */

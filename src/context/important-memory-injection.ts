@@ -4,8 +4,8 @@
  * Design invariant:
  * - On fresh session start, post-`/compact`, model switch, or `/clear`, emit
  *   ONE stable `<important-memories>` prefix selected from the `always` pool
- *   within `10_000 - identityTokens` (`locked=true` exempt from demotion;
- *   rendered representation bounded to remain within `10_000` combined tokens;
+ *   within `computeEffectiveAlwaysBudget(identityTokens)` (`locked=true` exempt
+ *   from demotion; independent floor guaranteed even for large identities;
  *   `project > sub-org > parent-org > user` precedence; `user` strictly omitted
  *   in multi-user shared sessions).
  * - On resumed conversations (`alreadyInjected === true`), register the session

@@ -106,8 +106,10 @@ export const IMPORTANT_MEMORY_CATEGORIES = Object.freeze([
 
 export type ImportantMemoryCategory = (typeof IMPORTANT_MEMORY_CATEGORIES)[number];
 
-// Token budgets (combined Identity + Always Important Memory <= 10,000 tokens).
-export const COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS = 10_000;
+// Token budgets (combined Identity + Always Important Memory target <= 25,000 tokens,
+// while Always Important Memory always retains an independent 4,000-token floor).
+export const COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS = 25_000;
+export const IMPORTANT_MEMORY_ALWAYS_FLOOR_TOKENS = 4_000;
 export const IMPORTANT_MEMORY_SCOPE_SOFT_TOKENS = Object.freeze({
   [IMPORTANT_MEMORY_SCOPE_TYPES.USER]: 2_000,
   [IMPORTANT_MEMORY_SCOPE_TYPES.ORG_UNIT]: 2_000,
@@ -409,18 +411,53 @@ export function estimateImportantMemoryItemTokens(
 }
 
 /**
- * Remaining token budget for Always Important Memory so Identity + Always
- * stays within the 10,000-token combined ceiling.
+ * Effective token budget for Always Important Memory: uses remaining headroom
+ * under the 25,000-token combined ceiling (capped at 7,500 tokens) while
+ * guaranteeing at least a 4,000-token independent floor even for large identities.
  */
 export function computeEffectiveAlwaysBudget(identityTokens = 0): number {
   const safeIdentity = Math.max(0, Number.isFinite(identityTokens) ? Math.ceil(identityTokens) : 0);
-  return Math.max(
-    0,
-    Math.min(
-      IMPORTANT_MEMORY_COMBINED_HARD_TOKENS,
-      COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS - safeIdentity,
-    ),
+  const remaining = COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS - safeIdentity;
+  return Math.min(
+    IMPORTANT_MEMORY_COMBINED_HARD_TOKENS,
+    Math.max(IMPORTANT_MEMORY_ALWAYS_FLOOR_TOKENS, remaining),
   );
+}
+
+export interface AlwaysMemoryBudgetInput {
+  poolAlwaysTokens?: number;
+  combinedAlwaysTokens?: number;
+  identityTokens?: number;
+}
+
+/**
+ * Resolve Always Important Memory pool tokens from a compaction lease payload,
+ * falling back to `combinedAlwaysTokens - identityTokens` for older servers that
+ * omit `poolAlwaysTokens`.
+ */
+export function resolvePoolAlwaysTokens(input: AlwaysMemoryBudgetInput): number {
+  if (typeof input.poolAlwaysTokens === 'number' && Number.isFinite(input.poolAlwaysTokens)) {
+    return Math.max(0, input.poolAlwaysTokens);
+  }
+  const safeCombined = typeof input.combinedAlwaysTokens === 'number' && Number.isFinite(input.combinedAlwaysTokens)
+    ? Math.max(0, input.combinedAlwaysTokens)
+    : 0;
+  const safeIdentity = typeof input.identityTokens === 'number' && Number.isFinite(input.identityTokens)
+    ? Math.max(0, input.identityTokens)
+    : 0;
+  return Math.max(0, safeCombined - safeIdentity);
+}
+
+/**
+ * True when the effective Always Important Memory pool exceeds its allowed budget
+ * (honoring the guaranteed independent floor even when Identity alone is large).
+ */
+export function isAlwaysMemoryPoolOverBudget(input: AlwaysMemoryBudgetInput): boolean {
+  const poolTokens = resolvePoolAlwaysTokens(input);
+  const safeIdentity = typeof input.identityTokens === 'number' && Number.isFinite(input.identityTokens)
+    ? Math.max(0, input.identityTokens)
+    : 0;
+  return poolTokens > computeEffectiveAlwaysBudget(safeIdentity);
 }
 
 function scopeSpecificityRank(

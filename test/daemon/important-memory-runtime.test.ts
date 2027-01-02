@@ -222,8 +222,8 @@ describe('daemon important-memory runtime', () => {
     expect(consumePendingMemoryDelta('deck_test_main')).toBe('');
   });
 
-  it('deducts large identity tokens from 10k budget and bounds rendered locked items without losing them', () => {
-    const hugeIdentity = 'I'.repeat(28_000); // ~7,000+ tokens
+  it('respects 4k independent floor for large identity tokens and bounds rendered locked items without losing them', () => {
+    const hugeIdentity = 'I'.repeat(88_000); // ~22,000 tokens
     const lockedBig = makeRecord({ id: 'lock-1', locked: true, title: 'Locked Constitution', content: 'L'.repeat(16_000) });
     const unlocked = makeRecord({ id: 'norm-1', locked: false, title: 'Unlocked Note', content: 'U'.repeat(2_000) });
     upsertCachedImportantMemories([lockedBig, unlocked], { dbPath });
@@ -237,7 +237,7 @@ describe('daemon important-memory runtime', () => {
       dbPath,
     });
     expect(prefix.includedIds).toContain('lock-1');
-    expect(prefix.budgetTokens).toBeLessThan(3_500);
+    expect(prefix.budgetTokens).toBe(4_000);
     expect(prefix.usedTokens).toBeLessThanOrEqual(prefix.budgetTokens);
     expect(prefix.prefixText).toContain('Locked Constitution');
   });
@@ -848,21 +848,21 @@ describe('daemon important-memory runtime', () => {
     expect(mixSync2.emittedDeltas).toBe(0);
     expect(peekPendingMemoryDelta('deck_mix40', { userId: 'u-mix40' }).text).toBe('');
 
-    // Round 6 P0 counterexample #1 (positive): budget-demoted new always item (3,100 CJK chars
-    // with identityTokens=7000) MUST emit once as a compact on_demand pointer (no body).
+    // Round 6 P0 counterexample #1 (positive): budget-demoted new always item (4,200 CJK chars
+    // with identityTokens=22,000 -> 4,000 guaranteed floor) MUST emit once as a compact on_demand pointer (no body).
     resetAllImportantMemoryInjectionStatesForTests();
     resetImportantMemorySyncStateForTests();
     const demoteDbPath = join(tempDir, 'demote-hydrate.sqlite');
     buildImportantMemoryPrefixForFreshStart({
       sessionId: 'deck_demote',
       reason: 'session_start',
-      identityTokens: 7_000,
+      identityTokens: 22_000,
       userId: 'u-demote',
       projectKey: 'repo/demote',
       dbPath: demoteDbPath,
       now: 1_000,
     });
-    const hugeCjk = '中'.repeat(3_100);
+    const hugeCjk = '中'.repeat(4_200);
     const demotedWrite = makeRecord({
       id: 'demoted-new-1',
       userId: 'u-demote',

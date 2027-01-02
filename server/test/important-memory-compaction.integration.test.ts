@@ -40,10 +40,10 @@ describe.skipIf(!TEST_DB_URL)('important-memory compaction real PostgreSQL integ
       userId: 'u_pg', scopeType: 'project', scopeId, title: 'Temp rule', content: 'Use cache port 6379', expiresAt: 50_000, now: 1_000,
     });
     const lockedMem = await saveImportantMemory(db, {
-      userId: 'u_pg', scopeType: 'project', scopeId, title: 'Locked big', content: `Keep ${'L'.repeat(6000)}`, locked: true, tier: 'always', now: 1_000,
+      userId: 'u_pg', scopeType: 'project', scopeId, title: 'Locked big', content: `Keep ${'中'.repeat(2_500)}`, locked: true, tier: 'always', now: 1_000,
     });
     const unlockedOld = await saveImportantMemory(db, {
-      userId: 'u_pg', scopeType: 'project', scopeId, title: 'Unlocked old', content: `Drop ${'U'.repeat(6000)}`, locked: false, tier: 'always', now: 500,
+      userId: 'u_pg', scopeType: 'project', scopeId, title: 'Unlocked old', content: `Drop ${'常'.repeat(2_500)}`, locked: false, tier: 'always', now: 500,
     });
 
     const l1 = await acquireCompactionLease(db, { userId: 'u_pg', scopeType: 'project', scopeId, leaseOwner: 'd1', ttlMs: 10_000, now: 2_000 });
@@ -67,7 +67,7 @@ describe.skipIf(!TEST_DB_URL)('important-memory compaction real PostgreSQL integ
     // Re-acquire and commit merge preserving expiresAt + enforcing hard-cap demotion (locked row exempt!).
     const l3 = await acquireCompactionLease(db, { userId: 'u_pg', scopeType: 'project', scopeId, leaseOwner: 'd2', now: 22_000 });
     const committed = await commitCompactionRun(db, {
-      userId: 'u_pg', scopeType: 'project', scopeId, leaseOwner: 'd2', baseRevision: l3.baseRevision, trigger: 'manual', identityTokens: 8_000,
+      userId: 'u_pg', scopeType: 'project', scopeId, leaseOwner: 'd2', baseRevision: l3.baseRevision, trigger: 'manual', identityTokens: 25_000,
       actions: [
         { type: 'merge', sourceIds: [m1.memory.id, m2.memory.id], result: { title: 'Temp rule', content: 'Use cache port 6379', tier: 'always', expiresAt: 50_000 }, reason: 'dup' },
         { type: 'keep', sourceIds: [lockedMem.memory.id, unlockedOld.memory.id], reason: 'keep' },
@@ -160,12 +160,12 @@ describe.skipIf(!TEST_DB_URL)('important-memory compaction real PostgreSQL integ
 
   it('reverts same-batch flag_conflict + auto-demotion cleanly, then rejects revert after external edit', async () => {
     const scopeId = 'example/pg-conflict-demote';
-    const r1 = await saveImportantMemory(db, { userId: 'u_pg', scopeType: 'project', scopeId, title: 'A', content: 'alpha', tier: 'always', locked: false, now: 1_000 });
-    const r2 = await saveImportantMemory(db, { userId: 'u_pg', scopeType: 'project', scopeId, title: 'B', content: 'beta', tier: 'always', locked: false, now: 2_000 });
+    const r1 = await saveImportantMemory(db, { userId: 'u_pg', scopeType: 'project', scopeId, title: 'A', content: '甲'.repeat(4_100), tier: 'always', locked: false, now: 1_000 });
+    const r2 = await saveImportantMemory(db, { userId: 'u_pg', scopeType: 'project', scopeId, title: 'B', content: '乙'.repeat(4_100), tier: 'always', locked: false, now: 2_000 });
     const lease = await acquireCompactionLease(db, { userId: 'u_pg', scopeType: 'project', scopeId, leaseOwner: 'cd1', now: 3_000 });
     const committed = await commitCompactionRun(db, {
       userId: 'u_pg', scopeType: 'project', scopeId, leaseOwner: 'cd1', baseRevision: lease.baseRevision, trigger: 'manual',
-      identityTokens: 9_999,
+      identityTokens: 25_000,
       actions: [{ type: 'flag_conflict', sourceIds: [r1.memory.id, r2.memory.id], reason: 'same_batch_demote' }],
       now: 4_000,
     });
@@ -207,23 +207,24 @@ describe.skipIf(!TEST_DB_URL)('important-memory compaction real PostgreSQL integ
     );
     await saveImportantMemory(db, { userId: 'u_pg', scopeType: 'org_unit', scopeId: unboundUnit, title: 'Unbound', content: 'X'.repeat(4000), tier: 'always', now });
     await saveImportantMemory(db, { userId: 'u_pg', scopeType: 'org_unit', scopeId: rootUnit, title: 'Ancestor', content: 'A'.repeat(400), tier: 'always', now });
-    const projUnlocked = await saveImportantMemory(db, { userId: 'u_pg', scopeType: 'project', scopeId: boundProj, title: 'ProjUnl', content: 'P'.repeat(800), tier: 'always', locked: false, now: 1_000 });
-    const projLocked = await saveImportantMemory(db, { userId: 'u_pg', scopeType: 'project', scopeId: boundProj, title: 'ProjLck', content: 'K'.repeat(800), tier: 'always', locked: true, now: 2_000 });
+    const projUnlocked = await saveImportantMemory(db, { userId: 'u_pg', scopeType: 'project', scopeId: boundProj, title: 'ProjUnl', content: '丙'.repeat(2_200), tier: 'always', locked: false, now: 1_000 });
+    const projLocked = await saveImportantMemory(db, { userId: 'u_pg', scopeType: 'project', scopeId: boundProj, title: 'ProjLck', content: '丁'.repeat(2_200), tier: 'always', locked: true, now: 2_000 });
 
-    // Real project identity profile drives hard-cap auto-demotion WITHOUT passing identityTokens manually!
+    // Real project identity profile drives effective cap (guaranteed floor 4,000 when identity is large)!
     await upsertCanonicalProjectIdentityAtomic(db, {
       userId: 'u_pg',
       scopeKey: boundProj,
-      content: 'I'.repeat(38_000),
+      content: '印'.repeat(30_000),
       contentHash: 'h_long_id',
       source: 'web',
     });
 
     const lease = await acquireCompactionLease(db, { userId: 'u_pg', scopeType: 'project', scopeId: boundProj, leaseOwner: 'b1', now: 11_000 });
     expect(lease.leased).toBe(true);
-    expect((lease.identityTokens ?? 0)).toBeGreaterThan(9_000);
-    // Unbound unit (1000+ tokens) must NOT inflate combinedAlwaysTokens!
-    expect((lease.combinedAlwaysTokens ?? 0) - (lease.identityTokens ?? 0)).toBeLessThan(900);
+    expect((lease.identityTokens ?? 0)).toBeGreaterThan(25_000);
+    expect(lease.poolAlwaysTokens).toBe((lease.combinedAlwaysTokens ?? 0) - (lease.identityTokens ?? 0));
+    // Unbound unit (1000+ tokens) must NOT inflate poolAlwaysTokens!
+    expect(lease.poolAlwaysTokens ?? 0).toBeLessThan(4_900);
 
     // All-keep commit with NO explicit identityTokens MUST still demote unlocked row while sparing locked row!
     const committed = await commitCompactionRun(db, {
@@ -234,6 +235,19 @@ describe.skipIf(!TEST_DB_URL)('important-memory compaction real PostgreSQL integ
     expect(committed.ok).toBe(true);
     expect(committed.demotedIds).toContain(projUnlocked.memory.id);
     expect(committed.demotedIds).not.toContain(projLocked.memory.id);
+
+    // Once pool drops within the 4,000 guaranteed floor, a subsequent all-keep commit MUST NOT demote!
+    const projSmall = await saveImportantMemory(db, { userId: 'u_pg', scopeType: 'project', scopeId: boundProj, title: 'ProjSmall', content: '小'.repeat(500), tier: 'always', locked: false, now: 13_500 });
+    const leaseFloor = await acquireCompactionLease(db, { userId: 'u_pg', scopeType: 'project', scopeId: boundProj, leaseOwner: 'b2', now: 14_000 });
+    expect(leaseFloor.leased).toBe(true);
+    expect(leaseFloor.poolAlwaysTokens ?? 0).toBeLessThanOrEqual(4_000);
+    const floorCommit = await commitCompactionRun(db, {
+      userId: 'u_pg', scopeType: 'project', scopeId: boundProj, leaseOwner: 'b2', baseRevision: leaseFloor.baseRevision, trigger: 'auto',
+      actions: [{ type: 'keep', sourceIds: [projUnlocked.memory.id, projLocked.memory.id, projSmall.memory.id], reason: 'floor_protect' }],
+      now: 15_000,
+    });
+    expect(floorCommit.ok).toBe(true);
+    expect(floorCommit.demotedIds).not.toContain(projSmall.memory.id);
 
     // Large compact notify (200+ IDs) must stay well under PostgreSQL's 8000-byte pg_notify cap!
     const hugeIds = Array.from({ length: 250 }, (_, i) => `mem_huge_${i}_abcdefgh`);
