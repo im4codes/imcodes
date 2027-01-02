@@ -267,6 +267,7 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
     expect(getByTestId('mas-shortcuts-guide-toggle').getAttribute('aria-expanded')).toBe('false');
     expect(getByTestId('mas-webhook-tutorial-toggle').getAttribute('aria-expanded')).toBe('false');
     expect(getByTestId('mas-iphone-option-a').textContent).toContain('mobile_assistant_sms.iphone.option_a_step3');
+    expect(getByTestId('mas-iphone-option-a').textContent).toContain('mobile_assistant_sms.iphone.option_a_step4');
     expect(queryByTestId('mas-shortcuts-6-guide')).toBeNull();
     expect(queryByTestId('mas-webhook-tutorial-body')).toBeNull();
 
@@ -279,6 +280,7 @@ describe('MobileAssistantSmsCard attachment display & download', () => {
     expect(queryByTestId('mas-iphone-option-a')).toBeNull();
     fireEvent.click(getByTestId('mas-iphone-option-a-toggle'));
     expect(getByTestId('mas-iphone-option-a').textContent).toContain('mobile_assistant_sms.iphone.option_a_step3');
+    expect(getByTestId('mas-iphone-option-a').textContent).toContain('mobile_assistant_sms.iphone.option_a_step4');
 
     fireEvent.click(getByTestId('mas-shortcuts-guide-toggle'));
     expect(getByTestId('mas-shortcuts-6-guide')).toBeTruthy();

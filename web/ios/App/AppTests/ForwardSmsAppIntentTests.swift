@@ -609,6 +609,70 @@ struct ForwardSmsAppIntentTests {
             }
         }
 
+        // 20. Resolve raw attachment inputs with ignoreEmptyFiles boundary matrix.
+        let readCalls = LockedBox(0)
+        let emptyUrlRes = ImcodesSmsForwarder.resolveAttachmentInputs(
+            [(filename: "placeholder.txt", mimeType: "text/plain", fileSize: 0, loadData: {
+                readCalls.set(readCalls.get() + 1)
+                return Data()
+            })],
+            ignoreEmptyFiles: true
+        )
+        expect(emptyUrlRes.error == nil && emptyUrlRes.payloads.isEmpty && readCalls.get() == 0, "hasText=true skips 0-byte fileSize placeholder without reading")
+
+        let emptyMemRes = ImcodesSmsForwarder.resolveAttachmentInputs(
+            [(filename: "placeholder.bin", mimeType: nil, fileSize: nil, loadData: { Data() })],
+            ignoreEmptyFiles: true
+        )
+        expect(emptyMemRes.error == nil && emptyMemRes.payloads.isEmpty, "hasText=true skips 0-byte in-memory placeholder")
+
+        let validBytes = Data("hello".utf8)
+        let mixedRes = ImcodesSmsForwarder.resolveAttachmentInputs(
+            [
+                (filename: "doc.pdf", mimeType: "application/pdf", fileSize: validBytes.count, loadData: { validBytes }),
+                (filename: "empty.txt", mimeType: "text/plain", fileSize: 0, loadData: { Data() }),
+                (filename: "empty-mem.bin", mimeType: nil, fileSize: nil, loadData: { Data() }),
+            ],
+            ignoreEmptyFiles: true
+        )
+        expect(mixedRes.error == nil && mixedRes.payloads.count == 1 && mixedRes.payloads[0].filename == "doc.pdf", "hasText=true keeps valid attachment and skips empty placeholders")
+
+        let sixValidInputs = (0..<6).map { idx in
+            (filename: "f\(idx).txt", mimeType: "text/plain", fileSize: validBytes.count, loadData: { validBytes })
+        }
+        let sixValidRes = ImcodesSmsForwarder.resolveAttachmentInputs(sixValidInputs, ignoreEmptyFiles: true)
+        expect(sixValidRes.error?.outcome == .tooManyAttachments, "hasText=true with 6 valid files still rejects tooManyAttachments")
+
+        let tooLargeRes = ImcodesSmsForwarder.resolveAttachmentInputs(
+            [(filename: "big.bin", mimeType: "application/octet-stream", fileSize: 16 * 1024 * 1024, loadData: { Data() })],
+            ignoreEmptyFiles: true
+        )
+        expect(tooLargeRes.error?.outcome == .attachmentTooLarge, "hasText=true with 16MB file still rejects attachmentTooLarge")
+
+        let unreadableRes = ImcodesSmsForwarder.resolveAttachmentInputs(
+            [(filename: "bad.pdf", mimeType: "application/pdf", fileSize: 128, loadData: {
+                throw NSError(domain: NSCocoaErrorDomain, code: 260)
+            })],
+            ignoreEmptyFiles: true
+        )
+        expect(unreadableRes.error?.outcome == .attachmentReadFailed, "hasText=true with unreadable non-empty file still rejects attachmentReadFailed")
+
+        let noTextEmptyRes = ImcodesSmsForwarder.resolveAttachmentInputs(
+            [(filename: "empty.txt", mimeType: "text/plain", fileSize: 0, loadData: { Data() })],
+            ignoreEmptyFiles: false
+        )
+        expect(noTextEmptyRes.error?.outcome == .attachmentEmpty, "hasText=false / required files with 0-byte placeholder still rejects attachmentEmpty")
+
+        let manyEmptyCount = LockedBox(0)
+        let manyEmptyInputs = (0..<25).map { idx in
+            (filename: "p\(idx).txt", mimeType: "text/plain", fileSize: nil as Int?, loadData: {
+                manyEmptyCount.set(manyEmptyCount.get() + 1)
+                return Data()
+            })
+        }
+        let manyEmptyRes = ImcodesSmsForwarder.resolveAttachmentInputs(manyEmptyInputs, ignoreEmptyFiles: true)
+        expect(manyEmptyRes.error == nil && manyEmptyRes.payloads.isEmpty && manyEmptyCount.get() == ImcodesSmsForwarder.maxRawAttachmentInputs, "25 empty placeholders short-circuit at maxRawAttachmentInputs (20)")
+
         let passedCount = passed.get()
         let failureCount = failures.get()
         print("ForwardSmsAppIntentTests: \(passedCount) passed, \(failureCount) failed")

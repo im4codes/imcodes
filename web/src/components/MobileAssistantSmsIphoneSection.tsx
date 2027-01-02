@@ -288,6 +288,7 @@ export function MobileAssistantSmsIphoneSection({
           <li>{t('mobile_assistant_sms.iphone.option_a_step1')}</li>
           <li>{t('mobile_assistant_sms.iphone.option_a_step2')}</li>
           <li>{t('mobile_assistant_sms.iphone.option_a_step3')}</li>
+          <li>{t('mobile_assistant_sms.iphone.option_a_step4')}</li>
         </ol>
         <p class="mas-help is-emphasis">{t('mobile_assistant_sms.iphone.option_a_filter_note')}</p>
       </MasDisclosure>
