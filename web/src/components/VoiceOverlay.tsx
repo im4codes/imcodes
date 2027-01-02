@@ -33,13 +33,13 @@ import {
 import { hasNativeProPlugin, polishTranscriptViaNativePro } from '../pro-extension.js';
 import {
   DICTATION_DRAFT_SAVE_INTERVAL_MS,
-  deleteVoiceDictationDraft,
+  deleteOwnedVoiceDictationDraft,
   deleteVoiceDictationRecoveryDraft,
   preserveConflictingVoiceDictationDraft,
   readVoiceDictationDraft,
   readVoiceDictationRecoveryDraft,
   swapVoiceDictationDraftWithRecovery,
-  writeVoiceDictationDraft,
+  writeOwnedVoiceDictationDraft,
   type VoiceDictationDraft,
 } from '../voice-dictation-draft.js';
 import {
@@ -445,7 +445,7 @@ export function VoiceOverlay({
     if (scope) deleteVoiceNotepadDraft(scope);
   }, []);
 
-  /** Persist standard (non-notepad) dictation text in the active slot without touching recovery. */
+  /** Persist standard (non-notepad) dictation text in the active slot without overwriting foreign drafts. */
   const saveDictationDraft = useCallback((force = false) => {
     const scope = dictationScopeRef.current;
     if (!openRef.current || !scope || notepadRef.current || reviewRef.current || dictationSettledRef.current) {
@@ -453,9 +453,14 @@ export function VoiceOverlay({
     }
     const text = taRef.current?.value ?? '';
     const baseText = dictationBaseTextRef.current;
+    const ownedText = lastSavedDictationRef.current || undefined;
     if (!text.trim() || text === baseText) {
       if (lastSavedDictationRef.current) {
-        deleteVoiceDictationDraft(scope);
+        deleteOwnedVoiceDictationDraft({
+          scope,
+          ownedText,
+          baseText,
+        });
         lastSavedDictationRef.current = '';
         lastDictationSaveAtRef.current = 0;
       }
@@ -466,7 +471,13 @@ export function VoiceOverlay({
     if (!force && nowMs - lastDictationSaveAtRef.current < DICTATION_DRAFT_SAVE_INTERVAL_MS) {
       return;
     }
-    if (writeVoiceDictationDraft({ scope, text, baseText, source: 'overlay' }, undefined, nowMs)) {
+    if (writeOwnedVoiceDictationDraft({
+      scope,
+      text,
+      baseText,
+      ownedText,
+      source: 'overlay',
+    }, undefined, nowMs)) {
       lastSavedDictationRef.current = text;
       lastDictationSaveAtRef.current = nowMs;
     }
@@ -474,10 +485,20 @@ export function VoiceOverlay({
 
   const clearDictationDraft = useCallback(() => {
     dictationSettledRef.current = true;
+    const scope = dictationScopeRef.current;
+    const ownedText = lastSavedDictationRef.current || undefined;
+    const currentText = taRef.current?.value;
+    const baseText = dictationBaseTextRef.current;
     lastSavedDictationRef.current = '';
     lastDictationSaveAtRef.current = 0;
-    const scope = dictationScopeRef.current;
-    if (scope) deleteVoiceDictationDraft(scope);
+    if (scope) {
+      deleteOwnedVoiceDictationDraft({
+        scope,
+        ownedText,
+        currentText,
+        baseText,
+      });
+    }
   }, []);
 
   /** Start (or adopt) the draft this opening of the overlay writes to. */
@@ -645,7 +666,12 @@ export function VoiceOverlay({
           ? existingRecovery
           : null;
         if (rawInit.trim() && rawInit !== baseText) {
-          if (writeVoiceDictationDraft({ scope, text: rawInit, baseText, source: 'overlay' })) {
+          if (writeOwnedVoiceDictationDraft({
+            scope,
+            text: rawInit,
+            baseText,
+            source: 'overlay',
+          })) {
             lastSavedDictationRef.current = rawInit;
             lastDictationSaveAtRef.current = Date.now();
           }
@@ -666,6 +692,8 @@ export function VoiceOverlay({
           if (storedActive.baseText !== undefined) {
             dictationBaseTextRef.current = storedActive.baseText;
           }
+          lastSavedDictationRef.current = storedActive.text;
+          lastDictationSaveAtRef.current = storedActive.updatedAt;
         }
         // Compare recovery against the final displayed `init` (not rawInit) so an
         // auto-recovered active draft never falsely marks recovery as redundant.

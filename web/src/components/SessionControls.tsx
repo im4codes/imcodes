@@ -94,10 +94,10 @@ import { readChatClipboardText } from '../util/dom-to-text.js';
 import { isMacPlatform } from '../keyboard-shortcuts.js';
 import {
   DICTATION_DRAFT_SAVE_INTERVAL_MS,
-  deleteVoiceDictationDraft,
+  deleteOwnedVoiceDictationDraft,
   preserveConflictingVoiceDictationDraft,
   readVoiceDictationDraft,
-  writeVoiceDictationDraft,
+  writeOwnedVoiceDictationDraft,
 } from '../voice-dictation-draft.js';
 import {
   buildNotepadInlineMessage,
@@ -8301,9 +8301,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const syncHistoryEditOrDraft = useCallback((text: string, history?: readonly string[]) => {
     const idx = histIdxRef.current;
     if (idx === -1) {
+      const prevDraft = draftRef.current;
       draftRef.current = text;
       if (!text.trim() && !voiceOpenRef.current && voiceNotepadDraftScopeRef.current) {
-        deleteVoiceDictationDraft(voiceNotepadDraftScopeRef.current);
+        const ownedBase = inlineDictationLastSavedTextRef.current
+          ? inlineDictationBaseTextRef.current
+          : undefined;
+        deleteOwnedVoiceDictationDraft({
+          scope: voiceNotepadDraftScopeRef.current,
+          ownedText: inlineDictationLastSavedTextRef.current || prevDraft || undefined,
+          baseText: ownedBase,
+        });
         inlineDictationLastSavedTextRef.current = '';
         inlineDictationLastSaveAtRef.current = 0;
       }
@@ -10934,7 +10942,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       historyEditsRef.current.clear();
       if (draftKey) safeSessionStorageRemoveItem(draftKey);
       if (voiceNotepadDraftScopeRef.current) {
-        deleteVoiceDictationDraft(voiceNotepadDraftScopeRef.current);
+        const ownedBase = inlineDictationLastSavedTextRef.current
+          ? inlineDictationBaseTextRef.current
+          : undefined;
+        deleteOwnedVoiceDictationDraft({
+          scope: voiceNotepadDraftScopeRef.current,
+          ownedText: inlineDictationLastSavedTextRef.current || payload.text || undefined,
+          currentText: payload.text,
+          baseText: ownedBase,
+        });
         inlineDictationLastSavedTextRef.current = '';
         inlineDictationLastSaveAtRef.current = 0;
       }
@@ -11590,10 +11606,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         currentEditing !== inlineDictationLastSavedTextRef.current
         && nowMs - inlineDictationLastSaveAtRef.current >= DICTATION_DRAFT_SAVE_INTERVAL_MS
       ) {
-        if (writeVoiceDictationDraft({
+        if (writeOwnedVoiceDictationDraft({
           scope: inlineScope,
           text: currentEditing,
           baseText: inlineDictationBaseTextRef.current,
+          ownedText: inlineDictationLastSavedTextRef.current || undefined,
           source: 'inline',
         }, undefined, nowMs)) {
           inlineDictationLastSavedTextRef.current = currentEditing;
@@ -11676,17 +11693,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (!stoppedText.trim()) {
         setInlineVoiceExpanded(false);
         if (wasActive && voiceNotepadDraftScopeRef.current) {
-          deleteVoiceDictationDraft(voiceNotepadDraftScopeRef.current);
+          deleteOwnedVoiceDictationDraft({
+            scope: voiceNotepadDraftScopeRef.current,
+            ownedText: inlineDictationLastSavedTextRef.current || undefined,
+            baseText: inlineDictationLastSavedTextRef.current ? inlineDictationBaseTextRef.current : undefined,
+          });
           inlineDictationLastSavedTextRef.current = '';
           inlineDictationLastSaveAtRef.current = 0;
         }
       } else {
         if (wasActive && voiceNotepadDraftScopeRef.current) {
           const nowMs = Date.now();
-          if (writeVoiceDictationDraft({
+          if (writeOwnedVoiceDictationDraft({
             scope: voiceNotepadDraftScopeRef.current,
             text: stoppedText,
             baseText: inlineDictationBaseTextRef.current,
+            ownedText: inlineDictationLastSavedTextRef.current || undefined,
             source: 'inline',
           }, undefined, nowMs)) {
             inlineDictationLastSavedTextRef.current = stoppedText;
@@ -12154,7 +12176,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       retainOnRejection: true,
       onConfirmedAccepted: () => {
         if (voiceNotepadDraftScopeRef.current) {
-          deleteVoiceDictationDraft(voiceNotepadDraftScopeRef.current);
+          deleteOwnedVoiceDictationDraft({
+            scope: voiceNotepadDraftScopeRef.current,
+            ownedText: inlineDictationLastSavedTextRef.current || voiceText || undefined,
+            currentText: voiceText,
+            baseText: inlineDictationLastSavedTextRef.current ? inlineDictationBaseTextRef.current : undefined,
+          });
           inlineDictationLastSavedTextRef.current = '';
           inlineDictationLastSaveAtRef.current = 0;
         }
@@ -12231,10 +12258,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       const text = readComposerElementText(el, { preserveEditingLines: true });
       if (!text.trim()) return;
       const nowMs = Date.now();
-      if (writeVoiceDictationDraft({
+      if (writeOwnedVoiceDictationDraft({
         scope,
         text,
         baseText: inlineDictationBaseTextRef.current,
+        ownedText: inlineDictationLastSavedTextRef.current || undefined,
         source: 'inline',
       }, undefined, nowMs)) {
         inlineDictationLastSavedTextRef.current = text;
@@ -13695,8 +13723,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           clearSendWarning();
           const handoffScope = voiceNotepadDraftScopeRef.current;
           if (handoffScope && combined.trim() && combined !== tx.baseText) {
-            preserveConflictingVoiceDictationDraft(handoffScope, combined, tx.baseText);
-            writeVoiceDictationDraft({
+            writeOwnedVoiceDictationDraft({
               scope: handoffScope,
               text: combined,
               baseText: tx.baseText,

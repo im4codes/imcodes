@@ -454,7 +454,8 @@ describe('VoiceOverlay send feedback, stop-drain resilience, and crash-safe dict
     handoffView.unmount();
 
     // Opening with a third distinct text while active holds 'hold prefix new speech' and
-    // recovery holds 'old draft appended words' must refuse to overwrite the undisplayed active draft.
+    // recovery holds 'old draft appended words' must refuse to overwrite the undisplayed active draft
+    // across Restore, manual editing, Close, and Send.
     const blockedView = render(
       <VoiceOverlay
         open
@@ -470,7 +471,39 @@ describe('VoiceOverlay send feedback, stop-drain resilience, and crash-safe dict
     expect(getTextarea().value).toBe('another draft');
     expect(readVoiceDictationDraft(scope)?.text).toBe('hold prefix new speech');
     expect(readVoiceDictationRecoveryDraft(scope)?.text).toBe('old draft appended words');
+
+    // Editing the third draft must NOT overwrite either persisted backup.
+    const blockedTa = getTextarea();
+    blockedTa.value = 'another draft edited';
+    fireEvent.input(blockedTa);
+    expect(readVoiceDictationDraft(scope)?.text).toBe('hold prefix new speech');
+    expect(readVoiceDictationRecoveryDraft(scope)?.text).toBe('old draft appended words');
+
+    // Closing the third draft must NOT delete either persisted backup.
+    fireEvent.click(screen.getByLabelText('common.close'));
+    expect(readVoiceDictationDraft(scope)?.text).toBe('hold prefix new speech');
+    expect(readVoiceDictationRecoveryDraft(scope)?.text).toBe('old draft appended words');
     blockedView.unmount();
+
+    // Sending the third draft must NOT delete either persisted backup.
+    const blockedSendView = render(
+      <VoiceOverlay
+        open
+        initialText="another draft edited"
+        draftScope={scope}
+        onSend={onSend}
+        onDismissWithDraft={onDismissWithDraft}
+        onClose={vi.fn()}
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    await act(async () => {
+      fireEvent.click(getSendButton());
+      await Promise.resolve();
+    });
+    expect(readVoiceDictationDraft(scope)?.text).toBe('hold prefix new speech');
+    expect(readVoiceDictationRecoveryDraft(scope)?.text).toBe('old draft appended words');
+    blockedSendView.unmount();
 
     // Opening with the matching active draft swaps the two drafts atomically and rebases active.baseText.
     const swapView = render(

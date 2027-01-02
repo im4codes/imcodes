@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   DICTATION_DRAFT_MAX_CHARS,
   DICTATION_DRAFT_TTL_MS,
+  deleteOwnedVoiceDictationDraft,
   deleteVoiceDictationDraft,
   deleteVoiceDictationRecoveryDraft,
   preserveConflictingVoiceDictationDraft,
@@ -11,6 +12,7 @@ import {
   swapVoiceDictationDraftWithRecovery,
   voiceDictationDraftKey,
   voiceDictationRecoveryDraftKey,
+  writeOwnedVoiceDictationDraft,
   writeVoiceDictationDraft,
   writeVoiceDictationRecoveryDraft,
 } from '../src/voice-dictation-draft.js';
@@ -299,6 +301,52 @@ describe('voice-dictation-draft', () => {
     expect(threeWay.blockedByDistinctActive).toBe(true);
     expect(readVoiceDictationDraft(scope, rebasedStorage, now + 500)?.text).toBe('draft-A');
     expect(readVoiceDictationRecoveryDraft(scope, rebasedStorage, now + 500)?.text).toBe('draft-B');
+
+    // Owned write/delete protect foreign active drafts even when both share the rebased baseline.
+    expect(writeOwnedVoiceDictationDraft({
+      scope,
+      text: 'C-edited',
+      baseText: 'composer-C',
+      source: 'overlay',
+    }, rebasedStorage, now + 600)).toBe(false);
+    expect(readVoiceDictationDraft(scope, rebasedStorage, now + 600)?.text).toBe('draft-A');
+    expect(readVoiceDictationRecoveryDraft(scope, rebasedStorage, now + 600)?.text).toBe('draft-B');
+
+    expect(deleteOwnedVoiceDictationDraft({
+      scope,
+      currentText: 'C-edited',
+      baseText: 'composer-C',
+    }, rebasedStorage, now + 700)).toBe(false);
+    expect(readVoiceDictationDraft(scope, rebasedStorage, now + 700)?.text).toBe('draft-A');
+    expect(readVoiceDictationRecoveryDraft(scope, rebasedStorage, now + 700)?.text).toBe('draft-B');
+
+    // Owned write/delete succeed when caller owns the active draft, leaving recovery intact.
+    expect(writeOwnedVoiceDictationDraft({
+      scope,
+      text: 'draft-A-v2',
+      ownedText: 'draft-A',
+      baseText: 'composer-C',
+      source: 'overlay',
+    }, rebasedStorage, now + 800)).toBe(true);
+    expect(readVoiceDictationDraft(scope, rebasedStorage, now + 800)?.text).toBe('draft-A-v2');
+    expect(deleteOwnedVoiceDictationDraft({
+      scope,
+      ownedText: 'draft-A-v2',
+    }, rebasedStorage, now + 900)).toBe(true);
+    expect(readVoiceDictationDraft(scope, rebasedStorage, now + 900)).toBeNull();
+    expect(readVoiceDictationRecoveryDraft(scope, rebasedStorage, now + 900)?.text).toBe('draft-B');
+
+    // When recovery is empty, writing an incompatible draft parks the displaced active draft first.
+    const parkStorage = createMemoryStorage();
+    writeVoiceDictationDraft({ scope, text: 'older-active', baseText: 'old-base', source: 'overlay' }, parkStorage, now);
+    expect(writeOwnedVoiceDictationDraft({
+      scope,
+      text: 'new-unrelated',
+      baseText: 'new-base',
+      source: 'inline',
+    }, parkStorage, now + 100)).toBe(true);
+    expect(readVoiceDictationDraft(scope, parkStorage, now + 100)?.text).toBe('new-unrelated');
+    expect(readVoiceDictationRecoveryDraft(scope, parkStorage, now + 100)?.text).toBe('older-active');
   });
 
   it('ignores malformed JSON or mismatched scope entries', () => {

@@ -299,6 +299,92 @@ export function preserveConflictingVoiceDictationDraft(
   return active;
 }
 
+export interface DictationDraftOwnership {
+  ownedText?: string;
+  currentText?: string;
+  baseText?: string;
+}
+
+function isSameOrCompatibleActiveDraft(
+  active: VoiceDictationDraft,
+  owner: DictationDraftOwnership,
+): boolean {
+  if (owner.ownedText && active.text === owner.ownedText) return true;
+  if (owner.currentText !== undefined && active.text === owner.currentText) return true;
+  if (owner.baseText !== undefined && active.text === owner.baseText) return true;
+  return false;
+}
+
+/**
+ * Deletes the active slot only when it is owned by or compatible with the caller's
+ * draft. Leaves any undisplayed foreign draft intact for recovery.
+ */
+export function deleteOwnedVoiceDictationDraft(
+  owner: DictationDraftOwnership & { scope: string | null | undefined },
+  storage: Storage | null = defaultStorage(),
+  now = Date.now(),
+): boolean {
+  if (!owner.scope || !storage) return false;
+  const active = readVoiceDictationDraft(owner.scope, storage, now);
+  if (!active) return false;
+  if (!isSameOrCompatibleActiveDraft(active, owner)) {
+    return false;
+  }
+  deleteVoiceDictationDraft(owner.scope, storage);
+  return true;
+}
+
+/**
+ * Writes into the active slot only when the slot is free, owned/compatible with
+ * the caller's draft, or the displaced active draft can be parked in recovery.
+ * When both slots already hold distinct unresolved drafts, leaves both intact.
+ */
+export function writeOwnedVoiceDictationDraft(
+  input: {
+    scope: string | null | undefined;
+    text: string;
+    baseText?: string;
+    ownedText?: string;
+    source: VoiceDictationDraftSource;
+  },
+  storage: Storage | null = defaultStorage(),
+  now = Date.now(),
+): boolean {
+  if (!input.scope || !storage) return false;
+  if (!input.text.trim()) {
+    deleteOwnedVoiceDictationDraft({
+      scope: input.scope,
+      ownedText: input.ownedText,
+      baseText: input.baseText,
+    }, storage, now);
+    return false;
+  }
+  const active = readVoiceDictationDraft(input.scope, storage, now);
+  if (active && !isSameOrCompatibleActiveDraft(active, {
+    ownedText: input.ownedText,
+    currentText: input.text,
+    baseText: input.baseText,
+  })) {
+    const recovery = readVoiceDictationRecoveryDraft(input.scope, storage, now);
+    if (recovery) {
+      // Both persistence slots already hold distinct unresolved drafts.
+      return false;
+    }
+    if (!preserveConflictingVoiceDictationDraft(input.scope, input.text, input.baseText, storage, now)) {
+      return false;
+    }
+    if (readVoiceDictationDraft(input.scope, storage, now)) {
+      return false;
+    }
+  }
+  return writeVoiceDictationDraft({
+    scope: input.scope,
+    text: input.text,
+    ...(input.baseText !== undefined ? { baseText: input.baseText } : {}),
+    source: input.source,
+  }, storage, now);
+}
+
 export interface SwapVoiceDictationDraftResult {
   swapped: boolean;
   active: VoiceDictationDraft | null;
