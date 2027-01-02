@@ -283,6 +283,7 @@ imcodes repair-watchdog</code></pre></div>
 <h3 id="s7-6">7.6 微應用執行期（Mini-Apps）與一鍵跨機部署<a class="heading-anchor" href="#s7-6" aria-label="Link">#</a></h3>
 <p>AI 協助建立的個人看板、帳本或小工具可直接交給守護行程託管為常駐 <strong>Mini-App（微應用）</strong>：</p>
 <ul><li><strong>統一入口</strong>：點擊介面<strong>右上角 <code>🌐</code>（本機網頁預覽）瀏覽器按鈕 → 「收藏夾」</strong>即可看到置頂微應用卡片與即時健康綠／黃／紅狀態圓點（不可達或檢查中時如實顯示離線／未知）；</li><li><strong>本機託管範圍</strong>：工作節點 Daemon 在 <code>127.0.0.1:18400–18999</code> 隔離託管 Node.js 應用，內建健康探測、日誌輪替與重啟退避；</li><li><strong>管理抽屜</strong>：檢視<strong>概覽</strong>（儲存類型、PID、執行時長、重啟次數）、<strong>日誌</strong>（自動跟隨）、<strong>AI Schema</strong>（按需讀取），並支援<strong>啟動／停止／重啟／匯出備份（上限 4 MB，行動端支援原生儲存）／解除安裝（可選保留書籤）</strong>；</li><li><strong>一鍵部署到常駐伺服器</strong>：跨機部署至本人綁定的線上工作節點（Daemon），支援保留資料（<code>--preserve-data</code>）與失敗自動回滾；受控節點（<code>imcodes-edge</code>）不直接託管微應用。</li></ul>
+<div class="callout warn"><p><strong>預設內建 AI 接入（無需額外交代）</strong>：每個由 AI 建立的微應用<strong>預設即支援 AI 操控</strong>——建立時自動暴露本機回環 HTTP/JSON 介面與 <code>GET /api/schema</code> 給 <strong>IM.codes 自己的 AI</strong>，使用者無需另外要求，直接在 IM.codes 聊天視窗傳訊息即可讀寫與操控微應用資料；<strong>嚴禁</strong>在微應用介面內自建重複的嵌入式 AI 對話框或直連大型語言模型 API 用戶端。</p></div>
 <div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">複製</button></div><pre><code class="lang-bash"># 命令列管理微應用（MCP 工具為 mini_apps_manage）
 imcodes apps list
 imcodes apps create notes --name &quot;Notes&quot; --port 18401

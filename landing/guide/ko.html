@@ -279,6 +279,7 @@ imcodes repair-watchdog</code></pre></div>
 <h3 id="s7-6">7.6 Mini-Apps 런타임 및 상시 서버 원클릭 배포<a class="heading-anchor" href="#s7-6" aria-label="Link">#</a></h3>
 <p>AI가 만든 개인 대시보드나 도구를 Daemon이 감독하는 상주 <strong>Mini-App</strong>으로 손쉽게 운영할 수 있습니다:</p>
 <ul><li><strong>진입 경로</strong>: 화면 <strong>우측 상단 <code>🌐</code>(로컬 웹 미리보기) 브라우저 버튼 → 「즐겨찾기」</strong>에서 고정 카드와 실시간 초록/노랑/빨강 상태 점을 확인합니다(연결 불가 시 오프라인/알 수 없음 표시);</li><li><strong>로컬 런타임</strong>: Worker Daemon이 <code>127.0.0.1:18400–18999</code>에서 Node.js 앱을 격리 실행하며 헬스 체크·로그 순환·재시작 백오프를 관리;</li><li><strong>관리 드로어</strong>: <strong>개요</strong>(저장소 유형, PID, 가동 시간, 재시작 수), <strong>로그</strong>(자동 추적), <strong>AI Schema</strong>(온디맨드) 및 <strong>시작/중지/재시작/백업 내보내기(최대 4 MB, 모바일 기본 저장)/삭제</strong> 지원;</li><li><strong>상시 서버 원클릭 배포</strong>: 데이터 보존(<code>--preserve-data</code>)과 자동 롤백을 포함해 소유자의 다른 온라인 Daemon으로 교차 배포합니다(제어 노드 <code>imcodes-edge</code> 제외).</li></ul>
+<div class="callout warn"><p><strong>기본 AI 연동 지원 (별도 요청 불필요)</strong>: AI가 만드는 모든 Mini-App은 <strong>기본적으로 AI 연동이 켜져 있습니다</strong>. 따로 요청하지 않아도 로컬 루프백 HTTP/JSON API와 <code>GET /api/schema</code>를 자동 공개해 IM.codes 채팅에서 바로 데이터를 읽고 쓰고 제어할 수 있습니다. UI 내부에 <strong>중복된 임베디드 AI 채팅 입력창이나 직접 LLM API 클라이언트를 넣지 마세요</strong>.</p></div>
 <div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">복사</button></div><pre><code class="lang-bash"># CLI로 Mini-Apps 관리 (MCP 도구: mini_apps_manage)
 imcodes apps list
 imcodes apps create notes --name &quot;Notes&quot; --port 18401

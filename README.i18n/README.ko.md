@@ -69,7 +69,7 @@ IM.codes는 여러 머신에서 5–10개 프로젝트를 병렬로 운영하기
 
 ## 최신 업데이트 (v1.2 · 2027-01)
 
-- **Mini-Apps 런타임 및 동기화 즐겨찾기 (진입: 우측 상단 `🌐` 로컬 웹 미리보기 → 즐겨찾기):** 동기화 북마크(`local_preview_bookmarks_manage`)와 Mini-App 카드는 화면 **우측 상단 `🌐`(로컬 웹 미리보기) 브라우저 버튼 → 「즐겨찾기」** 안에 있습니다. `127.0.0.1:18400–18999` Daemon 관리 Node.js 앱, 실시간 상태 점, 관리 드로어(개요/로그/AI Schema/시작·중지·재시작/백업 최대 4 MB/삭제), **상시 서버 원클릭 배포**(데이터 보존 + 자동 롤백, 제어 노드 제외), `imcodes apps` CLI, `mini_apps_manage` MCP 제공.
+- **Mini-Apps 런타임 및 동기화 즐겨찾기 (진입: 우측 상단 `🌐` 로컬 웹 미리보기 → 즐겨찾기):** 동기화 북마크(`local_preview_bookmarks_manage`)와 Mini-App 카드는 화면 **우측 상단 `🌐`(로컬 웹 미리보기) 브라우저 버튼 → 「즐겨찾기」** 안에 있습니다. `127.0.0.1:18400–18999` Daemon 관리 Node.js 앱, 실시간 상태 점, 관리 드로어(개요/로그/AI Schema/시작·중지·재시작/백업 최대 4 MB/삭제), **상시 서버 원클릭 배포**(데이터 보존 + 자동 롤백, 제어 노드 제외), `imcodes apps` CLI, `mini_apps_manage` MCP 제공. **기본 AI 연동 지원 (별도 요청 불필요):** AI가 만드는 모든 Mini-App은 기본적으로 로컬 루프백 HTTP/JSON API와 `GET /api/schema`를 IM.codes 자체 AI에 자동 공개합니다(채팅에서 직접 제어). UI 내부에 중복된 임베디드 AI 채팅창이나 직접 LLM API 클라이언트를 넣지 않습니다.
 - **OPC 2.0(1인 그룹) 및 자문단:** 최상위 **회장실**, 30초 마법사, 6개 업종 블루프린트, `org_units_manage`, **자문단**(`advisory_council_manage`, `general_3` / `lightweight_1`, 블라인드 투표), 시각 검수 게이트.
 - **메모리 센터(4탭) 및 3계층 지식 마운트:** `memory_manage` 3계층 중요 메모리(합산 예산 25,000 Tokens / 상시 하한 4,000 Tokens), 비동기 4-in-1 압축 거버넌스, **15개 버전 신원 기록** 및 원클릭 복원, **클라우드 문서 3계층 지식 마운트**(무 LLM L0/L1 + L2 하이브리드 RAG).
 - **개인 모바일 슈퍼 어시스턴트 및 Live Control:** Android 증분 SMS/알림 + OTP 보호, iOS 단축어 AppIntents, 역방향 동작(**iOS < 26** 알람 자동 폴백), 실시간 음성/영상 **Live Control**(barge-in, 카메라/화면 공유, WebRTC P2P DataChannel, PC 로컬 캡처).

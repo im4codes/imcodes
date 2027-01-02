@@ -278,6 +278,7 @@ imcodes repair-watchdog</code></pre></div>
 <h3 id="s7-6">7.6 Mini-Apps ランタイムと常時稼働サーバーへの一括配備<a class="heading-anchor" href="#s7-6" aria-label="Link">#</a></h3>
 <p>AI が作成した個人ダッシュボードやツールを、Daemon 管理の常駐 <strong>Mini-App</strong> としてそのまま運用できます：</p>
 <ul><li><strong>入口</strong>：画面<strong>右上の <code>🌐</code>（ローカルWebプレビュー）ブラウザボタン → 「ブックマーク」</strong>からピン留めカードとリアルタイムの緑／黄／赤ヘルスドットを確認できます（到達不能時はオフライン／不明を正直に表示）；</li><li><strong>ローカル管理範囲</strong>：Worker Daemon が <code>127.0.0.1:18400–18999</code> で Node.js アプリを隔離起動し、ヘルスチェック・ログローテーション・クラッシュ退避を管理；</li><li><strong>管理ドロワー</strong>：<strong>概要</strong>（保存形式・PID・稼働時間・再起動数）、<strong>ログ</strong>（自動追従）、<strong>AI Schema</strong>（オンデマンド）の確認に加え、<strong>起動／停止／再起動／バックアップ出力（最大 4 MB、モバイルネイティブ保存対応）／アンインストール</strong>が可能；</li><li><strong>常時稼働サーバーへのワンクリック配備</strong>：所有者の別オンライン Daemon へデータ保持（<code>--preserve-data</code>）と自動ロールバック付きでクロスホスト配備できます（制御ノード <code>imcodes-edge</code> は対象外）。</li></ul>
+<div class="callout warn"><p><strong>既定で AI 連携対応（個別指定不要）</strong>：AI が構築するすべての Mini-App は<strong>デフォルトで AI 対応</strong>です。別途指示しなくてもクリーンなローカルループバック HTTP/JSON API と <code>GET /api/schema</code> を自動公開するため、IM.codes チャットで話しかけるだけでデータを読み書き・操作できます。UI 内に<strong>重複する埋め込み AI チャット入力欄や直接の LLM API クライアントを作ってはいけません</strong>。</p></div>
 <div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">コピー</button></div><pre><code class="lang-bash"># CLI から Mini-Apps を管理（MCP ツール: mini_apps_manage）
 imcodes apps list
 imcodes apps create notes --name &quot;Notes&quot; --port 18401

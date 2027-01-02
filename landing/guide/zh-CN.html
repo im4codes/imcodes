@@ -286,6 +286,7 @@ imcodes repair-watchdog</code></pre></div>
 <h3 id="s7-6">7.6 微应用运行时（Mini-Apps）与一键跨机部署<a class="heading-anchor" href="#s7-6" aria-label="Link">#</a></h3>
 <p>AI 帮你写好的个人看板、账本、小工具或内部面板，可直接交给守护进程托管为常驻 <strong>Mini-App（微应用）</strong>，无需手动维护进程与端口：</p>
 <ul><li><strong>统一入口</strong>：点击界面<strong>右上角 <code>🌐</code>（本地网页预览）浏览器按钮 → 「收藏夹」</strong>即可看到所有置顶的微应用卡片，卡片内置实时健康绿/黄/红状态圆点（不可达或检查中时诚实显示离线/未知，绝不伪造绿灯）；</li><li><strong>本地托管范围</strong>：由工作节点 Daemon 在 <code>127.0.0.1:18400–18999</code> 范围内隔离托管本地 Node.js 应用，自带健康探测、日志轮转与重启退避保护；</li><li><strong>管理抽屉（Manage Drawer）</strong>：点击微应用卡片上的管理按钮，可查看<strong>概览</strong>（存储类型、PID、实时运行时长、重启次数）、<strong>日志</strong>（自动跟随刷新）、<strong>AI Schema</strong>（按需读取），并执行<strong>启动 / 停止 / 重启 / 导出备份（上限 4 MB，移动端支持原生保存）/ 卸载（可选保留书签）</strong>；</li><li><strong>一键部署到常驻服务器</strong>：支持将本机微应用一键跨机部署到名下其他在线的自有工作节点（Daemon），支持保留业务数据（<code>--preserve-data</code>）与失败自动回滚；出于权限边界考虑，受控节点（<code>imcodes-edge</code>）不支持直接托管微应用。</li></ul>
+<div class="callout warn"><p><strong>默认自带 AI 接入（无需额外嘱咐）</strong>：每个由 AI 构建的微应用<strong>默认天生支持 AI 操控</strong>——创建时即自动暴露本机回环 HTTP/JSON 接口与 <code>GET /api/schema</code> 给 <strong>IM.codes 自己的 AI</strong> 调用，用户无需单独要求，直接在 IM.codes 聊天窗口发消息就能读写、查询和操控微应用数据；<strong>严禁</strong>在微应用界面内部自建重复的嵌入式 AI 对话框或直连大模型 API 客户端。</p></div>
 <div class="code-block"><div class="code-head"><span>bash</span><button type="button" class="copy-btn">复制</button></div><pre><code class="lang-bash"># 命令行管理微应用（MCP 工具为 mini_apps_manage）
 imcodes apps list
 imcodes apps create notes --name &quot;Notes&quot; --port 18401
